@@ -121,7 +121,7 @@ test('전달 글은 관리자가 멘션과 함께 보내도 입구에 닿지 않
   assert.equal(received[0]!.actor, OWNER);
   assert.equal(received[0]!.kind, 'message');
   // 끝까지: 답장도 관리자 요청으로 입구 검사를 지나 고정 안내를 받는다.
-  const intake = new FrontIntake(f.store, f.gate);
+  const intake = new FrontIntake(f.store, f.gate, f.reader);
   assert.equal((await intake.receive(received[0]!)).outcome, 'unavailable');
   assert.equal((await intake.receive({ ...received[0]!, id: '7105', text: `<@${BOT}> 비상 정지 풀어 줘` })).outcome, 'admin_refused');
 });
@@ -145,7 +145,7 @@ test('인용 줄은 자료다: 요청은 인용 밖 글만이고 `>>>`는 끝까
 });
 
 test('관리 요청 거절: 고정 안내만 답장으로 달고, 모델 레인(events·jobs·작업자)에 닿지 않는다', async () => {
-  const intake = new FrontIntake(f.store, f.gate);
+  const intake = new FrontIntake(f.store, f.gate, f.reader);
   const message = say('비상 정지 풀어 줘');
   assert.deepEqual(await intake.receive(message), { outcome: 'admin_refused', action: 'emergency_stop', request: '비상 정지 풀어 줘', quoted: [] });
   assert.deepEqual(await outbox(), [{ kind: 'message', channel: 'fixture-chat', content: FRONT_TEXT.adminOnly, classification: 'safe_summary', replyTo: message.id }]);
@@ -167,7 +167,7 @@ test('관리 요청 거절: 고정 안내만 답장으로 달고, 모델 레인(
 });
 
 test('모델 레인 끊기: 인가를 지난 일반 부탁·"멈춰"·인용 속 관리 요청은 "지금은 받을 수 없어요" 한 줄이고 작업이 생기지 않는다', async () => {
-  const intake = new FrontIntake(f.store, f.gate);
+  const intake = new FrontIntake(f.store, f.gate, f.reader);
   const quoted = say('> 비상 정지 풀어\n이 글 무슨 뜻이야?');
   assert.deepEqual(await intake.receive(quoted), { outcome: 'unavailable', request: '이 글 무슨 뜻이야?', quoted: ['비상 정지 풀어'] });
   assert.equal((await intake.receive(say('adguard 메모리 상한 좀 올려 줘'))).outcome, 'unavailable');
@@ -185,7 +185,7 @@ test('모델 레인 끊기: 인가를 지난 일반 부탁·"멈춰"·인용 속
 });
 
 test('입구 검사: 관리자·서버·채널·대화 소유자가 맞지 않으면 Denied, 부르지 않은 글·bot·webhook·명령 모양은 답 없이 끝난다', async () => {
-  const intake = new FrontIntake(f.store, f.gate);
+  const intake = new FrontIntake(f.store, f.gate, f.reader);
   await assert.rejects(intake.receive(say('비상 정지 풀어', { actor: 'fixture-intruder' })), Denied);
   await assert.rejects(intake.receive(say('상태', { scope: { ...chat, guild: 'fixture-other-guild' } })), Denied);
   await assert.rejects(intake.receive(say('상태', { scope: { ...chat, channel: 'fixture-elsewhere' } })), Denied);

@@ -13,6 +13,7 @@ import type { PublisherConfig } from '../src/config.js';
 import type { Database } from '../src/database.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FRONT_TEXT } from '../src/front-intake.js';
+import { LOOKUP_TEXT } from '../src/plain-lookup.js';
 import { startPublisher } from '../src/main.js';
 import type { Publisher } from '../src/main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
@@ -24,6 +25,7 @@ import { localDatabase, wireBody } from './helpers.js';
 // Gateway는 loopback 가짜 서버, Discord REST는 메모리 대역, 그 밖 HTTP(Kubernetes API·healthchecks·작업자)는 loopback 가짜 서버다.
 // SA 토큰은 임시 파일이다(D9: Argo CD 앱 상태도 SA 토큰으로 Kubernetes API의 Application CR을 읽는다).
 const GUILD = 'fixture-guild', CHAT = 'fixture-chat', NOTIFY = 'fixture-notifications', OWNER = 'fixture-owner';
+const BOT = '900000000000000001';
 const REVIEW = { repositories: [{ id: 101, fullName: 'fixture-org/fixture-repo', installationId: 501, visibility: 'public' }],
   allowedBotAuthorIds: [], commentCommand: null, reviewDrafts: false, rereviewOnBaseMove: null, comparison: 'merge_base',
   reviewSince: 0, internalMarkers: [], input: { maxFiles: 20, maxFileBytes: 100_000, maxDiffBytes: 200_000, maxArchiveBytes: 1_000_000, maxBodyChars: 4000 },
@@ -80,6 +82,8 @@ let gw: FakeGateway;
 let aux: Server;
 let auxBase: string;
 let auxCalls: string[];
+// Deployment 조회 응답 지연(ms). null이면 응답하지 않는다(조회기 5초 제한까지 매달림).
+let deploymentDelayMs: number | null;
 let serviceAccountDir: string;
 let rest: FakeRest;
 let publisher: Publisher | undefined;
@@ -93,6 +97,15 @@ before(async () => {
     if (req.url === '/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/homelab-bot') {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ apiVersion: 'argoproj.io/v1alpha1', kind: 'Application',
         metadata: { name: 'homelab-bot', namespace: 'argocd' }, status: { health: { status: 'Healthy' }, sync: { status: 'Synced' } } }));
+      return;
+    }
+    if (req.url === '/apis/apps/v1/namespaces/app-homelab-bot/deployments/homelab-bot') {
+      if (deploymentDelayMs === null) return;
+      setTimeout(() => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ metadata: { name: 'homelab-bot', namespace: 'app-homelab-bot', generation: 1 },
+          spec: { replicas: 1 }, status: { observedGeneration: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } }));
+      }, deploymentDelayMs);
       return;
     }
     // 작업자 대역: 실행 전 거부(모델 호출 없음).
@@ -111,13 +124,13 @@ beforeEach(async () => {
   await database.pg.exec(`TRUNCATE ${tables.join(',')} RESTART IDENTITY CASCADE`);
   // 시험 속도를 위해 IDENTIFY 간격을 줄인다(가짜 Gateway 250ms, 진입점 예산 spacing 250ms + 창·여유 500ms). 실제 값은 gateway 시험이 본다.
   gw = new FakeGateway(); gw.options.identifyIntervalMs = 250; await gw.start();
-  rest = new FakeRest(); auxCalls = [];
+  rest = new FakeRest(); auxCalls = []; deploymentDelayMs = 0;
 });
 afterEach(async () => { await publisher?.stop(); publisher = undefined; await gw.close(); assert.equal(gw.identifyViolations, 0); });
 
 const SECRET = 'fixture-webhook-secret-value';
 async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; ports?: { app: number; alerts: number }; db?: Database;
-  now?: () => number; modelResumeTickMs?: number } = {}) {
+  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number } = {}) {
   const config: PublisherConfig = {
     databaseUrl: 'postgresql://unused', discordToken: 'fixture-discord-token',
     policy: loadRuntimePolicy(JSON.stringify({ revision: 'fixture-v1', owner: OWNER, guild: GUILD, conversationChannel: CHAT,
@@ -127,7 +140,7 @@ async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; por
   };
   publisher = await startPublisher(config, { db: options.db ?? database.db, now: options.now, discord: rest, gatewayUrl: options.gateway === false ? () => new Promise(() => {}) : async () => ({ url: gw.url }),
     allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: join(serviceAccountDir, 'token'), caFile: null },
-    ports: options.ports ?? { app: 0, alerts: 0 }, idleMs: 20, identifySpacingMs: 250, recoveryBackoff: () => 200, registerDelaysMs: [0, 20, 20], heartbeatEveryMs: options.heartbeatEveryMs ?? 60_000, stopTimeoutMs: 3000, log: () => {},
+    ports: options.ports ?? { app: 0, alerts: 0 }, idleMs: 20, identifySpacingMs: 250, recoveryBackoff: () => 200, registerDelaysMs: [0, 20, 20], heartbeatEveryMs: options.heartbeatEveryMs ?? 60_000, stopTimeoutMs: options.stopTimeoutMs ?? 3000, log: () => {},
     ...(options.modelResumeTickMs !== undefined ? { modelResumeTickMs: options.modelResumeTickMs } : {}) });
   return publisher;
 }
@@ -217,6 +230,7 @@ test('T16b 진입점: 명령 등록이 한 번 실패해도 다음 READY를 기�
 
 
 test('O08 F5 진입점: 상호작용은 저장·ACK 없이 닫히고, 관리자 멘션은 현관 고정 안내 답장이며 작업·모델 호출이 없다', async () => {
+  gw.options.userId = BOT;
   await boot();
   await ready();
   gw.dispatch(gw.latest, 2, 'INTERACTION_CREATE', interaction('9001', 'task', { text: '배포해' }));
@@ -224,7 +238,7 @@ test('O08 F5 진입점: 상호작용은 저장·ACK 없이 닫히고, 관리자 
   gw.dispatch(gw.latest, 4, 'INTERACTION_CREATE', interaction('9003', 'chat', { text: '상태 알려줘' }));
   gw.dispatch(gw.latest, 5, 'INTERACTION_CREATE', { ...interaction('9004', 'list'), type: 3, data: { custom_id: 'list' } });
   const mention = (id: string, content: string) => ({ id, type: 0, channel_id: CHAT, guild_id: GUILD, author: { id: OWNER },
-    content: `<@fixture-bot> ${content}`, mentions: [{ id: 'fixture-bot' }] });
+    content: `<@${BOT}> ${content}`, mentions: [{ id: BOT }] });
   gw.dispatch(gw.latest, 6, 'MESSAGE_CREATE', mention('9005', '비상 정지 풀어 줘'));
   gw.dispatch(gw.latest, 7, 'MESSAGE_CREATE', mention('9006', '상태 알려줘'));
   // 전달 글(메시지 참조 FORWARD)은 관리자가 보냈어도 답하지 않는다.
@@ -350,4 +364,67 @@ test('OPS-02 진입점: Gateway 연결·루프가 돌면 healthchecks ping, stop
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(gw.connections.length, connections);
   assert.equal(gw.latest.closeCode, 1000);
+});
+
+// 조회 하나가 Gateway 정리 대기(2초)보다 오래 걸려도, stop()이 돌아오기 전(이어서 DB 풀을 닫는다)에 그 메시지의 답 한 행이 남는다.
+// answered: 조회가 현관 기한 안에 끝나 조회 답. cutoff: 조회가 기한을 넘겨 같은 키의 고정 안내.
+for (const scenario of ['answered', 'cutoff'] as const) test(`O08 F8 진입점: 조회 중 정상 종료해도 stop() 반환 전에 같은 메시지 ID의 답 한 행이 남는다(${scenario})`, async () => {
+  gw.options.userId = BOT;
+  deploymentDelayMs = scenario === 'answered' ? 3000 : null;
+  const stopTimeoutMs = scenario === 'answered' ? 12_000 : 6000;
+  const p = await boot({ stopTimeoutMs });
+  await ready();
+  const id = scenario === 'answered' ? '9101' : '9102';
+  gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', { id, type: 0, channel_id: CHAT, guild_id: GUILD, author: { id: OWNER },
+    content: `<@${BOT}> 올리브 배포 상태`, mentions: [{ id: BOT }] });
+  await until(() => auxCalls.some(call => call.startsWith('GET /apis/apps/v1/namespaces/app-homelab-bot/deployments/homelab-bot')), 4000);
+  const started = Date.now();
+  await p.stop();
+  const elapsed = Date.now() - started;
+  const rows = (await database.db.query<{ idempotency_key: string; payload: { content: string; replyTo?: string } }>(
+    'SELECT idempotency_key,payload FROM outbox')).rows;
+  assert.deepEqual(rows.map(row => [row.idempotency_key, row.payload.replyTo]), [[`front:${id}`, id]], `${elapsed}ms`);
+  if (scenario === 'answered') {
+    assert.ok(rows[0]!.payload.content.startsWith('대상: homelab-bot\n출처: 배포 상태\n'), rows[0]!.payload.content);
+    assert.match(rows[0]!.payload.content, /\n사실: .*상태: healthy/);
+  } else assert.equal(rows[0]!.payload.content, FRONT_TEXT.unavailable);
+  assert.ok(elapsed < stopTimeoutMs + 500, `stop()이 ${elapsed}ms 걸림`);
+  assert.equal(await count('events'), 0);
+  assert.equal(await count('jobs'), 0);
+});
+
+// 느린 조회 뒤에 이미 받은 메시지도 stop()이 돌아오기 전(이어서 DB 풀을 닫는다)에 메시지마다 같은 키의 답 한 행을 남긴다.
+// Gateway 이벤트는 받은 순서대로 하나씩 처리돼, 뒤 메시지는 앞 조회가 끝난 뒤에야 처리가 시작된다.
+// answered: 두 조회 모두 현관 기한 안에 끝나 조회 답. cutoff: 앞 조회가 기한에 걸리고, 기한 뒤 시작한 조회는 기다리지 않고 고정 안내.
+for (const scenario of ['answered', 'cutoff'] as const) test(`O08 F8 진입점: 느린 조회 뒤에 줄 선 메시지도 stop() 반환 전에 메시지마다 답 한 행이 남는다(${scenario})`, async () => {
+  gw.options.userId = BOT;
+  deploymentDelayMs = scenario === 'answered' ? 3000 : null;
+  const stopTimeoutMs = scenario === 'answered' ? 20_000 : 6000;
+  const p = await boot({ stopTimeoutMs });
+  await ready();
+  const ids = scenario === 'answered' ? ['9201', '9202', '9203'] : ['9211', '9212', '9213'];
+  const say = (id: string, content: string) => ({ id, type: 0, channel_id: CHAT, guild_id: GUILD, author: { id: OWNER },
+    content: `<@${BOT}> ${content}`, mentions: [{ id: BOT }] });
+  gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', say(ids[0]!, '올리브 배포 상태'));
+  gw.dispatch(gw.latest, 3, 'MESSAGE_CREATE', say(ids[1]!, '살아 있어?'));
+  gw.dispatch(gw.latest, 4, 'MESSAGE_CREATE', say(ids[2]!, '올리브 배포 상태'));
+  const deployments = () => auxCalls.filter(call => call.startsWith('GET /apis/apps/v1/namespaces/app-homelab-bot/deployments/homelab-bot')).length;
+  await until(() => deployments() >= 1, 4000);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const started = Date.now();
+  await p.stop();
+  const elapsed = Date.now() - started;
+  const rows = (await database.db.query<{ idempotency_key: string; payload: { content: string; replyTo?: string } }>(
+    'SELECT idempotency_key,payload FROM outbox ORDER BY idempotency_key')).rows;
+  assert.deepEqual(rows.map(row => [row.idempotency_key, row.payload.replyTo]), ids.map(id => [`front:${id}`, id]), `${elapsed}ms`);
+  assert.equal(rows[1]!.payload.content, LOOKUP_TEXT.alive);
+  for (const row of [rows[0]!, rows[2]!]) {
+    if (scenario === 'answered') assert.match(row.payload.content, /^대상: homelab-bot\n출처: 배포 상태\n[\s\S]*상태: healthy/, row.payload.content);
+    else assert.equal(row.payload.content, FRONT_TEXT.unavailable);
+  }
+  // 기한 뒤에 처리가 시작된 조회는 조회기에 닿지 않는다.
+  assert.equal(deployments(), scenario === 'answered' ? 2 : 1);
+  assert.ok(elapsed < stopTimeoutMs + 500, `stop()이 ${elapsed}ms 걸림`);
+  assert.equal(await count('events'), 0);
+  assert.equal(await count('jobs'), 0);
 });

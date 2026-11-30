@@ -69,10 +69,12 @@ export interface FakeGatewayOptions {
   closeAfterHello?: number;
   // Discord는 같은 rate_limit_key(단일 shard는 하나)에서 5초에 IDENTIFY 하나만 받고 넘으면 op 9로 거절한다.
   identifyIntervalMs: number;
+  // READY의 봇 사용자 ID. 현관은 snowflake ID일 때만 글 속 봇 멘션(`<@ID>`)을 알아본다.
+  userId: string;
 }
 export class FakeGateway {
   readonly connections: FakeConnection[] = [];
-  readonly options: FakeGatewayOptions = { heartbeatInterval: 45_000, ack: true, resume: 'resumed', identifyIntervalMs: 5000 };
+  readonly options: FakeGatewayOptions = { heartbeatInterval: 45_000, ack: true, resume: 'resumed', identifyIntervalMs: 5000, userId: 'fixture-bot' };
   // 받은 IDENTIFY 시각과 간격 제한 위반 수. 시험은 위반 0을 확인한다.
   readonly identifies: number[] = [];
   identifyViolations = 0;
@@ -117,7 +119,7 @@ export class FakeGateway {
       this.lastAccepted = now;
       this.sessions++;
       connection.send({ op: 0, s: 1, t: 'READY', d: { v: 10, session_id: `session-${this.sessions}`,
-        resume_gateway_url: `${this.url}/resume`, user: { id: 'fixture-bot' }, application: { id: 'fixture-app' }, guilds: [] } });
+        resume_gateway_url: `${this.url}/resume`, user: { id: this.options.userId }, application: { id: 'fixture-app' }, guilds: [] } });
     }
     if (payload.op === 6) {
       if (this.options.resume === 'resumed') connection.send({ op: 0, s: ((payload.d as { seq: number }).seq) + 1, t: 'RESUMED', d: {} });

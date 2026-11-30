@@ -120,6 +120,14 @@ export class GatewaySession {
     this.setConnected(false);
     await Promise.race([this.events, new Promise(resolve => setTimeout(resolve, timeoutMs))]);
   }
+  // 이미 받은 이벤트가 모두 처리될 때까지 기다린다. 처리하는 사이 줄에 더해진 이벤트도 기다린다.
+  // stop()의 이벤트 대기는 상한이 있어, 종료 차례가 DB를 닫기 전에 줄 선 이벤트를 마저 처리할 때 쓴다(상한은 부르는 쪽이 건다).
+  async drained(): Promise<void> {
+    for (let events = this.events; ; events = this.events) {
+      await events;
+      if (events === this.events) return;
+    }
+  }
   private log(event: string, detail?: Record<string, unknown>) { this.options.log?.(event, detail); }
   private later(ms: number, fn: () => void) {
     const timer = setTimeout(() => { this.timers.delete(timer); fn(); }, ms);

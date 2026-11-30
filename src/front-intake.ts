@@ -1,9 +1,13 @@
 import { Denied } from './contracts.js';
-import type { EventInput } from './contracts.js';
+import type { EventInput, Scope } from './contracts.js';
+import { PlainLookup, LOOKUP_TEXT, plainLookup } from './plain-lookup.js';
+import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
+import type { ReadAdapter } from './read.js';
 import type { Store } from './store.js';
 
-// 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 지금은 고정 안내 한 줄로만 답한다.
+// 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
+// 아니면 고정 안내 한 줄로 답한다.
 // 옛 작업 큐·모델 레인(DiscordIngress → store.accept)으로 넘기지 않는다. 감독으로 넘길 길(v2 연결)이 생기면
 // unavailable 자리에서 넘긴다. 원문을 events에 남기지 않아 보존 정리가 맡을 원문도 생기지 않는다.
 
@@ -11,6 +15,7 @@ import type { Store } from './store.js';
 export const FRONT_TEXT = Object.freeze({
   adminOnly: '그건 `homelab` CLI에서 해 주세요.',
   unavailable: '지금은 부탁을 받을 수 없어요.',
+  alive: LOOKUP_TEXT.alive,
 });
 
 // Discord에서 받지 않는 관리 요청(D-09·D-21·D-28): 비상 정지 걸기·풀기, 계정 전환·등록·삭제, 권한 변경, 자동 진단 끄기.
@@ -42,14 +47,40 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
 }
 // 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다.
 const withoutMention = (text: string, bot?: string) => bot ? text.replaceAll(`<@${bot}>`, '').replaceAll(`<@!${bot}>`, '') : text;
+const hasMention = (text: string, bot: string) => text.includes(`<@${bot}>`) || text.includes(`<@!${bot}>`);
+// 멘션으로 부른 글인지(채널, 활성 대화가 아닌 스레드·DM). 프레임 mentions의 봇은 글 속 멘션이나 봇 글에 단 답장의 알림에서 온다.
+// Discord는 인용 속 멘션도 mentions에 싣고, 답장의 참조 글(referenced_message)을 싣지 않을 때도 있어 replyTo만으로는 답장을 다 알아보지 못한다.
+// 그래서 mentions에 봇이 있을 때 인용 밖 멘션, 봇 글에 단 답장, 글 어디에도 봇 멘션 표기가 없는 글(알림이 답장에서 왔다)을 부름으로 본다.
+// 멘션이 인용 안에만 있으면 부름이 아니다. 봇 ID가 snowflake가 아니면(botUser 없음) 글 속 멘션을 알아볼 수 없어 replyTo만 부름으로 본다.
+// 함정: 참조 글이 빠진 답장에 봇 멘션이 인용 안에만 있으면, 답장 상대를 알 수 없어 부름으로 보지 않는다(답이 없다).
+export function mentionCall(input: Pick<EventInput, 'mention' | 'replyTo' | 'botUser' | 'text'>): boolean {
+  if (input.mention !== true) return false;
+  if (input.replyTo !== undefined) return true;
+  const bot = input.botUser;
+  if (!bot) return false;
+  return !hasMention(input.text, bot) || hasMention(outsideRenderedQuotes(input.text), bot);
+}
+// 호출 판정의 인용은 Discord가 인용으로 그리는 줄(줄 머리 `> `, `>>> `부터 글 끝, 띄어쓰기 필수)만이다. 띄어쓰기 없는 `>` 줄은
+// 화면에 일반 글로 보여 그 줄의 멘션은 부름이다. 요청 글 분리(splitQuotes)는 그 줄도 자료로 내리는 보수적 규칙을 그대로 쓴다.
+function outsideRenderedQuotes(text: string): string {
+  const lines = text.split('\n');
+  const block = lines.findIndex(line => /^ *>>> /.test(line));
+  return (block < 0 ? lines : lines.slice(0, block)).filter(line => !/^ *> /.test(line)).join('\n');
+}
 
 export type FrontOutcome =
   | { outcome: 'ignored' }
   | { outcome: 'admin_refused'; action: AdminAction; request: string; quoted: string[] }
+  | { outcome: 'lookup'; view: LookupView; request: string; quoted: string[] }
   | { outcome: 'unavailable'; request: string; quoted: string[] };
 
 export class FrontIntake {
-  constructor(private readonly store: Store, private readonly gate: PolicyGate) {}
+  private readonly lookups: PlainLookup;
+  // cutoff: 종료 기한. abort되면 기다리던 조회를 버리고 같은 키의 고정 안내로 답한다(정상 종료가 DB를 닫기 전에 답 한 행을 남기게).
+  constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
+    private readonly cutoff?: AbortSignal) {
+    this.lookups = new PlainLookup(reader);
+  }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
   async receive(input: EventInput): Promise<FrontOutcome> {
     // 프로토콜이 상호작용을 이미 닫지만, 다른 호출자가 명령·버튼 모양을 넘겨도 처리기에 닿지 않게 여기서도 닫는다.
@@ -61,13 +92,40 @@ export class FrontIntake {
     const conversation = input.scope.kind === 'channel' ? undefined : await this.store.conversation(input.scope);
     // 대화 소유자: 다른 사람이 맡긴 대화 스레드의 글은 받지 않는다.
     if (conversation && conversation.owner_id !== input.actor) throw new Denied();
-    // 부른 글만 받는다. 채널에서는 멘션, 스레드·DM에서는 멘션이나 올리브가 맡고 있는 대화(활성 구독)의 글.
-    if (!input.mention && (input.scope.kind === 'channel' || !conversation?.active)) return { outcome: 'ignored' };
+    // 부른 글만 받는다. 멘션으로 부른 글(mentionCall), 스레드·DM에서는 올리브가 맡고 있는 대화(활성 구독)의 글도.
+    // 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
+    const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
+    if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     const action = adminRequest(request);
+    // 관리 요청이 먼저다. 조회 표는 인용 밖 요청 글만 본다.
+    const lookup = action ? undefined : plainLookup(request);
+    // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
+    const answer = lookup && await this.answer(input.actor, input.scope, lookup);
+    const reply = answer && !('unanswered' in answer) ? answer : undefined;
+    // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : FRONT_TEXT.unavailable,
+      ...(reply?.services.length ? { services: reply.services } : {}),
+      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : reply?.content ?? FRONT_TEXT.unavailable,
         classification: 'safe_summary', replyTo: input.id } });
-    return action ? { outcome: 'admin_refused', action, request, quoted } : { outcome: 'unavailable', request, quoted };
+    if (action) return { outcome: 'admin_refused', action, request, quoted };
+    return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
+  }
+  // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).
+  // 살아 있는지는 외부 조회가 없어 기한과 상관없이 답한다.
+  private async answer(actor: string, scope: Scope, lookup: Lookup): Promise<LookupAnswer> {
+    const cutoff = this.cutoff;
+    if (!cutoff || !lookup.target) return this.lookups.answer(actor, scope, lookup);
+    if (cutoff.aborted) return { unanswered: 'stopping' };
+    const pending = this.lookups.answer(actor, scope, lookup);
+    // 기한이 먼저 오면 이 조회의 실패를 받을 곳이 없다.
+    pending.catch(() => {});
+    let onAbort!: () => void;
+    const stopping = new Promise<LookupAnswer>(resolve => {
+      onAbort = () => resolve({ unanswered: 'stopping' });
+      cutoff.addEventListener('abort', onAbort, { once: true });
+    });
+    try { return await Promise.race([pending, stopping]); }
+    finally { cutoff.removeEventListener('abort', onAbort); }
   }
 }
