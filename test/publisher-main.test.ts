@@ -13,6 +13,7 @@ import type { PublisherConfig } from '../src/config.js';
 import type { Database } from '../src/database.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FRONT_TEXT } from '../src/front-intake.js';
+import { LOOKUP_TEXT } from '../src/plain-lookup.js';
 import { startPublisher } from '../src/main.js';
 import type { Publisher } from '../src/main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
@@ -387,6 +388,42 @@ for (const scenario of ['answered', 'cutoff'] as const) test(`O08 F8 진입점: 
     assert.ok(rows[0]!.payload.content.startsWith('대상: homelab-bot\n출처: 배포 상태\n'), rows[0]!.payload.content);
     assert.match(rows[0]!.payload.content, /\n사실: .*상태: healthy/);
   } else assert.equal(rows[0]!.payload.content, FRONT_TEXT.unavailable);
+  assert.ok(elapsed < stopTimeoutMs + 500, `stop()이 ${elapsed}ms 걸림`);
+  assert.equal(await count('events'), 0);
+  assert.equal(await count('jobs'), 0);
+});
+
+// 느린 조회 뒤에 이미 받은 메시지도 stop()이 돌아오기 전(이어서 DB 풀을 닫는다)에 메시지마다 같은 키의 답 한 행을 남긴다.
+// Gateway 이벤트는 받은 순서대로 하나씩 처리돼, 뒤 메시지는 앞 조회가 끝난 뒤에야 처리가 시작된다.
+// answered: 두 조회 모두 현관 기한 안에 끝나 조회 답. cutoff: 앞 조회가 기한에 걸리고, 기한 뒤 시작한 조회는 기다리지 않고 고정 안내.
+for (const scenario of ['answered', 'cutoff'] as const) test(`O08 F8 진입점: 느린 조회 뒤에 줄 선 메시지도 stop() 반환 전에 메시지마다 답 한 행이 남는다(${scenario})`, async () => {
+  gw.options.userId = BOT;
+  deploymentDelayMs = scenario === 'answered' ? 3000 : null;
+  const stopTimeoutMs = scenario === 'answered' ? 20_000 : 6000;
+  const p = await boot({ stopTimeoutMs });
+  await ready();
+  const ids = scenario === 'answered' ? ['9201', '9202', '9203'] : ['9211', '9212', '9213'];
+  const say = (id: string, content: string) => ({ id, type: 0, channel_id: CHAT, guild_id: GUILD, author: { id: OWNER },
+    content: `<@${BOT}> ${content}`, mentions: [{ id: BOT }] });
+  gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', say(ids[0]!, '올리브 배포 상태'));
+  gw.dispatch(gw.latest, 3, 'MESSAGE_CREATE', say(ids[1]!, '살아 있어?'));
+  gw.dispatch(gw.latest, 4, 'MESSAGE_CREATE', say(ids[2]!, '올리브 배포 상태'));
+  const deployments = () => auxCalls.filter(call => call.startsWith('GET /apis/apps/v1/namespaces/app-homelab-bot/deployments/homelab-bot')).length;
+  await until(() => deployments() >= 1, 4000);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const started = Date.now();
+  await p.stop();
+  const elapsed = Date.now() - started;
+  const rows = (await database.db.query<{ idempotency_key: string; payload: { content: string; replyTo?: string } }>(
+    'SELECT idempotency_key,payload FROM outbox ORDER BY idempotency_key')).rows;
+  assert.deepEqual(rows.map(row => [row.idempotency_key, row.payload.replyTo]), ids.map(id => [`front:${id}`, id]), `${elapsed}ms`);
+  assert.equal(rows[1]!.payload.content, LOOKUP_TEXT.alive);
+  for (const row of [rows[0]!, rows[2]!]) {
+    if (scenario === 'answered') assert.match(row.payload.content, /^대상: homelab-bot\n출처: 배포 상태\n[\s\S]*상태: healthy/, row.payload.content);
+    else assert.equal(row.payload.content, FRONT_TEXT.unavailable);
+  }
+  // 기한 뒤에 처리가 시작된 조회는 조회기에 닿지 않는다.
+  assert.equal(deployments(), scenario === 'answered' ? 2 : 1);
   assert.ok(elapsed < stopTimeoutMs + 500, `stop()이 ${elapsed}ms 걸림`);
   assert.equal(await count('events'), 0);
   assert.equal(await count('jobs'), 0);

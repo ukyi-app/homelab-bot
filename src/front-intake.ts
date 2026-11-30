@@ -47,13 +47,18 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
 }
 // 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다.
 const withoutMention = (text: string, bot?: string) => bot ? text.replaceAll(`<@${bot}>`, '').replaceAll(`<@!${bot}>`, '') : text;
-// 인용 밖 글에 봇 멘션이 남았는지. Discord는 인용 속 멘션도 프레임 mentions에 싣기 때문에 그 칸만으로는 가를 수 없다.
-// 봇 ID가 snowflake가 아니면(botUser 없음) 글 속 멘션을 알아볼 수 없어 부르지 않은 것으로 본다.
-const mentionedOutsideQuotes = (text: string, bot?: string) => {
+const hasMention = (text: string, bot: string) => text.includes(`<@${bot}>`) || text.includes(`<@!${bot}>`);
+// 멘션으로 부른 글인지(채널, 활성 대화가 아닌 스레드·DM). 프레임 mentions의 봇은 글 속 멘션이나 봇 글에 단 답장의 알림에서 온다.
+// Discord는 인용 속 멘션도 mentions에 싣고, 답장의 참조 글(referenced_message)을 싣지 않을 때도 있어 replyTo만으로는 답장을 다 알아보지 못한다.
+// 그래서 mentions에 봇이 있을 때 인용 밖 멘션, 봇 글에 단 답장, 글 어디에도 봇 멘션 표기가 없는 글(알림이 답장에서 왔다)을 부름으로 본다.
+// 멘션이 인용 안에만 있으면 부름이 아니다. 봇 ID가 snowflake가 아니면(botUser 없음) 글 속 멘션을 알아볼 수 없어 replyTo만 부름으로 본다.
+export function mentionCall(input: Pick<EventInput, 'mention' | 'replyTo' | 'botUser' | 'text'>): boolean {
+  if (input.mention !== true) return false;
+  if (input.replyTo !== undefined) return true;
+  const bot = input.botUser;
   if (!bot) return false;
-  const { request } = splitQuotes(text);
-  return request.includes(`<@${bot}>`) || request.includes(`<@!${bot}>`);
-};
+  return !hasMention(input.text, bot) || hasMention(splitQuotes(input.text).request, bot);
+}
 
 export type FrontOutcome =
   | { outcome: 'ignored' }
@@ -79,11 +84,9 @@ export class FrontIntake {
     const conversation = input.scope.kind === 'channel' ? undefined : await this.store.conversation(input.scope);
     // 대화 소유자: 다른 사람이 맡긴 대화 스레드의 글은 받지 않는다.
     if (conversation && conversation.owner_id !== input.actor) throw new Denied();
-    // 부른 글만 받는다. 채널에서는 인용 밖에 남은 봇 멘션이나 봇 글에 단 답장(답장 알림이 mentions에 봇을 싣는다),
-    // 스레드·DM에서는 멘션이나 올리브가 맡고 있는 대화(활성 구독)의 글. 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
-    const called = input.scope.kind === 'channel'
-      ? input.mention === true && (input.replyTo !== undefined || mentionedOutsideQuotes(input.text, input.botUser))
-      : input.mention === true || conversation?.active === true;
+    // 부른 글만 받는다. 멘션으로 부른 글(mentionCall), 스레드·DM에서는 올리브가 맡고 있는 대화(활성 구독)의 글도.
+    // 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
+    const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
     if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     const action = adminRequest(request);

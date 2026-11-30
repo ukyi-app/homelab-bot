@@ -568,7 +568,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       if (!discord || (type !== 'MESSAGE_CREATE' && type !== 'INTERACTION_CREATE')) return;
       // 메시지는 현관 입구(FrontIntake)로만 간다. 상호작용은 프로토콜이 Denied로 닫는다.
       try {
-        // 진행 중인 현관 처리(조회·outbox 저장)는 stop()이 기다린다. Gateway 정리의 이벤트 대기(2초)는 조회 전송 예산(5초)보다 짧다.
+        // 진행 중인 현관 처리(조회·outbox 저장)와 그 뒤에 줄 선 이벤트는 stop()이 gateway.drained()로 기다린다.
+        // Gateway 정리의 이벤트 대기(2초)는 조회 전송 예산(5초)보다 짧다.
         const handled = protocol!.gateway(type, data, discord.front);
         track(handled.catch(() => {}));
         await handled;
@@ -694,8 +695,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     await Promise.all([gateway.stop(Math.min(2000, left())),
       closeServer(servers.app, Math.min(5000, left())), closeServer(servers.alerts, Math.min(5000, left())),
       external && closeServer(external.server, Math.min(5000, left()))]);
-    // 진행 중인 한 바퀴(드레인·취소 확인 포함)는 기한까지 기다린다. 넘으면 lease 만료가 unknown으로 남긴다.
-    await Promise.race([Promise.all([...loops, ...background]), sleep(left())]);
+    // 진행 중인 한 바퀴(드레인·취소 확인 포함)와 이미 받은 Gateway 이벤트(느린 조회 뒤에 줄 선 메시지)는 기한까지 기다린다.
+    // 넘으면 lease 만료가 unknown으로 남기고, 처리를 마치지 못한 메시지는 답 없이 남는다(재기동 뒤 지난 메시지를 읽지 않는다).
+    await Promise.race([Promise.all([...loops, ...background, gateway.drained()]), sleep(left())]);
     clearTimeout(frontCut);
     // 원장: 위에서 루프가 멈춰 새 tick·resume·재열기가 없다. close()가 줄 선 쓰기를 마친 뒤 파일을 닫고 잠금을 놓는다.
     // 남은 기한(최소 1초)까지만 기다린다. 못 마쳐도 프로세스가 끝나면 잠금 연결이 닫혀 PostgreSQL이 세션 잠금을 푼다.

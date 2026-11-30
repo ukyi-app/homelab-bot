@@ -272,3 +272,49 @@ test('조회 중 정책을 읽지 못하면 관측값을 버리고 고정 안내
   assert.equal(await count('outbox'), 1);
   await noModel();
 });
+
+// 채널 호출: 인용 밖 멘션, 봇 글에 단 답장, mentions에 봇이 있는데 글에 멘션 표기가 없음(알림이 답장에서 왔다)은 부른 글이다.
+// Discord는 답장의 참조 글(referenced_message)을 싣지 않을 때가 있다. 멘션이 인용 안에만 있으면 부름이 아니다.
+const callFrames = (scope: 'chat' | 'thread', base: number) => {
+  const frame = { type: 0, channel_id: scope === 'chat' ? 'fixture-chat' : 'fixture-thread', guild_id: GUILD, author: { id: admin() } };
+  return {
+    replyWithoutReference: { ...frame, id: String(base + 1), type: 19, content: '올리브 배포 상태', mentions: [{ id: BOT }],
+      message_reference: { type: 0, message_id: String(base) } },
+    quotedMention: { ...frame, id: String(base + 2), content: `> <@${BOT}> 예전 글\n올리브 배포 상태`, mentions: [{ id: BOT }] },
+    outsideMention: { ...frame, id: String(base + 3), content: `<@${BOT}> 올리브 배포 상태`, mentions: [{ id: BOT }] },
+    replyToOther: { ...frame, id: String(base + 4), type: 19, content: '올리브 배포 상태', mentions: [{ id: 'fixture-someone' }],
+      message_reference: { type: 0, message_id: String(base) }, referenced_message: { id: String(base), author: { id: 'fixture-someone' } } },
+  };
+};
+const callApi: DiscordApi = { async request(method, path) {
+  if (method === 'GET' && path === '/channels/fixture-chat') return { id: 'fixture-chat', type: 0, guild_id: GUILD };
+  if (method === 'GET' && path === '/channels/fixture-thread') return { id: 'fixture-thread', type: 11, guild_id: GUILD, parent_id: 'fixture-chat' };
+  throw new Error(`unexpected ${method} ${path}`);
+} };
+const replied = async () => (await database.db.query<{ payload: { replyTo: string } }>('SELECT payload FROM outbox ORDER BY created_at')).rows.map(row => row.payload.replyTo);
+
+test('채널 호출: 참조 객체 없는 답장·인용 밖 멘션은 부른 글이고, 인용 속 멘션·봇 아닌 글에 단 답장(알림 없음)은 아니다', async () => {
+  const intake = new FrontIntake(f.store, f.gate, reader());
+  const protocol = new DiscordProtocol(callApi, BOT, f.now);
+  const frames = callFrames('chat', 7400);
+  for (const frame of Object.values(frames)) await protocol.gateway('MESSAGE_CREATE', frame, intake);
+  assert.deepEqual(await replied(), [frames.replyWithoutReference.id, frames.outsideMention.id]);
+  assert.equal(queries.length, 2);
+  await noModel();
+});
+
+test('비활성 스레드 호출도 채널과 같은 기준이고, 활성 대화의 후속 발언은 멘션 없이도 받는다', async () => {
+  const intake = new FrontIntake(f.store, f.gate, reader());
+  const protocol = new DiscordProtocol(callApi, BOT, f.now);
+  const frames = callFrames('thread', 7500);
+  for (const frame of Object.values(frames)) await protocol.gateway('MESSAGE_CREATE', frame, intake);
+  assert.deepEqual(await replied(), [frames.replyWithoutReference.id, frames.outsideMention.id]);
+  // 관리자의 활성 대화가 된 스레드: 인용 속 멘션·멘션 없는 글도 후속 발언으로 받는다.
+  await f.store.save({ id: '7590', actor: admin(), scope: thread, kind: 'message', text: '옛 글', mention: true }, f.policy.revision, true);
+  await f.store.activate((await f.store.conversation(thread))!, '7590');
+  const active = callFrames('thread', 7600);
+  await protocol.gateway('MESSAGE_CREATE', active.quotedMention, intake);
+  await protocol.gateway('MESSAGE_CREATE', { ...active.replyToOther, mentions: [] }, intake);
+  assert.deepEqual((await replied()).slice(2), [active.quotedMention.id, active.replyToOther.id]);
+  assert.equal(queries.length, 4);
+});
