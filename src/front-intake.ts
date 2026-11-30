@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
-import type { EventInput } from './contracts.js';
+import type { EventInput, Scope } from './contracts.js';
 import { PlainLookup, LOOKUP_TEXT, plainLookup } from './plain-lookup.js';
-import type { LookupView } from './plain-lookup.js';
+import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
 import type { ReadAdapter } from './read.js';
 import type { Store } from './store.js';
@@ -47,6 +47,13 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
 }
 // 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다.
 const withoutMention = (text: string, bot?: string) => bot ? text.replaceAll(`<@${bot}>`, '').replaceAll(`<@!${bot}>`, '') : text;
+// 인용 밖 글에 봇 멘션이 남았는지. Discord는 인용 속 멘션도 프레임 mentions에 싣기 때문에 그 칸만으로는 가를 수 없다.
+// 봇 ID가 snowflake가 아니면(botUser 없음) 글 속 멘션을 알아볼 수 없어 부르지 않은 것으로 본다.
+const mentionedOutsideQuotes = (text: string, bot?: string) => {
+  if (!bot) return false;
+  const { request } = splitQuotes(text);
+  return request.includes(`<@${bot}>`) || request.includes(`<@!${bot}>`);
+};
 
 export type FrontOutcome =
   | { outcome: 'ignored' }
@@ -56,7 +63,9 @@ export type FrontOutcome =
 
 export class FrontIntake {
   private readonly lookups: PlainLookup;
-  constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>) {
+  // cutoff: 종료 기한. abort되면 기다리던 조회를 버리고 같은 키의 고정 안내로 답한다(정상 종료가 DB를 닫기 전에 답 한 행을 남기게).
+  constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
+    private readonly cutoff?: AbortSignal) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -70,15 +79,19 @@ export class FrontIntake {
     const conversation = input.scope.kind === 'channel' ? undefined : await this.store.conversation(input.scope);
     // 대화 소유자: 다른 사람이 맡긴 대화 스레드의 글은 받지 않는다.
     if (conversation && conversation.owner_id !== input.actor) throw new Denied();
-    // 부른 글만 받는다. 채널에서는 멘션, 스레드·DM에서는 멘션이나 올리브가 맡고 있는 대화(활성 구독)의 글.
-    if (!input.mention && (input.scope.kind === 'channel' || !conversation?.active)) return { outcome: 'ignored' };
+    // 부른 글만 받는다. 채널에서는 인용 밖에 남은 봇 멘션이나 봇 글에 단 답장(답장 알림이 mentions에 봇을 싣는다),
+    // 스레드·DM에서는 멘션이나 올리브가 맡고 있는 대화(활성 구독)의 글. 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
+    const called = input.scope.kind === 'channel'
+      ? input.mention === true && (input.replyTo !== undefined || mentionedOutsideQuotes(input.text, input.botUser))
+      : input.mention === true || conversation?.active === true;
+    if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     const action = adminRequest(request);
     // 관리 요청이 먼저다. 조회 표는 인용 밖 요청 글만 본다.
     const lookup = action ? undefined : plainLookup(request);
-    // 조회는 Gateway 이벤트 차례 안에서 끝난다(조회기 예산 5초). 그동안 뒤 이벤트가 기다린다.
-    const answer = lookup && await this.lookups.answer(input.actor, input.scope, lookup);
-    const reply = answer && !('refused' in answer) ? answer : undefined;
+    // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
+    const answer = lookup && await this.answer(input.actor, input.scope, lookup);
+    const reply = answer && !('unanswered' in answer) ? answer : undefined;
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
@@ -86,5 +99,22 @@ export class FrontIntake {
         classification: 'safe_summary', replyTo: input.id } });
     if (action) return { outcome: 'admin_refused', action, request, quoted };
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
+  }
+  // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).
+  // 살아 있는지는 외부 조회가 없어 기한과 상관없이 답한다.
+  private async answer(actor: string, scope: Scope, lookup: Lookup): Promise<LookupAnswer> {
+    const cutoff = this.cutoff;
+    if (!cutoff || !lookup.target) return this.lookups.answer(actor, scope, lookup);
+    if (cutoff.aborted) return { unanswered: 'stopping' };
+    const pending = this.lookups.answer(actor, scope, lookup);
+    // 기한이 먼저 오면 이 조회의 실패를 받을 곳이 없다.
+    pending.catch(() => {});
+    let onAbort!: () => void;
+    const stopping = new Promise<LookupAnswer>(resolve => {
+      onAbort = () => resolve({ unanswered: 'stopping' });
+      cutoff.addEventListener('abort', onAbort, { once: true });
+    });
+    try { return await Promise.race([pending, stopping]); }
+    finally { cutoff.removeEventListener('abort', onAbort); }
   }
 }

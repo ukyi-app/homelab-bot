@@ -1,4 +1,4 @@
-import { Denied } from './contracts.js';
+import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Scope } from './contracts.js';
 import { readSummary } from './read.js';
 import type { ReadAdapter } from './read.js';
@@ -35,11 +35,14 @@ export const LOOKUP_TEXT = Object.freeze({
   alive: '살아 있어요. 본체는 아직 연결 전이라 부탁은 받을 수 없어요.',
 });
 
-export type LookupAnswer = { content: string; services: string[] } | { refused: true };
+// unanswered: 조회 답 대신 입구의 고정 안내로 간다. refused는 정책이 그 서비스를 열지 않음, policy_unavailable은 입구 인가 뒤
+// 정책을 다시 읽지 못함, stopping은 종료 기한(front-intake.ts의 cutoff)이다.
+export type LookupAnswer = { content: string; services: string[] } | { unanswered: 'refused' | 'policy_unavailable' | 'stopping' };
 export class PlainLookup {
   constructor(private readonly reader: Pick<ReadAdapter, 'recent'>) {}
-  // 조회기는 정책이 그 서비스를 열지 않으면 Denied를 던진다. 관리자 글은 입구 검사를 이미 지났으므로 답 없이 버리지 않고
-  // 거절로 돌려 입구의 고정 안내로 보낸다. 정책을 읽지 못함(PolicyUnavailable)은 다시 시도할 일이라 그대로 던진다.
+  // 조회기는 정책이 그 서비스를 열지 않으면 Denied, 조회 뒤 정책을 다시 읽지 못하면 PolicyUnavailable을 던진다. 관리자 글은
+  // 입구 검사를 이미 지났으므로 답 없이 버리지 않고 관측값을 버린 채 입구의 고정 안내로 보낸다. Gateway는 같은 이벤트를 다시 주지 않아
+  // 여기서 던지면 그 물음에는 끝내 답이 없다. 고정 안내도 게시 직전에 정책을 다시 보므로 읽지 못하는 동안은 나가지 않는다.
   async answer(actor: string, scope: Scope, lookup: Lookup): Promise<LookupAnswer> {
     if (!lookup.target) return { content: LOOKUP_TEXT.alive, services: [] };
     try {
@@ -47,7 +50,8 @@ export class PlainLookup {
       // 행의 자유 글(untrusted)은 요약에 싣지 않는다. 실린 값도 발송 직전에 공통 공개 검사를 다시 지난다.
       return { content: readSummary(result), services: result.status === 'unregistered' ? [] : [result.service] };
     } catch (error) {
-      if (error instanceof Denied) return { refused: true };
+      if (error instanceof Denied) return { unanswered: 'refused' };
+      if (error instanceof PolicyUnavailable) return { unanswered: 'policy_unavailable' };
       throw error;
     }
   }

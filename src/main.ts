@@ -201,6 +201,8 @@ const closeServer = async (server: Server, timeoutMs: number) => {
   server.closeAllConnections();
 };
 
+// 정상 종료 때 진행 중인 현관 조회를 기다리는 상한. 조회 전송 예산(5초)에 정책·DB 대기를 더해도 들어가고, 기본 종료 기한(20초)의 절반이다.
+const FRONT_STOP_WAIT_MS = 10_000;
 export async function startPublisher(config: PublisherConfig, deps: PublisherDeps): Promise<Publisher> {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? jsonLog;
@@ -333,6 +335,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const background = new Set<Promise<void>>();
   const track = (task: Promise<void>) => { background.add(task); void task.finally(() => background.delete(task)); };
   const typingHint = typingHints(store, gate, log, track, { shutdown: stop.signal });
+  // 현관 조회의 종료 기한. stop()이 남은 기한의 절반(최대 FRONT_STOP_WAIT_MS)에 abort해, 그때까지 끝나지 않은 조회는
+  // 같은 키의 고정 안내로 답한다. 남은 절반은 그 outbox 저장과 다른 정리의 몫이다.
+  const frontCutoff = new AbortController();
   const loops: Promise<void>[] = [];
   // alive: 이 루프의 한 바퀴가 성공했다는 것이 DB에 닿았다는 증거인지. 하트비트 조건(조율 루프가 최근 60초 안에 돎)은
   // 그런 루프로만 잰다. runtime(store.expire)·publisher(claimDelivery)는 늘 DB를 거친다. 복구 루프는 대기 항목이 없으면
@@ -562,7 +567,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       if (type === 'TYPING_START') { typingHint(data); return; }
       if (!discord || (type !== 'MESSAGE_CREATE' && type !== 'INTERACTION_CREATE')) return;
       // 메시지는 현관 입구(FrontIntake)로만 간다. 상호작용은 프로토콜이 Denied로 닫는다.
-      try { await protocol!.gateway(type, data, discord.front); }
+      try {
+        // 진행 중인 현관 처리(조회·outbox 저장)는 stop()이 기다린다. Gateway 정리의 이벤트 대기(2초)는 조회 전송 예산(5초)보다 짧다.
+        const handled = protocol!.gateway(type, data, discord.front);
+        track(handled.catch(() => {}));
+        await handled;
+      }
       catch (error) {
         // 확정 거부(권한·채널 종류, 잘못된 payload·입력, 채널 403/404)는 다시 해도 같다. 버린다.
         if (error instanceof Denied || error instanceof z.ZodError || error instanceof DiscordRejected) return;
@@ -583,7 +593,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
-          front: new FrontIntake(store, gate, reader), publisher: new DiscordPublisher(store, gate, protocol) };
+          front: new FrontIntake(store, gate, reader, frontCutoff.signal), publisher: new DiscordPublisher(store, gate, protocol) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -680,11 +690,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const left = () => Math.max(0, deadline - Date.now());
     stop.abort();
     clearInterval(heartbeat);
+    const frontCut = setTimeout(() => frontCutoff.abort(), Math.min(FRONT_STOP_WAIT_MS, Math.floor(left() / 2)));
     await Promise.all([gateway.stop(Math.min(2000, left())),
       closeServer(servers.app, Math.min(5000, left())), closeServer(servers.alerts, Math.min(5000, left())),
       external && closeServer(external.server, Math.min(5000, left()))]);
     // 진행 중인 한 바퀴(드레인·취소 확인 포함)는 기한까지 기다린다. 넘으면 lease 만료가 unknown으로 남긴다.
     await Promise.race([Promise.all([...loops, ...background]), sleep(left())]);
+    clearTimeout(frontCut);
     // 원장: 위에서 루프가 멈춰 새 tick·resume·재열기가 없다. close()가 줄 선 쓰기를 마친 뒤 파일을 닫고 잠금을 놓는다.
     // 남은 기한(최소 1초)까지만 기다린다. 못 마쳐도 프로세스가 끝나면 잠금 연결이 닫혀 PostgreSQL이 세션 잠금을 푼다.
     await Promise.all([Promise.race([kubernetes.close(), sleep(1000)]),

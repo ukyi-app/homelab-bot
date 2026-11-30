@@ -9,6 +9,7 @@ import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { PLAIN_LOOKUPS } from '../src/plain-lookup.js';
 import { ReadAdapter } from '../src/read.js';
 import type { QueryTemplate } from '../src/read.js';
+import type { WorkerRequest } from '../src/worker.js';
 import { fixture, localDatabase } from './helpers.js';
 
 // O08 F8 모델 없는 조회(AC-05): 한국어 표현 표 → 살아 있는지·배포 상태, 모호하면 고정 안내, 답은 발송 한 길(F6)로.
@@ -33,6 +34,8 @@ const outbox = async () => (await database.db.query<{ payload: { content: string
 // 실제 카탈로그(SERVICES·TEMPLATES)에 가짜 전송층을 단 조회기. 전송층에 닿은 요청을 센다.
 let queries: { datasource: string; namespace: string; query: string }[];
 let observation: unknown;
+// 작업자 클라이언트 execute 진입 수. f.requests는 입력·서명 검사와 슬롯을 지난 호출만 담아, 실행 전에 거절된 호출을 놓친다.
+let executes: number;
 const reader = (templates: readonly QueryTemplate[] = TEMPLATES) => new ReadAdapter([...SERVICES], [...templates], f.gate, { query: async request => {
   queries.push({ datasource: request.datasource, namespace: request.namespace, query: request.query });
   return new TextEncoder().encode(JSON.stringify(observation));
@@ -43,11 +46,16 @@ beforeEach(async () => {
   f.policy.services = ['fixture-service', 'homelab-bot'];
   queries = [];
   observation = { observedAt: f.now(), rows: [{ status: 'healthy' }] };
+  executes = 0;
+  const execute = f.worker.execute.bind(f.worker);
+  f.worker.execute = ((input: WorkerRequest, capability: string, signal: AbortSignal) =>
+    { executes++; return execute(input, capability, signal); }) as typeof f.worker.execute;
 });
 // 모델 레인이 돌아도 작업자(모델 실행) 가짜에 닿은 요청이 없고, 작업·사건이 생기지 않았다.
 async function noModel() {
   f.advance(60_000);
   await f.runtime.tick();
+  assert.equal(executes, 0);
   assert.equal(f.requests.length, 0);
   assert.equal(await count('events'), 0);
   assert.equal(await count('jobs'), 0);
@@ -77,6 +85,7 @@ test('살아 있는지: 표의 표현마다 현관 자신의 고정 답을 답�
     // 게시자가 끝에 붙이는 발송 표식 줄(-# ref:…) 앞이 답 전체다.
     assert.equal(sent.body.content.split('\n')[0], FRONT_TEXT.alive, text);
     assert.deepEqual(sent.body.message_reference, { message_id: message.id, fail_if_not_exists: false });
+    assert.equal(executes, 0, text);
   }
   assert.equal(queries.length, 0);
   await noModel();
@@ -94,10 +103,17 @@ test('배포 상태: 표의 표현마다 허용된 조회 템플릿 하나를 �
     assert.ok(content.startsWith('대상: homelab-bot\n출처: 배포 상태\n'), content);
     assert.match(content, /\n사실: .*상태: healthy/);
     assert.ok(!content.includes('homelab-bot-deployment'), '템플릿 ID는 싣지 않는다');
+    assert.equal(executes, 0, text);
   }
   // 발송 때 서비스 권한을 다시 보도록 서비스를 묶어 둔다.
   assert.ok((await outbox()).every(row => row.service_ids.length === 1 && row.service_ids[0] === 'homelab-bot'));
   await noModel();
+});
+
+test('AC-05 계수기: 실행 전에 거절되는 작업자 호출도 execute 진입으로 센다', async () => {
+  await assert.rejects(f.worker.execute({} as WorkerRequest, 'fixture-bad-capability', new AbortController().signal));
+  assert.equal(executes, 1);
+  assert.equal(f.requests.length, 0);
 });
 
 test('모호한 말·표 밖 대상·진행 중 작업·인용 속 표현은 지금의 고정 안내로 가고, 조회·모델 호출은 0번이다', async () => {
@@ -200,4 +216,59 @@ test('같은 메시지가 다시 와도(Gateway 재전송) 답은 하나다', as
   await intake.receive(message);
   await intake.receive(message);
   assert.equal(await count('outbox'), 1);
+});
+
+const channelApi: DiscordApi = { async request(method, path) {
+  if (method === 'GET' && path === '/channels/fixture-chat') return { id: 'fixture-chat', type: 0, guild_id: GUILD };
+  throw new Error(`unexpected ${method} ${path}`);
+} };
+
+test('채널에서 봇 멘션이 인용 안에만 있으면 부른 글이 아니다: 조회·outbox 0, 인용 밖 멘션·봇 글에 단 답장은 부른 글이다', async () => {
+  const intake = new FrontIntake(f.store, f.gate, reader());
+  const quotedOnly = [`> <@${BOT}> 예전 글\n올리브 배포 상태`, `> <@!${BOT}> 살아 있어?\n올리브 배포 상태`,
+    `>>> <@${BOT}> 예전 글\n올리브 배포 상태`, `> <@${BOT}> 예전 글\n비상 정지 풀어 줘`];
+  for (const text of quotedOnly) assert.deepEqual(await intake.receive(say(text, { text })), { outcome: 'ignored' }, text);
+  // 실제 프레임: Discord는 인용 속 멘션도 mentions에 싣는다.
+  const protocol = new DiscordProtocol(channelApi, BOT, f.now);
+  await protocol.gateway('MESSAGE_CREATE', { id: '7301', type: 0, channel_id: 'fixture-chat', guild_id: GUILD, author: { id: admin() },
+    content: `> <@${BOT}> 예전 글\n올리브 배포 상태`, mentions: [{ id: BOT }] }, intake);
+  assert.equal(queries.length, 0);
+  assert.equal(await count('outbox'), 0);
+  // 인용 밖에 남은 멘션(닉네임 꼴 포함)은 부른 글이다.
+  assert.equal((await intake.receive(say('', { text: `> 예전 글\n<@!${BOT}> 올리브 배포 상태` }))).outcome, 'lookup');
+  // 봇 글에 단 답장(답장 알림이 mentions에 봇을 싣는다)은 멘션이 인용 안에만 있어도 지금처럼 부른 글이다.
+  await protocol.gateway('MESSAGE_CREATE', { id: '7302', type: 19, channel_id: 'fixture-chat', guild_id: GUILD, author: { id: admin() },
+    content: `> <@${BOT}> 예전 글\n올리브 배포 상태`, mentions: [{ id: BOT }], message_reference: { type: 0, message_id: '7300' },
+    referenced_message: { id: '7300', author: { id: BOT } } }, intake);
+  assert.equal(queries.length, 2);
+  assert.equal(await count('outbox'), 2);
+  await noModel();
+});
+
+test('조회 중 정책을 읽지 못하면 관측값을 버리고 고정 안내를 같은 키로 남긴다: 읽지 못하는 동안 전송 0, 복구 뒤 답장 1', async () => {
+  const intake = new FrontIntake(f.store, f.gate, new ReadAdapter([...SERVICES], [...TEMPLATES], f.gate, { query: async request => {
+    queries.push({ datasource: request.datasource, namespace: request.namespace, query: request.query });
+    // 입구 인가는 지났고, 조회 뒤 정책 재확인에서 읽지 못한다.
+    f.setPolicyUnavailable(true);
+    return new TextEncoder().encode(JSON.stringify({ observedAt: f.now(), rows: [{ status: 'degraded', value: 7 }] }));
+  } }, f.now));
+  const message = say('올리브 배포 상태');
+  assert.equal((await intake.receive(message)).outcome, 'lookup');
+  assert.equal(queries.length, 1);
+  const rows = (await database.db.query<{ idempotency_key: string; payload: { content: string; replyTo: string }; service_ids: string[] }>(
+    'SELECT idempotency_key,payload,service_ids FROM outbox')).rows;
+  assert.deepEqual(rows.map(row => [row.idempotency_key, row.payload.content, row.payload.replyTo, row.service_ids]),
+    [[`front:${message.id}`, FRONT_TEXT.unavailable, message.id, []]]);
+  for (let attempt = 0; attempt < 3; attempt++) { await f.publisher.deliver(); f.advance(60_000); }
+  assert.equal(f.rest.wires.length, 0);
+  f.setPolicyUnavailable(false);
+  for (let attempt = 0; attempt < 5 && f.rest.messages.length === 0; attempt++) { await f.publisher.deliver(); f.advance(60_000); }
+  assert.equal(f.rest.messages.length, 1);
+  const sent = f.rest.messages[0]!;
+  assert.equal(sent.body.content.split('\n')[0], FRONT_TEXT.unavailable);
+  assert.ok(!sent.body.content.includes('degraded'));
+  assert.deepEqual(sent.body.message_reference, { message_id: message.id, fail_if_not_exists: false });
+  await intake.receive(message);
+  assert.equal(await count('outbox'), 1);
+  await noModel();
 });
