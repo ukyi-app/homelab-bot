@@ -52,12 +52,20 @@ const hasMention = (text: string, bot: string) => text.includes(`<@${bot}>`) || 
 // Discord는 인용 속 멘션도 mentions에 싣고, 답장의 참조 글(referenced_message)을 싣지 않을 때도 있어 replyTo만으로는 답장을 다 알아보지 못한다.
 // 그래서 mentions에 봇이 있을 때 인용 밖 멘션, 봇 글에 단 답장, 글 어디에도 봇 멘션 표기가 없는 글(알림이 답장에서 왔다)을 부름으로 본다.
 // 멘션이 인용 안에만 있으면 부름이 아니다. 봇 ID가 snowflake가 아니면(botUser 없음) 글 속 멘션을 알아볼 수 없어 replyTo만 부름으로 본다.
+// 함정: 참조 글이 빠진 답장에 봇 멘션이 인용 안에만 있으면, 답장 상대를 알 수 없어 부름으로 보지 않는다(답이 없다).
 export function mentionCall(input: Pick<EventInput, 'mention' | 'replyTo' | 'botUser' | 'text'>): boolean {
   if (input.mention !== true) return false;
   if (input.replyTo !== undefined) return true;
   const bot = input.botUser;
   if (!bot) return false;
-  return !hasMention(input.text, bot) || hasMention(splitQuotes(input.text).request, bot);
+  return !hasMention(input.text, bot) || hasMention(outsideRenderedQuotes(input.text), bot);
+}
+// 호출 판정의 인용은 Discord가 인용으로 그리는 줄(줄 머리 `> `, `>>> `부터 글 끝, 띄어쓰기 필수)만이다. 띄어쓰기 없는 `>` 줄은
+// 화면에 일반 글로 보여 그 줄의 멘션은 부름이다. 요청 글 분리(splitQuotes)는 그 줄도 자료로 내리는 보수적 규칙을 그대로 쓴다.
+function outsideRenderedQuotes(text: string): string {
+  const lines = text.split('\n');
+  const block = lines.findIndex(line => /^ *>>> /.test(line));
+  return (block < 0 ? lines : lines.slice(0, block)).filter(line => !/^ *> /.test(line)).join('\n');
 }
 
 export type FrontOutcome =

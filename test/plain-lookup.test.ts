@@ -5,7 +5,7 @@ import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
-import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
+import { FRONT_TEXT, FrontIntake, mentionCall } from '../src/front-intake.js';
 import { PLAIN_LOOKUPS } from '../src/plain-lookup.js';
 import { ReadAdapter } from '../src/read.js';
 import type { QueryTemplate } from '../src/read.js';
@@ -317,4 +317,26 @@ test('비활성 스레드 호출도 채널과 같은 기준이고, 활성 대화
   await protocol.gateway('MESSAGE_CREATE', { ...active.replyToOther, mentions: [] }, intake);
   assert.deepEqual((await replied()).slice(2), [active.quotedMention.id, active.replyToOther.id]);
   assert.equal(queries.length, 4);
+});
+
+// 호출 판정의 인용은 Discord가 인용으로 그리는 줄(`> `·`>>> `, 띄어쓰기 있음)만이다. 띄어쓰기 없는 `>` 줄은 화면에 일반 글로 보여
+// 그 줄의 멘션은 부름이다. 요청 글 분리(splitQuotes)는 그 줄을 여전히 자료로 내려, 조회 없이 고정 안내로 간다.
+test('띄어쓰기 없는 `>` 줄의 봇 멘션은 부름이고(채널·비활성 스레드), 그 줄은 요청 글에서 자료로 내려가 조회 없이 고정 안내다', async () => {
+  const call = (text: string) => mentionCall({ mention: true, botUser: BOT, text });
+  for (const text of [`><@${BOT}> 올리브 배포 상태`, `><@!${BOT}> 살아 있어?`, `>>><@${BOT}> 올리브 배포 상태`, `>> <@${BOT}> 올리브 배포 상태`])
+    assert.equal(call(text), true, text);
+  for (const text of [`> <@${BOT}> 예전 글\n올리브 배포 상태`, `>>> <@${BOT}> 예전 글\n올리브 배포 상태`, `앞 글\n>>> 예전 글\n<@${BOT}> 올리브 배포 상태`])
+    assert.equal(call(text), false, text);
+  const intake = new FrontIntake(f.store, f.gate, reader());
+  const direct = say('', { text: `><@${BOT}> 올리브 배포 상태` });
+  assert.deepEqual(await intake.receive(direct), { outcome: 'unavailable', request: '', quoted: ['올리브 배포 상태'] });
+  const protocol = new DiscordProtocol(callApi, BOT, f.now);
+  const noSpaceQuote = (scope: 'chat' | 'thread', id: string) => ({ id, type: 0, channel_id: scope === 'chat' ? 'fixture-chat' : 'fixture-thread',
+    guild_id: GUILD, author: { id: admin() }, content: `><@${BOT}> 올리브 배포 상태`, mentions: [{ id: BOT }] });
+  await protocol.gateway('MESSAGE_CREATE', noSpaceQuote('chat', '7701'), intake);
+  await protocol.gateway('MESSAGE_CREATE', noSpaceQuote('thread', '7702'), intake);
+  assert.deepEqual(await replied(), [direct.id, '7701', '7702']);
+  assert.deepEqual((await outbox()).map(row => row.payload.content), [FRONT_TEXT.unavailable, FRONT_TEXT.unavailable, FRONT_TEXT.unavailable]);
+  assert.equal(queries.length, 0);
+  await noModel();
 });
