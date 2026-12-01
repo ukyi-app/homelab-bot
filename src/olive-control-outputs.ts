@@ -1,7 +1,9 @@
 // 출력 묶음: 감독이 내는 답 글·확인 카드·게시·진행의 후보와 현관이 묻는 실행 세대 조회. 감독이 내는 것은 모두 후보다. 최종 목적지,
 // 승인, 보낼 바이트의 공개 검사, 카드의 문구·유효 시간은 현관이 정하므로 본문에 그 칸이 없다(닫힌 객체라 unknown_field, 금지 이름이면
 // forbidden_field). 글은 싣지 않고 감독 쪽 결과 보관소의 내용 digest(candidate_digest)만 싣는다.
-import { byOutcome, byTag, int, isPlainObject, literal, nullable, object, oneOf, sha256, uuid } from './olive-control-schema.js';
+import {
+  byOutcome, byTag, int, isPlainObject, literal, nullable, object, oneOf, SchemaError, sha256, uuid,
+} from './olive-control-schema.js';
 
 const generation = int(0);
 
@@ -29,10 +31,17 @@ export const parseApprovalCardRequest = (body: unknown) => object({
 export type ApprovalCardRequest = ReturnType<typeof parseApprovalCardRequest>;
 
 // run_id와 input_job_id는 없을 수 있어 null로 싣는다(선택 칸 없음).
-export const parsePublicationCandidate = (body: unknown) => object({
+const publicationShape = object({
   job_id: uuid, kind: oneOf(PUBLICATION_KINDS), candidate_digest: sha256, run_id: nullable(uuid), input_job_id: nullable(uuid),
   stop_generation: generation, execution_generation: generation,
-})(body, 'body');
+});
+// PR 리뷰 후보는 관리자의 원 요청에서만 나온다: 리뷰할 PR과 리뷰 글을 보낼 곳을 현관이 그 입력에서 고르므로 input_job_id가 null이면
+// 받지 않는다. 다른 두 종류는 원 요청 없는 게시(지식 정리 등)가 있어 null을 받는다.
+export function parsePublicationCandidate(body: unknown) {
+  const parsed = publicationShape(body, 'body');
+  if (parsed.kind === 'pull_request_review' && parsed.input_job_id === null) throw new SchemaError('malformed', 'body.input_job_id');
+  return parsed;
+}
 export type PublicationCandidate = ReturnType<typeof parsePublicationCandidate>;
 
 const progressShape = {

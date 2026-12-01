@@ -1,4 +1,4 @@
-// olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음.
+// olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음, 관측 묶음.
 // 연결·저장소·Discord 없이 바이트와 값만 다룬다.
 export { CanonicalError, canonicalJson, digestOf, MAX_DEPTH } from './olive-control-canonical.js';
 export type { CanonicalFault } from './olive-control-canonical.js';
@@ -23,8 +23,13 @@ export type {
 } from './olive-control-inputs.js';
 export {
   CANDIDATE_CHUNK_MAX_BYTES, CANDIDATE_MAX_BYTES, CANDIDATE_MAX_CHUNKS, CLOCK_SKEW_MS, CONTRACT, MAX_MESSAGE_BYTES, MESSAGE_TTL_MAX_MS,
-  MESSAGE_TTL_MS, NONCE_RETENTION_MS,
+  MESSAGE_TTL_MS, NONCE_RETENTION_MS, OBSERVATION_ALERT_SERVICES_MAX, OBSERVATION_ALERTS_MAX, OBSERVATION_INPUTS_MAX,
+  OBSERVATION_SERVICE_NAME_MAX, OBSERVATION_STATUSES_MAX,
 } from './olive-control-limits.js';
+export {
+  OBSERVATION_VIEWS, OBSERVED_ALERT_STATUSES, OBSERVED_INTAKES, OBSERVED_PUBLICATION_STATES, OBSERVED_STATUSES, SERVICE_NAME,
+} from './olive-control-observations.js';
+export type { ObservationLookup, ObservationReply, ObservationTarget, ObservationView } from './olive-control-observations.js';
 export { NonceBook } from './olive-control-nonces.js';
 export { PROGRESS_STAGES, PROGRESS_STOP_CAUSES, PUBLICATION_KINDS, REPLY_PURPOSES } from './olive-control-outputs.js';
 export type {

@@ -1,4 +1,4 @@
-// v2의 동작 표: 스물넷 모두의 방향·분류·접수·정책·세대·답 관계와 본문·확정 결과의 해석기.
+// v2의 동작 표: 스물여섯 모두의 방향·분류·접수·정책·세대·답 관계와 본문·확정 결과의 해석기.
 import { chunkAnswersFetch, parseCandidateChunk, parseCandidateFetch } from './olive-control-candidates.js';
 import { parseHandshake, parseHandshakeReply, parseJobLookup, parseJobStatus, sameJob } from './olive-control-common.js';
 import { GENERATION_RULES } from './olive-control-generations.js';
@@ -11,6 +11,7 @@ import {
   cardResult, parseApprovalCardRequest, parseExecutionGenerationLookup, parseExecutionGenerationReply, parseProgressUpdate,
   parsePublicationCandidate, parseReplyCandidate, progressResult, publicationResult, replyResult,
 } from './olive-control-outputs.js';
+import { observationAnswersLookup, parseObservationLookup, parseObservationReply } from './olive-control-observations.js';
 import { ACTION_NAME } from './olive-control-schema.js';
 import type { Parser } from './olive-control-schema.js';
 import {
@@ -21,7 +22,7 @@ import {
 export const PARTIES = ['front-door', 'supervisor'] as const;
 export type Party = (typeof PARTIES)[number];
 export type ActionClass = 'handshake' | 'query' | 'effect';
-export type Bundle = 'common' | 'stop' | 'input' | 'output' | 'candidate';
+export type Bundle = 'common' | 'stop' | 'input' | 'output' | 'candidate' | 'observation';
 
 export interface EffectView {
   readonly from: readonly Party[];
@@ -52,7 +53,7 @@ export interface ActionSpec {
   readonly generations: GenerationRules | null;
   // 답 동작이 가리킬 수 있는 요청 동작. 답이 아니면 null.
   readonly answers: readonly string[] | null;
-  // 답이 기다리는 요청의 작업이나 본문을 되풀이해야 하는 동작(job_status, candidate_chunk)의 대조. 그 밖은 null.
+  // 답이 기다리는 요청의 작업이나 본문을 되풀이해야 하는 동작(job_status, candidate_chunk, observation_reply)의 대조. 그 밖은 null.
   readonly matches: ReplyMatch | null;
   readonly parse: BodyParser;
   // 효과의 확정 결과(job_status의 confirmed.result) 해석기.
@@ -97,6 +98,7 @@ const effect = (name: string, bundle: Bundle, from: readonly Party[], duringClos
 
 const fetchMatch: ReplyMatch = (awaited, reply) => chunkAnswersFetch(awaited.body, reply);
 const jobMatch: ReplyMatch = (awaited, reply) => sameJob(awaited.job, reply);
+const lookupMatch: ReplyMatch = (awaited, reply) => observationAnswersLookup(awaited.body, reply);
 
 const NA = 'not_applicable';
 
@@ -128,6 +130,9 @@ const ROWS: readonly Row[] = [
   // 후보의 내용은 계약 판이 뜻을 고정한 사실이 아니라 정책이 어긋난 연결에서 받지 않는 조회다.
   query('candidate_fetch', 'candidate', FD, false, null, parseCandidateFetch),
   query('candidate_chunk', 'candidate', SV, false, ['candidate_fetch'], parseCandidateChunk, fetchMatch),
+  // 관측 값도 계약 판이 뜻을 고정한 사실이 아니라 정책이 어긋난 연결에서 받지 않는다. 그 연결에서는 관측이 도울 새 일도 막힌다.
+  query('observation_lookup', 'observation', SV, false, null, parseObservationLookup),
+  query('observation_reply', 'observation', FD, false, ['observation_lookup'], parseObservationReply, lookupMatch),
 ];
 
 // 표의 모양을 만들 때 한 번 확인한다. 어긋나면 모듈을 읽는 순간 던진다. 행과 그 안의 배열·세대 객체는 복사해 동결한다.

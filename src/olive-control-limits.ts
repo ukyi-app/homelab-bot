@@ -19,3 +19,11 @@ export const MAX_MESSAGE_BYTES = 64 * 1024;
 export const CANDIDATE_CHUNK_MAX_BYTES = 32 * 1024;
 export const CANDIDATE_MAX_BYTES = 1024 * 1024;
 export const CANDIDATE_MAX_CHUNKS = CANDIDATE_MAX_BYTES / CANDIDATE_CHUNK_MAX_BYTES;
+
+// 관측 조회(observation_lookup·observation_reply)의 받는 쪽 경계. 모두 본문 해석에서 강제한다. 서비스 이름은 Kubernetes 이름 한 칸의
+// 길이, 상태 목록은 현관 조회 템플릿의 행 수 상한과 같다. 목록이 상한보다 길면 현관이 최근 것부터 싣고 truncated로 알린다.
+export const OBSERVATION_SERVICE_NAME_MAX = 63;
+export const OBSERVATION_STATUSES_MAX = 200;
+export const OBSERVATION_ALERTS_MAX = 16;
+export const OBSERVATION_ALERT_SERVICES_MAX = 16;
+export const OBSERVATION_INPUTS_MAX = 16;
