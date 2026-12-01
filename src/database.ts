@@ -66,7 +66,7 @@ export const MIGRATIONS = Object.freeze(['001_foundation.sql', '002_denial_revis
   '017_change_pr.sql', '018_change_runtime.sql', '019_raw_input_retention.sql', '020_raw_text_retention.sql', '021_proposals.sql',
   '022_model_pause.sql', '023_review_request.sql', '024_question_options.sql', '025_change_guidance.sql',
   '026_change_self_fix.sql', '027_change_amendment.sql', '028_model_accounts.sql', '029_outbound_digest.sql',
-  '030_change_branch_trace.sql', '031_front_stop_ledger.sql']);
+  '030_change_branch_trace.sql', '031_front_stop_ledger.sql', '032_front_link_jobs.sql']);
 export const migrationVersion = (file: string) => Number.parseInt(file.slice(0, 3), 10);
 export async function appliedMigrations(db: Database): Promise<Set<number>> {
   const table = (await db.query<{ name: string | null }>("SELECT to_regclass('schema_migrations')::text AS name")).rows[0];

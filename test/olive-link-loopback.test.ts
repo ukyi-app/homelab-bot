@@ -122,7 +122,8 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
 }
 const running: (() => Promise<void>)[] = [];
 after(async () => { for (const stop of running) await stop(); });
-const ledger = (rows: unknown[]): Pick<Database, 'query'> => ({ query: async <T>() => ({ rows: rows as T[] }) });
+// 원장 읽기에만 rows를 준다. 작업 표(front_link_jobs) 읽기는 빈 표다.
+const ledger = (rows: unknown[]): Pick<Database, 'query'> => ({ query: async <T>(sql: string) => ({ rows: (sql.includes('front_stop_ledger') ? rows : []) as T[] }) });
 const failing: Pick<Database, 'query'> = { query: async () => { throw new Error('statement timeout'); } };
 const bodyOf = (frame: Record<string, unknown>) => frame.body as Record<string, unknown>;
 const closedWith = (logs: LogLine[]) => logs.find(l => l.event === 'olive_link_closed')?.fields;

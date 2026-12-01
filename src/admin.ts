@@ -5,6 +5,8 @@ import type { ExecutionLaneClosedReason } from './task-contracts.js';
 import { ACCOUNT_METHODS, ACCOUNT_NAME, listAccounts, recordAccount, switchAccount } from './model-accounts.js';
 import type { AccountMethod, AccountView, PausedCounts } from './model-accounts.js';
 import { StopLedgerUnreadable, commitRelease, commitStop, prepareRelease, prepareStop, readStopLedger } from './stop-ledger.js';
+import { insertLinkJob, linkView, readLinkJobs, releaseAttemptToOpen } from './front-link-jobs.js';
+import type { LinkView } from './front-link-jobs.js';
 import type { StopLedgerState, StopPhase } from './stop-ledger.js';
 
 // 관리 기능 진입점의 명령 처리(명세 §4.8, DECISIONS "동료 봇 전환" 3). owner가 클러스터 접근 권한으로 `homelab bot`을 실행하면
@@ -39,7 +41,7 @@ export type AdminState = { emergency: boolean; paused: boolean; executionPending
 export type AdminResult = 'stopped' | 'already_stopped' | 'released' | 'not_stopped' | 'running_jobs' | 'status' | 'unsupported' | 'usage' | 'failed'
   | 'blocked' | 'already_blocked' | 'not_releasable' | 'resumed' | 'not_waiting' | 'emergency_stopped' | 'queue_full'
   | 'recorded' | 'accounts' | 'switched' | 'unknown_account'
-  | 'stop_status' | 'stop_pending' | 'unreadable';
+  | 'stop_status' | 'stop_pending' | 'unreadable' | 'release_pending';
 // 계정 전환 뒤 해제의 결과. resumed는 다시 큐에 넣은 작업 수, waiting은 아직 모델 멈춤으로 기다리는 수,
 // held는 비상 정지로 해제를 못 했으면 그 이유, 아니면 null. 대기열 상한은 해제를 막지 않는다(Store.resumeWaiting).
 // 결과 이름 queue_full은 homelab CLI 집합과 맞추려고 AdminResult에 남아 있고 지금은 내지 않는다.
@@ -47,7 +49,7 @@ export type AccountSwitch = { resumed: number; waiting: number; held: 'emergency
 // 현관 정지 원장의 지금 상태(olive-stop 명령만 싣는다). stopped는 감독에 답하는 권위 값과 같은 뜻이다(풀기 준비 중은 아직 정지).
 export type StopView = { state: 'absent' } | { state: 'recorded'; generation: number; phase: StopPhase; stopped: boolean };
 export type AdminReport = { schema: typeof ADMIN_SCHEMA; command: string; result: AdminResult; state?: AdminState;
-  accounts?: AccountView[]; paused?: PausedCounts; switch?: AccountSwitch; stop?: StopView };
+  accounts?: AccountView[]; paused?: PausedCounts; switch?: AccountSwitch; stop?: StopView; link?: LinkView };
 
 export class AdminUsage extends Error {
   constructor() { super('admin_usage'); }
@@ -88,13 +90,15 @@ export interface AdminPorts {
   gate?: Pick<PolicyGate, 'withDatabase'>;
   // 게시 서버가 조립하는 작업 브리지. 앞에서부터 묻고, 다른 실행기의 세션(foreign)이면 다음 브리지에 넘긴다.
   releasers?: readonly Pick<TaskBridge, 'adminRelease'>[];
+  // 현관 링크 스위치가 켜졌는가(진입점이 게시 서버와 같은 env로 판정한다). 켜졌을 때만 olive-stop이 link 칸을 싣고 풀기를 감독 확인에 맡긴다.
+  oliveLink?: boolean;
 }
 // 소멸을 확인하지 못했거나 확인 사이 상태가 넘어갔으면 '/task-release'처럼 나중에 다시 시도할 일이다.
 const releaseResult = (outcome: ReleaseOutcome): AdminResult =>
   outcome === 'released' ? 'released' : outcome === 'worker_alive' || outcome === 'state_changed' ? 'running_jobs' : 'not_releasable';
 
 export async function runAdmin(store: Store, command: AdminCommand, ports: AdminPorts = {}): Promise<{ code: number; report: AdminReport }> {
-  if (command.name === 'olive-stop') return runOliveStop(store, command.action);
+  if (command.name === 'olive-stop') return ports.oliveLink === true ? runLinkedOliveStop(store, command.action) : runOliveStop(store, command.action);
   const report = (result: AdminResult, state?: AdminState): AdminReport => ({ schema: ADMIN_SCHEMA, command: label(command), result, ...(state ? { state } : {}) });
   const target = command.name === 'account' && command.action !== 'list' ? { account: command.account, method: command.method } : {};
   const audit = (s: Store, result: AdminResult) => s.audit('admin_command', label(command), { actor: ADMIN_ACTOR, result, ...target });
@@ -193,6 +197,50 @@ async function runOliveStop(store: Store, action: 'on' | 'off' | 'status'): Prom
     if (!(error instanceof StopLedgerUnreadable)) throw error;
     return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: wrote ? 'failed' : 'unreadable' } };
   }
+}
+// 링크가 켜진 배치(시험 클러스터)의 olive-stop. 걸기·보기는 꺼짐과 같은 결과·exit에 link 칸을 더한다. 풀기는 감독을 기다리지 않고
+// release_prepared와 풀기 시도 행을 한 트랜잭션에 적어 release_pending(3)으로 끝난다. 원장의 released는 감독의 released를 받은 뒤 링크가
+// 적는다: 이 배치에서 관리 진입점은 released를 쓰지 않는다. 풀림 확인은 status를 다시 읽어 phase released를 보는 것이다.
+async function runLinkedOliveStop(store: Store, action: 'on' | 'off' | 'status'): Promise<{ code: number; report: AdminReport }> {
+  if (action !== 'off') return withLink(store, await runOliveStop(store, action));
+  const command = 'olive-stop off';
+  const done = async (code: number, result: AdminResult, ledger: Exclude<StopLedgerState, { state: 'unreadable' }>) => {
+    await store.audit('admin_command', command, { actor: ADMIN_ACTOR, result, ...(ledger.state === 'recorded' ? { generation: ledger.generation } : {}) });
+    return withLink(store, { code, report: { schema: ADMIN_SCHEMA, command, result, stop: stopView(ledger) } });
+  };
+  const now = await readStopLedger(store.db);
+  if (now.state === 'unreadable') return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: 'unreadable' } };
+  if (now.state !== 'recorded' || now.phase === 'released') return done(ADMIN_EXIT.ok, 'not_stopped', now);
+  if (now.phase === 'stop_prepared') return done(ADMIN_EXIT.refused, 'stop_pending', now);
+  try {
+    const step = await store.atomic(async s => {
+      const prepared = now.phase === 'stopped' ? await prepareRelease(s, now.generation, ADMIN_ACTOR) : { outcome: 'changed' as const, ledger: now };
+      if (prepared.outcome !== 'changed') return prepared;
+      const jobs = await readLinkJobs(s.db, now.generation);
+      if (!jobs) throw new StopLedgerUnreadable();
+      const attempt = releaseAttemptToOpen(jobs, 'cli', s.now());
+      if (attempt !== null) {
+        await insertLinkJob(s.db, { action: 'release_prepare', stopGeneration: now.generation, attempt, executionGeneration: null, createdBy: 'cli' }, s.now());
+      }
+      return prepared;
+    });
+    if (step.outcome !== 'changed' || step.ledger.state !== 'recorded') return done(...settledBy(step.ledger), step.ledger as Exclude<StopLedgerState, { state: 'unreadable' }>);
+    return done(ADMIN_EXIT.refused, 'release_pending', step.ledger);
+  } catch (error) {
+    // 트랜잭션이 되돌려져 아무것도 적히지 않았다.
+    if (!(error instanceof StopLedgerUnreadable)) throw error;
+    return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: 'unreadable' } };
+  }
+}
+// 보고에 link 칸을 더한다. 값은 보고의 stop 칸이 가리키는 원장 상태와 그 세대의 작업 행으로 정한다. 작업 표를 읽지 못하면 던져 failed다.
+async function withLink(store: Store, outcome: { code: number; report: AdminReport }): Promise<{ code: number; report: AdminReport }> {
+  const stop = outcome.report.stop;
+  if (!stop) return outcome;
+  const ledger: Exclude<StopLedgerState, { state: 'unreadable' }> = stop.state === 'absent' ? stop
+    : { state: 'recorded', generation: stop.generation, phase: stop.phase };
+  const jobs = ledger.state === 'recorded' ? await readLinkJobs(store.db, ledger.generation) : [];
+  if (!jobs) throw new Error('front_link_jobs_unreadable');
+  return { code: outcome.code, report: { ...outcome.report, link: linkView(ledger, jobs) } };
 }
 // 단계 쓰기가 stale일 때(다른 관리 명령과 겹침) 원장이 지금 어디에 있는지로 결과를 고른다.
 const settledBy = (ledger: StopLedgerState): [number, AdminResult] => ledger.state !== 'recorded' || ledger.phase === 'released'

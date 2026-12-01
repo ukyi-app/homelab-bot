@@ -59,8 +59,8 @@ test('migration 031 빈 DB: migrate()가 031까지 적용하고 원장은 비어
   try {
     const db = migrationDatabase(pg);
     const ran = await migrate(db);
-    assert.equal(ran.at(-1), 31);
-    assert.equal(MIGRATIONS.at(-1), '031_front_stop_ledger.sql');
+    assert.ok(ran.includes(31));
+    assert.ok(MIGRATIONS.includes('031_front_stop_ledger.sql'));
     assert.deepEqual(await readStopLedger(db), { state: 'absent' });
     assert.deepEqual(await migrate(db), []);
   } finally { await pg.close(); }
@@ -74,7 +74,7 @@ test('migration 031 030까지 있는 DB: 031만 더하고 기존 표의 행은 �
     const db = migrationDatabase(pg);
     await db.query("INSERT INTO controls(key,value) VALUES ('scheduler_emergency', 'true')", []);
     const before = (await db.query('SELECT key,value FROM controls ORDER BY key', [])).rows;
-    assert.deepEqual(await migrate(db), [31]);
+    assert.deepEqual(await migrate(db), [31, 32]);
     assert.deepEqual((await db.query('SELECT key,value FROM controls ORDER BY key', [])).rows, before);
     assert.deepEqual(await readStopLedger(db), { state: 'absent' });
     assert.equal((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM schema_migrations WHERE version=31', [])).rows[0]!.n, 1);
@@ -325,15 +325,18 @@ test('관리 olive-stop 겹침: 확정 단계에서 원장이 이미 바뀌었�
   assert.deepEqual(results, ['already_stopped', 'stop_pending', 'stopped', 'already_stopped', 'not_stopped']);
 });
 
-test('걸기·풀기 길은 관리 진입점뿐이다: 원장에 쓰는 SQL은 stop-ledger.ts에만, 단계 쓰기 함수는 admin.ts만 부른다', async () => {
+test('걸기·풀기 길은 관리 진입점뿐이다: 원장에 쓰는 SQL은 stop-ledger.ts에만, 단계 쓰기 함수는 admin.ts만 부르고 링크 정지 모듈은 풀기 확정(commitRelease)만 부른다', async () => {
   const files = (await readdir('src')).filter(name => name.endsWith('.ts'));
   const writers: string[] = [];
   const callers: string[] = [];
+  const releasers: string[] = [];
   for (const name of files) {
     const text = await readFile(`src/${name}`, 'utf8');
     if (/(INSERT INTO|UPDATE|DELETE FROM)\s+front_stop_ledger/.test(text)) writers.push(name);
-    if (name !== 'stop-ledger.ts' && /\b(prepareStop|commitStop|prepareRelease|commitRelease)\b/.test(text)) callers.push(name);
+    if (name !== 'stop-ledger.ts' && /\b(prepareStop|commitStop|prepareRelease)\b/.test(text)) callers.push(name);
+    if (name !== 'stop-ledger.ts' && /\bcommitRelease\b/.test(text)) releasers.push(name);
   }
   assert.deepEqual(writers, ['stop-ledger.ts']);
   assert.deepEqual(callers, ['admin.ts']);
+  assert.deepEqual(releasers, ['admin.ts', 'olive-link-stop.ts']);
 });

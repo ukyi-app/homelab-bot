@@ -4,8 +4,9 @@ import type { StopLedgerRead, StopRecordBody } from './olive-control-stop.js';
 import type { Store } from './store.js';
 
 // 현관 정지 원장(migrations/031_front_stop_ledger.sql)의 읽기와 단계 쓰기. 정지 기록의 유일한 권위다(D-76).
-// 쓰기는 관리 진입점(admin.ts)만 부른다. Discord 입구는 읽기만 한다(D-21: 걸기·풀기는 CLI 전용).
-// 단계마다 트랜잭션 하나다. v2 연결(F3)은 준비와 확정 사이에 감독에 보내는 정지·풀기 메시지를 끼운다.
+// 단계 쓰기는 관리 진입점(admin.ts)이 부른다. 링크가 켜진 배치에서는 released 한 단계를 링크(olive-link-stop.ts)도 쓴다: 감독이 풀기 확정을
+// released로 확인한 뒤이고, 시작하는 길은 여전히 CLI뿐이다. Discord 입구는 읽기만 한다(D-21: 걸기·풀기는 CLI 전용).
+// 단계마다 트랜잭션 하나다. 감독에 보내는 정지·풀기 메시지는 링크가 원장 마지막 행을 따라 보낸다(원장 행 뒤에 메시지).
 
 export const STOP_PHASES = Object.freeze(['stop_prepared', 'stopped', 'release_prepared', 'released'] as const);
 export type StopPhase = typeof STOP_PHASES[number];

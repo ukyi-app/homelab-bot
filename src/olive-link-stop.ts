@@ -1,0 +1,251 @@
+// 현관 링크의 정지 효과 따라잡기(연결 하나에 하나). 정지 원장의 마지막 행만 따라가 감독에 정지·풀기 효과를 한 번에 하나씩 보낸다.
+// 보내기 전에 작업 행(front_link_jobs, 고정 job_id)을 적고, 결과는 감독의 job_status로만 확정한다. 시간 초과는 효과가 없었다는 뜻이 아니라서
+// 같은 job_id의 job_lookup으로 묻는다. 그 조회에도 답이 없으면 링크가 연결을 닫는다(반쯤 열린 연결 감지를 겸한다).
+// 원장에 쓰는 것은 하나다: 감독의 release_commit이 released로 확정된 뒤 released를 적는다(현관 접수는 그 뒤에 열린다).
+// 함정: 받은 봉투는 연결의 받기 줄 하나에서 차례로 처리된다. 감독의 답(job_status)도 그 줄로 오므로, 이 모듈의 기다림은 모두 받기 줄 밖에서
+// 돈다. stop_record_lookup 처리(줄 안)가 재대조의 답을 기다리면 그 답이 줄 뒤에 막혀 늘 시간 초과다(교착).
+import type { Database } from './database.js';
+import { findJob, insertLinkJob, LINK_ENVELOPE_TTL_MS, lastReleaseAttempt, readLinkJobs, releaseAttemptToOpen, stepBody } from './front-link-jobs.js';
+import type { LinkJob, LinkStep } from './front-link-jobs.js';
+import type { Log } from './log.js';
+import type { Job } from './olive-control.js';
+import { commitRelease, readStopLedger, stopRecordAnswer } from './stop-ledger.js';
+import type { StopLedgerState } from './stop-ledger.js';
+import type { Store } from './store.js';
+
+// 원장 행과 작업 행의 행위자 이름(031 actor 꼴, 032 created_by 목록과 같다).
+export const LINK_ACTOR = 'olive_link';
+
+export type StopPlan =
+  | { kind: 'idle'; why: string }
+  | { kind: 'send'; action: LinkStep; attempt: number; executionGeneration: number | null; job: LinkJob | undefined }
+  | { kind: 'commit_release'; generation: number };
+
+const idle = (why: string): StopPlan => ({ kind: 'idle', why });
+const want = (jobs: readonly LinkJob[], action: LinkStep, attempt = 1, executionGeneration: number | null = null): StopPlan =>
+  ({ kind: 'send', action, attempt, executionGeneration, job: findJob(jobs, action, attempt) });
+
+// 원장 마지막 행과 그 세대의 작업 행에서 다음에 할 일 하나를 고른다. 원장 이력을 되풀이하지 않고 마지막 행만 본다.
+// skipped: 이 연결에서 풀기 전 정지 따라잡기가 unknown으로 끝난 작업. 감독이 복원으로 이미 그 세대를 알면 정지 준비는 계약상 거절이고
+// 풀기는 통과하므로, 그 거절이 풀기를 막지 않게 건너뛴다.
+export function planStop(ledger: StopLedgerState, jobs: readonly LinkJob[], agreed: boolean, skipped: ReadonlySet<string>, now: number): StopPlan {
+  if (ledger.state !== 'recorded' || ledger.phase === 'released') return idle('not_stopped');
+  const settled = (action: LinkStep) => findJob(jobs, action)?.state === 'confirmed';
+  if (ledger.phase === 'stop_prepared') return settled('stop_prepare') ? idle('stop_prepare_confirmed') : want(jobs, 'stop_prepare');
+  if (ledger.phase === 'stopped') {
+    if (!settled('stop_prepare')) return want(jobs, 'stop_prepare');
+    return settled('stop_commit') ? idle('stop_commit_confirmed') : want(jobs, 'stop_commit');
+  }
+  const attempt = lastReleaseAttempt(jobs);
+  const prepare = findJob(jobs, 'release_prepare', attempt);
+  const commit = findJob(jobs, 'release_commit', attempt);
+  if (commit?.outcome === 'released') return { kind: 'commit_release', generation: ledger.generation };
+  if (attempt === 0 || prepare?.outcome === 'refused' || commit?.outcome === 'refused') {
+    const reopen = releaseAttemptToOpen(jobs, LINK_ACTOR, now);
+    return reopen === null ? idle(attempt === 0 ? 'release_attempt_missing' : 'release_refused') : want(jobs, 'release_prepare', reopen);
+  }
+  for (const step of ['stop_prepare', 'stop_commit'] as const) {
+    const job = findJob(jobs, step);
+    if (job?.state === 'confirmed' || (job && skipped.has(job.jobId))) continue;
+    return want(jobs, step);
+  }
+  // 풀기 둘은 정책이 맞는 연결에서만 보낸다. 어긋난 연결에 보내면 감독이 답 없이 거절한다(정지만의 예외).
+  if (!agreed) return idle('policy_mismatch');
+  if (!prepare || prepare.state === 'open') return want(jobs, 'release_prepare', attempt);
+  return commit?.state === 'confirmed' ? idle('release_commit_confirmed') : want(jobs, 'release_commit', attempt, prepare.preparedExecutionGeneration);
+}
+
+// 연결 하나에서 링크가 이 모듈에 주는 길. request는 봉투를 싣고 job_status 본문을 기다린다: 시한이 지나면 null, 연결이 닫히면 lost다.
+// job_lookup의 시한이 지나면 링크가 그 연결을 닫는다.
+export interface StopChannel {
+  readonly id: number;
+  closed(): boolean;
+  agreed(): boolean;
+  request(action: LinkStep | 'job_lookup', body: Record<string, unknown>, job: Job, issuedAt?: number): Promise<Record<string, unknown> | null | 'lost'>;
+  answer(action: 'stop_record', body: unknown): void;
+}
+
+export interface StopCounts {
+  resends: number;
+  lookupTimeouts: number;
+  openJobs: number;
+  lastConfirmedAt: number | null;
+}
+
+export interface StopFollowerDeps {
+  db: Pick<Database, 'query'>;
+  // 원장에 released를 적는 데 쓴다(트랜잭션). 없으면 released를 받아도 적지 못하고 기다린다.
+  store?: Store;
+  log: Log;
+  now: () => number;
+  resendMinMs: number;
+  resendMaxMs: number;
+  counts: StopCounts;
+}
+
+type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost';
+
+export class StopFollower {
+  readonly #deps: StopFollowerDeps;
+  readonly #channel: StopChannel;
+  // 이 연결에서 이미 실었거나 물은 작업. 앞 연결·앞 프로세스에서 실은 작업은 이 연결에서 처음 다룰 때 같은 job_id로 먼저 묻는다.
+  readonly #looked = new Set<string>();
+  readonly #skipped = new Set<string>();
+  #driving = false;
+  #retryAt = 0;
+  #delay: number;
+  #reconciling = false;
+  #asks: string[] = [];
+
+  constructor(deps: StopFollowerDeps, channel: StopChannel) {
+    this.#deps = deps;
+    this.#channel = channel;
+    this.#delay = deps.resendMinMs;
+  }
+
+  // 인사 직후와 박자마다 부른다. 이미 돌고 있거나 다시 보낼 때가 아니면 아무것도 하지 않는다. 받기 줄 밖에서 돈다.
+  kick(): void {
+    if (this.#driving || this.#channel.closed() || this.#deps.now() < this.#retryAt) return;
+    this.#driving = true;
+    void this.#drive().catch(error => {
+      this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
+      this.#later();
+    }).finally(() => { this.#driving = false; });
+  }
+
+  // 한 번에 하나만 보내고, 결과가 정해지면 다음 단계로 넘어간다. 정해지지 않으면 간격을 늘려 다음 박자로 미룬다.
+  async #drive(): Promise<void> {
+    const { db, log, now } = this.#deps;
+    for (let round = 0; round < 8 && !this.#channel.closed(); round++) {
+      const ledger = await readStopLedger(db);
+      if (ledger.state === 'unreadable') return this.#later();
+      const jobs = ledger.state === 'recorded' ? await readLinkJobs(db, ledger.generation) : [];
+      if (!jobs) return this.#later();
+      this.#deps.counts.openJobs = jobs.filter(job => job.state === 'open').length;
+      const plan = planStop(ledger, jobs, this.#channel.agreed(), this.#skipped, now());
+      if (plan.kind === 'idle') { this.#delay = this.#deps.resendMinMs; return; }
+      if (plan.kind === 'commit_release') {
+        if (!(await this.#commitRelease(plan.generation))) return this.#later();
+        continue;
+      }
+      const job = plan.job ?? await this.#create(ledger.state === 'recorded' ? ledger.generation : 0, plan);
+      if (!job) return this.#later();
+      const result = await this.#run(job);
+      if (result === 'lost') return;
+      if (result === 'confirmed') { this.#delay = this.#deps.resendMinMs; continue; }
+      log('olive_link_job_unsettled', { connection: this.#channel.id, action: job.action, status: result });
+      const catchUp = ledger.state === 'recorded' && ledger.phase === 'release_prepared' && (job.action === 'stop_prepare' || job.action === 'stop_commit');
+      if (result === 'unknown' && catchUp) { this.#skipped.add(job.jobId); continue; }
+      // 풀기 준비가 거절됐으면 감독이 그 세대의 정지를 모를 수 있다. 다음 차례에는 정지 따라잡기부터 다시 한다.
+      if (result === 'unknown' && job.action === 'release_prepare') this.#skipped.clear();
+      return this.#later();
+    }
+  }
+
+  #later(): void {
+    this.#retryAt = this.#deps.now() + this.#delay;
+    this.#delay = Math.min(this.#deps.resendMaxMs, this.#delay * 2);
+  }
+
+  async #create(generation: number, plan: Extract<StopPlan, { kind: 'send' }>): Promise<LinkJob | undefined> {
+    await insertLinkJob(this.#deps.db, { action: plan.action, stopGeneration: generation, attempt: plan.attempt,
+      executionGeneration: plan.executionGeneration, createdBy: LINK_ACTOR }, this.#deps.now());
+    const jobs = await readLinkJobs(this.#deps.db, generation);
+    return jobs ? findJob(jobs, plan.action, plan.attempt) : undefined;
+  }
+
+  async #run(job: LinkJob): Promise<JobResult> {
+    const ref: Job = { job_id: job.jobId, action: job.action, request_digest: job.requestDigest };
+    const sentBefore = job.lastExpiresAt !== null;
+    if (!this.#looked.has(job.jobId)) {
+      this.#looked.add(job.jobId);
+      // 앞 연결이나 앞 프로세스에서 실은 작업이다. 다시 붙은 뒤에는 같은 job_id로 먼저 묻는다(v2 "작업 ID와 조회").
+      if (sentBefore) {
+        const asked = await this.#lookup(job, ref);
+        if (asked !== 'unknown') return asked;
+      }
+    }
+    const issuedAt = this.#deps.now();
+    // 싣기 전에 봉투 시한을 적는다. 새 풀기 시도는 앞 시도의 이 시각이 지난 뒤에만 열린다.
+    await this.#deps.db.query("UPDATE front_link_jobs SET last_expires_at = $2 WHERE job_id = $1 AND state = 'open' AND (last_expires_at IS NULL OR last_expires_at < $2)",
+      [job.jobId, issuedAt + LINK_ENVELOPE_TTL_MS]);
+    if (sentBefore) this.#deps.counts.resends++;
+    const reply = await this.#channel.request(job.action, stepBody(job), ref, issuedAt);
+    if (reply === 'lost') return 'lost';
+    if (reply !== null) return this.#settle(job, reply);
+    // 바로 답이 없다: 감독의 거절(답 없음)·유실·죽은 연결 중 하나다. 같은 job_id로 묻는다.
+    return this.#lookup(job, ref);
+  }
+
+  // 같은 job_id·action·request_digest의 job_lookup. 시한 안에 답이 없으면 링크가 연결을 닫으므로 lost다.
+  async #lookup(job: LinkJob, ref: Job): Promise<JobResult> {
+    const reply = await this.#channel.request('job_lookup', { ...ref }, ref);
+    if (reply === null || reply === 'lost') return 'lost';
+    return this.#settle(job, reply);
+  }
+
+  async #settle(job: LinkJob, reply: Record<string, unknown>): Promise<JobResult> {
+    const status = reply.status as { state: string; result?: { outcome: string; execution_generation?: number } };
+    if (status.state !== 'confirmed' || !status.result) return status.state === 'pending' ? 'pending' : 'unknown';
+    const { outcome, execution_generation: prepared } = status.result;
+    const now = this.#deps.now();
+    await this.#deps.db.query("UPDATE front_link_jobs SET state = 'confirmed', outcome = $2, prepared_execution_generation = $3, settled_at = $4"
+      + " WHERE job_id = $1 AND state = 'open'", [job.jobId, outcome, job.action === 'release_prepare' && outcome === 'prepared' ? prepared : null, now]);
+    this.#deps.counts.lastConfirmedAt = now;
+    this.#deps.log('olive_link_job_confirmed', { connection: this.#channel.id, action: job.action, outcome });
+    return 'confirmed';
+  }
+
+  // 감독의 released를 원장에 적는다. 그 사이 새 정지가 왔으면 stale이고 적지 않는다(정지가 이긴다).
+  async #commitRelease(generation: number): Promise<boolean> {
+    const store = this.#deps.store;
+    if (!store) { this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id }); return false; }
+    const step = await commitRelease(store, generation, LINK_ACTOR);
+    this.#deps.log('olive_link_released', { connection: this.#channel.id, generation, outcome: step.outcome });
+    return true;
+  }
+
+  // 감독의 stop_record_lookup(받기 줄 안에서 부른다). 결과를 모르는 release_commit이 있으면 답하기 전에 그 결과를 같은 job_id로 확정한다
+  // (v2 "재전달과 재대조"). true면 이 모듈이 맡았다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
+  async stopRecordLookup(requestId: string): Promise<boolean> {
+    const ledger = await readStopLedger(this.#deps.db);
+    if (ledger.state !== 'recorded' || ledger.phase !== 'release_prepared') return false;
+    const jobs = await readLinkJobs(this.#deps.db, ledger.generation);
+    if (!jobs) {
+      this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'jobs_unreadable' });
+      return true;
+    }
+    const commit = findJob(jobs, 'release_commit', lastReleaseAttempt(jobs));
+    if (!commit || (commit.state === 'confirmed' && commit.outcome !== 'released')) return false;
+    this.#asks.push(requestId);
+    if (!this.#reconciling) {
+      this.#reconciling = true;
+      void this.#reconcile(commit, ledger.generation).catch(error => {
+        this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
+        this.#asks = [];
+      }).finally(() => { this.#reconciling = false; });
+    }
+    return true;
+  }
+
+  async #reconcile(commit: LinkJob, generation: number): Promise<void> {
+    let outcome = commit.outcome;
+    if (commit.state === 'open') {
+      const result = await this.#lookup(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
+      if (result !== 'confirmed') {
+        // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
+        this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'release_unsettled' });
+        this.#asks = [];
+        return;
+      }
+      outcome = findJob(await readLinkJobs(this.#deps.db, generation) ?? [], 'release_commit', commit.attempt)?.outcome ?? null;
+    }
+    if (outcome === 'released' && !(await this.#commitRelease(generation))) { this.#asks = []; return; }
+    this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome });
+    for (const ask of this.#asks.splice(0)) {
+      const answer = await stopRecordAnswer(ask, this.#deps.db);
+      if (answer) this.#channel.answer('stop_record', answer);
+      else this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'ledger' });
+    }
+  }
+}
