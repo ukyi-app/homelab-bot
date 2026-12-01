@@ -4,6 +4,8 @@ import type { ReleaseOutcome, TaskBridge } from './task-bridge.js';
 import type { ExecutionLaneClosedReason } from './task-contracts.js';
 import { ACCOUNT_METHODS, ACCOUNT_NAME, listAccounts, recordAccount, switchAccount } from './model-accounts.js';
 import type { AccountMethod, AccountView, PausedCounts } from './model-accounts.js';
+import { StopLedgerUnreadable, commitRelease, commitStop, prepareRelease, prepareStop, readStopLedger } from './stop-ledger.js';
+import type { StopLedgerState, StopPhase } from './stop-ledger.js';
 
 // 관리 기능 진입점의 명령 처리(명세 §4.8, DECISIONS "동료 봇 전환" 3). owner가 클러스터 접근 권한으로 `homelab bot`을 실행하면
 // CLI가 게시 서버 파드 안에서 admin-main을 부른다. 권한의 근거는 클러스터 접근이지 Discord owner ID가 아니다.
@@ -29,19 +31,23 @@ export type AdminCommand =
   | { name: 'block'; user: string }
   | { name: 'release'; job: string }
   | { name: 'account'; action: 'record' | 'use'; account: string; method: AccountMethod }
-  | { name: 'account'; action: 'list' };
+  | { name: 'account'; action: 'list' }
+  | { name: 'olive-stop'; action: 'on' | 'off' | 'status' };
 
 export type AdminState = { emergency: boolean; paused: boolean; executionPending: boolean; taskLaneClosed: ExecutionLaneClosedReason | null };
 // homelab CLI(cli/src/core/podops.ts BOT_RESULTS)가 받는 이름과 같아야 한다. 이름을 더하면 그쪽 집합도 넓힌다.
 export type AdminResult = 'stopped' | 'already_stopped' | 'released' | 'not_stopped' | 'running_jobs' | 'status' | 'unsupported' | 'usage' | 'failed'
   | 'blocked' | 'already_blocked' | 'not_releasable' | 'resumed' | 'not_waiting' | 'emergency_stopped' | 'queue_full'
-  | 'recorded' | 'accounts' | 'switched' | 'unknown_account';
+  | 'recorded' | 'accounts' | 'switched' | 'unknown_account'
+  | 'stop_status' | 'stop_pending' | 'unreadable';
 // 계정 전환 뒤 해제의 결과. resumed는 다시 큐에 넣은 작업 수, waiting은 아직 모델 멈춤으로 기다리는 수,
 // held는 비상 정지로 해제를 못 했으면 그 이유, 아니면 null. 대기열 상한은 해제를 막지 않는다(Store.resumeWaiting).
 // 결과 이름 queue_full은 homelab CLI 집합과 맞추려고 AdminResult에 남아 있고 지금은 내지 않는다.
 export type AccountSwitch = { resumed: number; waiting: number; held: 'emergency_stopped' | null };
+// 현관 정지 원장의 지금 상태(olive-stop 명령만 싣는다). stopped는 감독에 답하는 권위 값과 같은 뜻이다(풀기 준비 중은 아직 정지).
+export type StopView = { state: 'absent' } | { state: 'recorded'; generation: number; phase: StopPhase; stopped: boolean };
 export type AdminReport = { schema: typeof ADMIN_SCHEMA; command: string; result: AdminResult; state?: AdminState;
-  accounts?: AccountView[]; paused?: PausedCounts; switch?: AccountSwitch };
+  accounts?: AccountView[]; paused?: PausedCounts; switch?: AccountSwitch; stop?: StopView };
 
 export class AdminUsage extends Error {
   constructor() { super('admin_usage'); }
@@ -51,6 +57,7 @@ export class AdminUsage extends Error {
 export function parseAdminArgs(argv: readonly string[]): AdminCommand {
   const [name, a, b, ...rest] = argv;
   if (name === 'account') return parseAccount(argv.slice(1));
+  if (name === 'olive-stop' && (a === 'on' || a === 'off' || a === 'status') && b === undefined && !rest.length) return { name, action: a };
   if (rest.length) throw new AdminUsage();
   if (name === 'emergency-stop' && a === undefined) return { name };
   if (name === 'status' && a === undefined) return { name };
@@ -70,7 +77,7 @@ function parseAccount([action, account, method, ...rest]: readonly string[]): Ad
 }
 
 const label = (command: AdminCommand) => command.name === 'resume' ? `resume ${command.target}`
-  : command.name === 'account' ? `account ${command.action}` : command.name;
+  : command.name === 'account' || command.name === 'olive-stop' ? `${command.name} ${command.action}` : command.name;
 type ModelStatus = { paused: boolean; emergency: boolean; executionPending: boolean; taskLaneClosed: ExecutionLaneClosedReason | null };
 const stateOf = (status: ModelStatus): AdminState =>
   ({ emergency: status.emergency, paused: status.paused, executionPending: status.executionPending, taskLaneClosed: status.taskLaneClosed });
@@ -87,6 +94,7 @@ const releaseResult = (outcome: ReleaseOutcome): AdminResult =>
   outcome === 'released' ? 'released' : outcome === 'worker_alive' || outcome === 'state_changed' ? 'running_jobs' : 'not_releasable';
 
 export async function runAdmin(store: Store, command: AdminCommand, ports: AdminPorts = {}): Promise<{ code: number; report: AdminReport }> {
+  if (command.name === 'olive-stop') return runOliveStop(store, command.action);
   const report = (result: AdminResult, state?: AdminState): AdminReport => ({ schema: ADMIN_SCHEMA, command: label(command), result, ...(state ? { state } : {}) });
   const target = command.name === 'account' && command.action !== 'list' ? { account: command.account, method: command.method } : {};
   const audit = (s: Store, result: AdminResult) => s.audit('admin_command', label(command), { actor: ADMIN_ACTOR, result, ...target });
@@ -146,3 +154,44 @@ export async function runAdmin(store: Store, command: AdminCommand, ports: Admin
     return { code: resumed.ok ? ADMIN_EXIT.ok : ADMIN_EXIT.refused, report: report(result, stateOf(await status(s))) };
   });
 }
+
+// 현관 정지 원장의 걸기·풀기·보기(homelab CLI의 올리브 정지 명령이 부른다). 기존 비상 정지(emergency-stop)와 다른 원장이다.
+// 결과: stopped·already_stopped·released·not_stopped·stop_status(0), stop_pending(3, 거절), unreadable(1, 원장을 읽지 못해 아무것도
+// 바꾸지 않음). 단계 사이에 실패하면 executeAdmin이 failed(1)로 답한다: 어느 단계까지 적혔는지 모르므로 status로 확인하고 같은 명령을
+// 다시 내면 남은 단계부터 잇는다(재실행 안전).
+async function runOliveStop(store: Store, action: 'on' | 'off' | 'status'): Promise<{ code: number; report: AdminReport }> {
+  const command = `olive-stop ${action}`;
+  const done = async (code: number, result: AdminResult, ledger: StopLedgerState): Promise<{ code: number; report: AdminReport }> => {
+    if (ledger.state === 'unreadable') return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: 'unreadable' } };
+    if (action !== 'status') await store.audit('admin_command', command, { actor: ADMIN_ACTOR, result, ...(ledger.state === 'recorded' ? { generation: ledger.generation } : {}) });
+    return { code, report: { schema: ADMIN_SCHEMA, command, result, stop: stopView(ledger) } };
+  };
+  try {
+    const now = await readStopLedger(store.db);
+    if (action === 'status' || now.state === 'unreadable') return await done(ADMIN_EXIT.ok, 'stop_status', now);
+    if (action === 'on') {
+      if (now.state === 'recorded' && now.phase === 'stopped') return await done(ADMIN_EXIT.ok, 'already_stopped', now);
+      const prepared = await prepareStop(store, ADMIN_ACTOR);
+      if (prepared.ledger.state !== 'recorded' || prepared.ledger.phase !== 'stop_prepared') return await done(ADMIN_EXIT.ok, 'already_stopped', prepared.ledger);
+      const committed = await commitStop(store, prepared.ledger.generation, ADMIN_ACTOR);
+      if (committed.outcome === 'changed') return await done(ADMIN_EXIT.ok, 'stopped', committed.ledger);
+      return await done(...settledBy(committed.ledger), committed.ledger);
+    }
+    if (now.state !== 'recorded' || now.phase === 'released') return await done(ADMIN_EXIT.ok, 'not_stopped', now);
+    // 정지 준비가 확정되지 않은 채 남았으면 풀지 않는다. olive-stop on으로 정지를 먼저 확정한다.
+    if (now.phase === 'stop_prepared') return await done(ADMIN_EXIT.refused, 'stop_pending', now);
+    const prepared = now.phase === 'stopped' ? await prepareRelease(store, now.generation, ADMIN_ACTOR) : { outcome: 'changed' as const, ledger: now };
+    const committed = prepared.outcome === 'changed' ? await commitRelease(store, now.generation, ADMIN_ACTOR) : prepared;
+    if (committed.outcome === 'changed') return await done(ADMIN_EXIT.ok, 'released', committed.ledger);
+    // 그 사이 다른 관리 명령이 원장을 바꿨다. 새 정지가 왔으면 풀지 않는다(정지가 이긴다).
+    return await done(...settledBy(committed.ledger), committed.ledger);
+  } catch (error) {
+    if (error instanceof StopLedgerUnreadable) return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: 'unreadable' } };
+    throw error;
+  }
+}
+// 단계 쓰기가 stale일 때(다른 관리 명령과 겹침) 원장이 지금 어디에 있는지로 결과를 고른다.
+const settledBy = (ledger: StopLedgerState): [number, AdminResult] => ledger.state !== 'recorded' || ledger.phase === 'released'
+  ? [ADMIN_EXIT.ok, 'not_stopped'] : ledger.phase === 'stopped' ? [ADMIN_EXIT.ok, 'already_stopped'] : [ADMIN_EXIT.refused, 'stop_pending'];
+const stopView = (ledger: Exclude<StopLedgerState, { state: 'unreadable' }>): StopView => ledger.state === 'absent' ? { state: 'absent' }
+  : { state: 'recorded', generation: ledger.generation, phase: ledger.phase, stopped: ledger.phase !== 'released' };

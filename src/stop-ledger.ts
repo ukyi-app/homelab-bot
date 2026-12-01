@@ -1,0 +1,107 @@
+import type { Database } from './database.js';
+import { stopRecordReply } from './olive-control-stop.js';
+import type { StopLedgerRead, StopRecordBody } from './olive-control-stop.js';
+import type { Store } from './store.js';
+
+// 현관 정지 원장(migrations/031_front_stop_ledger.sql)의 읽기와 단계 쓰기. 정지 기록의 유일한 권위다(D-76).
+// 쓰기는 관리 진입점(admin.ts)만 부른다. Discord 입구는 읽기만 한다(D-21: 걸기·풀기는 CLI 전용).
+// 단계마다 트랜잭션 하나다. v2 연결(F3)은 준비와 확정 사이에 감독에 보내는 정지·풀기 메시지를 끼운다.
+
+export const STOP_PHASES = Object.freeze(['stop_prepared', 'stopped', 'release_prepared', 'released'] as const);
+export type StopPhase = typeof STOP_PHASES[number];
+export type StopLedgerState =
+  | { state: 'recorded'; generation: number; phase: StopPhase }
+  | { state: 'absent' }
+  | { state: 'unreadable' };
+
+// 원장 읽기 한 번의 예산. 넘기면 unreadable이다(늦은 읽기를 "기록 없음"으로 보지 않는다).
+export const STOP_LEDGER_READ_MS = 2000;
+// bigint는 드라이버마다 문자열·수로 달라 문자열로 받아 직접 본다. 1 이상, JS 안전 정수 이하만 받는다.
+const GENERATION = /^[1-9][0-9]{0,15}$/;
+
+// 원장의 마지막 행. 질의 실패·시간 초과·꼴이 틀린 행은 unreadable이고, absent는 질의가 성공해 행이 0개일 때뿐이다.
+export async function readStopLedger(db: Pick<Database, 'query'>, timeoutMs = STOP_LEDGER_READ_MS): Promise<StopLedgerState> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'late'>(resolve => { timer = setTimeout(() => resolve('late'), timeoutMs); });
+  const query = db.query<Record<string, unknown>>(
+    'SELECT generation::text AS generation, phase FROM front_stop_ledger ORDER BY seq DESC LIMIT 1');
+  // 시간 초과 뒤에 끝난 질의의 실패를 받을 곳이 없다.
+  query.catch(() => {});
+  try {
+    const result = await Promise.race([query, late]);
+    if (result === 'late') return { state: 'unreadable' };
+    return stateOf(result.rows);
+  } catch {
+    return { state: 'unreadable' };
+  } finally { clearTimeout(timer); }
+}
+
+function stateOf(rows: unknown): StopLedgerState {
+  if (!Array.isArray(rows) || rows.length > 1) return { state: 'unreadable' };
+  if (rows.length === 0) return { state: 'absent' };
+  const row: unknown = rows[0];
+  if (typeof row !== 'object' || row === null) return { state: 'unreadable' };
+  const { generation, phase } = row as Record<string, unknown>;
+  if (typeof generation !== 'string' || !GENERATION.test(generation)) return { state: 'unreadable' };
+  const value = Number(generation);
+  if (!Number.isSafeInteger(value)) return { state: 'unreadable' };
+  if (typeof phase !== 'string' || !(STOP_PHASES as readonly string[]).includes(phase)) return { state: 'unreadable' };
+  return { state: 'recorded', generation: value, phase: phase as StopPhase };
+}
+
+// 감독에 답할 권위 기록. 풀기 준비 중은 아직 정지다(풀림은 확정 뒤). 정지 준비 중은 확정된 기록이 아니라 답하지 않는다:
+// 앞 세대의 "정지 아님"을 답하면 감독이 정지 중에 일을 열고, 아직 적지 않은 정지를 확정으로 답하면 stop_commit의 뜻(원장에 적힘)과
+// 어긋난다. 답이 없으면 감독은 모름으로 닫힌 채 기다리고(D-76), 관리자가 정지를 다시 걸면 확정된다.
+export function authorityRead(state: StopLedgerState): StopLedgerRead {
+  if (state.state !== 'recorded') return state.state === 'absent' ? { state: 'absent' } : { state: 'unreadable' };
+  if (state.phase === 'stop_prepared') return { state: 'unreadable' };
+  return { state: 'recorded', generation: state.generation, stopped: state.phase !== 'released' };
+}
+
+// 현관 접수가 열려 있는가. 기록이 없거나 마지막 정지가 풀렸을 때만 열린다. 읽지 못하면 닫는다.
+export const intakeOpen = (state: StopLedgerState) =>
+  state.state === 'absent' || (state.state === 'recorded' && state.phase === 'released');
+
+// stop_record_lookup의 답 본문. 원장을 읽지 못했거나 정지 준비 중이면 null이고 현관은 답하지 않는다.
+export async function stopRecordAnswer(inReplyTo: string, db: Pick<Database, 'query'>, timeoutMs?: number): Promise<StopRecordBody | null> {
+  return stopRecordReply(inReplyTo, authorityRead(await readStopLedger(db, timeoutMs)));
+}
+
+// 단계 쓰기의 결과. changed: 이번에 행을 더함. stale: 원장이 그 단계를 받을 상태가 아님(아무것도 쓰지 않음).
+export type StopStep = { outcome: 'changed' | 'stale'; ledger: StopLedgerState };
+
+// 트랜잭션 안에서 표를 잠그고 마지막 행을 읽는다. 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
+async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>): Promise<StopStep> {
+  return store.atomic(async s => {
+    await s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+    const now = await readStopLedger(s.db);
+    if (now.state === 'unreadable') throw new StopLedgerUnreadable();
+    return step(s, now);
+  });
+}
+async function append(s: Store, generation: number, phase: StopPhase, actor: string): Promise<StopStep> {
+  await s.db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,$3,$4)', [generation, phase, actor, s.now()]);
+  return { outcome: 'changed', ledger: { state: 'recorded', generation, phase } };
+}
+export class StopLedgerUnreadable extends Error {
+  constructor() { super('stop_ledger_unreadable'); }
+}
+
+// 정지 준비: 지금 세대 + 1(기록이 없으면 1)을 낸다. 접수는 이 행부터 닫힌다. 이미 정지(확정)거나 정지 준비가 있으면 쓰지 않는다.
+// 풀기 준비 중에도 새 정지를 낸다(정지가 이긴다: 감독 쪽에서도 새 정지 준비가 풀기 준비를 덮는다).
+export const prepareStop = (store: Store, actor: string) => locked(store, async (s, now) => {
+  if (now.state === 'recorded' && (now.phase === 'stopped' || now.phase === 'stop_prepared')) return { outcome: 'stale', ledger: now };
+  return append(s, now.state === 'recorded' ? now.generation + 1 : 1, 'stop_prepared', actor);
+});
+// 정지 확정: 준비된 그 세대만 정지로 적는다.
+export const commitStop = (store: Store, generation: number, actor: string) => locked(store, async (s, now) =>
+  now.state === 'recorded' && now.phase === 'stop_prepared' && now.generation === generation
+    ? append(s, generation, 'stopped', actor) : { outcome: 'stale', ledger: now });
+// 풀기 준비: 지금 세대가 정지(확정)일 때만. 세대는 그대로다.
+export const prepareRelease = (store: Store, generation: number, actor: string) => locked(store, async (s, now) =>
+  now.state === 'recorded' && now.phase === 'stopped' && now.generation === generation
+    ? append(s, generation, 'release_prepared', actor) : { outcome: 'stale', ledger: now });
+// 풀기 확정: 풀기 준비가 지금 세대에 남아 있을 때만. 그 사이 새 정지가 왔으면 stale이다.
+export const commitRelease = (store: Store, generation: number, actor: string) => locked(store, async (s, now) =>
+  now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation
+    ? append(s, generation, 'released', actor) : { outcome: 'stale', ledger: now });
