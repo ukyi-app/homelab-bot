@@ -1,4 +1,4 @@
-import { after, before, beforeEach, test } from 'node:test';
+import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
@@ -16,9 +16,10 @@ import { fixture, localDatabase } from './helpers.js';
 // O08 F2 현관 정지 원장: migration 031, 원장 읽기의 세 갈래, stop_record 답, 관리 진입점의 olive-stop, 정지 중 접수 닫힘.
 let database: Awaited<ReturnType<typeof localDatabase>>;
 let f: Awaited<ReturnType<typeof fixture>>;
-before(async () => { database = await localDatabase(); });
+// 원장은 TRUNCATE·DELETE를 거절하므로(031 트리거) 시험마다 새 DB에서 시작한다. 트리거를 끄는 시험 전용 길은 두지 않는다.
 beforeEach(async () => {
-  await database.pg.exec('TRUNCATE events,conversations,jobs,results,outbox,schedules,denied_actors,controls,audit,incidents,front_stop_ledger RESTART IDENTITY CASCADE');
+  await database?.pg.close();
+  database = await localDatabase();
   f = await fixture(database.db);
 });
 after(async () => { await database.pg.close(); });
@@ -29,6 +30,19 @@ const rows = async () => (await database.db.query<{ generation: number; phase: s
   'SELECT generation::int AS generation, phase, actor FROM front_stop_ledger ORDER BY seq')).rows.map(r => [r.generation, r.phase, r.actor]);
 const insert = (generation: number, phase: string) => database.db.query(
   "INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,'cli',1)", [generation, phase]);
+// 원장 마지막 행 읽기(readStopLedger)마다 n번째 읽기 직전에 hook을 부르는 Store. 트랜잭션 안의 읽기도 같은 길로 지나므로
+// 단계 사이의 읽기 실패나 다른 관리 명령의 끼어들기(같은 트랜잭션에서 먼저 넣은 행)를 흉내 낸다.
+type Query = (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>;
+function ledgerHook(hook: (n: number, query: Query) => Promise<void>): Store {
+  let reads = 0;
+  const wrap = (query: Query): Query => async (sql, params) => {
+    if (sql.includes('FROM front_stop_ledger ORDER BY seq DESC')) await hook(++reads, query);
+    return query(sql, params);
+  };
+  return new Store({ query: wrap((sql, params) => database.db.query(sql, params)) as Database['query'],
+    transaction: (fn, deadline) => database.db.transaction(tx => fn({ query: wrap((sql, params) => tx.query(sql, params)) as Database['query'], transaction: tx.transaction }), deadline) }, f.now);
+}
+const failAt = (at: number) => ledgerHook(async n => { if (n === at) throw new Error('statement timeout'); });
 const failing = (error: unknown): Pick<Database, 'query'> => ({ query: async () => { throw error; } });
 const rowsDb = (value: unknown[]): Pick<Database, 'query'> => ({ query: async <T>() => ({ rows: value as T[] }) });
 
@@ -199,7 +213,7 @@ test('접수 닫힘 빈 원장: 원장이 없던 때와 같은 결과와 문구�
 test('접수 닫힘 정지 중: 새 부탁·조회는 고정 안내 한 줄, 관리 요청은 그대로 CLI 안내, 풀린 뒤에는 원래대로다', async () => {
   const intake = new FrontIntake(f.store, f.gate, f.reader);
   await admin('olive-stop', 'on');
-  assert.deepEqual(await intake.receive(say('adguard 메모리 좀 봐 줘')), { outcome: 'intake_closed', request: 'adguard 메모리 좀 봐 줘', quoted: [] });
+  assert.deepEqual(await intake.receive(say('adguard 메모리 좀 봐 줘')), { outcome: 'intake_closed', reason: 'stopped', request: 'adguard 메모리 좀 봐 줘', quoted: [] });
   assert.equal((await intake.receive(say('살아 있어?'))).outcome, 'intake_closed');
   assert.equal((await intake.receive(say('비상 정지 풀어'))).outcome, 'admin_refused');
   assert.equal(FRONT_TEXT.stopped, '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.');
@@ -213,14 +227,102 @@ test('접수 닫힘 정지 중: 새 부탁·조회는 고정 안내 한 줄, 관
   assert.equal((await database.db.query('SELECT 1 FROM jobs')).rows.length, 0);
 });
 
-test('접수 닫힘 원장을 읽지 못함: 닫힌 쪽으로 고정 안내다(기록 없음으로 보지 않는다)', async () => {
+test('접수 닫힘 원장을 읽지 못함: 닫힌 쪽이지만 정지 문구가 아니라 일반 안내이고, 값 없는 로그 한 줄을 남긴다', async () => {
   const store = new Store({ query: async (sql: string, params?: unknown[]) => {
     if (sql.includes('front_stop_ledger')) throw new Error('statement timeout');
     return database.db.query(sql, params);
   }, transaction: database.db.transaction }, f.now);
-  const intake = new FrontIntake(store, f.gate, f.reader);
-  assert.equal((await intake.receive(say('살아 있어?'))).outcome, 'intake_closed');
-  assert.deepEqual(await contents(), [FRONT_TEXT.stopped]);
+  const logs: unknown[][] = [];
+  // assert.deepEqual이 logs의 타입을 좁히므로 기록 함수는 단언 전에 한 번만 만든다.
+  const capture = (event: string, detail?: Record<string, unknown>) => { logs.push([event, detail]); };
+  const intake = new FrontIntake(store, f.gate, f.reader, undefined, capture);
+  assert.deepEqual(await intake.receive(say('살아 있어?')), { outcome: 'intake_closed', reason: 'unreadable', request: '살아 있어?', quoted: [] });
+  assert.deepEqual(await contents(), [FRONT_TEXT.unavailable]);
+  assert.deepEqual(logs, [['stop_ledger_unreadable', undefined]]);
+  // 관리 요청은 원장을 읽지 않으므로 로그도 없다.
+  assert.equal((await intake.receive(say('비상 정지 걸어'))).outcome, 'admin_refused');
+  assert.equal(logs.length, 1);
+  // 실제 정지가 적힌 때만 정지 문구다. 원장을 읽을 수 있는 입구로 같은 글을 보내 가른다.
+  await admin('olive-stop', 'on');
+  const readable = new FrontIntake(f.store, f.gate, f.reader, undefined, capture);
+  assert.equal((await readable.receive(say('살아 있어?'))).outcome, 'intake_closed');
+  assert.equal((await contents()).filter(text => text === FRONT_TEXT.stopped).length, 1);
+  assert.equal(logs.length, 1);
+});
+
+test('원장 DB 제약: TRUNCATE와 READ COMMITTED보다 높은 격리의 쓰기를 거절하고, 쓰기는 advisory lock을 잡는다', async () => {
+  await insert(1, 'stop_prepared');
+  await assert.rejects(database.pg.exec('TRUNCATE front_stop_ledger'), /front_stop_ledger_append_only/);
+  await assert.rejects(database.pg.exec('TRUNCATE front_stop_ledger RESTART IDENTITY CASCADE'), /front_stop_ledger_append_only/);
+  await assert.rejects(database.pg.transaction(async tx => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    await tx.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stopped','cli',1)");
+  }), /front_stop_ledger_isolation/);
+  const held = await database.pg.transaction(async tx => {
+    await tx.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stopped','cli',1)");
+    return (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()")).rows[0]!.n;
+  });
+  assert.equal(held, 1);
+  assert.deepEqual((await rows()).map(r => r.slice(0, 2)), [[1, 'stop_prepared'], [1, 'stopped']]);
+  // 031은 다시 돌려도(이미 적용된 DB) 트리거를 겹쳐 만들지 않는다.
+  await database.pg.exec(await readFile('migrations/031_front_stop_ledger.sql', 'utf8'));
+  await assert.rejects(database.pg.exec('TRUNCATE front_stop_ledger'), /front_stop_ledger_append_only/);
+});
+
+test('관리 olive-stop 단계 사이 실패: 첫 단계를 적은 뒤 읽기가 실패하면 failed(exit 1)이고 앞 단계 행이 남으며, 다시 내면 잇는다', async () => {
+  // on: 1 첫 읽기, 2 정지 준비의 잠금 뒤 읽기, 3 정지 확정의 잠금 뒤 읽기.
+  const lines: string[] = [];
+  const code = await executeAdmin(['olive-stop', 'on'], async () => ({ store: failAt(3), close: async () => {} }), line => lines.push(line));
+  assert.equal(code, 1);
+  assert.deepEqual(JSON.parse(lines[0]!), { schema: 'homelab-bot-admin/v1', command: 'olive-stop on', result: 'failed' });
+  assert.deepEqual(await rows(), [[1, 'stop_prepared', 'cli']]);
+  assert.equal(await stopRecordAnswer(REPLY_TO, database.db), null);
+  assert.equal((await database.db.query("SELECT 1 FROM audit")).rows.length, 0);
+  assert.deepEqual([(await admin('olive-stop', 'off')).report.result], ['stop_pending']);
+  const resumed = await admin('olive-stop', 'on');
+  assert.deepEqual([resumed.report.result, resumed.report.stop], ['stopped', { state: 'recorded', generation: 1, phase: 'stopped', stopped: true }]);
+  // off: 1 첫 읽기, 2 풀기 준비, 3 풀기 확정.
+  assert.deepEqual(await runAdmin(failAt(3), { name: 'olive-stop', action: 'off' }),
+    { code: 1, report: { schema: 'homelab-bot-admin/v1', command: 'olive-stop off', result: 'failed' } });
+  assert.deepEqual((await rows()).map(r => r.slice(0, 2)), [[1, 'stop_prepared'], [1, 'stopped'], [1, 'release_prepared']]);
+  assert.deepEqual((await admin('olive-stop', 'off')).report.stop, { state: 'recorded', generation: 1, phase: 'released', stopped: false });
+  // 첫 단계의 잠금 뒤 읽기에서 실패하면 아무것도 적지 않았으니 unreadable이다.
+  assert.deepEqual(await runAdmin(failAt(2), { name: 'olive-stop', action: 'on' }),
+    { code: 1, report: { schema: 'homelab-bot-admin/v1', command: 'olive-stop on', result: 'unreadable' } });
+  assert.equal((await rows()).length, 4);
+  // 원장 밖의 실패(감사 쓰기)는 executeAdmin이 failed로 답한다. 원장 행은 이미 적혔다.
+  const noAudit = new Store({ query: async (sql: string, params?: unknown[]) => {
+    if (sql.includes('INSERT INTO audit')) throw new Error('connection lost');
+    return database.db.query(sql, params);
+  }, transaction: database.db.transaction }, f.now);
+  const failed: string[] = [];
+  assert.equal(await executeAdmin(['olive-stop', 'on'], async () => ({ store: noAudit, close: async () => {} }), line => failed.push(line)), 1);
+  assert.equal(JSON.parse(failed[0]!).result, 'failed');
+  assert.deepEqual((await rows()).slice(4).map(r => r.slice(0, 2)), [[2, 'stop_prepared'], [2, 'stopped']]);
+});
+
+test('관리 olive-stop 겹침: 확정 단계에서 원장이 이미 바뀌었으면(stale) 지금 상태로 결과를 고른다', async () => {
+  const append = (query: Query, generation: number, phase: string) =>
+    query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,'cli',1)", [generation, phase]);
+  // on: 정지 준비 뒤 다른 명령이 같은 세대를 확정했다 → already_stopped(0), 확정 행은 하나.
+  const on = await runAdmin(ledgerHook(async (n, q) => { if (n === 3) await append(q, 1, 'stopped'); }), { name: 'olive-stop', action: 'on' });
+  assert.deepEqual([on.code, on.report.result, on.report.stop], [0, 'already_stopped', { state: 'recorded', generation: 1, phase: 'stopped', stopped: true }]);
+  assert.deepEqual((await rows()).map(r => r.slice(0, 2)), [[1, 'stop_prepared'], [1, 'stopped']]);
+  // off: 풀기 준비 뒤 새 정지 준비가 왔다 → stop_pending(3), 풀지 않는다.
+  const pending = await runAdmin(ledgerHook(async (n, q) => { if (n === 3) await append(q, 2, 'stop_prepared'); }), { name: 'olive-stop', action: 'off' });
+  assert.deepEqual([pending.code, pending.report.result, pending.report.stop?.state], [3, 'stop_pending', 'recorded']);
+  await admin('olive-stop', 'on');
+  // off: 풀기 준비 뒤 새 정지가 확정까지 됐다 → already_stopped(0).
+  const stopped = await runAdmin(ledgerHook(async (n, q) => { if (n === 3) { await append(q, 3, 'stop_prepared'); await append(q, 3, 'stopped'); } }),
+    { name: 'olive-stop', action: 'off' });
+  assert.deepEqual([stopped.code, stopped.report.result, stopped.report.stop], [0, 'already_stopped', { state: 'recorded', generation: 3, phase: 'stopped', stopped: true }]);
+  // off: 풀기 준비 뒤 다른 명령이 먼저 풀었다 → not_stopped(0), 풀림 행은 하나.
+  const released = await runAdmin(ledgerHook(async (n, q) => { if (n === 3) await append(q, 3, 'released'); }), { name: 'olive-stop', action: 'off' });
+  assert.deepEqual([released.code, released.report.result], [0, 'not_stopped']);
+  assert.deepEqual((await rows()).map(r => r.slice(0, 2)), [[1, 'stop_prepared'], [1, 'stopped'], [1, 'release_prepared'], [2, 'stop_prepared'],
+    [2, 'stopped'], [2, 'release_prepared'], [3, 'stop_prepared'], [3, 'stopped'], [3, 'release_prepared'], [3, 'released']]);
+  const results = (await database.db.query<{ result: string }>("SELECT detail->>'result' AS result FROM audit WHERE kind='admin_command' ORDER BY id")).rows.map(r => r.result);
+  assert.deepEqual(results, ['already_stopped', 'stop_pending', 'stopped', 'already_stopped', 'not_stopped']);
 });
 
 test('걸기·풀기 길은 관리 진입점뿐이다: 원장에 쓰는 SQL은 stop-ledger.ts에만, 단계 쓰기 함수는 admin.ts만 부른다', async () => {

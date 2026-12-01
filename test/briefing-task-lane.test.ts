@@ -29,7 +29,7 @@ before(async () => { database = await localDatabase(); await mkdir('.local', { r
 after(async () => { await database.pg.close(); });
 beforeEach(async () => {
   const tables = (await database.pg.query<{ tablename: string }>(
-    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','execution_lanes','external_task_link_fence')")).rows.map(r => r.tablename);
+    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','execution_lanes','external_task_link_fence')")).rows.map(r => r.tablename);
   await database.pg.exec(`TRUNCATE ${tables.join(',')} RESTART IDENTITY CASCADE`);
   await database.pg.exec('UPDATE execution_lanes SET closed_reason=NULL,closed_at=NULL');
   await database.pg.exec('UPDATE external_task_link_fence SET token=NULL,fenced_at=NULL');

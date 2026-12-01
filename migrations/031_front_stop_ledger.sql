@@ -16,13 +16,22 @@ CREATE TABLE IF NOT EXISTS front_stop_ledger (
   UNIQUE (generation, phase)
 );
 
--- 같은 세대 다시 쓰기·세대 내리기·단계 건너뛰기를 DB에서 거절한다(코드의 검사와 별개로, 다른 쓰기 경로가 생겨도 지킨다).
+-- 같은 세대 다시 쓰기·세대 내리기·단계 건너뛰기·비우기를 DB에서 거절한다(코드의 검사와 별개로, 다른 쓰기 경로가 생겨도 지킨다).
+-- 직렬화: 마지막 행 읽기 전에 트랜잭션 advisory lock을 잡아, 표 잠금 없이 동시에 넣는 두 세션도 한 줄로 세운다.
+-- 표 잠금(LOCK TABLE)을 여기서 잡으면 INSERT가 이미 쥔 ROW EXCLUSIVE를 올리는 꼴이라 두 세션이 서로 기다린다(교착).
+-- 코드 경로는 표 잠금(SHARE ROW EXCLUSIVE) 뒤에 이 잠금을 잡고, 표 잠금은 다른 세션의 INSERT를 앞에서 막으므로 순서가 엇갈리지 않는다.
+-- READ COMMITTED에서만 받는다: 그보다 높은 격리는 잠금을 기다린 뒤에도 옛 스냅숏으로 마지막 행을 읽는다.
+-- 함정: 표 소유자가 트리거를 끄거나(ALTER TABLE ... DISABLE TRIGGER, session_replication_role) 표를 지우는 것은 막지 못한다.
 CREATE OR REPLACE FUNCTION front_stop_ledger_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE last_generation bigint; last_phase text;
 BEGIN
   IF TG_OP <> 'INSERT' THEN
     RAISE EXCEPTION 'front_stop_ledger_append_only' USING ERRCODE = 'SL001';
   END IF;
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'front_stop_ledger_isolation' USING ERRCODE = 'SL001';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('front_stop_ledger'));
   SELECT generation, phase INTO last_generation, last_phase FROM front_stop_ledger ORDER BY seq DESC LIMIT 1;
   IF NEW.phase = 'stop_prepared' THEN
     IF last_phase = 'stop_prepared' OR NEW.generation <= COALESCE(last_generation, 0) THEN
@@ -36,6 +45,13 @@ BEGIN
 END $$;
 DROP TRIGGER IF EXISTS front_stop_ledger_guard ON front_stop_ledger;
 CREATE TRIGGER front_stop_ledger_guard BEFORE INSERT OR UPDATE OR DELETE ON front_stop_ledger FOR EACH ROW EXECUTE FUNCTION front_stop_ledger_guard();
+-- 행 트리거는 TRUNCATE에 걸리지 않는다. 비운 원장은 absent(첫 설치)로 읽혀 접수가 열리므로 문장 단위로 거절한다.
+CREATE OR REPLACE FUNCTION front_stop_ledger_no_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'front_stop_ledger_append_only' USING ERRCODE = 'SL001';
+END $$;
+DROP TRIGGER IF EXISTS front_stop_ledger_no_truncate ON front_stop_ledger;
+CREATE TRIGGER front_stop_ledger_no_truncate BEFORE TRUNCATE ON front_stop_ledger FOR EACH STATEMENT EXECUTE FUNCTION front_stop_ledger_no_truncate();
 
 INSERT INTO schema_migrations VALUES (31) ON CONFLICT DO NOTHING;
 COMMIT;

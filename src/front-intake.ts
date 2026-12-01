@@ -6,6 +6,8 @@ import type { PolicyGate } from './policy.js';
 import type { ReadAdapter } from './read.js';
 import type { Store } from './store.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
+import { jsonLog } from './log.js';
+import type { Log } from './log.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -75,13 +77,14 @@ export type FrontOutcome =
   | { outcome: 'admin_refused'; action: AdminAction; request: string; quoted: string[] }
   | { outcome: 'lookup'; view: LookupView; request: string; quoted: string[] }
   | { outcome: 'unavailable'; request: string; quoted: string[] }
-  | { outcome: 'intake_closed'; request: string; quoted: string[] };
+  // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
+  | { outcome: 'intake_closed'; reason: 'stopped' | 'unreadable'; request: string; quoted: string[] };
 
 export class FrontIntake {
   private readonly lookups: PlainLookup;
   // cutoff: 종료 기한. abort되면 기다리던 조회를 버리고 같은 키의 고정 안내로 답한다(정상 종료가 DB를 닫기 전에 답 한 행을 남기게).
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
-    private readonly cutoff?: AbortSignal) {
+    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -102,8 +105,12 @@ export class FrontIntake {
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     const action = adminRequest(request);
     // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절 말고는 조회도 하지 않고 고정 안내 한 줄이다.
-    // 원장을 읽지 못해도 닫힌 쪽으로 본다. 기록이 없거나 마지막 정지가 풀렸으면 원장이 없던 때와 같다.
-    const closed = !action && !intakeOpen(await readStopLedger(this.store.db));
+    // 원장을 읽지 못해도 닫힌 쪽으로 보지만, 정지가 적힌 것은 아니라 정지 문구 대신 일반 "받을 수 없음"으로 답하고 로그를 남긴다.
+    // 기록이 없거나 마지막 정지가 풀렸으면 원장이 없던 때와 같다.
+    const ledger = action ? undefined : await readStopLedger(this.store.db);
+    const closed = ledger && !intakeOpen(ledger) ? (ledger.state === 'unreadable' ? 'unreadable' : 'stopped') : undefined;
+    // 값·원문은 싣지 않는다. 실제 정지와 읽기 실패를 관리자가 가를 유일한 신호다.
+    if (closed === 'unreadable') this.log('stop_ledger_unreadable');
     // 관리 요청이 먼저다. 조회 표는 인용 밖 요청 글만 본다.
     const lookup = action || closed ? undefined : plainLookup(request);
     // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
@@ -112,10 +119,10 @@ export class FrontIntake {
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
-      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : closed ? FRONT_TEXT.stopped : reply?.content ?? FRONT_TEXT.unavailable,
+      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : closed ? FRONT_TEXT.unavailable : reply?.content ?? FRONT_TEXT.unavailable,
         classification: 'safe_summary', replyTo: input.id } });
     if (action) return { outcome: 'admin_refused', action, request, quoted };
-    if (closed) return { outcome: 'intake_closed', request, quoted };
+    if (closed) return { outcome: 'intake_closed', reason: closed, request, quoted };
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
   }
   // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).

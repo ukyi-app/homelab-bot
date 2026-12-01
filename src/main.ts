@@ -599,7 +599,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
-          front: new FrontIntake(store, gate, reader, frontCutoff.signal), publisher: new DiscordPublisher(store, gate, protocol) };
+          front: new FrontIntake(store, gate, reader, frontCutoff.signal, log), publisher: new DiscordPublisher(store, gate, protocol) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;

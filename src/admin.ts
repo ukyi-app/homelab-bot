@@ -156,9 +156,9 @@ export async function runAdmin(store: Store, command: AdminCommand, ports: Admin
 }
 
 // 현관 정지 원장의 걸기·풀기·보기(homelab CLI의 올리브 정지 명령이 부른다). 기존 비상 정지(emergency-stop)와 다른 원장이다.
-// 결과: stopped·already_stopped·released·not_stopped·stop_status(0), stop_pending(3, 거절), unreadable(1, 원장을 읽지 못해 아무것도
-// 바꾸지 않음). 단계 사이에 실패하면 executeAdmin이 failed(1)로 답한다: 어느 단계까지 적혔는지 모르므로 status로 확인하고 같은 명령을
-// 다시 내면 남은 단계부터 잇는다(재실행 안전).
+// 결과: stopped·already_stopped·released·not_stopped·stop_status(0), stop_pending(3, 거절), unreadable(1, 이 명령이 한 단계도 적기
+// 전에 원장을 읽지 못함, 아무것도 쓰지 않음), failed(1). 첫 단계를 적은 뒤에 실패하면(읽기 실패 포함) failed다: 어느 단계까지
+// 적혔는지 모르므로 status로 확인하고 같은 명령을 다시 내면 남은 단계부터 잇는다(재실행 안전). 그 밖의 예외는 executeAdmin이 failed로 답한다.
 async function runOliveStop(store: Store, action: 'on' | 'off' | 'status'): Promise<{ code: number; report: AdminReport }> {
   const command = `olive-stop ${action}`;
   const done = async (code: number, result: AdminResult, ledger: StopLedgerState): Promise<{ code: number; report: AdminReport }> => {
@@ -166,12 +166,15 @@ async function runOliveStop(store: Store, action: 'on' | 'off' | 'status'): Prom
     if (action !== 'status') await store.audit('admin_command', command, { actor: ADMIN_ACTOR, result, ...(ledger.state === 'recorded' ? { generation: ledger.generation } : {}) });
     return { code, report: { schema: ADMIN_SCHEMA, command, result, stop: stopView(ledger) } };
   };
+  // 이 명령이 원장에 행을 하나라도 더했는가. 더한 뒤의 읽기 실패를 unreadable("아무것도 쓰지 않음")로 답하지 않게 한다.
+  let wrote = false;
   try {
     const now = await readStopLedger(store.db);
     if (action === 'status' || now.state === 'unreadable') return await done(ADMIN_EXIT.ok, 'stop_status', now);
     if (action === 'on') {
       if (now.state === 'recorded' && now.phase === 'stopped') return await done(ADMIN_EXIT.ok, 'already_stopped', now);
       const prepared = await prepareStop(store, ADMIN_ACTOR);
+      wrote = prepared.outcome === 'changed';
       if (prepared.ledger.state !== 'recorded' || prepared.ledger.phase !== 'stop_prepared') return await done(ADMIN_EXIT.ok, 'already_stopped', prepared.ledger);
       const committed = await commitStop(store, prepared.ledger.generation, ADMIN_ACTOR);
       if (committed.outcome === 'changed') return await done(ADMIN_EXIT.ok, 'stopped', committed.ledger);
@@ -181,13 +184,14 @@ async function runOliveStop(store: Store, action: 'on' | 'off' | 'status'): Prom
     // 정지 준비가 확정되지 않은 채 남았으면 풀지 않는다. olive-stop on으로 정지를 먼저 확정한다.
     if (now.phase === 'stop_prepared') return await done(ADMIN_EXIT.refused, 'stop_pending', now);
     const prepared = now.phase === 'stopped' ? await prepareRelease(store, now.generation, ADMIN_ACTOR) : { outcome: 'changed' as const, ledger: now };
+    wrote = now.phase === 'stopped' && prepared.outcome === 'changed';
     const committed = prepared.outcome === 'changed' ? await commitRelease(store, now.generation, ADMIN_ACTOR) : prepared;
     if (committed.outcome === 'changed') return await done(ADMIN_EXIT.ok, 'released', committed.ledger);
     // 그 사이 다른 관리 명령이 원장을 바꿨다. 새 정지가 왔으면 풀지 않는다(정지가 이긴다).
     return await done(...settledBy(committed.ledger), committed.ledger);
   } catch (error) {
-    if (error instanceof StopLedgerUnreadable) return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: 'unreadable' } };
-    throw error;
+    if (!(error instanceof StopLedgerUnreadable)) throw error;
+    return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command, result: wrote ? 'failed' : 'unreadable' } };
   }
 }
 // 단계 쓰기가 stale일 때(다른 관리 명령과 겹침) 원장이 지금 어디에 있는지로 결과를 고른다.
