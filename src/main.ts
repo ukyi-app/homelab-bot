@@ -60,6 +60,7 @@ import type { GitHubReader, ReviewContext, ReviewPolicy } from './review.js';
 import { HttpReviewWorker } from './review-http.js';
 import { RAW_TEXT_PURGE_EVERY_MS, purgeExpiredRawText } from './raw-text-retention.js';
 import { RecoveryScheduler } from './recovery.js';
+import { reportOverdueOnce, settleBeforeFirstStart } from './restart-prep.js';
 import { Runtime } from './runtime.js';
 import { Store } from './store.js';
 import { TASK_ANSWER_PURGE_EVERY_MS, purgeExpiredTaskAnswers } from './task-bridge.js';
@@ -314,6 +315,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     ...(change && discussion ? { discussion } : {}) }) : undefined;
   let ports: Publisher['ports'];
   try {
+    // 다시 켠 첫 기동의 옛 대기 종결(restart-prep.ts). 수신(8080·8081·Gateway)을 열기 전이라 이번 기동에 들어온 것은 고르지 않는다.
+    // 실패하면 아무것도 열지 않고 던진다(파드 재시작이 다시 시도한다).
+    const settled = await settleBeforeFirstStart(deps.db, now());
+    if (settled) log('restart_settled', { ...settled });
     ports = { app: await listen(servers.app, deps.ports?.app ?? PORTS.publisher),
       alerts: await listen(servers.alerts, deps.ports?.alerts ?? PORTS.alerts) };
     if (external) ports.externalEvents = await listen(external.server, deps.ports?.externalEvents ?? PORTS.externalEvents);
@@ -671,9 +676,18 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const purged = await purgeExpiredTaskAnswers(store.db, store.now());
     if (purged) log('task_answers_purged', { purged });
   });
+  // 7일 지난 원문 집계는 이 프로세스의 정리가 한 번 끝난 뒤 그 정리와 같은 시각으로 센다.
+  // 실패하거나 정리가 한 바퀴 한도에 닿았으면(deferred) 다음 바퀴의 정리 뒤 다시 센다.
+  let overdueCounted = false;
   every('raw_text_retention', RAW_TEXT_PURGE_EVERY_MS, async () => {
-    const purged = await purgeExpiredRawText(store.db, store.now());
+    const at = store.now();
+    const purged = await purgeExpiredRawText(store.db, at);
     if (purged.events || purged.prompts || purged.results || purged.outbox) log('raw_text_purged', { ...purged });
+    if (overdueCounted) return;
+    const overdue = await reportOverdueOnce(store, gate, { now: at, purged });
+    if (overdue === 'deferred') return;
+    overdueCounted = true;
+    if (overdue) log('raw_text_overdue', { counts: overdue });
   });
   if (external) every('external_task_purge', deps.externalPurgeMs ?? EXTERNAL_PURGE_MS, async () => {
     const purged = await external.links.purge();

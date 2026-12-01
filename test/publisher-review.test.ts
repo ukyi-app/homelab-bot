@@ -6,6 +6,7 @@ import type { PublisherConfig } from '../src/config.js';
 import { reviewPrecondition, reviewWorkerRouted, startPublisher } from '../src/main.js';
 import type { Publisher, PublisherDeps } from '../src/main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
+import { RESTART_SETTLED_KEY } from '../src/restart-prep.js';
 import { publicAlias } from '../src/public-alias.js';
 import { REVIEW_NOTICE_TEXT, ReviewPublisher, ReviewReconciler, ReviewRuntime } from '../src/review.js';
 import { REVIEW_INSTRUCTIONS_V2 } from '../src/review-input.js';
@@ -309,6 +310,8 @@ test('B5 레인: 작업 레인을 켜면 리뷰가 대화 슬롯만 보고, 켜�
   await database.db.query("UPDATE conversations SET active=true");
   assert.equal((await store.claim('task'))?.type, 'task');
   const heartbeat = setInterval(() => { void database.db.query(`UPDATE jobs SET lease_until=$1 WHERE type='task'`, [Date.now() + 60_000]); }, 200);
+  // 다시 켠 첫 기동의 종결(restart-prep.ts)을 이미 마친 DB의 기동이다. 그렇지 않으면 실행 중인 작업 job이 기동 때 취소되어 슬롯을 막지 않는다.
+  await database.db.query(`INSERT INTO controls VALUES ($1,'{}'::jsonb)`, [RESTART_SETTLED_KEY]);
   try {
     const off = await boot(config());
     await waitFor(() => reviewOpen());

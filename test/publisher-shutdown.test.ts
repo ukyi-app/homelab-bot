@@ -6,6 +6,7 @@ import type { PublisherConfig } from '../src/config.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { startPublisher } from '../src/main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
+import { RESTART_SETTLED_KEY } from '../src/restart-prep.js';
 import { Runtime } from '../src/runtime.js';
 import { Store } from '../src/store.js';
 import type { WorkerResult } from '../src/worker.js';
@@ -171,6 +172,8 @@ for (const scenario of ['cancel_confirmed', 'cancel_hangs'] as const) test(`S2 �
     workerKey: generateKeyPairSync('ed25519').privateKey, githubWebhookSecret: 'fixture-webhook-secret-value',
   };
   const stopTimeoutMs = 1500;
+  // 다시 켠 첫 기동의 종결(restart-prep.ts)을 이미 마친 DB의 기동이다. 그렇지 않으면 대기 중인 작업이 기동 때 취소되어 실행되지 않는다.
+  await database.db.query(`INSERT INTO controls VALUES ($1,'{}'::jsonb)`, [RESTART_SETTLED_KEY]);
   const publisher = await startPublisher(config, { db: database.db, now: f.now, send, discord: new QuietRest(), gatewayUrl: async () => ({ url: gw.url }),
     allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: '/nonexistent', caFile: null },
     ports: { app: 0, alerts: 0 }, idleMs: 20, identifySpacingMs: 250, registerDelaysMs: [0], heartbeatEveryMs: 60_000,
