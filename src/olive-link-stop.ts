@@ -63,6 +63,8 @@ export interface StopChannel {
   agreed(): boolean;
   request(action: LinkStep | 'job_lookup', body: Record<string, unknown>, job: Job, issuedAt?: number): Promise<Record<string, unknown> | null | 'lost'>;
   answer(action: 'stop_record', body: unknown): void;
+  // 감독의 지금 실행 세대(execution_generation_lookup의 답). 시한이 지나거나 연결이 닫히면 null이다. 재대조의 판정에만 쓴다.
+  executionGeneration(): Promise<number | null>;
 }
 
 export interface StopCounts {
@@ -219,7 +221,8 @@ export class StopFollower {
   }
 
   // 감독의 stop_record_lookup(받기 줄 안에서 부른다). 결과를 모르는 release_commit이 있으면 답하기 전에 그 결과를 같은 job_id로 확정한다
-  // (v2 "재전달과 재대조"). 감독이 그 작업을 모르면(unknown) 적용되지 않은 것으로 보고 원장대로 답한다(#reconcile).
+  // (v2 "재전달과 재대조"). 감독이 그 작업을 모르고(unknown) 실행 세대가 그 확정의 바로 앞 값일 때만 적용되지 않은 것으로 보고 원장대로
+  // 답한다(#reconcile).
   // true면 이 모듈이 맡았다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
   async stopRecordLookup(requestId: string): Promise<boolean> {
     const ledger = await readStopLedger(this.#deps.db);
@@ -241,6 +244,13 @@ export class StopFollower {
     return true;
   }
 
+  // 감독의 unknown만으로는 그 확정이 적용되지 않았음을 알 수 없다: 감독은 장부를 읽지 못해도 unknown으로 답한다. 그래서 같은 연결로
+  // 실행 세대를 묻고, 그 확정이 올릴 값(E)의 바로 앞(E-1)일 때만 적용되지 않은 것으로 본다. 감독은 풀기 확정을 적용할 때만 실행 세대를
+  // E-1에서 E로 올리고 그 올림과 작업 기록이 한 트랜잭션이라, E-1이면 그 확정은 적용되지 않았다. 그때는 원장대로(풀기 준비 = 정지 중)
+  // 답하고 같은 job_id로 다시 싣는다: 정지 기록을 묻는 감독은 복원 1단계에서 정지 세대를 몰라 그 효과를 받지 못하므로, 답을 미루면 서로
+  // 기다린다. E 이상(적용됐는데 기록을 읽지 못함), 그 밖의 값, 답 없음(시간 초과·끊김), pending은 답하지 않는다: 풀린 감독에 옛 정지를
+  // 주면 같은 세대를 다시 정지로 적는다. 실행 세대의 답은 이 판정에만 쓰고 현관의 실행 세대로 받지 않는다.
+  // 함정: 실행 세대는 job_lookup 뒤에 묻는다. 그 사이 감독이 적용하면 E를 보고 답하지 않는 쪽으로 틀린다(앞에 물으면 옛 정지를 준다).
   // 함정: #reconciling은 이 함수의 finally에서 내린다. 남은 물음을 본 마지막 검사와 같은 동기 구간이라, 그 뒤에 온 물음은 새 재대조를 띄운다.
   async #reconcile(commit: LinkJob, generation: number): Promise<void> {
     try {
@@ -248,12 +258,17 @@ export class StopFollower {
       let notApplied = false;
       if (commit.state === 'open') {
         const result = await this.#lookup(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
-        // unknown은 감독 장부에 그 효과가 적용되지 않았다는 뜻이다: 감독은 기록·적용·확정을 한 트랜잭션에 하고, 받아 두었다가 나중에
-        // 적용하는 줄이 없다. 정지 기록을 묻는 감독은 복원 1단계에 있어 정지 세대를 모르므로 이 효과를 받지 못한다. 그래서 답을 미루면
-        // 서로 기다리고, 원장대로(풀기 준비 = 정지 중) 답한 뒤 같은 job_id로 다시 싣는다. 시간 초과·끊김(lost)과 pending은 결과를
-        // 모르는 것이라 답하지 않는다(풀린 감독에 옛 정지를 주면 같은 세대를 다시 정지로 적는다).
-        if (result === 'unknown') notApplied = true;
-        else if (result !== 'confirmed') {
+        if (result === 'unknown') {
+          const epoch = await this.#channel.executionGeneration();
+          const raises = commit.executionGeneration;
+          if (raises === null || epoch !== raises - 1) {
+            const reason = raises !== null && epoch !== null && epoch >= raises ? 'release_applied_unrecorded' : 'release_unsettled';
+            this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason });
+            this.#asks = [];
+            return;
+          }
+          notApplied = true;
+        } else if (result !== 'confirmed') {
           // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
           this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'release_unsettled' });
           this.#asks = [];

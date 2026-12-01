@@ -60,6 +60,8 @@ class Model {
   readonly dropReplyOnce = new Set<string>();
   // 아무 봉투에도 답하지 않는다(죽은 감독).
   silent = false;
+  // false면 실행 세대 조회에 답하지 않는다(장부를 읽지 못한 감독).
+  answersGeneration = true;
   generations(): Generations {
     const p = this.prepared;
     const prepared = p && ((p.kind === 'stop' && p.generation > this.current) || (p.kind === 'release' && p.generation === this.current)) ? p.generation : null;
@@ -133,6 +135,10 @@ class Side {
       this.send('job_status', { in_reply_to: v.header.request_id, job_id: body.job_id, action: body.action, request_digest: body.request_digest, status });
       return;
     }
+    if (v.action === 'execution_generation_lookup') {
+      if (m.answersGeneration) this.send('execution_generation_reply', { in_reply_to: v.header.request_id, generation: m.execution });
+      return;
+    }
     if (v.class !== 'effect' || !v.job) return;
     if (m.ignore.has(v.action)) return;
     // 이 효과를 적용하기 전에 감독이 재시작한다. 장부는 기록·적용·확정이 한 트랜잭션이라 그 작업의 줄이 남지 않고(job_lookup은 unknown),
@@ -183,7 +189,10 @@ class FakeSupervisor {
   }
   // 모든 연결에서 현관이 보낸 효과·조회(인사 뺌)를 차례대로.
   sent(): Frame[] { return this.sides.flatMap(s => s.frames).filter(f => f.header.action !== 'handshake'); }
-  effects(action?: string): Frame[] { return this.sent().filter(f => f.header.action !== 'job_lookup' && f.header.action !== 'stop_record' && (!action || f.header.action === action)); }
+  effects(action?: string): Frame[] {
+    const queries = ['job_lookup', 'stop_record', 'execution_generation_lookup'];
+    return this.sent().filter(f => !queries.includes(f.header.action) && (!action || f.header.action === action));
+  }
 }
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -355,7 +364,7 @@ test('stop_record 재대조: release_commit 답을 잃고 감독이 재시작해
   assert.equal(h.logs.filter(l => l.event === 'olive_link_closed' && l.fields.reason === 'stale').length, 0);
 });
 
-test('stop_record 재대조: 감독이 release_commit을 모르면(unknown) 적용 안 됨으로 보고 원장대로 정지 중으로 답하고, 같은 job_id로 다시 싣는다', async () => {
+test('stop_record 재대조 (가): 감독이 release_commit을 모르고(unknown) 실행 세대가 E-1이면 적용 안 됨으로 보고 원장대로 정지 중으로 답하고, 같은 job_id로 다시 싣는다', async () => {
   const h = await harness();
   await h.admin('on');
   await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
@@ -367,6 +376,10 @@ test('stop_record 재대조: 감독이 release_commit을 모르면(unknown) 적�
   await waitFor(() => side.records.length > 0, 8000);
   const answeredAt = h.sup.effects('release_commit').length;
   assert.deepEqual(h.sup.sides.flatMap(s => s.records), [{ state: 'recorded', generation: 1, stopped: true }]);
+  // job_lookup의 unknown 뒤 실행 세대를 묻고(답 1 = E-1), 그 뒤에 답했다.
+  const actions = side.actions();
+  assert.ok(actions.includes('job_lookup') && actions.indexOf('job_lookup') < actions.indexOf('execution_generation_lookup'));
+  assert.ok(actions.indexOf('execution_generation_lookup') < actions.indexOf('stop_record'));
   assert.equal(await h.phase(), 'release_prepared:1');
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_stop_record_reconciled').map(l => l.fields.outcome), ['not_applied']);
   assert.equal(h.logs.filter(l => l.event === 'olive_link_stop_record_withheld').length, 0);
@@ -393,6 +406,52 @@ test('stop_record 재대조: 같은 job_id의 job_lookup에 답이 없으면(시
   assert.equal(await h.phase(), 'release_prepared:1');
 });
 
+// 감독이 release_commit을 받지 않은 채(job_lookup은 unknown) 정지 기록을 묻는다. 다시 싣기 간격을 길게 두어, 재대조가 곧바로 다시 싣는지만
+// 보이게 한다. setup은 물음 직전의 감독 장부를 바꾼다(풀기 확정의 실행 세대 E = 2).
+async function unknownCommitAsk(setup: (m: Model) => void) {
+  const h = await harness({ periods: { resendMinMs: 4000, resendMaxMs: 8000 } });
+  await h.admin('on');
+  await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
+  h.sup.model.ignore.add('release_commit');
+  await h.admin('off');
+  await waitFor(() => h.sup.effects('release_commit').length >= 1);
+  assert.equal((await h.jobs(1)).find(j => j.action === 'release_commit')!.executionGeneration, 2);
+  setup(h.sup.model);
+  const side = h.sup.sides.at(-1)!;
+  side.send('stop_record_lookup', {});
+  return { h, side };
+}
+
+// 답하지 않았고(정지 기록 0건, 재대조 기록 0건), 곧바로 다시 싣지 않았고, 원장은 풀기 준비에 머문다.
+async function assertWithheld(h: Awaited<ReturnType<typeof harness>>, side: Side, reason: string) {
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_stop_record_withheld' && l.fields.reason === reason), 5000);
+  const commitsAt = h.sup.effects('release_commit').length;
+  await settle(1000);
+  assert.equal(h.sup.sides.flatMap(s => s.frames).filter(f => f.header.action === 'stop_record').length, 0);
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_stop_record_reconciled').length, 0);
+  assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason), [reason]);
+  assert.equal(h.sup.effects('release_commit').length, commitsAt);
+  assert.equal(await h.phase(), 'release_prepared:1');
+  assert.ok(side.actions().includes('execution_generation_lookup'));
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_closed' && l.fields.reason === 'stale').length, 0);
+}
+
+test('stop_record 재대조 (나): unknown이어도 실행 세대가 E면(적용됐는데 감독이 기록을 읽지 못함) 답하지 않고 다시 싣지 않는다', async () => {
+  const { h, side } = await unknownCommitAsk(m => { m.execution = 2; });
+  await assertWithheld(h, side, 'release_applied_unrecorded');
+});
+
+test('stop_record 재대조 (다): unknown이고 실행 세대 조회에 답이 없으면(시간 초과) 답하지 않고 연결도 닫지 않는다', async () => {
+  const { h, side } = await unknownCommitAsk(m => { m.answersGeneration = false; });
+  await assertWithheld(h, side, 'release_unsettled');
+  assert.ok(h.logs.some(l => l.event === 'olive_link_request_timeout' && l.fields.action === 'execution_generation_lookup'));
+});
+
+test('stop_record 재대조 (라): unknown이고 실행 세대가 E보다 크면 답하지 않는다', async () => {
+  const { h, side } = await unknownCommitAsk(m => { m.execution = 3; });
+  await assertWithheld(h, side, 'release_applied_unrecorded');
+});
+
 test('상호 대기 풀림: release_commit을 적용하기 전에 재시작한 감독이 복원 1단계에서 정지 기록을 물으면, 정지 중으로 답하고 다시 실어 released까지 간다', async () => {
   // 다시 보내기 간격을 길게 둔다: 답한 뒤 곧바로 다시 싣지 않으면 아래 시한 안에 풀리지 않는다.
   const h = await harness({ periods: { resendMinMs: 4000, resendMaxMs: 8000 } });
@@ -407,7 +466,8 @@ test('상호 대기 풀림: release_commit을 적용하기 전에 재시작한 �
   // 답하기 전에 같은 job_id로 물었고, 감독은 그 작업을 몰랐다.
   const actions = restarted.actions();
   const asked = actions.findIndex((a, i) => a === 'job_lookup' && restarted.frames[i]!.body.job_id === commitJob);
-  assert.ok(asked >= 0 && asked < actions.indexOf('stop_record'));
+  assert.ok(asked >= 0 && asked < actions.indexOf('execution_generation_lookup'));
+  assert.ok(actions.indexOf('execution_generation_lookup') < actions.indexOf('stop_record'));
   await waitFor(async () => (await h.phase()) === 'released:1', 3000);
   assert.deepEqual([h.sup.model.known, h.sup.restoring], [true, false]);
   assert.equal(h.sup.model.applied.filter(a => a === 'release_commit').length, 1);
@@ -445,6 +505,8 @@ test('재대조가 답하는 사이 온 stop_record_lookup도 같은 고리에�
     id: 1, closed: () => closed, agreed: () => true,
     request: async (action, body) => action === 'job_lookup' ? { ...body, status: { state: 'unknown' } } : null,
     answer: (_action, body) => { answers.push(body as Record<string, unknown>); },
+    // 풀기 확정의 실행 세대 2의 바로 앞 값: 적용 안 됨.
+    executionGeneration: async () => 1,
   };
   const follower = new StopFollower({ db, log: () => {}, now: Date.now, resendMinMs: 60_000, resendMaxMs: 60_000,
     counts: { resends: 0, lookupTimeouts: 0, openJobs: 0, lastConfirmedAt: null } }, channel);

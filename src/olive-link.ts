@@ -1,7 +1,8 @@
 // 현관 → 감독 v2 연결(olive 링크). 감독 Service에 상호 TLS 연결 하나를 열고(D-66), 연결마다 인사부터 한 뒤 감독의 조회에 답한다.
 // 이 조각이 하는 것: 연결·재연결, 인사, stop_record_lookup → stop_record, 감독의 job_lookup → job_status(unknown),
 // 정지 원장을 따라 감독에 정지·풀기 효과 보내기(olive-link-stop.ts, 연결마다 하나).
-// 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 실행 세대 조회, 유휴 중 살아 있음 확인.
+// 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인, 실행 세대 조회의 답을
+// 현관의 실행 세대로 받기(정지 기록 재대조의 판정에만 묻는다).
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
 import * as tls from 'node:tls';
@@ -82,7 +83,7 @@ export interface OliveLinkPorts {
 }
 
 // 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다.
-type RequestKind = 'handshake' | 'effect' | 'lookup';
+type RequestKind = 'handshake' | 'effect' | 'lookup' | 'generation';
 type Waiting = AwaitedRequest & { deadline: number; kind: RequestKind; settle?: (reply: Record<string, unknown> | null | 'lost') => void };
 
 // 연결 하나의 상태. 연결이 끝나면 통째로 버린다(인사 상태, 기다리는 요청, 디코더, 처리 줄).
@@ -202,6 +203,7 @@ export class OliveLink {
       agreed: () => conn.handshake === 'agreed',
       request: (action, body, job, issuedAt) => this.#request(conn, action, body, job, issuedAt),
       answer: (action, body) => { this.#send(conn, action, body); },
+      executionGeneration: () => this.#askGeneration(conn),
     };
     const follower = new StopFollower({ db: this.#ports.db, store: this.#ports.store, log: this.#ports.log, now: this.#ports.now,
       resendMinMs: this.#periods.resendMinMs, resendMaxMs: this.#periods.resendMaxMs, counts: this.#stops }, channel);
@@ -292,6 +294,13 @@ export class OliveLink {
       waiting?.settle?.(body);
       return;
     }
+    if (v.action === 'execution_generation_reply') {
+      // 재대조가 물은 실행 세대의 답이다(검증이 기다리는 조회와 대조했다). 기다리는 쪽에 넘기기만 하고 generations에 넣지 않는다.
+      const waiting = conn.awaiting.get(body.in_reply_to as string);
+      conn.awaiting.delete(body.in_reply_to as string);
+      waiting?.settle?.(body);
+      return;
+    }
     const handled = !this.#handlersOff.has(v.action);
     if (handled && v.action === 'stop_record_lookup') {
       // 결과를 모르는 release_commit이 있으면 따라잡기 모듈이 받기 줄 밖에서 재대조한 뒤 답한다.
@@ -342,6 +351,15 @@ export class OliveLink {
     });
   }
 
+  // 실행 세대 조회를 싣고 답의 generation을 기다린다. 시한이 지나거나 연결이 닫히거나 싣지 못하면 null이다.
+  #askGeneration(conn: Connection): Promise<number | null> {
+    return new Promise(resolve => {
+      const settle: Waiting['settle'] = reply => { resolve(reply !== null && reply !== 'lost' && typeof reply.generation === 'number' ? reply.generation : null); };
+      const sent = this.#send(conn, 'execution_generation_lookup', {}, { kind: 'generation', job: null, settle });
+      if (sent === null) resolve(null);
+    });
+  }
+
   #onTick(): void {
     const conn = this.#conn;
     if (!conn || conn.closed || !conn.verified) return;
@@ -353,7 +371,8 @@ export class OliveLink {
       this.#ports.log('olive_link_request_timeout', { connection: conn.id, action: request.action });
       request.settle?.(null);
       // 인사 없이는 이 연결로 아무것도 못 한다. job_lookup은 감독이 장부로 늘 답하므로 답이 없으면 반쯤 열린 연결이다.
-      // 효과의 시한은 감독의 거절(답 없음)일 수 있어 닫지 않는다(기다리는 쪽이 job_lookup으로 잇는다).
+      // 효과의 시한은 감독의 거절(답 없음)일 수 있어 닫지 않는다(기다리는 쪽이 job_lookup으로 잇는다). 실행 세대 조회도 닫지 않는다:
+      // 감독은 장부를 읽지 못하면 답하지 않는다.
       if (request.kind === 'handshake' || request.kind === 'lookup') {
         if (request.kind === 'lookup') this.#stops.lookupTimeouts++;
         this.#close(conn, 'stale');
