@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Database } from '../src/database.js';
-import { purgeExpiredRawText } from '../src/raw-text-retention.js';
+import { RAW_TEXT_PURGE_ROUND_LIMIT, purgeExpiredRawText } from '../src/raw-text-retention.js';
 import {
   RESTART_OVERDUE_KEY, RESTART_SETTLED_KEY, countOverdueRawText, overdueText, reportOverdueOnce, settleBeforeFirstStart, settleStaleWork,
 } from '../src/restart-prep.js';
@@ -108,11 +108,11 @@ test('F12 집계: 종결 뒤 첫 정리가 7일 지난 원문을 모두 비우�
       { column: 'events', reason: 'buffered', count: 1 }, { column: 'events', reason: 'job_open', count: 1 },
       { column: 'events', reason: 'post_pending', count: 1 }]);
     await settleBeforeFirstStart(db, f.now());
-    await purgeExpiredRawText(db, f.now());
-    assert.deepEqual(await reportOverdueOnce(f.store, f.gate), []);
+    const purged = await purgeExpiredRawText(db, f.now());
+    assert.deepEqual(await reportOverdueOnce(f.store, f.gate, { now: f.now(), purged }), []);
     assert.equal(Number((await db.query<{ count: string }>("SELECT count(*) FROM outbox WHERE idempotency_key LIKE 'restart_overdue%'")).rows[0]!.count), 0);
     assert.equal(Number((await db.query<{ count: string }>('SELECT count(*) FROM controls WHERE key=$1', [RESTART_OVERDUE_KEY])).rows[0]!.count), 1);
-    assert.equal(await reportOverdueOnce(f.store, f.gate), null);
+    assert.equal(await reportOverdueOnce(f.store, f.gate, { now: f.now(), purged }), null);
   } finally { await close(); }
 });
 
@@ -131,8 +131,8 @@ test('F12 집계: 남은 원문은 칸·이유별 건수만 알림 채널 글 �
       VALUES ('held:thread:1','held',$1,'thread',1,'clarification',$2,'fixture-secret-prompt','expired',1,2)`, [CONVERSATION, OWNER]);
     await db.query(`INSERT INTO results VALUES ('held',$1,'{}','internal',1)`, [JSON.stringify({ summary: 'fixture-secret-result' })]);
     await settleBeforeFirstStart(db, f.now());
-    await purgeExpiredRawText(db, f.now());
-    const reported = await reportOverdueOnce(f.store, f.gate);
+    const purged = await purgeExpiredRawText(db, f.now());
+    const reported = await reportOverdueOnce(f.store, f.gate, { now: f.now(), purged });
     assert.deepEqual(reported, [{ column: 'prompts', reason: 'session_held', count: 1 },
       { column: 'results', reason: 'session_held', count: 1 }, { column: 'outbox', reason: 'post_pending', count: 2 }]);
     const rows = (await db.query<{ scope: unknown; owner_id: string; state: string; payload: { kind: string; channel: string; content: string; classification: string } }>(
@@ -147,7 +147,50 @@ test('F12 집계: 남은 원문은 칸·이유별 건수만 알림 채널 글 �
     assert.equal(rows[0]!.payload.content, ['다시 켠 뒤 첫 정리를 마쳤는데 7일이 지난 원문이 남았어요. 원문은 싣지 않았어요.',
       '- 모델 질문 1건: 세션 정리 전 1', '- 작업 결과 1건: 세션 정리 전 1', '- 게시 본문 2건: 확정 전 게시 2'].join('\n'));
     assert.doesNotMatch(rows[0]!.payload.content, /fixture-secret|held|old-message/);
-    assert.equal(await reportOverdueOnce(f.store, f.gate), null);
+    assert.equal(await reportOverdueOnce(f.store, f.gate, { now: f.now(), purged }), null);
     assert.equal(Number((await db.query<{ count: string }>("SELECT count(*) FROM outbox WHERE idempotency_key LIKE 'restart_overdue%'")).rows[0]!.count), 1);
+  } finally { await close(); }
+});
+
+const overdueMarks = async (db: Database) => Number((await db.query<{ count: string }>('SELECT count(*) FROM controls WHERE key=$1', [RESTART_OVERDUE_KEY])).rows[0]!.count);
+const overdueNotices = async (db: Database) => Number((await db.query<{ count: string }>("SELECT count(*) FROM outbox WHERE idempotency_key LIKE 'restart_overdue%'")).rows[0]!.count);
+
+test('F12 집계 기준 시각: 정리와 같은 시각으로 세므로, 정리 뒤 시계가 흘러 7일 선을 막 넘은 행을 남은 것으로 잡지 않음', async () => {
+  const { db, close } = await setup();
+  const f = await fixture(db);
+  try {
+    const at = f.now();
+    await event(db, 'past-line', { at: at - 8 * DAY });
+    // 정리 시각에는 7일이 안 됐고 몇 초 뒤면 넘는 행.
+    await event(db, 'near-line', { at: at - 7 * DAY + 1000 });
+    await settleBeforeFirstStart(db, at);
+    const purged = await purgeExpiredRawText(db, at);
+    assert.equal(purged.events, 1);
+    f.advance(5000);
+    assert.deepEqual(await reportOverdueOnce(f.store, f.gate, { now: at, purged }), []);
+    assert.equal(await overdueNotices(db), 0);
+    assert.equal(await overdueMarks(db), 1);
+  } finally { await close(); }
+});
+
+test('F12 집계 한도: 정리 바퀴가 한 칸이라도 한 바퀴 최대치만큼 지웠으면 그 바퀴에는 세지 않고 표식도 남기지 않으며, 다음 바퀴 정리 뒤에 셈', async () => {
+  const { db, close } = await setup();
+  const f = await fixture(db);
+  try {
+    const at = f.now();
+    await outbox(db, 'old-sent', 'sent', { kind: 'message', at: at - 8 * DAY });
+    await settleBeforeFirstStart(db, at);
+    // 한 바퀴 최대치만큼 지운 바퀴. 행 4000개를 실제로 지우면 시험이 오래 걸려 정리 결과만 그 값으로 넘긴다.
+    const first = { events: 0, prompts: 0, results: 0, outbox: RAW_TEXT_PURGE_ROUND_LIMIT };
+    assert.equal(await reportOverdueOnce(f.store, f.gate, { now: at, purged: first }), 'deferred');
+    assert.equal(await overdueMarks(db), 0);
+    assert.equal(await overdueNotices(db), 0);
+
+    f.advance(3_600_000);
+    const second = await purgeExpiredRawText(db, f.now());
+    assert.equal(second.outbox, 1);
+    assert.deepEqual(await reportOverdueOnce(f.store, f.gate, { now: f.now(), purged: second }), []);
+    assert.equal(await overdueMarks(db), 1);
+    assert.equal(await overdueNotices(db), 0);
   } finally { await close(); }
 });

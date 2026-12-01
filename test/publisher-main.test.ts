@@ -329,6 +329,32 @@ test('O08 F12 진입점: 다시 켠 첫 기동은 Discord에 붙기 전에 옛 �
 });
 
 
+test('O08 F12 진입점 순서: 첫 기동 종결이 실패하면 8080·8081을 열지 않고 Gateway에도 붙지 않은 채 기동이 실패함', async () => {
+  // 종결 트랜잭션의 첫 쓰기(첫 기동 표식)에서 던지는 DB. 종결이 수신보다 먼저 돌아야 이 실패가 포트를 열기 전에 난다.
+  const wrap = (db: Database): Database => ({
+    query: (sql, params) => db.query(sql, params),
+    transaction: (fn, deadline) => db.transaction(tx => fn({
+      query: (sql, params) => sql.includes('INSERT INTO controls') && params?.[0] === RESTART_SETTLED_KEY
+        ? Promise.reject(new Error('fixture_settle_failed')) : tx.query(sql, params),
+      transaction: () => { throw new Error('nested_transaction'); },
+    }), deadline),
+  });
+  const free = async () => {
+    const probe = createServer();
+    probe.listen(0); await once(probe, 'listening');
+    const port = (probe.address() as AddressInfo).port;
+    await new Promise(resolve => probe.close(resolve));
+    return port;
+  };
+  const ports = { app: await free(), alerts: await free() };
+  await assert.rejects(boot({ db: wrap(database.db), ports }), /fixture_settle_failed/);
+  publisher = undefined;
+  await assert.rejects(fetch(`http://127.0.0.1:${ports.app}/readyz`));
+  await assert.rejects(fetch(`http://127.0.0.1:${ports.alerts}/alerts`, { method: 'POST', body: '{}' }));
+  assert.equal(gw.connections.length, 0);
+  assert.equal(Number((await database.db.query<{ count: string }>('SELECT count(*) FROM controls WHERE key=$1', [RESTART_SETTLED_KEY])).rows[0]!.count), 0);
+});
+
 // 재시작 때 queued 작업이 첫 READY의 복구 장벽보다 먼저 claim되면,
 // 중단 중 메시지를 history로 복구하기 전에 이전 입력으로 모델을 부른다.
 async function queuedChat(channel: string, id: string) {

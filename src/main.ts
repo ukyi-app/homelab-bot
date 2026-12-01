@@ -676,13 +676,16 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const purged = await purgeExpiredTaskAnswers(store.db, store.now());
     if (purged) log('task_answers_purged', { purged });
   });
-  // 7일 지난 원문 집계는 이 프로세스의 정리가 한 번 끝난 뒤에 센다. 실패하면 다음 바퀴의 정리 뒤 다시 센다.
+  // 7일 지난 원문 집계는 이 프로세스의 정리가 한 번 끝난 뒤 그 정리와 같은 시각으로 센다.
+  // 실패하거나 정리가 한 바퀴 한도에 닿았으면(deferred) 다음 바퀴의 정리 뒤 다시 센다.
   let overdueCounted = false;
   every('raw_text_retention', RAW_TEXT_PURGE_EVERY_MS, async () => {
-    const purged = await purgeExpiredRawText(store.db, store.now());
+    const at = store.now();
+    const purged = await purgeExpiredRawText(store.db, at);
     if (purged.events || purged.prompts || purged.results || purged.outbox) log('raw_text_purged', { ...purged });
     if (overdueCounted) return;
-    const overdue = await reportOverdueOnce(store, gate);
+    const overdue = await reportOverdueOnce(store, gate, { now: at, purged });
+    if (overdue === 'deferred') return;
     overdueCounted = true;
     if (overdue) log('raw_text_overdue', { counts: overdue });
   });

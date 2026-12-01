@@ -8,6 +8,8 @@ import { JOB_FINAL, sessionHeld } from './task-bridge.js';
 export const RAW_TEXT_RETENTION_MS = 7 * 86_400_000;
 export const RAW_TEXT_PURGE_BATCH = 200;
 const ROUNDS = 20;
+// 한 바퀴에 칸마다 지울 수 있는 최대 행 수. 이만큼 지웠으면 그 칸에 지울 행이 더 남았을 수 있다.
+export const RAW_TEXT_PURGE_ROUND_LIMIT = ROUNDS * RAW_TEXT_PURGE_BATCH;
 // 정리 주기. CHANGE·질문 답 보존 정리와 같은 1시간이다.
 export const RAW_TEXT_PURGE_EVERY_MS = 3_600_000;
 export interface RawTextPurged { events: number; prompts: number; results: number; outbox: number }
