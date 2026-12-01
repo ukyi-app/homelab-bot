@@ -1,0 +1,313 @@
+// 현관 → 감독 v2 연결(olive 링크). 감독 Service에 상호 TLS 연결 하나를 열고(D-66), 연결마다 인사부터 한 뒤 감독의 조회에 답한다.
+// 이 조각이 하는 것: 연결·재연결, 인사, stop_record_lookup → stop_record, 감독의 job_lookup → job_status(unknown).
+// 하지 않는 것: 정지·풀기 효과 보내기, 감독 출력 처리(검증만 하고 기록 한 줄), 실행 세대 조회.
+// 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
+// node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
+import * as tls from 'node:tls';
+import type { Database } from './database.js';
+import type { Log } from './log.js';
+import { afterHandshake, freshIds, seal, verify } from './olive-control.js';
+import type { AwaitedRequest, Generations, HandshakeState, Party, Verified } from './olive-control.js';
+import { NonceBook } from './olive-control-nonces.js';
+import { encodeFrame, FrameDecoder } from './olive-framing.js';
+import type { DecodedEnvelope } from './olive-framing.js';
+import type { OliveLinkMaterial, OliveLinkSettings } from './olive-link-config.js';
+import { checkSupervisor, supervisorUri } from './olive-tls.js';
+import { intakeOpen, readStopLedger, stopRecordAnswer } from './stop-ledger.js';
+import type { StopLedgerState } from './stop-ledger.js';
+
+const SELF: Party = 'front-door';
+const PEER: Party = 'supervisor';
+
+// 시험만 바꾼다. 값은 VM에서 다시 잰다.
+export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' | 'requestTimeoutMs' | 'tickMs' | 'keepAliveMs' | 'staleAfterTimeouts']: number } = Object.freeze({
+  // 끊긴 뒤 다시 열 때까지. 실패가 이어지면 두 배씩 늘려 상한에서 멈춘다. 인사를 마치면 처음 값으로 돌아간다.
+  reconnectMinMs: 1_000,
+  reconnectMaxMs: 30_000,
+  // 보낸 요청(지금은 인사뿐)의 답을 기다리는 시간. 인사 답이 이 안에 오지 않으면 연결을 닫고 다시 연다.
+  requestTimeoutMs: 10_000,
+  // 기다림 시한·상대 인증서 만료를 보는 박자.
+  tickMs: 1_000,
+  // TCP keepalive 첫 탐침 지연. 간격·횟수는 Node 표준 API로 넣지 못해 운영체제 기본값이다.
+  keepAliveMs: 30_000,
+  // 답이 없는 요청이 이만큼 이어지면 반쯤 열린 연결로 보고 닫는다.
+  staleAfterTimeouts: 3,
+});
+export type LinkPeriods = typeof LINK_PERIODS;
+
+export interface LinkTimers {
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+  setInterval(fn: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
+}
+const SYSTEM_TIMERS: LinkTimers = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>),
+};
+
+export interface OliveLinkPorts {
+  db: Pick<Database, 'query'>;
+  log: Log;
+  now: () => number;
+  connect?: (options: tls.ConnectionOptions) => tls.TLSSocket;
+  timers?: LinkTimers;
+  periods?: Partial<LinkPeriods>;
+  // 새 봉투의 요청 ID·nonce. 시험이 공유 표본의 기다리는 요청 ID를 재현할 때만 바꾼다.
+  ids?: () => { requestId: string; nonce: string };
+}
+
+// 연결 하나의 상태. 연결이 끝나면 통째로 버린다(인사 상태, 기다리는 요청, 디코더, 처리 줄).
+interface Connection {
+  readonly id: number;
+  readonly socket: tls.TLSSocket;
+  readonly decoder: FrameDecoder;
+  readonly awaiting: Map<string, AwaitedRequest & { deadline: number }>;
+  handshake: HandshakeState;
+  verified: boolean;
+  peerNotAfter: number;
+  timeouts: number;
+  queue: Promise<void>;
+  closed: boolean;
+}
+
+export type LinkState = 'stopped' | 'connecting' | 'handshaking' | 'agreed' | 'policy_mismatch' | 'waiting';
+
+export class OliveLink {
+  readonly #settings: OliveLinkSettings;
+  readonly #material: OliveLinkMaterial;
+  readonly #ports: OliveLinkPorts;
+  readonly #periods: LinkPeriods;
+  readonly #timers: LinkTimers;
+  readonly #connect: (options: tls.ConnectionOptions) => tls.TLSSocket;
+  // 받은 nonce는 연결을 바꿔도 프로세스 하나에 하나로 둔다(다른 연결로 되돌린 봉투도 replayed).
+  readonly #nonces: NonceBook;
+  #conn: Connection | null = null;
+  #ids = 0;
+  #attempt = 0;
+  #reconnect: unknown = null;
+  #tick: unknown = null;
+  #stopping = false;
+  #started = false;
+  readonly #counts = { connects: 0, reconnects: 0, rejected: 0, handshakes: { agreed: 0, policy_mismatch: 0 } };
+
+  constructor(settings: OliveLinkSettings, material: OliveLinkMaterial, ports: OliveLinkPorts) {
+    this.#settings = settings;
+    this.#material = material;
+    this.#ports = ports;
+    this.#periods = { ...LINK_PERIODS, ...ports.periods };
+    this.#timers = ports.timers ?? SYSTEM_TIMERS;
+    this.#connect = ports.connect ?? tls.connect;
+    this.#nonces = new NonceBook(ports.now);
+  }
+
+  start(): void {
+    if (this.#started) return;
+    this.#started = true;
+    this.#tick = this.#timers.setInterval(() => this.#onTick(), this.#periods.tickMs);
+    this.#open();
+  }
+
+  // 링크를 닫는다. 진행 중인 받기 처리(원장 읽기·답 쓰기)는 deadlineMs까지 기다린다.
+  async stop(deadlineMs = 2_000): Promise<void> {
+    this.#stopping = true;
+    if (this.#tick !== null) this.#timers.clearInterval(this.#tick);
+    if (this.#reconnect !== null) this.#timers.clearTimeout(this.#reconnect);
+    this.#tick = this.#reconnect = null;
+    const conn = this.#conn;
+    if (!conn) return;
+    this.#close(conn, 'shutdown');
+    let timer: unknown;
+    await Promise.race([conn.queue, new Promise<void>(resolve => { timer = this.#timers.setTimeout(resolve, deadlineMs); })]);
+    this.#timers.clearTimeout(timer);
+  }
+
+  state(): LinkState {
+    const conn = this.#conn;
+    if (this.#stopping || !this.#started) return 'stopped';
+    if (!conn) return 'waiting';
+    if (!conn.verified) return 'connecting';
+    return conn.handshake === 'none' ? 'handshaking' : conn.handshake;
+  }
+
+  metrics(): string {
+    const state = this.state();
+    return `homelab_bot_olive_link_agreed ${Number(state === 'agreed')}\n`
+      + `homelab_bot_olive_link_policy_mismatch ${Number(state === 'policy_mismatch')}\n`
+      + `homelab_bot_olive_link_connects_total ${this.#counts.connects}\n`
+      + `homelab_bot_olive_link_reconnects_total ${this.#counts.reconnects}\n`
+      + `homelab_bot_olive_link_rejected_total ${this.#counts.rejected}\n`
+      + `homelab_bot_olive_link_handshakes_total{result="agreed"} ${this.#counts.handshakes.agreed}\n`
+      + `homelab_bot_olive_link_handshakes_total{result="policy_mismatch"} ${this.#counts.handshakes.policy_mismatch}\n`;
+  }
+
+  #open(): void {
+    if (this.#stopping) return;
+    const { tls: material } = this.#material;
+    this.#counts.connects++;
+    const socket = this.#connect({
+      host: this.#settings.supervisorHost,
+      port: this.#settings.supervisorPort,
+      servername: this.#settings.supervisorDnsName,
+      ca: material.trustBundlePem,
+      cert: material.certificatePem,
+      key: material.privateKeyPem,
+      minVersion: 'TLSv1.3',
+      maxVersion: 'TLSv1.3',
+      rejectUnauthorized: true,
+    });
+    const conn: Connection = { id: ++this.#ids, socket, decoder: new FrameDecoder(), awaiting: new Map(), handshake: 'none',
+      verified: false, peerNotAfter: 0, timeouts: 0, queue: Promise.resolve(), closed: false };
+    this.#conn = conn;
+    socket.once('secureConnect', () => this.#onSecure(conn));
+    socket.on('data', (chunk: Buffer) => this.#onData(conn, chunk));
+    // 반쪽 닫힘(end)도 닫힘이다. 상대가 보내기만 끝내도 그 연결로 더 하지 않는다.
+    socket.once('end', () => this.#close(conn, 'peer_end'));
+    socket.once('close', () => this.#close(conn, 'closed'));
+    socket.on('error', error => this.#close(conn, 'socket_error', (error as NodeJS.ErrnoException).code));
+  }
+
+  #onSecure(conn: Connection): void {
+    if (conn.closed) return;
+    const now = this.#ports.now();
+    const peer = conn.socket.getPeerX509Certificate();
+    const verdict = checkSupervisor(conn.socket.authorized, peer ? new Uint8Array(peer.raw) : undefined, this.#material.tls.trust,
+      { uri: supervisorUri(this.#settings.supervisorNamespace), dnsName: this.#settings.supervisorDnsName }, now);
+    if (!verdict.ok) { this.#close(conn, 'peer_rejected', verdict.reason); return; }
+    conn.verified = true;
+    conn.peerNotAfter = verdict.notAfter;
+    conn.socket.setKeepAlive(true, this.#periods.keepAliveMs);
+    this.#ports.log('olive_link_connected', { connection: conn.id });
+    // 새 연결은 인사부터 한다. 인사의 답을 받기 전에는 이 연결에 다른 것을 싣지 않는다(#send가 막는다).
+    this.#send(conn, 'handshake', { policy_revision: this.#settings.policyRevision }, true);
+  }
+
+  #onData(conn: Connection, chunk: Buffer): void {
+    if (conn.closed) return;
+    // 상대 인증서 만료 정각부터 받은 바이트는 틀로 자르지 않는다.
+    if (!conn.verified) { this.#close(conn, 'unverified'); return; }
+    if (this.#ports.now() >= conn.peerNotAfter) { this.#close(conn, 'peer_expired'); return; }
+    const step = conn.decoder.push(chunk);
+    // 거절이면 같은 조각에서 앞서 자른 봉투도 처리하지 않는다. 그 연결은 닫히므로 답할 곳이 없다.
+    if (step.rejected) { this.#close(conn, 'frame_rejected', step.rejected); return; }
+    for (const envelope of step.envelopes) conn.queue = conn.queue.then(() => this.#receive(conn, envelope)).catch(error => {
+      this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
+    });
+  }
+
+  // 받은 봉투를 받은 차례대로 하나씩 처리한다. 검증 문맥의 접수·정지 세대는 받는 순간의 원장에서 읽는다.
+  async #receive(conn: Connection, envelope: DecodedEnvelope): Promise<void> {
+    if (conn.closed) return;
+    const ledger = await readStopLedger(this.#ports.db);
+    if (conn.closed) return;
+    const outcome = verify(envelope.value, {
+      now: this.#ports.now(),
+      expectedRecipient: SELF,
+      publicKeyFor: sender => sender === PEER ? this.#material.supervisorKey : undefined,
+      handshake: conn.handshake,
+      intakeOpen: intakeOpen(ledger),
+      generations: generationsOf(ledger),
+      awaiting: requestId => conn.awaiting.get(requestId),
+      nonces: this.#nonces,
+    });
+    if (!outcome.ok) {
+      this.#counts.rejected++;
+      const action = (envelope.value as { header?: { action?: unknown } } | null)?.header?.action;
+      this.#ports.log('olive_link_rejected', { connection: conn.id, reason: outcome.reason,
+        ...(typeof action === 'string' && /^[a-z_]{1,40}$/.test(action) ? { action } : {}) });
+      return;
+    }
+    await this.#accept(conn, outcome);
+  }
+
+  async #accept(conn: Connection, v: Verified): Promise<void> {
+    const body = v.body as Record<string, unknown>;
+    if (v.action === 'handshake_reply') {
+      conn.awaiting.delete(body.in_reply_to as string);
+      conn.timeouts = 0;
+      conn.handshake = afterHandshake(v, this.#settings.policyRevision);
+      this.#counts.handshakes[conn.handshake]++;
+      this.#attempt = 0;
+      this.#ports.log('olive_link_handshake', { connection: conn.id, result: conn.handshake });
+      return;
+    }
+    if (v.action === 'stop_record_lookup') {
+      // 원장을 읽지 못했거나 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
+      const answer = await stopRecordAnswer(v.header.request_id, this.#ports.db);
+      if (answer === null) { this.#ports.log('olive_link_stop_record_withheld', { connection: conn.id }); return; }
+      this.#send(conn, 'stop_record', answer);
+      return;
+    }
+    if (v.action === 'job_lookup') {
+      // 감독은 자기가 낸 효과만 묻는다. 이 조각의 현관은 감독 출력을 받아 기록한 적이 없으므로 정직한 답은 unknown이다.
+      this.#send(conn, 'job_status', { in_reply_to: v.header.request_id, job_id: body.job_id, action: body.action,
+        request_digest: body.request_digest, status: { state: 'unknown' } });
+      return;
+    }
+    // 감독 출력 효과(답 글·카드·게시·진행)는 검증만 하고 처리하지 않는다. 답을 잃은 감독은 job_lookup으로 다시 묻는다.
+    this.#ports.log('olive_link_effect_ignored', { connection: conn.id, action: v.action });
+  }
+
+  // 틀 하나를 한 번의 write로 넘긴다. 인사 답을 받기 전에는 인사 밖의 것을 싣지 않는다.
+  #send(conn: Connection, action: string, body: unknown, awaitReply = false): void {
+    if (conn.closed || this.#conn !== conn) return;
+    if (conn.handshake === 'none' && action !== 'handshake') {
+      this.#ports.log('olive_link_send_refused', { connection: conn.id, action });
+      return;
+    }
+    const now = this.#ports.now();
+    const { requestId, nonce } = (this.#ports.ids ?? freshIds)();
+    const envelope = seal({ sender: SELF, recipient: PEER, action, requestId, nonce, issuedAt: now, body }, this.#material.signingKey);
+    const encoded = encodeFrame(Buffer.from(JSON.stringify(envelope), 'utf8'));
+    if (!encoded.ok) { this.#ports.log('olive_link_send_failed', { connection: conn.id, action, reason: encoded.reason }); return; }
+    if (awaitReply) conn.awaiting.set(requestId, { action, job: null, deadline: now + this.#periods.requestTimeoutMs });
+    try { conn.socket.write(encoded.frame); }
+    catch { this.#close(conn, 'write_failed'); }
+  }
+
+  #onTick(): void {
+    const conn = this.#conn;
+    if (!conn || conn.closed || !conn.verified) return;
+    const now = this.#ports.now();
+    if (now >= conn.peerNotAfter) { this.#close(conn, 'peer_expired'); return; }
+    for (const [requestId, request] of conn.awaiting) {
+      if (now < request.deadline) continue;
+      conn.awaiting.delete(requestId);
+      conn.timeouts++;
+      this.#ports.log('olive_link_request_timeout', { connection: conn.id, action: request.action });
+      // 인사 없이는 이 연결로 아무것도 못 한다. 다른 요청은 답 없는 것이 이어질 때 반쯤 열린 연결로 본다.
+      if (request.action === 'handshake' || conn.timeouts >= this.#periods.staleAfterTimeouts) {
+        this.#close(conn, 'stale');
+        return;
+      }
+    }
+  }
+
+  // 연결을 끝내고 상태를 버린다. 멈추는 중이 아니면 간격을 두고 다시 연다(새 연결은 인사부터).
+  #close(conn: Connection, reason: string, detail?: string): void {
+    if (conn.closed) return;
+    conn.closed = true;
+    conn.awaiting.clear();
+    conn.socket.destroy();
+    this.#ports.log('olive_link_closed', { connection: conn.id, reason, ...(detail ? { detail } : {}) });
+    if (this.#conn !== conn) return;
+    this.#conn = null;
+    if (this.#stopping) return;
+    const delay = Math.min(this.#periods.reconnectMaxMs, this.#periods.reconnectMinMs * 2 ** Math.min(this.#attempt, 16));
+    this.#attempt++;
+    this.#counts.reconnects++;
+    this.#reconnect = this.#timers.setTimeout(() => { this.#reconnect = null; this.#open(); }, delay);
+  }
+}
+
+// 원장에서 읽은 정지 세대의 권위 값. 기록이 없으면 0, 정지 준비 중이면 아직 앞 세대다. 읽지 못하면 모름이다.
+// 실행 세대는 받은 적이 없어 모름으로 둔다(지어내지 않는다).
+export function generationsOf(ledger: StopLedgerState): Generations {
+  const execution = { known: false } as const;
+  if (ledger.state === 'unreadable') return { stop: { known: false }, execution };
+  if (ledger.state === 'absent') return { stop: { known: true, current: 0, prepared: null }, execution };
+  const current = ledger.phase === 'stop_prepared' ? ledger.generation - 1 : ledger.generation;
+  return { stop: { known: true, current, prepared: null }, execution };
+}

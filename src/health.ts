@@ -14,6 +14,7 @@ export class Health {
   private taskState: (() => TaskLaneMetrics) | undefined;
   private taskGateClosed: () => TaskGateClosedReason | null = () => null;
   private externalTaskMetrics: (() => Promise<string>) | undefined;
+  private oliveLinkMetrics: (() => string) | undefined;
   public receivers = { app: false, alerts: false };
   constructor(private readonly store: Store, private readonly ping: () => Promise<void>) {}
   gateway(connected: boolean): void {
@@ -32,6 +33,8 @@ export class Health {
   watchTaskGate(closed: () => TaskGateClosedReason | null): void { this.taskGateClosed = closed; }
   // R08을 켰을 때만 부른다. readiness에는 묶지 않는다(R08 장애로 경보·webhook 수신까지 끊기지 않게).
   watchExternalTasks(metrics: () => Promise<string>): void { this.externalTaskMetrics = metrics; }
+  // olive 링크를 켰을 때만 부른다. 부르지 않으면 지표에 링크 계열이 없다. readiness에는 묶지 않는다.
+  watchOliveLink(metrics: () => string): void { this.oliveLinkMetrics = metrics; }
   async ready(): Promise<boolean> {
     if (!this.receivers.app || !this.receivers.alerts) return false;
     try {
@@ -60,7 +63,8 @@ export class Health {
       + `homelab_bot_outbox_oldest_seconds ${row.oldest === null ? 0 : Math.max(0, (this.store.now() - Number(row.oldest)) / 1000)}\n`
       + `homelab_bot_gateway_halted ${Number(this.gatewayState().halted)}\n`
       + await opsMetrics(this.store.db, this.store.now(), this.memoryState(), this.taskState?.(), this.taskGateClosed())
-      + (await this.externalTaskMetrics?.() ?? '');
+      + (await this.externalTaskMetrics?.() ?? '')
+      + (this.oliveLinkMetrics?.() ?? '');
   }
 }
 // Discord는 IDENTIFY를 24시간 1000회(봇 상한 900), rate_limit_key마다 5초에 1회 받는다. 단일 shard라 키는 하나다.

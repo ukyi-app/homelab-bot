@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Server } from 'node:http';
@@ -49,6 +50,9 @@ import type { TaskGateClosedReason } from './ops-metrics.js';
 import { PORTS, receivers } from './http.js';
 import { errorInfo, jsonLog } from './log.js';
 import type { Log } from './log.js';
+import { OliveLink } from './olive-link.js';
+import type { OliveLinkPorts } from './olive-link.js';
+import { loadOliveLinkMaterial } from './olive-link-config.js';
 import { PolicyGate } from './policy.js';
 import { ReadAdapter } from './read.js';
 import { SERVICE_ACCOUNT, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
@@ -174,6 +178,8 @@ export interface PublisherDeps {
   externalPurgeMs?: number;
   // 변경 PR 조립의 시험 주입 자리. 켜져 있을 때만 쓴다.
   change?: Pick<ChangeAssemblyOptions, 'createWriter' | 'deployTargets' | 'periods' | 'verificationPollMs' | 'instrument'>;
+  // olive 링크의 시험 주입 자리. 켜져 있을 때만 쓴다(꺼져 있으면 어느 것도 부르지 않는다).
+  oliveLink?: Pick<OliveLinkPorts, 'connect' | 'timers' | 'periods'> & { readFile?: (path: string) => string };
 }
 export interface Publisher {
   // externalEvents는 R08을 켰을 때만 있다.
@@ -211,6 +217,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const stop = new AbortController();
   const pause = (ms: number) => sleep(ms, undefined, { signal: stop.signal }).catch(() => {});
   const store = new Store(deps.db, now, config.colleagueEnabled === true);
+  // 현관 → 감독 v2 연결. 꺼져 있으면 키·인증서 파일을 열지 않고 링크·타이머를 만들지 않는다. 켰는데 재료가 틀리면 다른 자원을 열기 전에 기동을 거절한다.
+  log('olive_link', { mode: config.oliveLink ? 'on' : 'off' });
+  const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
+    loadOliveLinkMaterial(config.oliveLink, deps.oliveLink?.readFile ?? (path => readFileSync(path, 'utf8')), now()),
+    { db: deps.db, log, now, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods }) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
@@ -694,6 +705,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (purged.events || purged.connections) log('external_task_purged', purged);
   });
   gateway.start();
+  if (oliveLink) {
+    health.watchOliveLink(() => oliveLink.metrics());
+    oliveLink.start();
+  }
   log('publisher_started', { ports, policyRevision: config.policy.revision, services: SERVICES.length });
 
   let stopped: Promise<void> | undefined;
@@ -706,7 +721,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     stop.abort();
     clearInterval(heartbeat);
     const frontCut = setTimeout(() => frontCutoff.abort(), Math.min(FRONT_STOP_WAIT_MS, Math.floor(left() / 2)));
-    await Promise.all([gateway.stop(Math.min(2000, left())),
+    await Promise.all([gateway.stop(Math.min(2000, left())), oliveLink?.stop(Math.min(2000, left())),
       closeServer(servers.app, Math.min(5000, left())), closeServer(servers.alerts, Math.min(5000, left())),
       external && closeServer(external.server, Math.min(5000, left()))]);
     // 진행 중인 한 바퀴(드레인·취소 확인 포함)와 이미 받은 Gateway 이벤트(느린 조회 뒤에 줄 선 메시지)는 기한까지 기다린다.
@@ -741,7 +756,8 @@ async function main(): Promise<void> {
   let publisher: Publisher;
   try { publisher = await startPublisher(config, { db, log }); }
   catch (error) {
-    log('publisher_start_failed', errorInfo(error));
+    // olive 링크 재료의 거절은 ConfigError다. 사유(키 이름과 사유)만 남긴다. 값은 담지 않는다.
+    log('publisher_start_failed', error instanceof ConfigError ? { problems: error.problems } : errorInfo(error));
     await pool.end().catch(() => {});
     process.exitCode = 1;
     // 열린 자원은 startPublisher가 닫는다. 그래도 무언가 남아 프로세스가 반쪽으로 살아 있지 않게 5초 뒤 끝낸다.

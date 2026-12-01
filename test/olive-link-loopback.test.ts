@@ -1,0 +1,324 @@
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createPublicKey, generateKeyPairSync } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import * as tls from 'node:tls';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import type { Database } from '../src/database.js';
+import { freshIds, NonceBook, seal, verify } from '../src/olive-control.js';
+import type { AwaitedRequest, HandshakeState } from '../src/olive-control.js';
+import { encodeFrame, FrameDecoder } from '../src/olive-framing.js';
+import { OliveLink } from '../src/olive-link.js';
+import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
+import type { OliveLinkSettings } from '../src/olive-link-config.js';
+import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
+import type { Issued, Pki } from './olive-link-certs.js';
+
+// O08 F3a 가짜 감독 루프백: 127.0.0.1 임시 포트의 실제 TLS 1.3 위에서 링크의 인사·조회 답·틀 거절·재연결·옛 기다림 버림·감독 신원 거절.
+// 한계: 가짜 감독이 이 저장소의 seal·verify를 쓰므로 같은 오해가 양쪽에서 통과할 수 있다. 그래서 끝의 표본 재생은 감독 구현이
+// 서명한 공유 표본의 바이트를 같은 연결로 흘린다.
+
+const FIXTURES = fileURLToPath(new URL('../../test/fixtures/olive-control-v2/accept/', import.meta.url));
+const POLICY = 'policy-7';
+const PERIODS = { reconnectMinMs: 20, reconnectMaxMs: 40, requestTimeoutMs: 400, tickMs: 20 };
+const frontKeys = generateKeyPairSync('ed25519');
+const supervisorKeys = generateKeyPairSync('ed25519');
+
+async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > until) throw new Error('waitFor timed out');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+const settle = (ms = 80) => new Promise(resolve => setTimeout(resolve, ms));
+
+// 감독 쪽 연결 하나. 받은 봉투를 현관 공개 키로 검증해 쌓는다.
+class SupervisorSide {
+  readonly decoder = new FrameDecoder();
+  readonly frames: Record<string, unknown>[] = [];
+  readonly awaiting = new Map<string, AwaitedRequest>();
+  readonly nonces: NonceBook;
+  handshake: HandshakeState = 'none';
+  closed = false;
+  constructor(readonly socket: tls.TLSSocket, private readonly fake: FakeSupervisor) {
+    this.nonces = new NonceBook(fake.now);
+    socket.on('data', chunk => {
+      const step = this.decoder.push(chunk);
+      for (const e of step.envelopes) this.frames.push(e.value as Record<string, unknown>);
+    });
+    socket.on('close', () => { this.closed = true; });
+    socket.on('error', () => {});
+  }
+  actions(): string[] { return this.frames.map(f => (f.header as { action: string }).action); }
+  // 현관이 보낸 i번째 봉투를 감독의 받는 쪽 문맥으로 검증한다.
+  check(i: number) {
+    return verify(this.frames[i], { now: this.fake.now(), expectedRecipient: 'supervisor', publicKeyFor: s => s === 'front-door' ? frontKeys.publicKey : undefined,
+      handshake: i === 0 ? 'none' : this.handshake, intakeOpen: false, generations: { stop: { known: false }, execution: { known: false } },
+      awaiting: id => this.awaiting.get(id), nonces: this.nonces });
+  }
+  send(action: string, body: unknown): string {
+    const { requestId, nonce } = freshIds();
+    const envelope = seal({ sender: 'supervisor', recipient: 'front-door', action, requestId, nonce, issuedAt: this.fake.now(), body }, supervisorKeys.privateKey);
+    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다.
+    if (action.endsWith('_lookup')) this.awaiting.set(requestId, { action, job: action === 'job_lookup' ? body as AwaitedRequest['job'] : null });
+    this.raw(Buffer.from(JSON.stringify(envelope)));
+    return requestId;
+  }
+  raw(bytes: Uint8Array, framed = true): void {
+    const r = encodeFrame(bytes);
+    this.socket.write(framed && r.ok ? r.frame : bytes);
+  }
+  replyHandshake(policy = POLICY, inReplyTo?: string): void {
+    this.handshake = policy === POLICY ? 'agreed' : 'policy_mismatch';
+    this.send('handshake_reply', { in_reply_to: inReplyTo ?? (this.frames[0]!.header as { request_id: string }).request_id, policy_revision: policy });
+  }
+}
+
+class FakeSupervisor {
+  readonly sides: SupervisorSide[] = [];
+  server!: tls.Server;
+  port = 0;
+  constructor(readonly pki: Pki, readonly cert: Issued, readonly now: () => number = Date.now) {}
+  async start(): Promise<void> {
+    this.server = tls.createServer({ cert: this.cert.pem, key: this.cert.keyPem, ca: this.pki.ca.pem, requestCert: true, rejectUnauthorized: true,
+      minVersion: 'TLSv1.3' }, socket => { this.sides.push(new SupervisorSide(socket, this)); });
+    this.server.on('tlsClientError', () => {});
+    await new Promise<void>(resolve => this.server.listen(0, '127.0.0.1', resolve));
+    this.port = (this.server.address() as AddressInfo).port;
+  }
+  async close(): Promise<void> {
+    for (const side of this.sides) side.socket.destroy();
+    await new Promise<void>(resolve => this.server.close(() => resolve()));
+  }
+}
+
+const pem = (key: KeyObject, type: 'pkcs8' | 'spki') => key.export({ type, format: 'pem' }).toString();
+type LogLine = { event: string; fields: Record<string, unknown> };
+
+async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
+  supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string } } = {}) {
+  const pki = makePki('olive-test-ca', options.from);
+  const fake = new FakeSupervisor(pki, (options.supervisorCert ?? (p => p.supervisor()))(pki), options.now);
+  await fake.start();
+  const leaf = pki.frontDoor();
+  const settings: OliveLinkSettings = { supervisorHost: '127.0.0.1', supervisorPort: fake.port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS,
+    frontDoorNamespace: FRONT_DOOR_NS, policyRevision: POLICY, files: { OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt',
+      OLIVE_LINK_TLS_KEY_FILE: '/t/key', OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' } };
+  const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': pem(frontKeys.privateKey, 'pkcs8'),
+    '/v/sup': pem(options.supervisorPublic ?? supervisorKeys.publicKey, 'spki') };
+  const logs: LogLine[] = [];
+  const now = options.now ?? Date.now;
+  const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
+    db: options.db ?? ledger([]), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: PERIODS, ids: options.ids });
+  link.start();
+  running.push(async () => { await link.stop(500); await fake.close(); });
+  return { fake, link, logs, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
+}
+const running: (() => Promise<void>)[] = [];
+after(async () => { for (const stop of running) await stop(); });
+const ledger = (rows: unknown[]): Pick<Database, 'query'> => ({ query: async <T>() => ({ rows: rows as T[] }) });
+const failing: Pick<Database, 'query'> = { query: async () => { throw new Error('statement timeout'); } };
+const bodyOf = (frame: Record<string, unknown>) => frame.body as Record<string, unknown>;
+
+test('인사: 새 연결의 첫 봉투는 현관 키로 서명한 handshake이고, 같은 정책 답이면 agreed다', async () => {
+  const h = await harness();
+  const side = await h.side(0);
+  assert.deepEqual(side.actions(), ['handshake']);
+  const first = side.check(0);
+  assert.ok(first.ok);
+  assert.deepEqual(first.body, { policy_revision: POLICY });
+  assert.equal(h.link.state(), 'handshaking');
+  side.replyHandshake();
+  await waitFor(() => h.link.state() === 'agreed');
+  assert.match(h.link.metrics(), /homelab_bot_olive_link_agreed 1\n/);
+  assert.ok(h.logs.some(l => l.event === 'olive_link_handshake' && l.fields.result === 'agreed'));
+});
+
+test('정책 어긋남: policy_mismatch로 드러내고 그 연결에서도 정지 기록 조회에는 답한다', async () => {
+  const h = await harness({ db: ledger([{ generation: '3', phase: 'stopped' }]) });
+  const side = await h.side(0);
+  side.replyHandshake('policy-8');
+  await waitFor(() => h.link.state() === 'policy_mismatch');
+  assert.match(h.link.metrics(), /homelab_bot_olive_link_policy_mismatch 1\n/);
+  const asked = side.send('stop_record_lookup', {});
+  await waitFor(() => side.frames.length === 2);
+  const reply = side.check(1);
+  assert.ok(reply.ok);
+  assert.equal(reply.action, 'stop_record');
+  assert.deepEqual(reply.body, { in_reply_to: asked, record: { state: 'recorded', generation: 3, stopped: true } });
+});
+
+// 답이 없음을 보이려고 뒤에 job_lookup을 하나 더 묻는다. 받은 차례대로 처리하므로 그 답이 오면 앞 조회의 처리는 끝났다.
+async function stopRecordAnswerFor(db: Pick<Database, 'query'>) {
+  const h = await harness({ db });
+  const side = await h.side(0);
+  side.replyHandshake();
+  await waitFor(() => h.link.state() === 'agreed');
+  const asked = side.send('stop_record_lookup', {});
+  side.send('job_lookup', { job_id: '00000000-0000-4000-8000-0000000000aa', action: 'reply_candidate', request_digest: 'a'.repeat(64) });
+  await waitFor(() => side.actions().includes('job_status'));
+  const at = side.actions().indexOf('stop_record');
+  if (at < 0) return { answered: false as const, logs: h.logs };
+  const checked = side.check(at);
+  assert.ok(checked.ok);
+  return { answered: true as const, body: checked.body as { in_reply_to: string; record: unknown }, asked };
+}
+
+test('정지 기록 네 답: 기록 없음은 absent, 정지·풀기 준비는 recorded(정지), 정지 준비 중과 원장 읽기 실패는 답하지 않는다', async () => {
+  const absent = await stopRecordAnswerFor(ledger([]));
+  assert.ok(absent.answered);
+  assert.deepEqual(absent.body, { in_reply_to: absent.asked, record: { state: 'absent' } });
+  const releasing = await stopRecordAnswerFor(ledger([{ generation: '4', phase: 'release_prepared' }]));
+  assert.ok(releasing.answered);
+  assert.deepEqual(releasing.body.record, { state: 'recorded', generation: 4, stopped: true });
+  const released = await stopRecordAnswerFor(ledger([{ generation: '4', phase: 'released' }]));
+  assert.ok(released.answered);
+  assert.deepEqual(released.body.record, { state: 'recorded', generation: 4, stopped: false });
+  const preparing = await stopRecordAnswerFor(ledger([{ generation: '5', phase: 'stop_prepared' }]));
+  assert.equal(preparing.answered, false);
+  assert.ok(preparing.logs.some(l => l.event === 'olive_link_stop_record_withheld'));
+  const unreadable = await stopRecordAnswerFor(failing);
+  assert.equal(unreadable.answered, false);
+});
+
+test('작업 조회: 감독의 job_lookup에는 같은 작업을 되풀이한 job_status unknown으로 답한다', async () => {
+  const h = await harness();
+  const side = await h.side(0);
+  side.replyHandshake();
+  await waitFor(() => h.link.state() === 'agreed');
+  const job = { job_id: '00000000-0000-4000-8000-0000000000bb', action: 'publication_candidate', request_digest: 'b'.repeat(64) };
+  const asked = side.send('job_lookup', job);
+  await waitFor(() => side.frames.length === 2);
+  const reply = side.check(1);
+  assert.ok(reply.ok);
+  assert.equal(reply.action, 'job_status');
+  assert.deepEqual(reply.body, { in_reply_to: asked, ...job, status: { state: 'unknown' } });
+});
+
+test('인사 전: 인사 답 전에 온 조회는 handshake_required로 거절하고 아무것도 싣지 않는다, 인사 뒤에는 답한다', async () => {
+  const h = await harness();
+  const side = await h.side(0);
+  side.send('stop_record_lookup', {});
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_rejected'));
+  assert.deepEqual(h.logs.find(l => l.event === 'olive_link_rejected')?.fields, { connection: 1, reason: 'handshake_required', action: 'stop_record_lookup' });
+  await settle();
+  assert.deepEqual(side.actions(), ['handshake']);
+  side.replyHandshake();
+  await waitFor(() => h.link.state() === 'agreed');
+  side.send('stop_record_lookup', {});
+  await waitFor(() => side.frames.length === 2);
+  assert.deepEqual(side.actions(), ['handshake', 'stop_record']);
+});
+
+test('틀 거절: 중복 키·64KiB+1·길이 0이면 연결을 닫고 다시 붙어 새 연결은 인사부터 한다', async () => {
+  for (const [bytes, reason] of [
+    [Buffer.concat([Buffer.from([0, 0, 0, 25]), Buffer.from('{"header":{},"header":{}}')]), 'frame_duplicate_key'],
+    [Buffer.from([0, 1, 0, 1]), 'frame_too_large'],
+    [Buffer.from([0, 0, 0, 0]), 'frame_empty'],
+  ] as const) {
+    const h = await harness();
+    const side = await h.side(0);
+    side.replyHandshake();
+    await waitFor(() => h.link.state() === 'agreed');
+    side.raw(bytes, false);
+    await waitFor(() => h.logs.some(l => l.event === 'olive_link_closed'));
+    assert.deepEqual(h.logs.find(l => l.event === 'olive_link_closed')?.fields, { connection: 1, reason: 'frame_rejected', detail: reason });
+    const next = await h.side(1);
+    assert.deepEqual(next.actions(), ['handshake']);
+    assert.ok(next.check(0).ok);
+    assert.match(h.link.metrics(), /homelab_bot_olive_link_reconnects_total 1\n/);
+  }
+});
+
+test('재연결: 옛 연결의 기다림은 버린다. 새 연결에 온 옛 인사의 답은 reply_mismatch이고 새 인사의 답만 받는다', async () => {
+  const h = await harness();
+  const first = await h.side(0);
+  const oldRequest = (first.frames[0]!.header as { request_id: string }).request_id;
+  first.socket.destroy();
+  const second = await h.side(1);
+  assert.deepEqual(second.actions(), ['handshake']);
+  second.replyHandshake(POLICY, oldRequest);
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_rejected'));
+  assert.equal(h.logs.find(l => l.event === 'olive_link_rejected')?.fields.reason, 'reply_mismatch');
+  assert.equal(h.link.state(), 'handshaking');
+  second.replyHandshake();
+  await waitFor(() => h.link.state() === 'agreed');
+});
+
+test('인사 시간 초과: 답이 없으면 연결을 닫고 다시 붙어 다시 인사한다', async () => {
+  const h = await harness();
+  await h.side(0);
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_closed'), 3000);
+  assert.deepEqual(h.logs.find(l => l.event === 'olive_link_closed')?.fields, { connection: 1, reason: 'stale' });
+  assert.ok(h.logs.some(l => l.event === 'olive_link_request_timeout' && l.fields.action === 'handshake'));
+  const next = await h.side(1);
+  assert.deepEqual(next.actions(), ['handshake']);
+});
+
+test('감독 신원: URI가 다른 감독·DNS SAN 둘·클라이언트 용도 인증서면 인사를 보내지 않고 닫는다', async () => {
+  for (const [make, reason] of [
+    [(p: Pki) => p.supervisor({ uris: ['spiffe://olive.internal/ns/olive-other/supervisor'] }), 'identity_mismatch'],
+    [(p: Pki) => p.supervisor({ dns: [SUPERVISOR_DNS, 'extra.svc'] }), 'dns_san_mismatch'],
+    [(p: Pki) => p.supervisor({ uris: ['spiffe://olive.internal/ns/olive-control/front-door'] }), 'identity_mismatch'],
+  ] as const) {
+    const h = await harness({ supervisorCert: make });
+    await waitFor(() => h.logs.some(l => l.event === 'olive_link_closed'));
+    assert.deepEqual(h.logs.find(l => l.event === 'olive_link_closed')?.fields, { connection: 1, reason: 'peer_rejected', detail: reason });
+    await settle();
+    assert.equal(h.fake.sides.reduce((n, s) => n + s.frames.length, 0), 0);
+  }
+});
+
+test('효과 서명: 감독 키가 아닌 키로 서명한 봉투는 bad_signature로 거절하고 인사 상태를 바꾸지 않는다', async () => {
+  const h = await harness({ supervisorPublic: generateKeyPairSync('ed25519').publicKey });
+  const side = await h.side(0);
+  side.replyHandshake();
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_rejected'));
+  assert.equal(h.logs.find(l => l.event === 'olive_link_rejected')?.fields.reason, 'bad_signature');
+  assert.equal(h.link.state(), 'handshaking');
+});
+
+// 감독 구현이 서명한 공유 표본(test/fixtures/olive-control-v2)을 그 바이트 그대로 링크에 흘린다. 링크의 시계는 표본 시각이고,
+// 인사의 요청 ID는 표본 문맥이 기다리는 값이다. 감독 공개 키는 표본의 키다.
+function fixture(name: string) {
+  const fx = JSON.parse(readFileSync(FIXTURES + name, 'utf8')) as { context: { now: number; own_policy_revision: string; awaiting: Record<string, unknown> };
+    keys: { supervisor: string }; message: unknown };
+  return { fx, bytes: Buffer.from(JSON.stringify(fx.message)) };
+}
+
+test('표본 재생: 감독 구현이 서명한 handshake_reply는 agreed, 정책 다른 답은 policy_mismatch, 이어 온 stop_record_lookup에 답한다', async () => {
+  const agreed = fixture('handshake-reply.json');
+  const mismatch = fixture('handshake-reply-policy-mismatch.json');
+  const lookup = fixture('stop-record-lookup.json');
+  const at = agreed.fx.context.now;
+  assert.equal(agreed.fx.context.own_policy_revision, POLICY);
+  assert.equal(mismatch.fx.context.now, at);
+  assert.equal(lookup.fx.context.now, at);
+  const fixtureKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: agreed.fx.keys.supervisor }, format: 'jwk' });
+  const awaited = Object.keys(agreed.fx.context.awaiting)[0]!;
+  let n = 0;
+  const ids = () => ({ requestId: n++ === 0 ? awaited : freshIds().requestId, nonce: freshIds().nonce });
+  const replayed: string[] = [];
+  for (const [reply, expected] of [[agreed, 'agreed'], [mismatch, 'policy_mismatch']] as const) {
+    n = 0;
+    const h = await harness({ now: () => at, from: at - 3_600_000, supervisorPublic: fixtureKey, ids, db: ledger([{ generation: '7', phase: 'stopped' }]) });
+    const side = await h.side(0);
+    assert.equal((side.frames[0]!.header as { request_id: string }).request_id, awaited);
+    side.raw(reply.bytes);
+    await waitFor(() => h.link.state() === expected);
+    replayed.push(expected);
+    if (expected !== 'policy_mismatch') continue;
+    side.raw(lookup.bytes);
+    await waitFor(() => side.frames.length === 2);
+    side.awaiting.set('00000000-0000-4000-8000-000000000020', { action: 'stop_record_lookup', job: null });
+    side.handshake = 'policy_mismatch';
+    const answer = side.check(1);
+    assert.ok(answer.ok);
+    assert.deepEqual(answer.body, { in_reply_to: '00000000-0000-4000-8000-000000000020', record: { state: 'recorded', generation: 7, stopped: true } });
+    replayed.push('stop_record');
+  }
+  assert.deepEqual(replayed, ['agreed', 'policy_mismatch', 'stop_record']);
+});
