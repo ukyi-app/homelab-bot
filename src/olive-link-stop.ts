@@ -95,6 +95,8 @@ export class StopFollower {
   #retryAt = 0;
   #delay: number;
   #reconciling = false;
+  // 고리가 도는 동안 바로 다시 실으라는 요청이 왔다. 끝나면 기다림 없이 한 번 더 돈다.
+  #again = false;
   #asks: string[] = [];
 
   constructor(deps: StopFollowerDeps, channel: StopChannel) {
@@ -110,7 +112,18 @@ export class StopFollower {
     void this.#drive().catch(error => {
       this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
       this.#later();
-    }).finally(() => { this.#driving = false; });
+    }).finally(() => {
+      this.#driving = false;
+      if (this.#again) { this.#again = false; this.#retryAt = 0; this.kick(); }
+    });
+  }
+
+  // 다음 박자를 기다리지 않고 곧 다시 싣는다. 고리가 돌고 있으면 그 고리가 끝난 뒤 한 번 더 돈다(그 고리의 #later가 미룬 시각을 지운다).
+  #resendSoon(): void {
+    this.#delay = this.#deps.resendMinMs;
+    this.#retryAt = 0;
+    if (this.#driving) this.#again = true;
+    else this.kick();
   }
 
   // 한 번에 하나만 보내고, 결과가 정해지면 다음 단계로 넘어간다. 정해지지 않으면 간격을 늘려 다음 박자로 미룬다.
@@ -206,7 +219,8 @@ export class StopFollower {
   }
 
   // 감독의 stop_record_lookup(받기 줄 안에서 부른다). 결과를 모르는 release_commit이 있으면 답하기 전에 그 결과를 같은 job_id로 확정한다
-  // (v2 "재전달과 재대조"). true면 이 모듈이 맡았다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
+  // (v2 "재전달과 재대조"). 감독이 그 작업을 모르면(unknown) 적용되지 않은 것으로 보고 원장대로 답한다(#reconcile).
+  // true면 이 모듈이 맡았다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
   async stopRecordLookup(requestId: string): Promise<boolean> {
     const ledger = await readStopLedger(this.#deps.db);
     if (ledger.state !== 'recorded' || ledger.phase !== 'release_prepared') return false;
@@ -222,30 +236,44 @@ export class StopFollower {
       this.#reconciling = true;
       void this.#reconcile(commit, ledger.generation).catch(error => {
         this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
-        this.#asks = [];
-      }).finally(() => { this.#reconciling = false; });
+      });
     }
     return true;
   }
 
+  // 함정: #reconciling은 이 함수의 finally에서 내린다. 남은 물음을 본 마지막 검사와 같은 동기 구간이라, 그 뒤에 온 물음은 새 재대조를 띄운다.
   async #reconcile(commit: LinkJob, generation: number): Promise<void> {
-    let outcome = commit.outcome;
-    if (commit.state === 'open') {
-      const result = await this.#lookup(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
-      if (result !== 'confirmed') {
-        // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
-        this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'release_unsettled' });
-        this.#asks = [];
-        return;
+    try {
+      let outcome = commit.outcome;
+      let notApplied = false;
+      if (commit.state === 'open') {
+        const result = await this.#lookup(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
+        // unknown은 감독 장부에 그 효과가 적용되지 않았다는 뜻이다: 감독은 기록·적용·확정을 한 트랜잭션에 하고, 받아 두었다가 나중에
+        // 적용하는 줄이 없다. 정지 기록을 묻는 감독은 복원 1단계에 있어 정지 세대를 모르므로 이 효과를 받지 못한다. 그래서 답을 미루면
+        // 서로 기다리고, 원장대로(풀기 준비 = 정지 중) 답한 뒤 같은 job_id로 다시 싣는다. 시간 초과·끊김(lost)과 pending은 결과를
+        // 모르는 것이라 답하지 않는다(풀린 감독에 옛 정지를 주면 같은 세대를 다시 정지로 적는다).
+        if (result === 'unknown') notApplied = true;
+        else if (result !== 'confirmed') {
+          // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
+          this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'release_unsettled' });
+          this.#asks = [];
+          return;
+        } else outcome = findJob(await readLinkJobs(this.#deps.db, generation) ?? [], 'release_commit', commit.attempt)?.outcome ?? null;
       }
-      outcome = findJob(await readLinkJobs(this.#deps.db, generation) ?? [], 'release_commit', commit.attempt)?.outcome ?? null;
-    }
-    if (outcome === 'released' && !(await this.#commitRelease(generation))) { this.#asks = []; return; }
-    this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome });
-    for (const ask of this.#asks.splice(0)) {
-      const answer = await stopRecordAnswer(ask, this.#deps.db);
-      if (answer) this.#channel.answer('stop_record', answer);
-      else this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'ledger' });
+      if (outcome === 'released' && !(await this.#commitRelease(generation))) { this.#asks = []; return; }
+      this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome: notApplied ? 'not_applied' : outcome });
+      // 답하는 사이 들어온 물음도 이 고리에서 답한다(비울 때까지).
+      for (let ask = this.#asks.shift(); ask !== undefined; ask = this.#asks.shift()) {
+        const answer = await stopRecordAnswer(ask, this.#deps.db);
+        if (answer) this.#channel.answer('stop_record', answer);
+        else this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'ledger' });
+      }
+      if (notApplied) this.#resendSoon();
+    } catch (error) {
+      this.#asks = [];
+      throw error;
+    } finally {
+      this.#reconciling = false;
     }
   }
 }

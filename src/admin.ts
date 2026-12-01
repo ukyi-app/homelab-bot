@@ -4,7 +4,7 @@ import type { ReleaseOutcome, TaskBridge } from './task-bridge.js';
 import type { ExecutionLaneClosedReason } from './task-contracts.js';
 import { ACCOUNT_METHODS, ACCOUNT_NAME, listAccounts, recordAccount, switchAccount } from './model-accounts.js';
 import type { AccountMethod, AccountView, PausedCounts } from './model-accounts.js';
-import { StopLedgerUnreadable, commitRelease, commitStop, prepareRelease, prepareStop, readStopLedger } from './stop-ledger.js';
+import { StopLedgerUnreadable, commitRelease, commitStop, lockStopLedger, prepareRelease, prepareStop, readStopLedger } from './stop-ledger.js';
 import { insertLinkJob, linkView, readLinkJobs, releaseAttemptToOpen } from './front-link-jobs.js';
 import type { LinkView } from './front-link-jobs.js';
 import type { StopLedgerState, StopPhase } from './stop-ledger.js';
@@ -214,13 +214,19 @@ async function runLinkedOliveStop(store: Store, action: 'on' | 'off' | 'status')
   if (now.phase === 'stop_prepared') return done(ADMIN_EXIT.refused, 'stop_pending', now);
   try {
     const step = await store.atomic(async s => {
-      const prepared = now.phase === 'stopped' ? await prepareRelease(s, now.generation, ADMIN_ACTOR) : { outcome: 'changed' as const, ledger: now };
+      // 잠금 밖에서 읽은 원장으로 갈래를 정하면, 그 사이 동시 on이 새 세대를 적었을 때 옛 세대의 시도 행과 낡은 보고를 낸다.
+      // prepareRelease와 같은 잠금 뒤 다시 읽어 정한다. 세대가 바뀌었으면 쓰지 않는다(정지가 이긴다, F2의 풀기와 같은 결과).
+      const locked = await lockStopLedger(s);
+      if (locked.state !== 'recorded' || locked.generation !== now.generation || (locked.phase !== 'stopped' && locked.phase !== 'release_prepared')) {
+        return { outcome: 'stale' as const, ledger: locked };
+      }
+      const prepared = locked.phase === 'stopped' ? await prepareRelease(s, locked.generation, ADMIN_ACTOR) : { outcome: 'changed' as const, ledger: locked };
       if (prepared.outcome !== 'changed') return prepared;
-      const jobs = await readLinkJobs(s.db, now.generation);
+      const jobs = await readLinkJobs(s.db, locked.generation);
       if (!jobs) throw new StopLedgerUnreadable();
       const attempt = releaseAttemptToOpen(jobs, 'cli', s.now());
       if (attempt !== null) {
-        await insertLinkJob(s.db, { action: 'release_prepare', stopGeneration: now.generation, attempt, executionGeneration: null, createdBy: 'cli' }, s.now());
+        await insertLinkJob(s.db, { action: 'release_prepare', stopGeneration: locked.generation, attempt, executionGeneration: null, createdBy: 'cli' }, s.now());
       }
       return prepared;
     });

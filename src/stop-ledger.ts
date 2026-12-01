@@ -71,14 +71,16 @@ export async function stopRecordAnswer(inReplyTo: string, db: Pick<Database, 'qu
 // 단계 쓰기의 결과. changed: 이번에 행을 더함. stale: 원장이 그 단계를 받을 상태가 아님(아무것도 쓰지 않음).
 export type StopStep = { outcome: 'changed' | 'stale'; ledger: StopLedgerState };
 
-// 트랜잭션 안에서 표를 잠그고 마지막 행을 읽는다. 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
+// 트랜잭션 안에서만 부른다. 표를 잠그고 마지막 행을 읽는다: 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
+// 읽지 못하면 던져 트랜잭션을 되돌린다.
+export async function lockStopLedger(s: Store): Promise<Exclude<StopLedgerState, { state: 'unreadable' }>> {
+  await s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+  const now = await readStopLedger(s.db);
+  if (now.state === 'unreadable') throw new StopLedgerUnreadable();
+  return now;
+}
 async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>): Promise<StopStep> {
-  return store.atomic(async s => {
-    await s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
-    const now = await readStopLedger(s.db);
-    if (now.state === 'unreadable') throw new StopLedgerUnreadable();
-    return step(s, now);
-  });
+  return store.atomic(async s => step(s, await lockStopLedger(s)));
 }
 async function append(s: Store, generation: number, phase: StopPhase, actor: string): Promise<StopStep> {
   await s.db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,$3,$4)', [generation, phase, actor, s.now()]);
