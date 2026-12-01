@@ -1,6 +1,6 @@
 // 현관 → 감독 v2 연결(olive 링크). 감독 Service에 상호 TLS 연결 하나를 열고(D-66), 연결마다 인사부터 한 뒤 감독의 조회에 답한다.
 // 이 조각이 하는 것: 연결·재연결, 인사, stop_record_lookup → stop_record, 감독의 job_lookup → job_status(unknown).
-// 하지 않는 것: 정지·풀기 효과 보내기, 감독 출력 처리(검증만 하고 기록 한 줄), 실행 세대 조회.
+// 하지 않는 것: 정지·풀기 효과 보내기, 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 실행 세대 조회.
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
 import * as tls from 'node:tls';
@@ -20,10 +20,12 @@ const SELF: Party = 'front-door';
 const PEER: Party = 'supervisor';
 
 // 시험만 바꾼다. 값은 VM에서 다시 잰다.
-export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' | 'requestTimeoutMs' | 'tickMs' | 'keepAliveMs' | 'staleAfterTimeouts']: number } = Object.freeze({
-  // 끊긴 뒤 다시 열 때까지. 실패가 이어지면 두 배씩 늘려 상한에서 멈춘다. 인사를 마치면 처음 값으로 돌아간다.
+export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' | 'reconnectResetMs' | 'requestTimeoutMs' | 'tickMs' | 'keepAliveMs' | 'staleAfterTimeouts']: number } = Object.freeze({
+  // 끊긴 뒤 다시 열 때까지. 실패가 이어지면 두 배씩 늘려 상한에서 멈춘다.
   reconnectMinMs: 1_000,
   reconnectMaxMs: 30_000,
+  // 인사 뒤 이만큼 붙어 있다 끊겨야 간격을 처음 값으로 되돌린다. 재연결 상한의 두 배라, 인사만 받고 곧 끊는 감독에는 간격이 계속 는다.
+  reconnectResetMs: 60_000,
   // 보낸 요청(지금은 인사뿐)의 답을 기다리는 시간. 인사 답이 이 안에 오지 않으면 연결을 닫고 다시 연다.
   requestTimeoutMs: 10_000,
   // 기다림 시한·상대 인증서 만료를 보는 박자.
@@ -34,6 +36,14 @@ export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' 
   staleAfterTimeouts: 3,
 });
 export type LinkPeriods = typeof LINK_PERIODS;
+
+// 넘으면 연결을 닫는 상한. 상대는 상호 TLS로 인증된 감독뿐이지만, 읽지 않거나 쏟아 붓는 감독에 메모리가 끝없이 늘지 않게 한다.
+export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferBytes: number } = Object.freeze({
+  // 처리 전 받은 봉투 수. 감독은 답을 기다리는 조회를 몇 개만 겹쳐 보내므로 64면 넉넉하고, 틀 상한 64KiB로 쳐도 4MiB에서 멈춘다.
+  receiveQueue: 64,
+  // 상대가 읽지 않아 쌓인 쓰기 바이트. 답 하나는 틀 상한 64KiB 안이므로 1MiB는 답 열여섯 개 넘게 읽지 않았다는 뜻이다.
+  writeBufferBytes: 1_048_576,
+});
 
 export interface LinkTimers {
   setTimeout(fn: () => void, ms: number): unknown;
@@ -57,6 +67,8 @@ export interface OliveLinkPorts {
   periods?: Partial<LinkPeriods>;
   // 새 봉투의 요청 ID·nonce. 시험이 공유 표본의 기다리는 요청 ID를 재현할 때만 바꾼다.
   ids?: () => { requestId: string; nonce: string };
+  // 처리기를 끌 감독 조회. 지금 표에는 처리기 없는 감독 조회가 없어서, 시험이 처리기 하나를 꺼 그 갈래를 돌릴 때만 쓴다.
+  handlersOff?: readonly string[];
 }
 
 // 연결 하나의 상태. 연결이 끝나면 통째로 버린다(인사 상태, 기다리는 요청, 디코더, 처리 줄).
@@ -69,7 +81,11 @@ interface Connection {
   verified: boolean;
   peerNotAfter: number;
   timeouts: number;
+  // 인사 답을 받은 시각. 끊길 때 이 뒤로 얼마나 붙어 있었는지 보고 재연결 간격을 되돌린다.
+  agreedAt: number | null;
   queue: Promise<void>;
+  // queue에 올렸지만 아직 처리를 마치지 않은 봉투 수.
+  pending: number;
   closed: boolean;
 }
 
@@ -84,6 +100,7 @@ export class OliveLink {
   readonly #connect: (options: tls.ConnectionOptions) => tls.TLSSocket;
   // 받은 nonce는 연결을 바꿔도 프로세스 하나에 하나로 둔다(다른 연결로 되돌린 봉투도 replayed).
   readonly #nonces: NonceBook;
+  readonly #handlersOff: ReadonlySet<string>;
   #conn: Connection | null = null;
   #ids = 0;
   #attempt = 0;
@@ -101,6 +118,7 @@ export class OliveLink {
     this.#timers = ports.timers ?? SYSTEM_TIMERS;
     this.#connect = ports.connect ?? tls.connect;
     this.#nonces = new NonceBook(ports.now);
+    this.#handlersOff = new Set(ports.handlersOff ?? []);
   }
 
   start(): void {
@@ -159,7 +177,7 @@ export class OliveLink {
       rejectUnauthorized: true,
     });
     const conn: Connection = { id: ++this.#ids, socket, decoder: new FrameDecoder(), awaiting: new Map(), handshake: 'none',
-      verified: false, peerNotAfter: 0, timeouts: 0, queue: Promise.resolve(), closed: false };
+      verified: false, peerNotAfter: 0, timeouts: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, closed: false };
     this.#conn = conn;
     socket.once('secureConnect', () => this.#onSecure(conn));
     socket.on('data', (chunk: Buffer) => this.#onData(conn, chunk));
@@ -192,9 +210,13 @@ export class OliveLink {
     const step = conn.decoder.push(chunk);
     // 거절이면 같은 조각에서 앞서 자른 봉투도 처리하지 않는다. 그 연결은 닫히므로 답할 곳이 없다.
     if (step.rejected) { this.#close(conn, 'frame_rejected', step.rejected); return; }
-    for (const envelope of step.envelopes) conn.queue = conn.queue.then(() => this.#receive(conn, envelope)).catch(error => {
-      this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
-    });
+    if (conn.pending + step.envelopes.length > LINK_LIMITS.receiveQueue) { this.#close(conn, 'receive_overflow'); return; }
+    for (const envelope of step.envelopes) {
+      conn.pending++;
+      conn.queue = conn.queue.then(() => this.#receive(conn, envelope)).catch(error => {
+        this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
+      }).finally(() => { conn.pending--; });
+    }
   }
 
   // 받은 봉투를 받은 차례대로 하나씩 처리한다. 검증 문맥의 접수·정지 세대는 받는 순간의 원장에서 읽는다.
@@ -229,25 +251,28 @@ export class OliveLink {
       conn.timeouts = 0;
       conn.handshake = afterHandshake(v, this.#settings.policyRevision);
       this.#counts.handshakes[conn.handshake]++;
-      this.#attempt = 0;
+      conn.agreedAt = this.#ports.now();
       this.#ports.log('olive_link_handshake', { connection: conn.id, result: conn.handshake });
       return;
     }
-    if (v.action === 'stop_record_lookup') {
+    const handled = !this.#handlersOff.has(v.action);
+    if (handled && v.action === 'stop_record_lookup') {
       // 원장을 읽지 못했거나 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
       const answer = await stopRecordAnswer(v.header.request_id, this.#ports.db);
       if (answer === null) { this.#ports.log('olive_link_stop_record_withheld', { connection: conn.id }); return; }
       this.#send(conn, 'stop_record', answer);
       return;
     }
-    if (v.action === 'job_lookup') {
+    if (handled && v.action === 'job_lookup') {
       // 감독은 자기가 낸 효과만 묻는다. 이 조각의 현관은 감독 출력을 받아 기록한 적이 없으므로 정직한 답은 unknown이다.
       this.#send(conn, 'job_status', { in_reply_to: v.header.request_id, job_id: body.job_id, action: body.action,
         request_digest: body.request_digest, status: { state: 'unknown' } });
       return;
     }
     // 감독 출력 효과(답 글·카드·게시·진행)는 검증만 하고 처리하지 않는다. 답을 잃은 감독은 job_lookup으로 다시 묻는다.
-    this.#ports.log('olive_link_effect_ignored', { connection: conn.id, action: v.action });
+    if (v.class === 'effect') { this.#ports.log('olive_link_effect_ignored', { connection: conn.id, action: v.action }); return; }
+    // 검증을 지난 조회인데 처리기가 없다(계약에 새 감독 조회가 더해진 뒤 등). 답하지 않으면 감독에는 모름이고, 연결은 그대로 둔다.
+    this.#ports.log('olive_link_unhandled', { action: v.action });
   }
 
   // 틀 하나를 한 번의 write로 넘긴다. 인사 답을 받기 전에는 인사 밖의 것을 싣지 않는다.
@@ -264,7 +289,8 @@ export class OliveLink {
     if (!encoded.ok) { this.#ports.log('olive_link_send_failed', { connection: conn.id, action, reason: encoded.reason }); return; }
     if (awaitReply) conn.awaiting.set(requestId, { action, job: null, deadline: now + this.#periods.requestTimeoutMs });
     try { conn.socket.write(encoded.frame); }
-    catch { this.#close(conn, 'write_failed'); }
+    catch { this.#close(conn, 'write_failed'); return; }
+    if (conn.socket.writableLength > LINK_LIMITS.writeBufferBytes) this.#close(conn, 'write_overflow');
   }
 
   #onTick(): void {
@@ -295,6 +321,8 @@ export class OliveLink {
     if (this.#conn !== conn) return;
     this.#conn = null;
     if (this.#stopping) return;
+    // 인사만 하고 곧 끊기는 연결은 실패로 쳐서 간격을 계속 늘린다.
+    if (conn.agreedAt !== null && this.#ports.now() - conn.agreedAt >= this.#periods.reconnectResetMs) this.#attempt = 0;
     const delay = Math.min(this.#periods.reconnectMaxMs, this.#periods.reconnectMinMs * 2 ** Math.min(this.#attempt, 16));
     this.#attempt++;
     this.#counts.reconnects++;
