@@ -17,6 +17,7 @@ import { LOOKUP_TEXT } from '../src/plain-lookup.js';
 import { startPublisher } from '../src/main.js';
 import type { Publisher } from '../src/main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
+import { RESTART_SETTLED_KEY } from '../src/restart-prep.js';
 import { Store } from '../src/store.js';
 import { FakeGateway, until } from './fake-gateway.js';
 import { localDatabase, wireBody } from './helpers.js';
@@ -166,6 +167,8 @@ const conversation = async (channel: string) => (await database.db.query<{ check
 const event = async (id: string) => (await database.db.query<{ accepted: boolean; buffered: boolean }>(
   "SELECT accepted,buffered FROM events WHERE delivery_id=$1 AND provider='discord'", [id])).rows[0];
 const count = async (table: string) => Number((await database.db.query<{ count: string }>(`SELECT count(*) FROM ${table}`)).rows[0]!.count);
+// 다시 켠 첫 기동의 종결(restart-prep.ts)을 이미 마친 DB로 만든다. 기동 전부터 남은 작업이 다음 기동에서 그대로인지 보는 시험이 쓴다.
+const afterFirstStart = () => database.db.query(`INSERT INTO controls VALUES ($1,'{}'::jsonb)`, [RESTART_SETTLED_KEY]);
 
 test('T16b 진입점 8080: /readyz 200·/metrics, 그 밖 404, /github은 리뷰 정책이 있어도 리뷰 비활성(202 review_disabled)·서명 틀림 401', async () => {
   const p = await boot();
@@ -276,6 +279,55 @@ test('O08 F5 진입점: READY 뒤 활성 스레드의 history를 받아 오지 �
   assert.ok((posted.body as { content: string }).content.startsWith(FRONT_TEXT.unavailable));
 });
 
+test('O08 F12 진입점: 다시 켠 첫 기동은 Discord에 붙기 전에 옛 대기를 종결하고 history를 읽지 않으며, 7일 지난 원문이 남으면 알림 채널에 건수만 알림. 다음 기동은 다시 종결하지 않음', async () => {
+  await thread('fixture-thread-a', '100');
+  let histories = 0;
+  rest.history = async () => { histories++; return [message('200', 'fixture-thread-a')]; };
+  const store = new Store(database.db);
+  const scope = { kind: 'thread' as const, guild: GUILD, channel: 'fixture-thread-a', parent: CHAT };
+  const oldJob = await queuedChat('fixture-thread-a', '150');
+  const buffered = await store.save({ id: '160', actor: OWNER, scope, text: 'fixture-160', kind: 'message', mention: false }, 'fixture-v1', false);
+  await database.db.query('UPDATE events SET buffered=true WHERE id=$1', [buffered.id]);
+  const channel = JSON.stringify({ kind: 'channel', guild: GUILD, channel: CHAT, parent: null });
+  await database.db.query(`INSERT INTO outbox(id,owner_id,scope,policy_revision,idempotency_key,payload,state,available_at,created_at,message_key,page_index)
+    VALUES ('fixture-old-thread',$1,$2,'fixture-v1','fixture-old-thread',$3,'unknown',1,1,'fixture-old-thread',0)`,
+  [OWNER, channel, JSON.stringify({ kind: 'thread', channel: CHAT, content: buffered.id, classification: 'safe_summary' })]);
+  // 끝난 작업이지만 세션 정리 전이라 결과 원문을 붙든다(종결 대상 밖). 첫 정리 뒤에도 남아 알림 대상이 된다.
+  const old = Date.now() - 8 * 86_400_000;
+  const held = await store.save({ id: '140', actor: OWNER, scope, text: 'fixture-140', kind: 'message', mention: false }, 'fixture-v1', false);
+  await database.db.query(`INSERT INTO jobs(id,event_id,conversation_id,type,owner_id,target,revision,budget,state,priority,available_at,created_at,finished_at)
+    VALUES ('fixture-held-job',$1,$2,'chat',$3,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'succeeded',1,1,1,$4)`, [held.id, `thread:${GUILD}:fixture-thread-a`, OWNER, old]);
+  await database.db.query(`INSERT INTO results VALUES ('fixture-held-job',$1,'{}','internal',1)`, [JSON.stringify({ summary: 'fixture-old-result-text' })]);
+  await database.db.query(`INSERT INTO codex_sessions(job_id,thread_id,turn,tool_calls,host,capabilities,state,created_at,updated_at,cleanup_state)
+    VALUES ('fixture-held-job','thread',1,0,'worker','{}','completed',1,1,'pending')`);
+
+  await boot();
+  await ready();
+  const notices = () => rest.calls.filter(c => c.method === 'POST' && c.path === `/channels/${NOTIFY}/messages`);
+  assert.ok(await waitFor(async () => notices().length >= 1, 8000), JSON.stringify(rest.calls.map(c => `${c.method} ${c.path}`)));
+  assert.ok(await waitFor(async () => !(await conversation('fixture-thread-a')).gap));
+  assert.equal(histories, 0);
+  assert.ok(!rest.calls.some(c => c.path.startsWith('/channels/fixture-thread-a/messages?')));
+  assert.equal(await jobState(oldJob), 'cancelled');
+  assert.equal(await jobState(held.id), 'succeeded');
+  assert.deepEqual((await database.db.query("SELECT buffered,payload->>'ignored' AS ignored FROM events WHERE id=$1", [buffered.id])).rows,
+    [{ buffered: false, ignored: 'restart_settled' }]);
+  assert.equal((await database.db.query<{ state: string }>("SELECT state FROM outbox WHERE id='fixture-old-thread'")).rows[0]!.state, 'blocked');
+  // 게시자는 본문 끝에 공개 참조 줄을 붙인다(발송 한 길). 그 앞이 집계 글 그대로다.
+  const content = (notices()[0]!.body as { content: string }).content;
+  assert.match(content, /^다시 켠 뒤 첫 정리를 마쳤는데 7일이 지난 원문이 남았어요\. 원문은 싣지 않았어요\.\n- 작업 결과 1건: 세션 정리 전 1\n-# ref:[0-9a-f]+$/);
+  assert.doesNotMatch(content, /fixture-old-result-text|fixture-held-job/);
+  assert.ok(!auxCalls.some(call => call.startsWith('POST /v1/execute')), JSON.stringify(auxCalls));
+
+  // 다음 기동: 그 사이 생긴 대기는 종결하지 않고, 집계 알림도 다시 내지 않는다.
+  await publisher!.stop(); publisher = undefined;
+  const fresh = await queuedChat('fixture-thread-a', '170');
+  await boot({ gateway: false });
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(await jobState(fresh), 'queued');
+  assert.equal(Number((await database.db.query<{ count: string }>("SELECT count(*) FROM outbox WHERE payload->>'channel'=$1", [NOTIFY])).rows[0]!.count), 1);
+});
+
 
 // 재시작 때 queued 작업이 첫 READY의 복구 장벽보다 먼저 claim되면,
 // 중단 중 메시지를 history로 복구하기 전에 이전 입력으로 모델을 부른다.
@@ -293,6 +345,7 @@ const jobState = async (eventId: string) => (await database.db.query<{ state: st
 test('PR12-2 Gateway가 붙기 전(첫 READY 장벽 전)에는 남아 있던 queued 작업을 claim하지 않음', async () => {
   await thread('fixture-thread-a', '100');
   const old = await queuedChat('fixture-thread-a', '100');
+  await afterFirstStart();
   await boot({ gateway: false });
   await new Promise(resolve => setTimeout(resolve, 400));
   assert.equal(await jobState(old), 'queued');
@@ -346,6 +399,7 @@ test('AC-15 진입점: 모델 멈춤 기록이 있으면 연결 뒤 봇 상태�
   await database.db.query(`INSERT INTO jobs(id,event_id,conversation_id,type,owner_id,target,revision,budget,priority,available_at,created_at,state,wait_reason)
     VALUES ($1,$2,NULL,'review','github-review','{}','{"policy":"p"}','{"timeoutMs":1,"toolCalls":0}',40,$3,$3,'waiting_user','model_limit')`, [job, `e-${job}`, Date.now()]);
   await database.db.query(`INSERT INTO model_pauses(job_id,kind,retry_at,paused_at) VALUES ($1,'rate_limit',$2,$3)`, [job, Date.now() + 3_600_000, Date.now()]);
+  await afterFirstStart();
   await boot({ modelResumeTickMs: 30 });
   const statuses = () => gw.connections.flatMap(c => c.received.filter(p => p.op === 3).map(p => (p.d as { status: string }).status));
   await until(() => statuses().includes('idle'));
