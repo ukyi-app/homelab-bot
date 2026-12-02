@@ -33,9 +33,13 @@ export function frontRawBytes(message: FrontRawMessage): Buffer {
   const keys = Object.keys(message);
   if (keys.length !== 2 || !keys.includes('request') || !keys.includes('quoted')) throw new FrontRawBytesError('unknown_field');
   const request = text(message.request);
-  if (!Array.isArray(message.quoted)) throw new FrontRawBytesError('not_array');
-  if (message.quoted.length > FRONT_RAW_QUOTED_MAX) throw new FrontRawBytesError('too_many_quoted');
-  const quoted = Array.from(message.quoted, text);
+  // 배열과 길이를 한 번만 잡고 숫자 인덱스로 검증·복사한다. 이터레이터나 접근자가 있는 배열이 검사한 길이와 다른 항목을 내지 못하게.
+  const list: unknown = message.quoted;
+  if (!Array.isArray(list)) throw new FrontRawBytesError('not_array');
+  const length = list.length;
+  if (length > FRONT_RAW_QUOTED_MAX) throw new FrontRawBytesError('too_many_quoted');
+  const quoted: string[] = [];
+  for (let index = 0; index < length; index++) quoted.push(text(list[index]));
   const bytes = Buffer.from(JSON.stringify({ v: FRONT_RAW_BYTES_VERSION, request, quoted }), 'utf8');
   if (bytes.length > FRONT_RAW_BYTES_MAX) throw new FrontRawBytesError('too_large');
   return bytes;
