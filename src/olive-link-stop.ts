@@ -585,7 +585,7 @@ export class StopFollower {
   // 쥔 채 보낸다. 원장을 다시 읽어 답하면, 첫 읽기가 실패하고 다음 읽기가 풀기 준비를 보았을 때 열린 release_commit을 묻지 않고 정지 중으로
   // 답한다(이미 풀린 감독이 같은 세대를 다시 정지로 적는다). 잠금을 얻지 못하면(시한·DB 실패) 답하지 않는다.
   // 동시에 여러 물음이 돌 수 있다. 원장 순서와 송신 순서는 표 잠금이 정하고, 답은 물음마다 자기 요청 ID로 나간다.
-  // receivedAt: 링크가 완성된 틀을 받기 줄에 올린 때(단조 시계, 이 모듈의 기본 시계와 같은 performance.now). 줄에서 기다린 시간과 검증에
+  // receivedAt: 링크가 완성된 틀을 받기 줄에 올린 때(이 모듈의 기한 시계와 같은 단조 시계). 줄에서 기다린 시간과 검증에
   // 쓴 시간도 감독의 25초 안에서 흐르므로 기한은 그 시각부터 잰다. 돌려주는 약속은 이 물음의 답·보류·취소가 정해질 때 끝난다: 재대조로
   // 넘어간 물음도 그때까지 링크의 받기 상한과 멈출 때의 기다림에 남는다.
   async stopRecordLookup(requestId: string, receivedAt = this.#clock()): Promise<void> {
@@ -650,12 +650,18 @@ export class StopFollower {
   // 대조를 마치면 답하기 직전에 원장 잠금 안에서 대상을 다시 본다(#decide). 기다리는 사이 대상이 바뀌었으면 남은 물음을 새 대상의 대조로 넘긴다.
   // 보류는 그 대상으로 합류한(또는 넘어온) 물음에만 한다. 대조하는 사이 다른 대상(새 세대, 관리자 재시도로 바뀐 시도)을 원장 잠금 안에서
   // 본 물음은 옛 작업이 pending이라는 이유로 버리지 않고 자기 대상으로 대조한다: 그 대상은 지금 감독이 바로 답할 수 있다.
+  // 한 대상의 대조가 예외로 끝나면(작업 표 쓰기의 문장·잠금 시한 등) 그 대상의 물음만 보류로 끝낸다. 다른 대상의 물음은 그 대상의 실패와
+  // 무관하고 각자 기한이 남았으므로 같은 고리에서 자기 대상으로 계속 대조한다.
   // 함정: #reconciling은 이 함수의 finally에서 내린다. 남은 물음을 본 마지막 검사와 같은 동기 구간이라, 그 뒤에 온 물음은 새 재대조를 띄운다.
   async #reconcile(first: Target): Promise<void> {
     try {
       let target = first;
       for (;;) {
-        const settled = await this.#settleTarget(target);
+        const settled = await this.#settleTarget(target).catch(error => {
+          this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'reconcile_failed',
+            error: error instanceof Error ? error.name : 'unknown' });
+          return 'withheld' as const;
+        });
         let next: Target | null;
         if (settled === 'withheld') {
           const mine = this.#asks.filter(ask => sameTarget(ask.target, target));

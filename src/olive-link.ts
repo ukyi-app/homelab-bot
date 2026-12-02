@@ -75,6 +75,8 @@ export interface OliveLinkPorts {
   db: Pick<Database, 'query'>;
   log: Log;
   now: () => number;
+  // 받은 시각과 정지 기록 답 기한을 재는 단조 시계(ms). 없으면 performance.now다. 시험이 스케줄링 지연과 무관하게 기한을 정할 때만 바꾼다.
+  monotonic?: () => number;
   connect?: (options: tls.ConnectionOptions) => tls.TLSSocket;
   timers?: LinkTimers;
   periods?: Partial<LinkPeriods>;
@@ -123,6 +125,9 @@ export class OliveLink {
   readonly #nonces: NonceBook;
   readonly #handlersOff: ReadonlySet<string>;
   #conn: Connection | null = null;
+  // 닫힌 연결에 남은 받기 처리(받기 줄과 줄 밖으로 넘긴 물음). 연결이 닫히면 그 연결 상태는 버리지만 이미 시작한 원장 읽기·작업 표 쓰기는
+  // 계속 돈다. 상대가 먼저 닫은 연결의 쓰기도 멈출 때 기다려야 종료가 DB 정리와 겹치지 않는다. 끝나면 스스로 빠진다.
+  readonly #draining = new Set<Promise<void>>();
   #ids = 0;
   #attempt = 0;
   #reconnect: unknown = null;
@@ -150,17 +155,17 @@ export class OliveLink {
     this.#open();
   }
 
-  // 링크를 닫는다. 진행 중인 받기 처리(원장 읽기·답 쓰기)는 deadlineMs까지 기다린다.
+  // 링크를 닫는다. 진행 중인 받기 처리(원장 읽기·답 쓰기)는 이미 닫힌 연결에서 시작한 것까지 deadlineMs까지 기다린다.
   async stop(deadlineMs = 2_000): Promise<void> {
     this.#stopping = true;
     if (this.#tick !== null) this.#timers.clearInterval(this.#tick);
     if (this.#reconnect !== null) this.#timers.clearTimeout(this.#reconnect);
     this.#tick = this.#reconnect = null;
     const conn = this.#conn;
-    if (!conn) return;
-    this.#close(conn, 'shutdown');
+    if (conn) this.#close(conn, 'shutdown');
+    if (this.#draining.size === 0) return;
     let timer: unknown;
-    await Promise.race([Promise.all([conn.queue, ...conn.detached]), new Promise<void>(resolve => { timer = this.#timers.setTimeout(resolve, deadlineMs); })]);
+    await Promise.race([Promise.all(this.#draining), new Promise<void>(resolve => { timer = this.#timers.setTimeout(resolve, deadlineMs); })]);
     this.#timers.clearTimeout(timer);
   }
 
@@ -211,7 +216,7 @@ export class OliveLink {
       answer: (action, body) => { this.#send(conn, action, body); },
       executionGeneration: () => this.#askGeneration(conn),
     };
-    const follower = new StopFollower({ db: this.#ports.db, store: this.#ports.store, log: this.#ports.log, now: this.#ports.now,
+    const follower = new StopFollower({ db: this.#ports.db, store: this.#ports.store, log: this.#ports.log, now: this.#ports.now, monotonic: this.#ports.monotonic,
       resendMinMs: this.#periods.resendMinMs, resendMaxMs: this.#periods.resendMaxMs, counts: this.#stops,
       lockHoldMs: this.#periods.lockHoldMs, replyMs: this.#periods.stopRecordReplyMs }, channel);
     const conn: Connection = { id, socket, decoder: new FrameDecoder(), awaiting: new Map(), follower, handshake: 'none',
@@ -251,9 +256,9 @@ export class OliveLink {
     if (conn.pending + conn.detached.size + step.envelopes.length > LINK_LIMITS.receiveQueue) { this.#close(conn, 'receive_overflow'); return; }
     for (const envelope of step.envelopes) {
       conn.pending++;
-      // 받은 시각은 줄에 올릴 때 붙인다(따라잡기 모듈의 기한 시계와 같은 performance.now). 정지 기록 답 기한은 이 시각부터 잰다: 줄에서
+      // 받은 시각은 줄에 올릴 때 붙인다(따라잡기 모듈의 기한 시계와 같은 단조 시계). 정지 기록 답 기한은 이 시각부터 잰다: 줄에서
       // 앞 봉투를 기다린 시간과 검증의 원장 읽기도 감독이 재는 25초 안이다.
-      const receivedAt = performance.now();
+      const receivedAt = this.#ports.monotonic?.() ?? performance.now();
       conn.queue = conn.queue.then(() => this.#receive(conn, envelope, receivedAt)).catch(error => {
         this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
       }).finally(() => { conn.pending--; });
@@ -406,6 +411,10 @@ export class OliveLink {
     conn.awaiting.clear();
     for (const request of waiting) request.settle?.('lost');
     conn.socket.destroy();
+    // 닫힌 연결에는 새 받기 처리가 붙지 않는다(#onData·#receive가 closed를 본다). 그래서 지금의 줄과 넘긴 물음이 그 연결에 남은 전부다.
+    const drained = Promise.all([conn.queue, ...conn.detached]).then(() => {}, () => {});
+    this.#draining.add(drained);
+    void drained.finally(() => { this.#draining.delete(drained); });
     this.#ports.log('olive_link_closed', { connection: conn.id, reason, ...(detail ? { detail } : {}) });
     if (this.#conn !== conn) return;
     this.#conn = null;
