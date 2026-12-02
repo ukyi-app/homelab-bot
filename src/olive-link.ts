@@ -251,14 +251,17 @@ export class OliveLink {
     if (conn.pending + conn.detached.size + step.envelopes.length > LINK_LIMITS.receiveQueue) { this.#close(conn, 'receive_overflow'); return; }
     for (const envelope of step.envelopes) {
       conn.pending++;
-      conn.queue = conn.queue.then(() => this.#receive(conn, envelope)).catch(error => {
+      // 받은 시각은 줄에 올릴 때 붙인다(따라잡기 모듈의 기한 시계와 같은 performance.now). 정지 기록 답 기한은 이 시각부터 잰다: 줄에서
+      // 앞 봉투를 기다린 시간과 검증의 원장 읽기도 감독이 재는 25초 안이다.
+      const receivedAt = performance.now();
+      conn.queue = conn.queue.then(() => this.#receive(conn, envelope, receivedAt)).catch(error => {
         this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
       }).finally(() => { conn.pending--; });
     }
   }
 
   // 받은 봉투를 받은 차례대로 하나씩 처리한다. 검증 문맥의 접수·정지 세대는 받는 순간의 원장에서 읽는다.
-  async #receive(conn: Connection, envelope: DecodedEnvelope): Promise<void> {
+  async #receive(conn: Connection, envelope: DecodedEnvelope, receivedAt: number): Promise<void> {
     if (conn.closed) return;
     const ledger = await readStopLedger(this.#ports.db);
     if (conn.closed) return;
@@ -279,10 +282,10 @@ export class OliveLink {
         ...(typeof action === 'string' && /^[a-z_]{1,40}$/.test(action) ? { action } : {}) });
       return;
     }
-    await this.#accept(conn, outcome);
+    await this.#accept(conn, outcome, receivedAt);
   }
 
-  async #accept(conn: Connection, v: Verified): Promise<void> {
+  async #accept(conn: Connection, v: Verified, receivedAt: number): Promise<void> {
     const body = v.body as Record<string, unknown>;
     if (v.action === 'handshake_reply') {
       conn.awaiting.delete(body.in_reply_to as string);
@@ -313,8 +316,9 @@ export class OliveLink {
       // 따라잡기 모듈이 원장 잠금 안에서 읽어 답한다. 결과를 모르는 release_commit이 있으면 재대조한 뒤 답하고, 원장을 읽지 못했거나 정지
       // 준비 중이거나 답 기한이 지났으면 답하지 않는다(감독은 모름으로 닫힌 채 다시 묻는다, D-76).
       // 기다리지 않는다: DB 응답 하나가 늦어도 같은 연결의 다음 봉투(다른 물음, 감독의 job_status)를 받아야 한다. 요청 ID·연결(이 따라잡기)·
-      // 기한은 넘기는 순간 정해지고, 답의 순서는 원장 표 잠금이 정한다.
-      const lookup = conn.follower.stopRecordLookup(v.header.request_id).catch(error => {
+      // 기한(받은 시각부터)은 넘기는 순간 정해지고, 답의 순서는 원장 표 잠금이 정한다. 넘긴 약속은 그 물음의 답·보류·취소가 정해질 때
+      // 끝나므로(재대조로 넘어간 물음 포함) 그때까지 받기 상한과 멈출 때의 기다림에 센다.
+      const lookup = conn.follower.stopRecordLookup(v.header.request_id, receivedAt).catch(error => {
         this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
       });
       conn.detached.add(lookup);

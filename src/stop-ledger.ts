@@ -1,3 +1,4 @@
+import { CommitWithdrawn } from './database.js';
 import type { Database, TransactionDeadline } from './database.js';
 import { stopRecordReply } from './olive-control-stop.js';
 import type { StopLedgerRead, StopRecordBody } from './olive-control-stop.js';
@@ -108,26 +109,31 @@ export const prepareRelease = (store: Store, generation: number, actor: string) 
 // 풀기 확정: 풀기 준비가 지금 세대에 남아 있을 때만. 그 사이 새 정지가 왔으면 stale이다.
 // current: 원장 잠금을 쥔 뒤 같은 트랜잭션(s)으로 묻는다. 거짓이면 쓰지 않고 withheld다(링크: 지금 연결에서 지금 감독이 그 확정을
 // released로 확인하지 않았다. olive-link-stop.ts의 #commitRelease).
-// live: INSERT를 내는 바로 그 동기 구간과 INSERT가 돌아온 직후에 부르는 동기 확인이다. 잠금·원장 읽기·current 안의 질의를 기다리는 사이
-// 부른 쪽의 근거가 사라질 수 있어서다(링크: 그 연결이 닫히고 새 연결이 붙음). INSERT 전에 거짓이면 쓰지 않고, INSERT 뒤에 거짓이면
-// 트랜잭션을 되돌린다. 둘 다 withheld다.
+// live: INSERT를 내는 바로 그 동기 구간, INSERT가 돌아온 직후, 그리고 COMMIT을 내는 동기 구간(deadline.commitIf)에 부르는 동기 확인이다.
+// 잠금·원장 읽기·current 안의 질의, INSERT 뒤 COMMIT 앞의 기한 설정 응답을 기다리는 사이 부른 쪽의 근거가 사라질 수 있어서다(링크: 그 연결이
+// 닫히고 새 연결이 붙음). INSERT 전에 거짓이면 쓰지 않고, INSERT 뒤나 COMMIT 직전에 거짓이면 트랜잭션을 되돌린다. 모두 withheld다.
+// COMMIT 직전 확인은 deadline이 있을 때만 걸린다(링크는 늘 넘긴다).
 // deadline: 링크가 넘기는 잠금 보유 총시한(olive-link-stop.ts의 LINK_LOCK_HOLD_MS).
 // 커밋을 기다리는 사이에도 이 트랜잭션이 표 잠금을 쥐고 있다. 그래서 같은 잠금 안에서 원장을 읽어 답하는 쪽(링크의 권위 답)은 이 쓰기가
 // 커밋되면 그 원장을, 되돌려지면 앞 원장을 본다. 잠금 없이 읽은 원장으로 답하면 이 보장이 없다.
 export const commitRelease = async (store: Store, generation: number, actor: string, current?: (s: Store) => boolean | Promise<boolean>,
   live?: () => boolean, deadline?: TransactionDeadline): Promise<StopStep> => {
+  let wrote: StopLedgerState | undefined;
+  const guarded = deadline && live ? { ...deadline, commitIf: () => wrote === undefined || live() } : deadline;
   try {
     return await locked(store, async (s, now) => {
       if (!(now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation)) return { outcome: 'stale', ledger: now };
       if (current && !(await current(s))) return { outcome: 'withheld', ledger: now };
       // 아래 append는 첫 문장에서 INSERT를 내므로 이 확인과 INSERT 사이에 다른 일이 끼지 않는다.
       if (live && !live()) return { outcome: 'withheld', ledger: now };
+      wrote = now;
       const step = await append(s, generation, 'released', actor);
       if (live && !live()) throw new ReleaseWithdrawn(now);
       return step;
-    }, deadline);
+    }, guarded);
   } catch (error) {
     if (error instanceof ReleaseWithdrawn) return { outcome: 'withheld', ledger: error.ledger };
+    if (error instanceof CommitWithdrawn && wrote !== undefined) return { outcome: 'withheld', ledger: wrote };
     throw error;
   }
 };

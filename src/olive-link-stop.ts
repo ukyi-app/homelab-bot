@@ -149,11 +149,13 @@ export interface StopFollowerDeps {
 type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost' | 'moved' | 'unreadable' | 'conflict';
 type Settled = { result: JobResult; outcome: string | null };
 type Reply = Record<string, unknown> | null | 'lost';
-// 정지 기록 물음 하나: 요청 ID와 답을 내도 되는 절대 기한(단조 시계).
-type Ask = { id: string; expiresAt: number };
+// 정지 기록 물음 하나: 요청 ID, 답을 내도 되는 절대 기한(단조 시계), 합류 때 원장 잠금 안에서 확인한 대조 대상, 그리고 답·보류·취소가
+// 정해졌을 때 부르는 done(링크가 이 물음을 받기 상한과 멈출 때의 기다림에 세는 동안을 끝낸다).
+type Ask = { id: string; expiresAt: number; target: Target | null; done: () => void };
 // 정지 기록 답보다 먼저 대조할 release_commit과 그것을 고른 원장의 세대·마지막 시도.
 type Target = { commit: LinkJob; generation: number; attempt: number };
 const EXPIRED: unique symbol = Symbol('lock_hold_expired');
+const sameTarget = (a: Target | null, b: Target) => a !== null && a.generation === b.generation && a.attempt === b.attempt && a.commit.jobId === b.commit.jobId;
 
 export class StopFollower {
   readonly #deps: StopFollowerDeps;
@@ -388,13 +390,13 @@ export class StopFollower {
     const prepare = jobs ? findJob(jobs, 'release_prepare', commit.attempt) : undefined;
     if (!prepare || prepare.outcome !== 'prepared') return;
     const asked = await this.#ask(prepare, refOf(prepare));
-    // 함정: 공유 상태는 기다린 뒤에 읽는다. 기다리는 사이 다른 연결이 그 값을 바꿨으면(다른 확정의 기록, 같은 확정의 새 횟수) 이 결과는
-    // 늦은 것이라 버린다: 이전 작업·이전 연결의 결과로 덮으면 최신 경보 기록이 지워져 같은 경보가 다시 난다. 닫힌 연결의 답도 세지 않는다.
-    // 예외는 이 물음 자체에 답이 없어 연결이 닫힌 경우(lost: 조회 시한·끊김)다: 지금 작업의 유효한 무응답이라 연속을 끊는다. 그때도 기다리는
-    // 사이 다른 쪽이 공유 값을 바꿨으면 버린다.
+    // 함정: 공유 상태는 기다린 뒤에 읽고, 누가 갱신하는지는 연결로 가른다. 연결은 하나만 열려 있고 그 따라잡기는 이 조회를 한 번에 하나만
+    // 돌리므로, 열린 연결의 결과는 지금 작업의 표본이라 늘 반영한다: 먼저 시작한 닫힌 연결의 결과가 그 사이 공유 값을 바꿨다고 버리면 지금
+    // 작업의 유효한 unknown을 잃어 경보가 한 표본 늦는다. 닫힌 연결의 결과는 답이 아니라 무응답(lost: 조회 시한·끊김)일 때만, 그리고
+    // 기다리는 사이 아무도 공유 값을 바꾸지 않았을 때만 반영한다: 지금 연결이 적은 기록(다른 확정, 같은 확정의 새 횟수)을 옛 결과로
+    // 덮으면 최신 경보 기록이 지워져 같은 경보가 다시 난다.
     const latest = counts.prepareUnconfirmed;
-    if (latest !== before) return;
-    if (asked.result !== 'lost' && this.#channel.closed()) return;
+    if (this.#channel.closed() && (asked.result !== 'lost' || latest !== before)) return;
     const seen = latest?.commit === commit.jobId ? latest : { commit: commit.jobId, misses: 0, logged: false };
     counts.prepareUnconfirmed = { ...seen, misses: asked.result === 'unknown' ? seen.misses + 1 : 0 };
     if (seen.logged || counts.prepareUnconfirmed.misses < PREPARE_UNCONFIRMED_AFTER) return;
@@ -583,18 +585,27 @@ export class StopFollower {
   // 쥔 채 보낸다. 원장을 다시 읽어 답하면, 첫 읽기가 실패하고 다음 읽기가 풀기 준비를 보았을 때 열린 release_commit을 묻지 않고 정지 중으로
   // 답한다(이미 풀린 감독이 같은 세대를 다시 정지로 적는다). 잠금을 얻지 못하면(시한·DB 실패) 답하지 않는다.
   // 동시에 여러 물음이 돌 수 있다. 원장 순서와 송신 순서는 표 잠금이 정하고, 답은 물음마다 자기 요청 ID로 나간다.
-  async stopRecordLookup(requestId: string): Promise<void> {
-    const ask: Ask = { id: requestId, expiresAt: this.#clock() + (this.#deps.replyMs ?? STOP_RECORD_REPLY_MS) };
+  // receivedAt: 링크가 완성된 틀을 받기 줄에 올린 때(단조 시계, 이 모듈의 기본 시계와 같은 performance.now). 줄에서 기다린 시간과 검증에
+  // 쓴 시간도 감독의 25초 안에서 흐르므로 기한은 그 시각부터 잰다. 돌려주는 약속은 이 물음의 답·보류·취소가 정해질 때 끝난다: 재대조로
+  // 넘어간 물음도 그때까지 링크의 받기 상한과 멈출 때의 기다림에 남는다.
+  async stopRecordLookup(requestId: string, receivedAt = this.#clock()): Promise<void> {
+    let done!: () => void;
+    const finished = new Promise<void>(resolve => { done = resolve; });
+    const ask: Ask = { id: requestId, expiresAt: receivedAt + (this.#deps.replyMs ?? STOP_RECORD_REPLY_MS), target: null, done };
+    if (this.#clock() >= ask.expiresAt) return this.#withhold('reply_expired');
     const step = await this.#locked((db, ledger, live) => this.#decide(db, ledger, [ask], live, null));
     if (step === 'answered') return;
     if (step === 'unreadable') return this.#withhold('ledger_unreadable');
     if (step === 'jobs_unreadable') return this.#withhold(step);
+    ask.target = step;
     this.#asks.push(ask);
-    if (this.#reconciling) return;
-    this.#reconciling = true;
-    void this.#reconcile(step).catch(error => {
-      this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
-    });
+    if (!this.#reconciling) {
+      this.#reconciling = true;
+      void this.#reconcile(step).catch(error => {
+        this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
+      });
+    }
+    await finished;
   }
 
   // 원장 잠금 안에서 부른다. 지금 원장의 풀기 준비에 먼저 대조할 release_commit이 있으면 그 대상(세대·시도·작업)을 돌려주고, 없으면 이 원장
@@ -613,12 +624,15 @@ export class StopFollower {
     }
     // 마지막 DB 대기 뒤의 동기 구간에서 잠금 기한·물음 기한·연결을 보고 싣는다.
     for (const ask of asks) {
-      if (!live()) { this.#withhold('lock_expired'); continue; }
-      if (this.#clock() >= ask.expiresAt) { this.#withhold('reply_expired'); continue; }
-      // 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
-      const answer = stopRecordReply(ask.id, authorityRead(ledger));
-      if (answer === null) this.#withhold('stop_prepared');
-      else this.#channel.answer('stop_record', answer);
+      if (!live()) this.#withhold('lock_expired');
+      else if (this.#clock() >= ask.expiresAt) this.#withhold('reply_expired');
+      else {
+        // 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
+        const answer = stopRecordReply(ask.id, authorityRead(ledger));
+        if (answer === null) this.#withhold('stop_prepared');
+        else this.#channel.answer('stop_record', answer);
+      }
+      ask.done();
     }
     return 'answered';
   }
@@ -634,23 +648,33 @@ export class StopFollower {
   // 못함), 그 밖의 값, 답 없음(시간 초과·끊김), pending은 답하지 않는다: 풀린 감독에 옛 정지를 주면 같은 세대를 다시 정지로 적는다.
   // 실행 세대의 답은 이 판정에만 쓰고 현관의 실행 세대로 받지 않는다.
   // 대조를 마치면 답하기 직전에 원장 잠금 안에서 대상을 다시 본다(#decide). 기다리는 사이 대상이 바뀌었으면 남은 물음을 새 대상의 대조로 넘긴다.
+  // 보류는 그 대상으로 합류한(또는 넘어온) 물음에만 한다. 대조하는 사이 다른 대상(새 세대, 관리자 재시도로 바뀐 시도)을 원장 잠금 안에서
+  // 본 물음은 옛 작업이 pending이라는 이유로 버리지 않고 자기 대상으로 대조한다: 그 대상은 지금 감독이 바로 답할 수 있다.
   // 함정: #reconciling은 이 함수의 finally에서 내린다. 남은 물음을 본 마지막 검사와 같은 동기 구간이라, 그 뒤에 온 물음은 새 재대조를 띄운다.
   async #reconcile(first: Target): Promise<void> {
     try {
       let target = first;
       for (;;) {
         const settled = await this.#settleTarget(target);
-        if (settled === 'withheld') { this.#asks = []; return; }
-        const next = await this.#answerAsks(target);
-        if (next === null) {
-          if (settled === 'not_applied') this.#resendSoon();
-          return;
+        let next: Target | null;
+        if (settled === 'withheld') {
+          const mine = this.#asks.filter(ask => sameTarget(ask.target, target));
+          this.#asks = this.#asks.filter(ask => !mine.includes(ask));
+          for (const ask of mine) ask.done();
+          next = this.#asks[0]?.target ?? null;
+          if (next === null) return;
+        } else {
+          next = await this.#answerAsks(target);
+          if (next === null) {
+            if (settled === 'not_applied') this.#resendSoon();
+            return;
+          }
         }
         this.#deps.log('olive_link_stop_record_retarget', { connection: this.#channel.id, generation: next.generation, attempt: next.attempt });
         target = next;
       }
     } catch (error) {
-      this.#asks = [];
+      for (const ask of this.#asks.splice(0)) ask.done();
       throw error;
     } finally {
       this.#reconciling = false;
@@ -698,9 +722,11 @@ export class StopFollower {
       if (step === 'answered') continue;
       if (step === 'unreadable' || step === 'jobs_unreadable') {
         this.#withhold(step === 'unreadable' ? 'ledger_unreadable' : step);
-        this.#asks = [];
+        for (const ask of [...asks, ...this.#asks.splice(0)]) ask.done();
         return null;
       }
+      // 잠금 안에서 본 지금 원장의 대상으로 넘긴다. 그 대상의 보류는 이 물음들에도 적용된다.
+      for (const ask of asks) ask.target = step;
       this.#asks.unshift(...asks);
       return step;
     }
