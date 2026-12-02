@@ -914,7 +914,8 @@ test('clock-end-error: 읽기 끝의 만료를 하한에 남기지 못하면 실
     const stored = await raw.put(BYTES, T0);
     clock.now = END;
     fail = true;
-    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    // 지난 입력을 본 시각을 하한에 남기지 못하면 expired가 아니라 그 저장소 오류다.
+    await rejects(raw.put(BYTES, T0), { reason: 'io', stage: 'clock' });
     assert.deepEqual(await floors(dirs), [T0, T0]);
     // 하한에 못 남긴 시각보다 이른 시계로는 같은 인스턴스가 열지 않는다.
     clock.now = END - 1;
@@ -1095,8 +1096,8 @@ test('믿지 못할 시계: 표식을 다시 만든 뒤 표식보다 이른 시�
     assert.deepEqual(await store(dirs, { clock: { now: END } }).purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
     assert.deepEqual(await floors(dirs), [T0, T0]);
     assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[id], [id]]);
-    // 지난 입력을 거절할 때도 표식보다 이른 시계는 하한에 남기지 않는다.
-    await rejects(store(dirs, { clock: { now: END } }).put(BYTES, T0), { reason: 'expired' });
+    // 지난 입력을 거절할 때도 표식보다 이른 시계는 하한에 남기지 않고, 판정 근거를 확인하지 못했으니 expired가 아니라 clock_regressed다.
+    await rejects(store(dirs, { clock: { now: END } }).put(BYTES, T0), { reason: 'clock_regressed' });
     assert.deepEqual(await floors(dirs), [T0, T0]);
   });
 });
@@ -1138,7 +1139,7 @@ test('만료 관측 닫기: 어느 하한에도 남기지 못한 시각이 있�
     const stored = await raw.put(BYTES, T0);
     clock.now = END;
     fail = true;
-    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    await rejects(raw.put(BYTES, T0), { reason: 'io', stage: 'clock' });
     await rejects(raw.close(), { reason: 'io', stage: 'clock' });
     assert.deepEqual(await floors(dirs), [T0, T0]);
     clock.now = END - 1;
@@ -1158,7 +1159,7 @@ test('만료 관측 닫기: 어느 하한에도 남기지 못한 시각이 있�
     await raw.put(BYTES, T0);
     clock.now = END;
     fail = true;
-    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    await rejects(raw.put(BYTES, T0), { reason: 'io', stage: 'clock' });
     fail = false;
     await raw.close();
     assert.deepEqual(await floors(dirs), [END, END]);
@@ -1197,7 +1198,7 @@ test('같은 장치의 만료 입력: 정상 입력처럼 거절 경로에서도
   await withDirs(async dirs => {
     const raw = store(dirs, { clock: { now: END }, device: 'default' });
     await rejects(raw.put(BYTES, END - 1), { reason: 'same_device' });
-    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    await rejects(raw.put(BYTES, T0), { reason: 'same_device' });
     for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual(await readdir(path), [FRONT_RAW_MARKER_FILE]);
   });
 });
@@ -1254,7 +1255,7 @@ test('내구 하한으로만 지우기: 만료 관측을 두 하한에 남기지
     const stored = await raw.put(BYTES, T0);
     clock.now = END;
     failFloor = true;
-    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    await rejects(raw.put(BYTES, T0), { reason: 'io', stage: 'clock' });
     clock.now = Number.NaN;
     assert.deepEqual(await raw.purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
     assert.deepEqual(await floors(dirs), [T0, T0]);
@@ -1275,8 +1276,9 @@ test('시작 표본: 일반 읽기는 처음 본 실제 시계로 판정하고, 
     live.set(dirs, raw);
     const stored = await raw.put(BYTES, T0);
     clock.now = END - 1;
+    // 첫 표본(END)이 기한이라 가리고 하한에 남긴다. 끝 표본이 그보다 이르면 되감긴 것이다.
     samples.push(END, END - 1, END - 1);
-    assert.equal(await raw.read(stored.ref), null);
+    await rejects(raw.read(stored.ref), { reason: 'clock_regressed' });
     assert.deepEqual(await floors(dirs), [END, END]);
   });
   await withDirs(async dirs => {
@@ -1409,6 +1411,44 @@ const sources = (readdirSync(SRC, { recursive: true }) as string[]).filter(name 
 const edges = sources.flatMap(source => moduleSpecifiers(source.text).filter(spec => spec.startsWith('.'))
   .map(spec => ({ from: source.name, to: posix.normalize(posix.join(posix.dirname(source.name), spec)).replace(/\.js$/, '.ts') })));
 const NEW_MODULES = ['front-raw-store.ts', 'front-raw-bytes.ts', 'front-raw-config.ts'];
+
+test('닫기 반환값: 한쪽 하한에만 남아도 close()는 성공하되 다른 쪽을 한 번 더 시도하고, 같은 장치에서 남길 수 없는 시각이 있으면 same_device로 실패한다', async () => {
+  // 읽기 끝의 만료가 주 하한에만 남고 사본 하한 rename이 실패한 상태에서 닫는다.
+  const halfRecorded = async (dirs: Dirs, copyHealsBeforeClose: boolean) => {
+    const ops: string[] = [];
+    let failCopy = false;
+    const clock = { now: T0 };
+    const raw = store(dirs, { clock, io: tracing(dirs, ops, op => failCopy && op === 'rename:copy:clock' ? 'EIO' : undefined) });
+    const stored = await raw.put(BYTES, T0);
+    clock.now = END;
+    failCopy = true;
+    await rejects(raw.read(stored.ref), { reason: 'io', stage: 'clock', dir: 'copy' });
+    assert.deepEqual([await floorOf(dirs.dir), await floorOf(dirs.copyDir)], [END, T0]);
+    failCopy = !copyHealsBeforeClose;
+    ops.length = 0;
+    return { raw, ops };
+  };
+  await withDirs(async dirs => {
+    const { raw, ops } = await halfRecorded(dirs, false);
+    assert.equal(await raw.close(), undefined);
+    assert.ok(ops.includes('rename:copy:clock'), '사본 하한을 다시 시도한다');
+    assert.deepEqual([await floorOf(dirs.dir), await floorOf(dirs.copyDir)], [END, T0]);
+  });
+  await withDirs(async dirs => {
+    const { raw } = await halfRecorded(dirs, true);
+    assert.equal(await raw.close(), undefined);
+    assert.deepEqual([await floorOf(dirs.dir), await floorOf(dirs.copyDir)], [END, END]);
+  });
+  await withDirs(async dirs => {
+    const raw = store(dirs, { clock: { now: END }, device: 'default' });
+    await rejects(raw.put(BYTES, T0), { reason: 'same_device' });
+    await rejects(raw.close(), { reason: 'same_device' });
+    await rejects(raw.close(), { reason: 'same_device' });
+    // 남기지 못한 시각은 같은 쌍의 다음 보관소가 이어받는다.
+    await rejects(store(dirs, { clock: { now: END - 1 }, device: 'default' }).read(probe()), { reason: 'clock_regressed' });
+    for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual(await readdir(path), [FRONT_RAW_MARKER_FILE]);
+  });
+});
 
 test('정적(꺼짐 근거): 새 모듈 셋 밖의 운영 소스는 어떤 꼴로도 새 모듈을 가져오지 않는다', () => {
   // 읽는 꼴이 넓은지 먼저 본다.
