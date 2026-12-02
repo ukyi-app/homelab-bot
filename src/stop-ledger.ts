@@ -111,7 +111,8 @@ export const prepareRelease = (store: Store, generation: number, actor: string) 
 // live: INSERT를 내는 바로 그 동기 구간과 INSERT가 돌아온 직후에 부르는 동기 확인이다. 잠금·원장 읽기·current 안의 질의를 기다리는 사이
 // 부른 쪽의 근거가 사라질 수 있어서다(링크: 그 연결이 닫히고 새 연결이 붙음). INSERT 전에 거짓이면 쓰지 않고, INSERT 뒤에 거짓이면
 // 트랜잭션을 되돌린다. 둘 다 withheld다.
-// 함정: 커밋을 기다리는 사이는 여기서 막지 못한다. 그 쓰기가 끝나기 전에 다른 근거로 답하지 않게 하는 것은 부른 쪽의 몫이다.
+// 커밋을 기다리는 사이에도 이 트랜잭션이 표 잠금을 쥐고 있다. 그래서 같은 잠금 안에서 원장을 읽어 답하는 쪽(링크의 권위 답)은 이 쓰기가
+// 커밋되면 그 원장을, 되돌려지면 앞 원장을 본다. 잠금 없이 읽은 원장으로 답하면 이 보장이 없다.
 export const commitRelease = async (store: Store, generation: number, actor: string, current?: (s: Store) => boolean | Promise<boolean>,
   live?: () => boolean): Promise<StopStep> => {
   try {
