@@ -476,7 +476,7 @@ test('설정: 꺼짐(env 없음·OLIVE_LINK=off)이면 FRONT_RAW_* 를 읽지 �
   assert.throws(() => new FrontRawStore({ dir: '/data/raw', copyDir: '/data/raw/copy' }), (error: unknown) => error instanceof FrontRawError && error.reason === 'invalid_path');
 });
 
-// 아래는 경계마다의 시험이다(F1~F14는 경계 묶음의 이름).
+// 아래는 경계마다의 시험이다.
 const END = frontRawExpiresAt(T0);
 // 열 때·디렉터리 fsync 때 끼어들 수 있게 실제 파일 시스템 위에 갈고리를 얹는다.
 function hooked(base: FrontRawIo, hooks: { open?: (path: string, flags: number) => Promise<void> | void; dirSync?: (path: string) => Promise<void> | void }): FrontRawIo {
@@ -494,7 +494,7 @@ function hooked(base: FrontRawIo, hooks: { open?: (path: string, flags: number) 
   };
 }
 
-test('F1 시각 하한: 만료를 본 뒤 재시작한 인스턴스의 시계가 되감기면 읽기를 닫고, 주 하한을 잃어도 사본 하한이 막는다', async () => {
+test('시각 하한: 만료를 본 뒤 재시작한 인스턴스의 시계가 되감기면 읽기를 닫고, 주 하한을 잃어도 사본 하한이 막는다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };
     const stored = await store(dirs, { clock }).put(BYTES, T0);
@@ -517,7 +517,7 @@ test('F1 시각 하한: 만료를 본 뒤 재시작한 인스턴스의 시계가
   });
 });
 
-test('F2 I/O 도중 만료: 파일을 연 뒤 만료되면 읽기는 null, 사본 디렉터리 fsync 뒤 만료되면 참조 없이 두 사본을 지운다', async () => {
+test('I/O 도중 만료: 파일을 연 뒤 만료되면 읽기는 null, 사본 디렉터리 fsync 뒤 만료되면 참조 없이 두 사본을 지운다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };
     const stored = await store(dirs, { clock }).put(BYTES, T0);
@@ -537,7 +537,7 @@ test('F2 I/O 도중 만료: 파일을 연 뒤 만료되면 읽기는 null, 사�
   });
 });
 
-test('F3 머리 깨진 최종 파일: 수정 시각이 방금이어도 바로 지우고, 머리 깨진 임시 파일만 나이 문턱을 기다린다', async () => {
+test('머리 깨진 최종 파일: 수정 시각이 방금이어도 바로 지우고, 머리 깨진 임시 파일만 나이 문턱을 기다린다', async () => {
   await withDirs(async dirs => {
     const raw = store(dirs);
     const stored = await raw.put(BYTES, T0);
@@ -557,7 +557,7 @@ test('F3 머리 깨진 최종 파일: 수정 시각이 방금이어도 바로 �
   });
 });
 
-test('F4 항목별 오류: 한 파일을 열지 못해도 같은 폴더의 다른 만료 파일을 지우고, 판정 못 한 수를 따로 알린다', async () => {
+test('항목별 오류: 한 파일을 열지 못해도 같은 폴더의 다른 만료 파일을 지우고, 판정 못 한 수를 따로 알린다', async () => {
   await withDirs(async dirs => {
     const raw0 = store(dirs);
     const a = (await raw0.put(BYTES, T0)).ref.slice(10);
@@ -575,7 +575,7 @@ test('F4 항목별 오류: 한 파일을 열지 못해도 같은 폴더의 다�
   });
 });
 
-test('F5 경로 교체: 확인한 폴더가 바뀌면 참조 없이 실패하고, 조상 심링크는 거절한다', async () => {
+test('경로 교체: 확인한 폴더가 바뀌면 참조 없이 실패하고, 조상 심링크는 거절한다', async () => {
   await withDirs(async dirs => {
     const base = tracing(dirs, []);
     let swapped = false;
@@ -594,7 +594,7 @@ test('F5 경로 교체: 확인한 폴더가 바뀌면 참조 없이 실패하고
   });
 });
 
-test('F6 삭제 내구성: 지운 뒤 디렉터리 fsync가 실패하면 overdue로 남고, 다음 정리가 지울 것이 없어도 다시 fsync해야 purged로 센다', async () => {
+test('삭제 내구성: 지운 뒤 디렉터리 fsync가 실패하면 overdue로 남고, 다음 정리가 지울 것이 없어도 다시 fsync해야 purged로 센다', async () => {
   await withDirs(async dirs => {
     const ops: string[] = [];
     let fail = false;
@@ -623,7 +623,7 @@ test('F6 삭제 내구성: 지운 뒤 디렉터리 fsync가 실패하면 overdue
   });
 });
 
-test('F7 멈춘 쓰기: 쓰기가 한 시간 넘게 멈춰도 같은 보관소의 정리는 쓰기가 끝난 뒤에 돌아 그 임시 파일을 지우지 않고, 둘째 보관소는 열리지 않는다', async () => {
+test('멈춘 쓰기: 쓰기가 한 시간 넘게 멈춰도 같은 보관소의 정리는 쓰기가 끝난 뒤에 돌아 그 임시 파일을 지우지 않고, 둘째 보관소는 열리지 않는다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };
     const base = tracing(dirs, []);
@@ -656,7 +656,7 @@ test('F7 멈춘 쓰기: 쓰기가 한 시간 넘게 멈춰도 같은 보관소�
   });
 });
 
-test('F9 잊기: 새 인스턴스의 시계를 모르거나 표식 초기화보다 이르더라도 두 폴더에서 지운다', async () => {
+test('잊기: 새 인스턴스의 시계를 모르거나 표식 초기화보다 이르더라도 두 폴더에서 지운다', async () => {
   await withDirs(async dirs => {
     const a = await store(dirs).put(BYTES, T0);
     const b = await store(dirs).put(BYTES, T0);
@@ -669,7 +669,7 @@ test('F9 잊기: 새 인스턴스의 시계를 모르거나 표식 초기화보�
   });
 });
 
-test('F14 인용 배열: 길이를 한 번 잡고 숫자 인덱스로만 검증·복사한다(자체 이터레이터·접근자 무시)', () => {
+test('인용 배열: 길이를 한 번 잡고 숫자 인덱스로만 검증·복사한다(자체 이터레이터·접근자 무시)', () => {
   const odd = ['a'];
   Object.defineProperty(odd, Symbol.iterator, { value: function* () { yield 'x'; yield 'y'; } });
   assert.equal(frontRawBytes({ request: '', quoted: odd }).toString('utf8'), '{"v":1,"request":"","quoted":["a"]}');
@@ -1363,6 +1363,109 @@ test('내구성 기억: 하한을 여러 번 올려도 폴더마다 지금 하�
     const durable = Reflect.get(raw, 'durable') as Record<string, { value: number }>;
     assert.deepEqual(Object.keys(durable).sort(), ['copy', 'primary']);
     assert.deepEqual([durable.primary!.value, durable.copy!.value], [T0 + 15, T0 + 15]);
+  });
+});
+
+test('잊기 오류 뒤 기록: 지우기가 한 번 실패해도 같은 잊기가 두 하한에 남은 시각을 따로 남기고 첫 오류를 돌려준다', async () => {
+  await withDirs(async dirs => {
+    let tick = T0;
+    let armed = false;
+    let failed = false;
+    let renames = 0;
+    const raw = store(dirs, { clock: { get now() { return tick++; } } as { now: number }, io: { ...SYSTEM,
+      rename: async (from, to) => { if (armed) renames++; return rename(from, to); },
+      unlink: async path => {
+        if (armed && !failed) { failed = true; throw errno('EIO'); }
+        return unlink(path);
+      } } });
+    assert.equal(await raw.read(probe()), null);
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+    armed = true;
+    await rejects(raw.forget(probe()), { reason: 'io', stage: 'unlink', dir: 'primary' });
+    assert.equal(renames, 2);
+    assert.deepEqual(await floors(dirs), [T0 + 1, T0 + 1]);
+  });
+});
+
+test('두 하한 사이의 시계: 늦은 하한보다 이른 시계는 지난 입력·일반 읽기 모두 clock_regressed이고, 거절한 표본은 닫기에서도 쓰지 않는다', async () => {
+  const floorText = (seenAt: number) => `${JSON.stringify({ format: 'homelab-bot-front-raw-clock', version: 1, seenAt: String(seenAt).padStart(16, '0') })}\n`;
+  for (const run of [(raw: FrontRawStore) => raw.put(BYTES, T0 + 10 - 168 * HOUR), (raw: FrontRawStore) => raw.read(probe())]) {
+    await withDirs(async dirs => {
+      await writeFile(join(dirs.dir, FRONT_RAW_CLOCK_FILE), floorText(T0), { mode: 0o600 });
+      await writeFile(join(dirs.copyDir, FRONT_RAW_CLOCK_FILE), floorText(T0 + 20), { mode: 0o600 });
+      const raw = store(dirs, { clock: { now: T0 + 10 } });
+      await rejects(run(raw), { reason: 'clock_regressed' });
+      assert.deepEqual(await floors(dirs), [T0, T0 + 20]);
+      assert.equal(await raw.close(), undefined);
+      assert.deepEqual(await floors(dirs), [T0, T0 + 20]);
+    });
+  }
+});
+
+test('먼저 얻은 가림 시각: 호출자가 부르기 전에 얻은 at이 실제 시계보다 조금 일러도 가림으로만 쓰고, 앞서 본 시각보다 이르면 clock_regressed다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const raw = store(dirs, { clock });
+    const stored = await raw.put(BYTES, T0);
+    clock.now = T0 + 11;
+    assert.equal((await raw.read(stored.ref, T0 + 10))?.digest, stored.digest);
+    assert.equal(await raw.read(stored.ref, END), null);
+    await rejects(raw.read(stored.ref, T0 + 10), { reason: 'clock_regressed' });
+    assert.deepEqual(await floors(dirs), [T0 + 11, T0 + 11]);
+  });
+});
+
+test('쓰기 실패의 폐기: 부모 조회가 한 번 실패해도 방금 만든 빈 임시 파일을 지우고, 다시 연 폴더 핸들의 닫기 오류는 폐기 미확인이다', async () => {
+  await withDirs(async dirs => {
+    let armed = false;
+    const raw = store(dirs, { io: { ...SYSTEM,
+      open: async (path, flags, mode) => {
+        if (flags & constants.O_CREAT && path.startsWith(`${dirs.dir}/.`) && path.endsWith('.tmp')) armed = true;
+        return open(path, flags, mode);
+      },
+      lstat: async path => {
+        if (armed && path === dirs.dir) { armed = false; throw errno('EIO'); }
+        return lstat(path, { bigint: true });
+      } } });
+    await rejects(raw.put(BYTES, T0), { reason: 'io', stage: 'write', dir: 'primary', discarded: true });
+    assert.deepEqual(await contents(dirs.dir), []);
+  });
+  await withDirs(async dirs => {
+    let calls = 0;
+    let discarding = false;
+    let failures = 0;
+    const raw = store(dirs, { clock: { get now() { return ++calls === 1 ? END - 1 : END; } } as { now: number }, io: { ...SYSTEM,
+      unlink: async path => {
+        if (FRONT_RAW_REF.test(`front-raw/${path.split('/').pop()}`)) discarding = true;
+        return unlink(path);
+      },
+      open: async (path, flags, mode) => {
+        const handle = await open(path, flags, mode);
+        if (discarding && path === dirs.dir && !failures) {
+          const close = handle.close.bind(handle);
+          handle.close = async () => { await close(); failures++; throw errno('EIO'); };
+        }
+        return handle;
+      } } });
+    await rejects(raw.put(BYTES, T0), { reason: 'expired_during_write', discarded: false });
+    assert.equal(failures, 1);
+    assert.deepEqual(await contents(dirs.dir), []);
+  });
+});
+
+test('표식 핸들의 공간 부족: 표식 닫기의 EDQUOT도 no_space다', async () => {
+  await withDirs(async dirs => {
+    let failed = false;
+    const raw = store(dirs, { io: { ...SYSTEM, open: async (path, flags, mode) => {
+      const handle = await open(path, flags, mode);
+      if (path === join(dirs.dir, FRONT_RAW_MARKER_FILE) && !failed) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => { await close(); failed = true; throw errno('EDQUOT'); };
+      }
+      return handle;
+    } } });
+    await rejects(raw.put(BYTES, T0), { reason: 'no_space', stage: 'verify', dir: 'primary', code: 'EDQUOT' });
+    assert.ok(failed);
   });
 });
 
