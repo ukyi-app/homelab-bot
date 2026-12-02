@@ -326,8 +326,13 @@ test('읽기 닫음: 머리 없음·머리 깨짐·원문과 digest 불일치, �
     await writeFile(file(2), data);
     for (const i of [0, 1, 2]) await rejects(raw.read(items[i]!.ref), { reason: 'corrupt' });
     await rejects(raw.read(items[3]!.ref, Number.NaN), { reason: 'clock_unknown' });
+    // 넘긴 시각(at)은 가림을 앞당기기만 하고 믿은 시각으로 남지 않는다. 실제 시계가 믿은 시각보다 이르면 닫는다.
     assert.ok(await raw.read(items[3]!.ref, clock.now + 1000));
-    await rejects(raw.read(items[3]!.ref, clock.now + 999), { reason: 'clock_regressed' });
+    assert.ok(await raw.read(items[3]!.ref, clock.now + 999));
+    clock.now -= 1;
+    await rejects(raw.read(items[3]!.ref), { reason: 'clock_regressed' });
+    await rejects(raw.read(items[3]!.ref, clock.now + 1000), { reason: 'clock_regressed' });
+    clock.now += 1;
     // 재시작한 새 인스턴스가 파일의 받은 때보다 이른 시계를 보면 닫는다.
     const restarted = store(dirs, { clock: { now: T0 + 5 * HOUR } });
     await rejects(restarted.read(items[3]!.ref), { reason: 'clock_regressed' });
@@ -393,8 +398,11 @@ test('정리: 머리의 기한으로만 지우고 짝 없는 사본·진행 중 
     assert.deepEqual(await raw.purgeExpired(at - 1), { purged: 2, overdue: 0, unreadable: 0, complete: true });
     // a 두 파일, 묵은 임시 파일.
     assert.deepEqual(await raw.purgeExpired(at), { purged: 3, overdue: 0, unreadable: 0, complete: true });
-    assert.equal(await raw.read(a.ref, at), null);
-    assert.ok(await raw.read(b.ref, at));
+    // 원문을 내주는 읽기는 실제 시계가 정리가 남긴 하한(at)에 닿은 뒤에만 연다.
+    await rejects(raw.read(b.ref, at), { reason: 'clock_regressed' });
+    clock.now = at;
+    assert.equal(await raw.read(a.ref), null);
+    assert.ok(await raw.read(b.ref));
     assert.deepEqual(await contents(dirs.dir), [b.ref.slice(10), 'keep.txt'].sort());
     assert.ok((await contents(dirs.copyDir)).includes(c.ref.slice(10)));
     assert.ok((await contents(dirs.copyDir)).includes(`.${freshId}.tmp`));
@@ -1207,6 +1215,138 @@ test('생성 뒤 폴더 교체: 임시 파일을 만든 직후 폴더가 바뀌�
     await rejects(raw.put(BYTES, T0), { reason: 'replaced', dir: 'copy', discarded: false });
     assert.equal((await readdir(parked)).filter(name => name.startsWith('.') && name.endsWith('.tmp')).length, 1);
     assert.deepEqual(await contents(dirs.dir), []);
+  });
+});
+
+test('미확인 만료 관측: 두 표식을 잠깐 못 읽는 동안의 지난 입력은 expired가 아니라 저장소 오류이고, 관측은 남아 close()가 두 하한에 남긴다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    let unavailable = false;
+    const raw = store(dirs, { clock, io: { ...SYSTEM, open: async (path, flags, mode) => {
+      if (unavailable && path.endsWith(`/${FRONT_RAW_MARKER_FILE}`)) throw errno('EIO');
+      return open(path, flags, mode);
+    } } });
+    const stored = await raw.put(BYTES, T0);
+    clock.now = END;
+    unavailable = true;
+    await rejects(raw.put(BYTES, T0), { reason: 'io', stage: 'verify', dir: 'primary' });
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+    // 남기지 못한 관측보다 이른 시계로는 같은 보관소도 열지 않는다.
+    clock.now = END - 1;
+    await rejects(raw.read(stored.ref), { reason: 'clock_regressed' });
+    unavailable = false;
+    clock.now = END;
+    await raw.close();
+    assert.deepEqual(await floors(dirs), [END, END]);
+    clock.now = END - 1;
+    await rejects(store(dirs, { clock }).read(stored.ref), { reason: 'clock_regressed' });
+  });
+});
+
+test('내구 하한으로만 지우기: 만료 관측을 두 하한에 남기지 못한 뒤 시계를 모르면, 메모리의 시각으로 원문을 지우지 않는다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    let failFloor = false;
+    const raw = store(dirs, { clock, io: { ...SYSTEM, rename: async (from, to) => {
+      if (failFloor && to.endsWith(`/${FRONT_RAW_CLOCK_FILE}`)) throw errno('EIO');
+      return rename(from, to);
+    } } });
+    const stored = await raw.put(BYTES, T0);
+    clock.now = END;
+    failFloor = true;
+    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    clock.now = Number.NaN;
+    assert.deepEqual(await raw.purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+    const id = stored.ref.slice(10);
+    assert.deepEqual([(await contents(dirs.dir)).includes(id), (await contents(dirs.copyDir)).includes(id)], [true, true]);
+    // 하한에 남긴 뒤에는 그 하한으로 지운다.
+    failFloor = false;
+    assert.deepEqual(await raw.purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: false });
+    assert.deepEqual(await floors(dirs), [END, END]);
+  });
+});
+
+test('시작 표본: 일반 읽기는 처음 본 실제 시계로 판정하고, 넘긴 시각이 있어도 실제 시계가 받은 때·하한보다 이르면 닫는다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const samples: number[] = [];
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => samples.length ? samples.shift()! : clock.now, sameDevice: sameInode, log: () => {} });
+    live.set(dirs, raw);
+    const stored = await raw.put(BYTES, T0);
+    clock.now = END - 1;
+    samples.push(END, END - 1, END - 1);
+    assert.equal(await raw.read(stored.ref), null);
+    assert.deepEqual(await floors(dirs), [END, END]);
+  });
+  await withDirs(async dirs => {
+    const clock = { now: T0 + 100 };
+    const raw = store(dirs, { clock });
+    const stored = await raw.put(BYTES, T0 + 100);
+    const at = clock.now;
+    clock.now -= 1;
+    await rejects(raw.read(stored.ref, at), { reason: 'clock_regressed' });
+    await rejects(raw.read(stored.ref), { reason: 'clock_regressed' });
+  });
+});
+
+test('넘긴 시각은 하한이 아니다: 실제 시계보다 늦은 at로 읽어도 하한에 남기지 않고, 그 뒤 정리도 at로 지우지 않는다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const raw = store(dirs, { clock });
+    const stored = await raw.put(BYTES, T0);
+    assert.equal(await raw.read(stored.ref, END), null);
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+    assert.ok(await raw.read(stored.ref));
+    assert.deepEqual(await raw.purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: true });
+    assert.deepEqual(await contents(dirs.dir), [stored.ref.slice(10)]);
+  });
+});
+
+test('장치 비교 불가: 실제 같은 장치에서 사본 표식을 못 읽는 동안의 지난 입력은 저장소 오류이고 어느 폴더에도 하한을 만들지 않는다', async () => {
+  await withDirs(async dirs => {
+    let unavailable = false;
+    const raw = store(dirs, { clock: { now: END }, device: 'default', io: { ...SYSTEM, open: async (path, flags, mode) => {
+      if (unavailable && path === join(dirs.copyDir, FRONT_RAW_MARKER_FILE)) throw errno('EIO');
+      return open(path, flags, mode);
+    } } });
+    await rejects(raw.put(BYTES, END), { reason: 'same_device' });
+    unavailable = true;
+    await rejects(raw.put(BYTES, T0), { reason: 'io', dir: 'copy' });
+    for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual(await readdir(path), [FRONT_RAW_MARKER_FILE]);
+    // 정리도 비교하지 못한 쌍·같은 장치 쌍에는 하한을 쓰지 않는다.
+    assert.equal((await raw.purgeExpired()).complete, false);
+    unavailable = false;
+    assert.equal((await raw.purgeExpired()).complete, false);
+    for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual(await readdir(path), [FRONT_RAW_MARKER_FILE]);
+  });
+});
+
+test('부른 때의 입력: 호출자가 같은 버퍼를 다시 써도 앞선 요청은 부른 때의 바이트를 저장한다', async () => {
+  await withDirs(async dirs => {
+    const raw = store(dirs);
+    const input = Buffer.from('first');
+    const first = raw.put(input, T0);
+    input.write('later');
+    const second = raw.put(input, T0);
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal((await raw.read(a.ref))?.bytes.toString(), 'first');
+    assert.equal((await raw.read(b.ref))?.bytes.toString(), 'later');
+    assert.notEqual(a.digest, b.digest);
+  });
+});
+
+test('고정한 경로: 호출자가 생성 뒤 설정 객체를 고쳐도 close()는 처음 잡은 두 경로를 놓는다', async () => {
+  await withDirs(async dirs => {
+    const options = { dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: sameInode, log: () => {} };
+    const raw = new FrontRawStore(options);
+    assert.equal(await raw.read(probe()), null);
+    options.copyDir = join(dirs.root, 'another-copy');
+    options.dir = join(dirs.root, 'another-primary');
+    await raw.close();
+    const next = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: sameInode, log: () => {} });
+    live.set(dirs, next);
+    assert.equal(await next.read(probe()), null);
   });
 });
 
