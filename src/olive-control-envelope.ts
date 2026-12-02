@@ -49,7 +49,8 @@ export interface Job {
 }
 
 // 이 연결에서 실제로 실어 보내고 답을 기다리는 요청. 답을 받아들이면 지우고, 연결이 끝나면 모두 버린다.
-// body는 답이 요청 본문의 값을 되풀이하는 동작(candidate_fetch)에만 쓴다: 그 요청에 실어 보낸 본문이다. 없으면 그 답은 reply_mismatch다.
+// body는 답이 요청 본문의 값을 되풀이하는 동작(candidate_fetch, observation_lookup)에만 쓴다: 그 요청에 실어 보낸 본문이다. 없으면 그 답은
+// reply_mismatch다. observation_lookup은 답의 view·target을 이 본문과 대조하므로 refused 답도 본문이 있어야 받는다.
 export interface AwaitedRequest {
   action: string;
   job: Job | null;

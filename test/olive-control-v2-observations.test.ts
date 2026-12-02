@@ -197,7 +197,11 @@ test('정책이 어긋난 연결에서는 둘 다 policy_mismatch, 접수가 닫
 });
 
 test('가장 큰 답(경보 16 × 서비스 16, 이름 63자)의 봉투도 바이트 틀(64KiB) 안에 들고, 칸 이름은 금지 이름과 겹치지 않는다', () => {
-  const group = { ...alert(Array.from({ length: OBSERVATION_ALERT_SERVICES_MAX }, (_, i) => name(OBSERVATION_SERVICE_NAME_MAX - 2) + String(i).padStart(2, '0'))) };
+  // 상태와 시각도 허용되는 가장 긴 값(resolved, Number.MAX_SAFE_INTEGER)으로 채운다.
+  const group = {
+    ...alert(Array.from({ length: OBSERVATION_ALERT_SERVICES_MAX }, (_, i) => name(OBSERVATION_SERVICE_NAME_MAX - 2) + String(i).padStart(2, '0'))),
+    status: 'resolved', updated_at: Number.MAX_SAFE_INTEGER,
+  };
   const body = {
     in_reply_to: uuidOf(1), view: 'alerts', target: { input_job_id: INPUT },
     observation: { state: 'observed', alerts: Array(OBSERVATION_ALERTS_MAX).fill(group), truncated: false },
@@ -205,6 +209,8 @@ test('가장 큰 답(경보 16 × 서비스 16, 이름 63자)의 봉투도 바�
   assert.equal(answer('alerts', body.target, body.observation), 'ok');
   const size = Buffer.byteLength(JSON.stringify(sealed('front-door', 'observation_reply', body)), 'utf8');
   assert.ok(size <= MAX_MESSAGE_BYTES, String(size));
+  // olive 시험의 가장 큰 사례(경보 보기)와 같은 꼴이다. 머리·서명·ID의 길이가 고정이라 값이 흔들리지 않는다.
+  assert.equal(size, 19_903);
   const forbidden = new Set<string>([...COMMON_FORBIDDEN_FIELD_NAMES, ...SUPERVISOR_FORBIDDEN_FIELD_NAMES]);
   for (const field of ['view', 'input_job_id', 'target', 'service', 'publication_job_id', 'in_reply_to', 'observation', 'state', 'observed_at',
     'statuses', 'inputs', 'intake', 'stage', 'seq', 'stop_cause', 'truncated', 'alerts', 'group_digest', 'status', 'services', 'updated_at',

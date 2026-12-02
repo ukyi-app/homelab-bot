@@ -21,7 +21,8 @@ export const CANDIDATE_MAX_BYTES = 1024 * 1024;
 export const CANDIDATE_MAX_CHUNKS = CANDIDATE_MAX_BYTES / CANDIDATE_CHUNK_MAX_BYTES;
 
 // 관측 조회(observation_lookup·observation_reply)의 받는 쪽 경계. 모두 본문 해석에서 강제한다. 서비스 이름은 Kubernetes 이름 한 칸의
-// 길이, 상태 목록은 현관 조회 템플릿의 행 수 상한과 같다. 목록이 상한보다 길면 현관이 최근 것부터 싣고 truncated로 알린다.
+// 길이, 상태 목록은 현관 조회 템플릿의 행 수 상한과 같다. 입력·경보 묶음 목록이 상한보다 길면 현관이 최근 것부터 싣고 truncated로 알린다.
+// 경보 하나의 서비스 목록은 예외다: 넘치면 이름순 앞 16개를 싣고 truncated를 true로 한다. 잘리기 전 목록을 모르므로 검증기는 이 순서를 가르지 못한다.
 export const OBSERVATION_SERVICE_NAME_MAX = 63;
 export const OBSERVATION_STATUSES_MAX = 200;
 export const OBSERVATION_ALERTS_MAX = 16;
