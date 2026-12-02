@@ -16,7 +16,7 @@ import { OliveLink } from '../src/olive-link.js';
 import type { LinkPeriods } from '../src/olive-link.js';
 import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
-import { planStop, StopFollower } from '../src/olive-link-stop.js';
+import { planStop, PREPARE_UNCONFIRMED_AFTER, StopFollower } from '../src/olive-link-stop.js';
 import type { StopChannel } from '../src/olive-link-stop.js';
 import { intakeOpen, readStopLedger } from '../src/stop-ledger.js';
 import { Store } from '../src/store.js';
@@ -598,6 +598,68 @@ test('재대조: 조회로 released를 확인해 작업 표에 적은 직후 작
   }
 });
 
+test('재대조: 조회의 released를 작업 표에 적지 못했고(다른 연결이 먼저 확정) 저장된 결과가 다르거나 읽지 못하면 원장 확정도 답도 보류한다', async () => {
+  for (const kase of ['conflict', 'unreadable'] as const) {
+    const local = await reconcileFixture();
+    let failStoredRead = false;
+    const db: Database = {
+      query: async <R>(sql: string, params?: unknown[]) => {
+        if (sql.startsWith("UPDATE front_link_jobs SET state = 'confirmed'")) {
+          // 이 답을 적기 직전에 다른 연결이 같은 작업을 refused로 확정했다.
+          await local.db.query("UPDATE front_link_jobs SET state='confirmed', outcome='refused', settled_at=3 WHERE action='release_commit'");
+          failStoredRead = kase === 'unreadable';
+        }
+        if (failStoredRead && sql.includes('FROM front_link_jobs WHERE job_id')) throw new Error('injected_read_failure');
+        return local.db.query<R>(sql, params);
+      },
+      transaction: (fn, deadline) => local.db.transaction(fn, deadline),
+    };
+    const logs: { event: string; fields: Record<string, unknown> }[] = [];
+    const t = fakeChannel(() => ({ state: 'confirmed', result: { outcome: 'released' } }), 2);
+    const follower = unitFollower(db, t.channel, logs);
+    try {
+      await follower.stopRecordLookup(ASK_1);
+      await waitFor(() => t.answers.length > 0 || logs.some(l => l.event === 'olive_link_stop_record_withheld'), 2000);
+      await settle(50);
+      assert.deepEqual(t.answers, [], kase);
+      assert.equal(await ledgerPhase(local.db), 'release_prepared:1', kase);
+      assert.deepEqual(logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason),
+        [kase === 'conflict' ? 'job_conflict' : 'jobs_unreadable']);
+      assert.ok(logs.some(l => l.event === (kase === 'conflict' ? 'olive_link_job_conflict' : 'olive_link_job_unreadable')), kase);
+    } finally {
+      t.close();
+    }
+  }
+});
+
+test('재대조: 조회의 released를 작업 표에 적은 뒤 원장에 적기 전에 그 연결이 닫히면 원장을 바꾸지 않고, 다음 연결의 따라잡기가 표의 released로 적는다', async () => {
+  const local = await reconcileFixture();
+  let t!: ReturnType<typeof fakeChannel>;
+  const db: Database = {
+    query: async <R>(sql: string, params?: unknown[]) => {
+      const result = await local.db.query<R>(sql, params);
+      if (sql.startsWith("UPDATE front_link_jobs SET state = 'confirmed'")) t.close();
+      return result;
+    },
+    transaction: (fn, deadline) => local.db.transaction(fn, deadline),
+  };
+  const logs: { event: string; fields: Record<string, unknown> }[] = [];
+  t = fakeChannel(() => ({ state: 'confirmed', result: { outcome: 'released' } }), 2);
+  const follower = unitFollower(db, t.channel, logs);
+  await follower.stopRecordLookup(ASK_1);
+  await waitFor(() => logs.some(l => l.event === 'olive_link_release_unrecorded' || l.event === 'olive_link_released'), 2000);
+  assert.deepEqual(logs.filter(l => l.event === 'olive_link_release_unrecorded').map(l => l.fields.reason), ['connection_closed']);
+  assert.deepEqual([t.answers, await ledgerPhase(local.db)], [[], 'release_prepared:1']);
+  assert.equal((await readLinkJobs(local.db, 1))!.find(j => j.action === 'release_commit')?.outcome, 'released');
+  const next = fakeChannel(() => ({ state: 'confirmed', result: { outcome: 'released' } }), 2);
+  try {
+    unitFollower(db, next.channel, logs).kick();
+    await waitFor(async () => (await ledgerPhase(local.db)) === 'released:1', 2000);
+  } finally {
+    next.close();
+  }
+});
+
 test('재대조: 정지 기록 물음의 첫 원장 읽기만 실패하면 답하지 않고(다시 읽어 일반 답으로 넘어가지 않는다), 다음 물음에서 열린 release_commit을 정상 재대조한다', async () => {
   const local = await reconcileFixture();
   let ledgerReads = 0;
@@ -663,7 +725,7 @@ test('재연결 조회를 기다리는 사이 새 정지: release_commit(1)의 j
   }
 });
 
-test('감독만 풀기 준비 전 사본으로 복구: 같은 release_commit이 generation_mismatch로 거듭 거절되면 갈라짐을 한 번만 적고, off는 새 시도를 열지 않으며 관리자 on → off로 새 세대에서 풀린다', async () => {
+test('감독만 풀기 준비 전 사본으로 복구(사본 대조·보류 해제와 복원이 끝난 감독): 같은 release_commit이 generation_mismatch로 거듭 거절되면 준비 미확인을 한 번만 적고, off는 새 시도를 열지 않으며 관리자 on → off로 새 세대에서 풀린다', async () => {
   const h = await harness();
   await h.admin('on');
   await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
@@ -673,6 +735,8 @@ test('감독만 풀기 준비 전 사본으로 복구: 같은 release_commit이 
   const prepareJob = (await h.jobs(1)).find(j => j.action === 'release_prepare')!;
   assert.deepEqual([prepareJob.outcome, prepareJob.preparedExecutionGeneration], ['prepared', 2]);
   // 감독을 G=1 정지 뒤·풀기 준비 전의 사본으로 되돌린다: 준비 칸과 그 작업 기록이 없고 실행 세대는 1이며, 다시 떠 복원 1단계부터 한다.
+  // 선행 조건: 감독 쪽 사본 대조와 보류 해제(confirmSnapshotReconciled)가 끝난 상태다. 시험 감독에는 사본 보류가 없다. 실제 감독에 보류가
+  // 남아 있으면 새 세대의 release_prepare도 refused라 아래 수동 복구가 풀리지 않는다.
   const m = h.sup.model;
   m.prepared = null;
   m.book.delete(prepareJob.jobId);
@@ -682,41 +746,177 @@ test('감독만 풀기 준비 전 사본으로 복구: 같은 release_commit이 
   h.sup.sides.at(-1)!.socket.destroy();
   const mismatches = () => h.sup.rejected.filter(r => r === 'release_commit:generation_mismatch').length;
   await waitFor(() => mismatches() >= 3, 8000);
-  const diverged = () => h.logs.filter(l => l.event === 'olive_link_release_diverged').map(l => ({ ...l.fields, connection: undefined }));
-  assert.deepEqual(diverged(), [{ connection: undefined, generation: 1, attempt: 1, execution_generation: 2 }]);
+  const unconfirmed = () => h.logs.filter(l => l.event === 'olive_link_release_prepare_unconfirmed').map(l => ({ ...l.fields, connection: undefined }));
+  assert.deepEqual(unconfirmed(), [{ connection: undefined, generation: 1, attempt: 1, execution_generation: 2, misses: PREPARE_UNCONFIRMED_AFTER }]);
   assert.deepEqual([m.current, m.execution, m.prepared, await h.phase()], [1, 1, null, 'release_prepared:1']);
   assert.deepEqual(h.sup.effects('release_prepare').length, 1);
   // 관리자 off는 열린 시도가 있어 새 시도를 열지 않는다(링크도 스스로 열지 않는다).
   const off = await h.admin('off');
   assert.deepEqual([off.code, off.report.result], [3, 'release_pending']);
   assert.equal((await h.jobs(1)).filter(j => j.action === 'release_prepare').length, 1);
-  // 수동 복구: on으로 새 세대 2를 확정하고 off로 그 세대에서 푼다.
+  // 수동 복구: on으로 새 세대 2를 확정하고, 링크의 정지 확정(stop_commit confirmed)을 본 뒤 off로 그 세대에서 풀고, 현관 원장이 released인지 본다.
   assert.equal((await h.admin('on')).report.result, 'stopped');
   await waitFor(async () => confirmed(await h.jobs(2), 'stop_commit'), 5000);
+  assert.deepEqual(linkOf(await h.admin('status')), { step: 'stop_commit', status: 'confirmed' });
   assert.equal((await h.admin('off')).report.result, 'release_pending');
   await waitFor(async () => (await h.phase()) === 'released:2', 8000);
-  assert.deepEqual([m.current, m.execution], [2, 2]);
-  assert.equal(diverged().length, 1);
+  assert.deepEqual([m.current, m.execution, intakeOpen(await h.ledger())], [2, 2, true]);
+  assert.equal(unconfirmed().length, 1);
+});
+
+test('수동 복구 확인(사본 대조·보류 해제와 복원이 끝난 감독): on 직후 감독이 복원 1단계에서 권위 기록 G=2를 먼저 합치면 stop_prepare(2)가 generation_mismatch라 link는 stop_commit pending에 머물고, 감독의 같은 세대 정지 기록으로 확인한 뒤 낸 off가 released:2까지 간다', async () => {
+  const h = await harness();
+  await h.admin('on');
+  await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
+  const m = h.sup.model;
+  m.ignore.add('release_commit');
+  await h.admin('off');
+  await waitFor(() => h.sup.effects('release_commit').length === 1);
+  const prepare = (await h.jobs(1)).find(j => j.action === 'release_prepare')!;
+  // 풀기 준비 전 사본(대조·보류 해제는 끝남): 준비 칸과 그 작업 기록이 없다.
+  m.prepared = null;
+  m.book.delete(prepare.jobId);
+  m.ignore.clear();
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_release_prepare_unconfirmed'), 8000);
+  // 감독이 다시 떠 복원 중이라 세대를 모르는 사이 관리자가 on을 낸다.
+  m.known = false;
+  const won = await h.admin('on');
+  assert.deepEqual([won.report.result, won.report.stop?.state === 'recorded' && won.report.stop.generation], ['stopped', 2]);
+  h.sup.restoring = true;
+  h.sup.sides.at(-1)!.socket.destroy();
+  // 감독의 같은 세대 정지 기록: 복원 1단계가 현관의 권위 기록 G=2(정지)를 합쳤다.
+  await waitFor(() => m.known && m.current === 2, 8000);
+  await waitFor(() => h.sup.rejected.filter(r => r === 'stop_prepare:generation_mismatch').length >= 3, 8000);
+  assert.deepEqual(linkOf(await h.admin('status')), { step: 'stop_commit', status: 'pending' });
+  assert.equal((await h.jobs(2)).some(j => j.action === 'stop_commit' && j.state === 'confirmed'), false);
+  const off = await h.admin('off');
+  assert.deepEqual([off.code, off.report.result], [3, 'release_pending']);
+  await waitFor(async () => (await h.phase()) === 'released:2', 8000);
+  assert.deepEqual([m.current, m.execution, intakeOpen(await h.ledger())], [2, 2, true]);
+});
+
+test('준비 조회 일시 실패: 확정이 답 없이 끝나고 풀기 준비 조회가 한 번만 unknown이면 준비 미확인을 적지 않고, 관리자 명령 없이 같은 시도가 풀린다', async () => {
+  const h = await harness();
+  await h.admin('on');
+  await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
+  const m = h.sup.model;
+  m.ignore.add('release_commit');
+  await h.admin('off');
+  await waitFor(() => h.sup.effects('release_commit').length === 1);
+  const prepare = (await h.jobs(1)).find(j => j.action === 'release_prepare')!;
+  const entry = m.book.get(prepare.jobId);
+  assert.equal(entry?.result.outcome, 'prepared');
+  // 감독이 준비 기록을 한 번 읽지 못한다(실제 감독은 읽기 실패·처리기 예외도 unknown으로 답한다).
+  let failedRead = 0;
+  const get = m.book.get.bind(m.book);
+  m.book.get = (key: string) => {
+    if (key === prepare.jobId && failedRead === 0) { failedRead++; return undefined; }
+    return get(key);
+  };
+  const prepareLookups = () => h.sup.sent().filter(f => f.header.action === 'job_lookup' && f.body.job_id === prepare.jobId).length;
+  // 둘째 준비 조회가 실렸으면 첫 조회의 unknown은 이미 처리됐다.
+  await waitFor(() => prepareLookups() >= 2 || h.logs.some(l => l.event === 'olive_link_release_prepare_unconfirmed'), 8000);
+  assert.equal(failedRead, 1);
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_release_prepare_unconfirmed').length, 0);
+  assert.equal(await h.phase(), 'release_prepared:1');
+  m.ignore.clear();
+  await waitFor(async () => (await h.phase()) === 'released:1', 8000);
+  assert.deepEqual([m.execution, h.sup.effects('release_prepare').length], [2, 1]);
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_release_prepare_unconfirmed').length, 0);
+});
+
+test('두 연결 경합: 끊긴 연결의 늦은 released 확정 쓰기가 새 연결이 먼저 저장한 refused를 만나면 원장을 풀지 않는다(release_prepared:1, 접수 닫힘)', async () => {
+  const local = await localDatabase();
+  cleanup.push(() => local.pg.close());
+  let allowWrite!: () => void;
+  const gate = new Promise<void>(resolve => { allowWrite = resolve; });
+  let waiting = 0;
+  let written = 0;
+  // released 확정 쓰기만 붙든다(둘째 연결의 따라잡기와 재대조).
+  const db: Database = {
+    query: async <R>(sql: string, params?: unknown[]) => {
+      const held = sql.startsWith("UPDATE front_link_jobs SET state = 'confirmed'") && params?.[1] === 'released';
+      if (held) { waiting++; await gate; }
+      const result = await local.db.query<R>(sql, params);
+      if (held) written++;
+      return result;
+    },
+    transaction: (fn, deadline) => local.db.transaction(fn, deadline),
+  };
+  const h = await harness({ db: { pg: local.pg, db } });
+  try {
+    await h.admin('on');
+    await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
+    const m = h.sup.model;
+    m.dropReplyOnce.add('release_commit');
+    h.sup.restartOnRelease = true;
+    h.sup.onAgreed = side => { if (h.sup.sides.indexOf(side) === 1) side.send('stop_record_lookup', {}); };
+    await h.admin('off');
+    await waitFor(() => waiting >= 2, 5000);
+    const commit = (await h.jobs(1)).find(j => j.action === 'release_commit')!;
+    assert.equal(m.book.get(commit.jobId)?.result.outcome, 'released');
+    assert.equal(m.execution, 2);
+    // 감독을 풀기 준비 뒤·확정 전 사본으로 되돌리고, 새 연결에 다시 온 같은 확정은 거절로 확정하게 한다(실제 감독의 사본 보류 중 확정과 같다).
+    h.sup.onAgreed = undefined;
+    h.sup.restartOnRelease = false;
+    h.sup.restoring = true;
+    m.known = false;
+    m.execution = 1;
+    m.prepared = { kind: 'release', generation: 1 };
+    m.book.delete(commit.jobId);
+    const apply = m.apply.bind(m);
+    m.apply = (action, body) => action === 'release_commit' ? { outcome: 'refused' } : apply(action, body);
+    h.sup.sides.at(-1)!.socket.destroy();
+    await waitFor(async () => (await h.jobs(1)).find(j => j.jobId === commit.jobId)?.outcome === 'refused', 8000);
+    assert.equal(m.book.get(commit.jobId)?.result.outcome, 'refused');
+    assert.equal(await h.phase(), 'release_prepared:1');
+    allowWrite();
+    await waitFor(() => written >= 2, 3000);
+    await settle(300);
+    const record = (await h.jobs(1)).find(j => j.jobId === commit.jobId)!;
+    assert.deepEqual([record.outcome, m.execution, await h.phase(), intakeOpen(await h.ledger())], ['refused', 1, 'release_prepared:1', false]);
+  } finally {
+    allowWrite();
+  }
 });
 
 // PGlite는 연결이 하나라 두 세션의 잠금 대기를 만들 수 없다(트랜잭션 하나가 끝날 때까지 다른 질의가 모두 기다려, 잠금 문장이 없어도
-// 순서가 맞는다). 그래서 이 시험의 트랜잭션은 PGlite 트랜잭션 없이 질의를 바로 흘리고, front_stop_ledger의 표 잠금만 PostgreSQL 규칙대로
-// 흉내 낸다: LOCK TABLE ... SHARE ROW EXCLUSIVE는 다른 세션이 쥐고 있으면 그 트랜잭션이 끝날 때까지 기다리고(같은 모드끼리 충돌), 그 표에
-// 쓰는 INSERT도 다른 세션의 잠금을 기다린다(ROW EXCLUSIVE와 충돌). 보통 SELECT는 기다리지 않는다. 되돌리기는 흉내 내지 않는다.
-// 한계: 실제 PostgreSQL의 잠금 대기가 아니라 잠금 문장이 있어야 할 자리에 있는지를 본다. 실제 두 연결의 대기는 운영 DB 확인의 몫이다.
+// 순서가 맞는다). 그래서 이 시험의 트랜잭션은 PGlite 트랜잭션 없이 질의를 바로 흘리고, front_stop_ledger의 표 잠금만 PostgreSQL 표 잠금
+// 충돌표(13.2)대로 흉내 낸다: LOCK TABLE은 문장에 적힌 모드로, 그 표의 SELECT는 ACCESS SHARE, INSERT는 ROW EXCLUSIVE로 잡고, 트랜잭션
+// 안에서 잡은 모드는 그 트랜잭션이 끝날 때까지 쥔다(트랜잭션 밖 질의는 문장이 끝나면 놓는다). 다른 세션이 쥔 모드와 충돌하면 기다린다.
+// 그래서 잠금 문장을 빼거나 서로 충돌하지 않는 모드(ROW EXCLUSIVE 등)로 약하게 바꾸면 아래 순서 단언이 깨진다.
+// 한계: 되돌리기(롤백)와 미커밋 행의 격리는 흉내 내지 않는다(쓰기는 곧바로 PGlite에 들어가 다른 세션이 커밋 전에 본다). 행 잠금, 교착 감지,
+// 실제 두 연결의 대기 시간도 없다. 실제 PostgreSQL 두 연결의 대기는 운영 DB 확인의 몫이다.
+const LOCK_CONFLICTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'ACCESS SHARE': ['ACCESS EXCLUSIVE'],
+  'ROW SHARE': ['EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+  'ROW EXCLUSIVE': ['SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+  'SHARE UPDATE EXCLUSIVE': ['SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+  'SHARE': ['ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+  'SHARE ROW EXCLUSIVE': ['ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+  'EXCLUSIVE': ['ROW SHARE', 'ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+  'ACCESS EXCLUSIVE': ['ACCESS SHARE', 'ROW SHARE', 'ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE'],
+});
 class TableLock {
-  #holder: object | null = null;
+  readonly #held = new Map<object, Set<string>>();
   #waiters: (() => void)[] = [];
-  async take(session: object): Promise<void> {
-    await this.free(session);
-    this.#holder = session;
+  // LOCK TABLE 문장에 적힌 모드(차례대로).
+  readonly explicit: string[] = [];
+  #blocked(session: object, mode: string): boolean {
+    for (const [other, modes] of this.#held) {
+      if (other !== session && [...modes].some(m => LOCK_CONFLICTS[mode]!.includes(m))) return true;
+    }
+    return false;
   }
-  async free(session: object): Promise<void> {
-    while (this.#holder !== null && this.#holder !== session) await new Promise<void>(resolve => { this.#waiters.push(resolve); });
+  async take(session: object, mode: string): Promise<void> {
+    if (!LOCK_CONFLICTS[mode]) throw new Error(`unknown lock mode ${mode}`);
+    while (this.#blocked(session, mode)) await new Promise<void>(resolve => { this.#waiters.push(resolve); });
+    const modes = this.#held.get(session) ?? new Set<string>();
+    modes.add(mode);
+    this.#held.set(session, modes);
   }
   drop(session: object): void {
-    if (this.#holder !== session) return;
-    this.#holder = null;
+    if (!this.#held.delete(session)) return;
     for (const wake of this.#waiters.splice(0)) wake();
   }
 }
@@ -725,15 +925,21 @@ function lockingDatabase(local: Awaited<ReturnType<typeof localDatabase>>, lock:
   let hold = hooks.hold;
   const run = async <R>(session: object | null, sql: string, params?: unknown[]) => {
     const me = session ?? {};
-    if (sql.startsWith('LOCK TABLE front_stop_ledger')) { await lock.take(me); return { rows: [] as R[] }; }
-    if (sql.startsWith('INSERT INTO front_stop_ledger')) await lock.free(me);
-    const result = await local.db.query<R>(sql, params);
-    // 트랜잭션 안의 원장 읽기(잠금 뒤 다시 읽기 자리).
-    if (session && sql.includes('FROM front_stop_ledger ORDER BY seq DESC')) {
-      hooks.lockedRead?.();
-      if (hold) { const h = hold; hold = undefined; h.reached(); await h.held; }
+    try {
+      const explicit = /^LOCK TABLE front_stop_ledger IN ([A-Z ]+) MODE$/.exec(sql);
+      if (explicit) { lock.explicit.push(explicit[1]!); await lock.take(me, explicit[1]!); return { rows: [] as R[] }; }
+      if (sql.startsWith('INSERT INTO front_stop_ledger')) await lock.take(me, 'ROW EXCLUSIVE');
+      else if (sql.includes('FROM front_stop_ledger')) await lock.take(me, 'ACCESS SHARE');
+      const result = await local.db.query<R>(sql, params);
+      // 트랜잭션 안의 원장 읽기(잠금 뒤 다시 읽기 자리).
+      if (session && sql.includes('FROM front_stop_ledger ORDER BY seq DESC')) {
+        hooks.lockedRead?.();
+        if (hold) { const h = hold; hold = undefined; h.reached(); await h.held; }
+      }
+      return result;
+    } finally {
+      if (!session) lock.drop(me);
     }
-    return result;
   };
   return {
     query: (sql, params) => run(null, sql, params),
@@ -779,6 +985,9 @@ test('켜짐 off와 동시 on(두 세션): on이 원장 잠금을 쥔 동안 off
     assert.ok(['stop_pending', 'already_stopped'].includes(lost.report.result));
     assert.deepEqual(await readLinkJobs(local.db, 1), []);
     assert.deepEqual(await rows(), ['stop_prepared:1', 'stopped:1', 'release_prepared:1', 'stop_prepared:2', 'stopped:2']);
+    // 제품 SQL의 모드: 같은 모드끼리 충돌하고 INSERT(ROW EXCLUSIVE)와도 충돌하며 보통 SELECT와는 양립한다.
+    assert.ok(lock.explicit.length >= 2);
+    assert.deepEqual([...new Set(lock.explicit)], ['SHARE ROW EXCLUSIVE']);
   } finally {
     release();
   }
@@ -884,7 +1093,7 @@ test('계획 표: 원장 마지막 행 → 보낼 것 하나(정지 따라잡기
   assert.equal(kind(planStop(rp('released'), done, true, none, 0)), 'idle:not_stopped');
 });
 
-test('풀기 시도 판정(관리자 답 전 추천안): cli만 새 시도를 열고, 앞 시도가 refused로 확정되고 봉투 시한 + 시계 허용폭이 지났을 때만 연다', () => {
+test('풀기 시도 판정(D-230): cli만 새 시도를 열고, 앞 시도가 refused로 확정되고 봉투 시한 + 시계 허용폭이 지났을 때만 연다', () => {
   // 계약의 발급 시각 허용폭과 같다. 감독 시계가 현관보다 이만큼 늦을 수 있어, 그동안은 앞 봉투가 감독에서 아직 유효하다.
   assert.equal(CLOCK_SKEW_MS, 1000);
   assert.equal(releaseAttemptToOpen([], 'cli', 0), 1);

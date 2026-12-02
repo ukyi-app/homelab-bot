@@ -100,8 +100,8 @@ export async function insertLinkJob(db: Pick<Database, 'query'>, spec: { action:
     [jobId, spec.action, spec.stopGeneration, spec.attempt, spec.executionGeneration, requestDigest, spec.createdBy, now]);
 }
 
-// 풀기 시도를 새로 열 수 있으면 그 번호, 아니면 null. 관리자 결정 전(풀기 refused 뒤 다시 시도는 누가 여는가)의 추천안이다:
-// 관리자가 olive-stop off를 다시 낼 때(opener cli)만 연다. 링크도 매번 이 함수를 묻고, 답이 다르게 정해지면 이 함수만 바꾼다.
+// 풀기 시도를 새로 열 수 있으면 그 번호, 아니면 null. 풀기 refused 뒤 다시 시도는 관리자가 olive-stop off를 다시 낼 때(opener cli)만
+// 연다(D-230). 링크도 매번 이 함수를 묻고, 링크에는 늘 null이다(스스로 새 시도를 열지 않는다).
 // 앞 시도가 refused로 끝났고 그 시도의 행이 모두 확정이며 실은 봉투가 모두 시한을 지났을 때만 연다(v2 "같은 세대 쌍의 별개 풀기 시도").
 // 시한은 감독의 시계로 판정되고, 감독은 발급 시각이 자기 시계보다 허용폭(CLOCK_SKEW_MS)까지 앞선 봉투도 받는다. 그래서 현관 시계가 그만큼
 // 앞서 있을 수 있다고 보고, 시한에 허용폭을 더한 시각부터 연다(그 전에는 감독 시계로 앞 봉투가 아직 유효할 수 있다).

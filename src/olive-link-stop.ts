@@ -16,6 +16,8 @@ import type { Store } from './store.js';
 
 // 원장 행과 작업 행의 행위자 이름(031 actor 꼴, 032 created_by 목록과 같다).
 export const LINK_ACTOR = 'olive_link';
+// 풀기 준비 조회가 연달아 이만큼 unknown이어야 olive_link_release_prepare_unconfirmed를 적는다(#checkPrepare).
+export const PREPARE_UNCONFIRMED_AFTER = 2;
 
 export type StopPlan =
   | { kind: 'idle'; why: string }
@@ -73,8 +75,8 @@ export interface StopCounts {
   lookupTimeouts: number;
   openJobs: number;
   lastConfirmedAt: number | null;
-  // 갈라짐 기록(olive_link_release_diverged)을 이미 낸 release_commit의 job_id. 링크에 하나라 연결이 바뀌어도 같은 갈라짐을 다시 적지 않는다.
-  releaseDiverged?: string;
+  // 풀기 준비를 다시 확인하지 못한 release_commit의 job_id와 연속 횟수(#checkPrepare). 링크에 하나라 연결이 바뀌어도 이어 세고 한 번만 적는다.
+  prepareUnconfirmed?: { commit: string; misses: number; logged: boolean };
 }
 
 export interface StopFollowerDeps {
@@ -88,8 +90,9 @@ export interface StopFollowerDeps {
   counts: StopCounts;
 }
 
-// moved: 싣기 직전에 다시 읽은 원장·작업 표에서 이 작업이 더는 보낼 차례가 아니다(새 정지 등). unreadable: 그 확인을 하지 못했다.
-type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost' | 'moved' | 'unreadable';
+// moved: 싣기 직전에 다시 읽은 원장·작업 표에서 이 작업이 더는 보낼 차례가 아니다(새 정지 등). unreadable: 그 확인이나 작업 표에 저장된
+// 결과 읽기를 하지 못했다. conflict: 이미 확정된 작업 행의 결과가 감독의 이번 답과 다르다(표가 이긴다).
+type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost' | 'moved' | 'unreadable' | 'conflict';
 type Settled = { result: JobResult; outcome: string | null };
 type Reply = Record<string, unknown> | null | 'lost';
 
@@ -154,7 +157,7 @@ export class StopFollower {
       const result = await this.#run(job);
       if (result === 'lost') return;
       if (result === 'confirmed') { this.#delay = this.#deps.resendMinMs; continue; }
-      if (result === 'moved') continue;
+      if (result === 'moved' || result === 'conflict') continue;
       if (result === 'unreadable') return this.#later();
       log('olive_link_job_unsettled', { connection: this.#channel.id, action: job.action, status: result });
       const catchUp = ledger.state === 'recorded' && ledger.phase === 'release_prepared' && (job.action === 'stop_prepare' || job.action === 'stop_commit');
@@ -201,7 +204,7 @@ export class StopFollower {
     if (reply !== null) return (await this.#settle(job, reply)).result;
     // 바로 답이 없다: 감독의 거절(답 없음)·유실·죽은 연결 중 하나다. 같은 job_id로 묻는다.
     const result = await this.#lookup(job, ref);
-    if (result === 'unknown' && job.action === 'release_commit') await this.#checkDiverged(job);
+    if (result === 'unknown' && job.action === 'release_commit') await this.#checkPrepare(job);
     return result;
   }
 
@@ -232,21 +235,28 @@ export class StopFollower {
   }
 
   // 감독이 이 풀기 확정을 답 없이 거절했고(같은 연결의 조회에는 답이 왔다) 그 작업을 모른다. 이 시도의 풀기 준비를 감독도 아는지 같은
-  // job_id로 묻는다. 현관은 준비를 prepared로 확정했는데 감독이 모르면 두 기록이 갈라졌다(감독만 풀기 준비 전 사본으로 복구한 경우 등):
-  // 감독은 준비 칸이 없어 같은 확정을 매번 generation_mismatch로 거절하고, 열린 시도가 있어 관리자 off도 새 시도를 열지 않는다.
-  // 링크는 스스로 새 시도를 열지 않는다(D-230). 관리자가 olive-stop on → off로 새 세대에서 푼다. 같은 갈라짐은 한 번만 적는다.
-  async #checkDiverged(commit: LinkJob): Promise<void> {
+  // job_id로 묻는다. 현관은 준비를 prepared로 확정했는데 감독이 모른다고 하면, 감독이 풀기 준비 전 사본으로 복구됐을 수 있다: 그러면 같은
+  // 확정은 매번 generation_mismatch로 거절되고, 열린 시도가 있어 관리자 off도 새 시도를 열지 않는다.
+  // 함정: 감독은 장부를 읽지 못하거나 조회 처리기가 던져도 unknown으로 답하고, 거절 사유는 선로에 오지 않는다. 그래서 unknown은 "준비 결과를
+  // 다시 확인하지 못함"일 뿐이고 일시 실패면 같은 시도가 그대로 풀린다. 연달아 PREPARE_UNCONFIRMED_AFTER번일 때만, 같은 확정당 한 번
+  // olive_link_release_prepare_unconfirmed를 적는다(감독이 준비를 확정으로 답하면 다시 센다). 사본 복구인지는 관리자가 감독 쪽에서 확인한다.
+  // 링크는 스스로 새 시도를 열지 않는다(D-230).
+  async #checkPrepare(commit: LinkJob): Promise<void> {
     const counts = this.#deps.counts;
-    if (counts.releaseDiverged === commit.jobId) return;
+    const seen = counts.prepareUnconfirmed?.commit === commit.jobId ? counts.prepareUnconfirmed : { commit: commit.jobId, misses: 0, logged: false };
+    if (seen.logged) return;
     const jobs = await readLinkJobs(this.#deps.db, commit.stopGeneration);
     const prepare = jobs ? findJob(jobs, 'release_prepare', commit.attempt) : undefined;
     if (!prepare || prepare.outcome !== 'prepared') return;
     const ref: Job = { job_id: prepare.jobId, action: prepare.action, request_digest: prepare.requestDigest };
     const reply = await this.#channel.request('job_lookup', { ...ref }, ref);
-    if (reply === null || reply === 'lost' || (reply.status as { state?: unknown } | undefined)?.state !== 'unknown') return;
-    counts.releaseDiverged = commit.jobId;
-    this.#deps.log('olive_link_release_diverged', { connection: this.#channel.id, generation: commit.stopGeneration, attempt: commit.attempt,
-      execution_generation: commit.executionGeneration });
+    if (reply === null || reply === 'lost') return;
+    const state = (reply.status as { state?: unknown } | undefined)?.state;
+    counts.prepareUnconfirmed = { ...seen, misses: state === 'unknown' ? seen.misses + 1 : 0 };
+    if (counts.prepareUnconfirmed.misses < PREPARE_UNCONFIRMED_AFTER) return;
+    counts.prepareUnconfirmed.logged = true;
+    this.#deps.log('olive_link_release_prepare_unconfirmed', { connection: this.#channel.id, generation: commit.stopGeneration, attempt: commit.attempt,
+      execution_generation: commit.executionGeneration, misses: counts.prepareUnconfirmed.misses });
   }
 
   // 같은 job_id·action·request_digest의 job_lookup. 시한 안에 답이 없으면 링크가 연결을 닫으므로 lost다.
@@ -260,24 +270,60 @@ export class StopFollower {
     return this.#settle(job, reply);
   }
 
-  // 감독의 job_status를 작업 표에 적는다. 확정이면 감독이 답한 결과 이름을 함께 돌려준다(부른 쪽이 표를 다시 읽지 않아도 되게).
+  // 감독의 job_status를 작업 표에 적는다. 확정이면 작업 표에 실제로 남은 결과 이름을 돌려준다(부른 쪽이 표를 다시 읽지 않아도 되게).
+  // 함정: 이 답을 기다리는 사이 다른 연결이 같은 작업을 먼저 확정했을 수 있다(감독이 사본으로 돌아가 같은 job_id를 refused로 확정한 경우 등).
+  // 그때 UPDATE는 0행이고, 답의 결과를 그대로 넘기면 끊긴 연결의 늦은 released가 표의 refused를 지나 원장을 푼다. 그래서 RETURNING으로 받은
+  // 행만 믿고, 0행이면 저장된 행을 읽어 같은 작업·같은 결과일 때만 확정으로 본다. 다르면 conflict, 읽지 못하면 unreadable이다.
   async #settle(job: LinkJob, reply: Record<string, unknown>): Promise<Settled> {
     const status = reply.status as { state: string; result?: { outcome: string; execution_generation?: number } };
     if (status.state !== 'confirmed' || !status.result) return { result: status.state === 'pending' ? 'pending' : 'unknown', outcome: null };
     const { outcome, execution_generation: prepared } = status.result;
     const now = this.#deps.now();
-    await this.#deps.db.query("UPDATE front_link_jobs SET state = 'confirmed', outcome = $2, prepared_execution_generation = $3, settled_at = $4"
-      + " WHERE job_id = $1 AND state = 'open'", [job.jobId, outcome, job.action === 'release_prepare' && outcome === 'prepared' ? prepared : null, now]);
-    this.#deps.counts.lastConfirmedAt = now;
-    this.#deps.log('olive_link_job_confirmed', { connection: this.#channel.id, action: job.action, outcome });
-    return { result: 'confirmed', outcome };
+    const written = await this.#deps.db.query<{ outcome: string }>("UPDATE front_link_jobs SET state = 'confirmed', outcome = $2, prepared_execution_generation = $3, settled_at = $4"
+      + " WHERE job_id = $1 AND state = 'open' RETURNING outcome", [job.jobId, outcome, job.action === 'release_prepare' && outcome === 'prepared' ? prepared : null, now]);
+    const mine = written.rows.length === 1 ? written.rows[0]!.outcome : null;
+    if (mine !== null) {
+      this.#deps.counts.lastConfirmedAt = now;
+      this.#deps.log('olive_link_job_confirmed', { connection: this.#channel.id, action: job.action, outcome: mine });
+      return { result: 'confirmed', outcome: mine };
+    }
+    const stored = await this.#storedOutcome(job);
+    if (stored === undefined) {
+      this.#deps.log('olive_link_job_unreadable', { connection: this.#channel.id, action: job.action });
+      return { result: 'unreadable', outcome: null };
+    }
+    if (stored !== outcome) {
+      this.#deps.log('olive_link_job_conflict', { connection: this.#channel.id, action: job.action, outcome, stored });
+      return { result: 'conflict', outcome: null };
+    }
+    return { result: 'confirmed', outcome: stored };
+  }
+
+  // 작업 표에 저장된 이 작업의 확정 결과. 같은 job_id·동작·request_digest의 확정 행이 아니면 null, 읽지 못하면 undefined다.
+  async #storedOutcome(job: LinkJob): Promise<string | null | undefined> {
+    try {
+      const rows = (await this.#deps.db.query<Record<string, unknown>>(
+        'SELECT action, request_digest, state, outcome FROM front_link_jobs WHERE job_id = $1', [job.jobId])).rows;
+      if (!Array.isArray(rows) || rows.length > 1) return undefined;
+      const row = rows[0];
+      if (!row || row.action !== job.action || row.request_digest !== job.requestDigest || row.state !== 'confirmed') return null;
+      return typeof row.outcome === 'string' ? row.outcome : null;
+    } catch {
+      return undefined;
+    }
   }
 
   // 감독의 released를 원장에 적는다. 그 사이 새 정지가 왔으면 stale이고 적지 않는다(정지가 이긴다).
+  // 원장 잠금 안에서 이 연결이 아직 열려 있는지 본다: 끊긴 연결의 늦은 재대조·따라잡기가 원장을 바꾸지 않게 한다. 감독이 정말 풀었으면
+  // 작업 표에 released가 남아 있어 다음 연결의 따라잡기가 적는다.
   async #commitRelease(generation: number): Promise<boolean> {
     const store = this.#deps.store;
     if (!store) { this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id }); return false; }
-    const step = await commitRelease(store, generation, LINK_ACTOR);
+    const step = await commitRelease(store, generation, LINK_ACTOR, () => !this.#channel.closed());
+    if (step.outcome === 'withheld') {
+      this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id, reason: 'connection_closed' });
+      return false;
+    }
     this.#deps.log('olive_link_released', { connection: this.#channel.id, generation, outcome: step.outcome });
     return true;
   }
@@ -343,12 +389,13 @@ export class StopFollower {
           notApplied = true;
         } else if (result !== 'confirmed') {
           // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
-          this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'release_unsettled' });
+          const reason = result === 'conflict' ? 'job_conflict' : result === 'unreadable' ? 'jobs_unreadable' : 'release_unsettled';
+          this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason });
           this.#asks = [];
           return;
         }
-        // 조회로 확인한 결과를 그대로 원장 쓰기까지 넘긴다. 작업 표를 다시 읽다 실패해 "결과 없음"으로 보면, 감독은 이미 풀렸는데 원장을
-        // 적지 않고 같은 세대의 정지로 답한다.
+        // 조회로 확인하고 작업 표에 실제로 남은 결과(#settle)를 그대로 원장 쓰기까지 넘긴다. 작업 표를 다시 읽다 실패해 "결과 없음"으로 보면,
+        // 감독은 이미 풀렸는데 원장을 적지 않고 같은 세대의 정지로 답한다.
         outcome = asked.outcome;
       }
       if (outcome === 'released' && !(await this.#commitRelease(generation))) { this.#asks = []; return; }

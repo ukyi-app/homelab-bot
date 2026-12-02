@@ -69,7 +69,8 @@ export async function stopRecordAnswer(inReplyTo: string, db: Pick<Database, 'qu
 }
 
 // 단계 쓰기의 결과. changed: 이번에 행을 더함. stale: 원장이 그 단계를 받을 상태가 아님(아무것도 쓰지 않음).
-export type StopStep = { outcome: 'changed' | 'stale'; ledger: StopLedgerState };
+// withheld: 부른 쪽이 준 확인(current)이 원장 잠금 안에서 거짓이었다(아무것도 쓰지 않음).
+export type StopStep = { outcome: 'changed' | 'stale' | 'withheld'; ledger: StopLedgerState };
 
 // 트랜잭션 안에서만 부른다. 표를 잠그고 마지막 행을 읽는다: 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
 // 읽지 못하면 던져 트랜잭션을 되돌린다.
@@ -105,6 +106,9 @@ export const prepareRelease = (store: Store, generation: number, actor: string) 
   now.state === 'recorded' && now.phase === 'stopped' && now.generation === generation
     ? append(s, generation, 'release_prepared', actor) : { outcome: 'stale', ledger: now });
 // 풀기 확정: 풀기 준비가 지금 세대에 남아 있을 때만. 그 사이 새 정지가 왔으면 stale이다.
-export const commitRelease = (store: Store, generation: number, actor: string) => locked(store, async (s, now) =>
-  now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation
-    ? append(s, generation, 'released', actor) : { outcome: 'stale', ledger: now });
+// current: 원장 잠금을 쥔 뒤에 묻는다. 거짓이면 쓰지 않고 withheld다(링크: 그 released를 받은 연결이 이미 닫혔다).
+export const commitRelease = (store: Store, generation: number, actor: string, current?: () => boolean) => locked(store, async (s, now) => {
+  if (!(now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation)) return { outcome: 'stale', ledger: now };
+  if (current && !current()) return { outcome: 'withheld', ledger: now };
+  return append(s, generation, 'released', actor);
+});
