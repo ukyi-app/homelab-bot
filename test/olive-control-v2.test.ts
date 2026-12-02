@@ -101,7 +101,7 @@ const matches = (result: (typeof results)[number]): boolean => {
 
 test('표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 58, 거절 113)', () => {
   const source = readFileSync(join(ROOT, 'SOURCE.md'), 'utf8');
-  assert.match(source, /`7117bd0d2c875264efeda196ff91f200b3a59665`/);
+  assert.match(source, /`207c74eaf129dacd06cd4a8c966136c87b790fa3`/);
   const listed = new Map([...source.matchAll(/^([0-9a-f]{64}) {2}((?:accept|reject)\/[a-z0-9-]+\.json)$/gm)].map((m) => [m[2]!, m[1]!]));
   assert.equal(listed.size, 171);
   assert.deepEqual([...listed.keys()].sort(), loaded.map((item) => item.rel).sort());

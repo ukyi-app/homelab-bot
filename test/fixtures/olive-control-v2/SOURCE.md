@@ -1,7 +1,7 @@
 # olive-control/v2 표본 사본
 
 - 원본 저장소: `ukyi-app/olive`
-- 원본 커밋: `7117bd0d2c875264efeda196ff91f200b3a59665` (병합 전 PR HEAD. 병합 뒤 main의 병합 커밋으로 고친다. 표본 바이트는 같다)
+- 원본 커밋: `207c74eaf129dacd06cd4a8c966136c87b790fa3`
 - 원본 경로: `contracts/fixtures/v2/frontdoor/accept/`, `contracts/fixtures/v2/frontdoor/reject/`
 - 파일은 바꾸지 않고 바이트 그대로 복사했다(통과 58, 거절 113). 모두 후보(`"status": "candidate"`) 표본이다.
 - 아래 목록은 `sha256sum` 형식이다. `test/olive-control-v2.test.ts`가 파일 목록과 SHA-256을 이 목록과 대조한다.
