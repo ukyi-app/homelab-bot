@@ -18,7 +18,7 @@ import { checkSupervisor, supervisorUri } from './olive-tls.js';
 import { StopFollower } from './olive-link-stop.js';
 import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
-import { intakeOpen, readStopLedger, stopRecordAnswer } from './stop-ledger.js';
+import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
 import type { Store } from './store.js';
 
@@ -303,12 +303,9 @@ export class OliveLink {
     }
     const handled = !this.#handlersOff.has(v.action);
     if (handled && v.action === 'stop_record_lookup') {
-      // 결과를 모르는 release_commit이 있으면 따라잡기 모듈이 받기 줄 밖에서 재대조한 뒤 답한다.
-      if (await conn.follower.stopRecordLookup(v.header.request_id)) return;
-      // 원장을 읽지 못했거나 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
-      const answer = await stopRecordAnswer(v.header.request_id, this.#ports.db);
-      if (answer === null) { this.#ports.log('olive_link_stop_record_withheld', { connection: conn.id }); return; }
-      this.#send(conn, 'stop_record', answer);
+      // 따라잡기 모듈이 원장을 한 번 읽어 답한다. 결과를 모르는 release_commit이 있으면 받기 줄 밖에서 재대조한 뒤 답하고,
+      // 원장을 읽지 못했거나 정지 준비 중이면 답하지 않는다(감독은 모름으로 닫힌 채 다시 묻는다, D-76).
+      await conn.follower.stopRecordLookup(v.header.request_id);
       return;
     }
     if (handled && v.action === 'job_lookup') {

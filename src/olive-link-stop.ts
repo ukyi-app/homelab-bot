@@ -9,7 +9,8 @@ import { findJob, insertLinkJob, LINK_ENVELOPE_TTL_MS, lastReleaseAttempt, readL
 import type { LinkJob, LinkStep } from './front-link-jobs.js';
 import type { Log } from './log.js';
 import type { Job } from './olive-control.js';
-import { commitRelease, readStopLedger, stopRecordAnswer } from './stop-ledger.js';
+import { stopRecordReply } from './olive-control-stop.js';
+import { authorityRead, commitRelease, lockStopLedger, readStopLedger, StopLedgerUnreadable, stopRecordAnswer } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
 import type { Store } from './store.js';
 
@@ -72,6 +73,8 @@ export interface StopCounts {
   lookupTimeouts: number;
   openJobs: number;
   lastConfirmedAt: number | null;
+  // 갈라짐 기록(olive_link_release_diverged)을 이미 낸 release_commit의 job_id. 링크에 하나라 연결이 바뀌어도 같은 갈라짐을 다시 적지 않는다.
+  releaseDiverged?: string;
 }
 
 export interface StopFollowerDeps {
@@ -85,7 +88,10 @@ export interface StopFollowerDeps {
   counts: StopCounts;
 }
 
-type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost';
+// moved: 싣기 직전에 다시 읽은 원장·작업 표에서 이 작업이 더는 보낼 차례가 아니다(새 정지 등). unreadable: 그 확인을 하지 못했다.
+type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost' | 'moved' | 'unreadable';
+type Settled = { result: JobResult; outcome: string | null };
+type Reply = Record<string, unknown> | null | 'lost';
 
 export class StopFollower {
   readonly #deps: StopFollowerDeps;
@@ -148,6 +154,8 @@ export class StopFollower {
       const result = await this.#run(job);
       if (result === 'lost') return;
       if (result === 'confirmed') { this.#delay = this.#deps.resendMinMs; continue; }
+      if (result === 'moved') continue;
+      if (result === 'unreadable') return this.#later();
       log('olive_link_job_unsettled', { connection: this.#channel.id, action: job.action, status: result });
       const catchUp = ledger.state === 'recorded' && ledger.phase === 'release_prepared' && (job.action === 'stop_prepare' || job.action === 'stop_commit');
       if (result === 'unknown' && catchUp) { this.#skipped.add(job.jobId); continue; }
@@ -181,34 +189,88 @@ export class StopFollower {
       }
     }
     const issuedAt = this.#deps.now();
-    // 싣기 전에 봉투 시한을 적는다. 새 풀기 시도는 앞 시도의 이 시각이 지난 뒤에만 열린다.
+    // 싣기 전에 봉투 시한을 적는다. 새 풀기 시도는 앞 시도의 이 시각(+ 시계 허용폭)이 지난 뒤에만 열린다. 시한은 올리기만 하므로
+    // 아래 확인에서 싣지 않게 되어도 해가 없다.
     await this.#deps.db.query("UPDATE front_link_jobs SET last_expires_at = $2 WHERE job_id = $1 AND state = 'open' AND (last_expires_at IS NULL OR last_expires_at < $2)",
       [job.jobId, issuedAt + LINK_ENVELOPE_TTL_MS]);
+    const sending = await this.#sendIfDue(job, ref, issuedAt);
+    if (sending === 'moved' || sending === 'unreadable') return sending;
     if (sentBefore) this.#deps.counts.resends++;
-    const reply = await this.#channel.request(job.action, stepBody(job), ref, issuedAt);
+    const reply = await sending.reply;
     if (reply === 'lost') return 'lost';
-    if (reply !== null) return this.#settle(job, reply);
+    if (reply !== null) return (await this.#settle(job, reply)).result;
     // 바로 답이 없다: 감독의 거절(답 없음)·유실·죽은 연결 중 하나다. 같은 job_id로 묻는다.
-    return this.#lookup(job, ref);
+    const result = await this.#lookup(job, ref);
+    if (result === 'unknown' && job.action === 'release_commit') await this.#checkDiverged(job);
+    return result;
+  }
+
+  // 싣기 직전의 마지막 확인. 관리 명령과 같은 원장 잠금 안에서 원장과 작업 표를 다시 읽고, 지금도 이 작업이 보낼 차례일 때만 싣는다.
+  // 앞 연결에서 실은 작업의 조회 답을 기다리는 사이 olive-stop on이 새 세대를 확정했으면 옛 풀기를 싣지 않는다(moved, 새 세대부터).
+  // 함정: 잠금을 쥔 채 싣는다. 확인 뒤 잠금을 풀고 실으면, 그 틈에 확정된 새 정지가 성공을 돌려준 뒤에 옛 풀기가 감독에 간다.
+  // 싣기는 기다리지 않는 쓰기라 잠금을 오래 쥐지 않는다. 답은 트랜잭션 밖에서 기다린다.
+  async #sendIfDue(job: LinkJob, ref: Job, issuedAt: number): Promise<'moved' | 'unreadable' | { reply: Promise<Reply> }> {
+    const decide = async (db: Pick<Database, 'query'>, ledger: StopLedgerState) => {
+      if (ledger.state === 'unreadable') return 'unreadable' as const;
+      const jobs = ledger.state === 'recorded' ? await readLinkJobs(db, ledger.generation) : [];
+      if (!jobs) return 'unreadable' as const;
+      const plan = planStop(ledger, jobs, this.#channel.agreed(), this.#skipped, this.#deps.now());
+      if (plan.kind !== 'send' || plan.job?.jobId !== job.jobId) {
+        this.#deps.log('olive_link_send_moved', { connection: this.#channel.id, action: job.action });
+        return 'moved' as const;
+      }
+      return { reply: this.#channel.request(job.action, stepBody(job), ref, issuedAt) };
+    };
+    const store = this.#deps.store;
+    if (!store) return decide(this.#deps.db, await readStopLedger(this.#deps.db));
+    try {
+      return await store.atomic(async s => decide(s.db, await lockStopLedger(s)));
+    } catch (error) {
+      if (error instanceof StopLedgerUnreadable) return 'unreadable';
+      throw error;
+    }
+  }
+
+  // 감독이 이 풀기 확정을 답 없이 거절했고(같은 연결의 조회에는 답이 왔다) 그 작업을 모른다. 이 시도의 풀기 준비를 감독도 아는지 같은
+  // job_id로 묻는다. 현관은 준비를 prepared로 확정했는데 감독이 모르면 두 기록이 갈라졌다(감독만 풀기 준비 전 사본으로 복구한 경우 등):
+  // 감독은 준비 칸이 없어 같은 확정을 매번 generation_mismatch로 거절하고, 열린 시도가 있어 관리자 off도 새 시도를 열지 않는다.
+  // 링크는 스스로 새 시도를 열지 않는다(D-230). 관리자가 olive-stop on → off로 새 세대에서 푼다. 같은 갈라짐은 한 번만 적는다.
+  async #checkDiverged(commit: LinkJob): Promise<void> {
+    const counts = this.#deps.counts;
+    if (counts.releaseDiverged === commit.jobId) return;
+    const jobs = await readLinkJobs(this.#deps.db, commit.stopGeneration);
+    const prepare = jobs ? findJob(jobs, 'release_prepare', commit.attempt) : undefined;
+    if (!prepare || prepare.outcome !== 'prepared') return;
+    const ref: Job = { job_id: prepare.jobId, action: prepare.action, request_digest: prepare.requestDigest };
+    const reply = await this.#channel.request('job_lookup', { ...ref }, ref);
+    if (reply === null || reply === 'lost' || (reply.status as { state?: unknown } | undefined)?.state !== 'unknown') return;
+    counts.releaseDiverged = commit.jobId;
+    this.#deps.log('olive_link_release_diverged', { connection: this.#channel.id, generation: commit.stopGeneration, attempt: commit.attempt,
+      execution_generation: commit.executionGeneration });
   }
 
   // 같은 job_id·action·request_digest의 job_lookup. 시한 안에 답이 없으면 링크가 연결을 닫으므로 lost다.
   async #lookup(job: LinkJob, ref: Job): Promise<JobResult> {
+    return (await this.#ask(job, ref)).result;
+  }
+
+  async #ask(job: LinkJob, ref: Job): Promise<Settled> {
     const reply = await this.#channel.request('job_lookup', { ...ref }, ref);
-    if (reply === null || reply === 'lost') return 'lost';
+    if (reply === null || reply === 'lost') return { result: 'lost', outcome: null };
     return this.#settle(job, reply);
   }
 
-  async #settle(job: LinkJob, reply: Record<string, unknown>): Promise<JobResult> {
+  // 감독의 job_status를 작업 표에 적는다. 확정이면 감독이 답한 결과 이름을 함께 돌려준다(부른 쪽이 표를 다시 읽지 않아도 되게).
+  async #settle(job: LinkJob, reply: Record<string, unknown>): Promise<Settled> {
     const status = reply.status as { state: string; result?: { outcome: string; execution_generation?: number } };
-    if (status.state !== 'confirmed' || !status.result) return status.state === 'pending' ? 'pending' : 'unknown';
+    if (status.state !== 'confirmed' || !status.result) return { result: status.state === 'pending' ? 'pending' : 'unknown', outcome: null };
     const { outcome, execution_generation: prepared } = status.result;
     const now = this.#deps.now();
     await this.#deps.db.query("UPDATE front_link_jobs SET state = 'confirmed', outcome = $2, prepared_execution_generation = $3, settled_at = $4"
       + " WHERE job_id = $1 AND state = 'open'", [job.jobId, outcome, job.action === 'release_prepare' && outcome === 'prepared' ? prepared : null, now]);
     this.#deps.counts.lastConfirmedAt = now;
     this.#deps.log('olive_link_job_confirmed', { connection: this.#channel.id, action: job.action, outcome });
-    return 'confirmed';
+    return { result: 'confirmed', outcome };
   }
 
   // 감독의 released를 원장에 적는다. 그 사이 새 정지가 왔으면 stale이고 적지 않는다(정지가 이긴다).
@@ -223,25 +285,35 @@ export class StopFollower {
   // 감독의 stop_record_lookup(받기 줄 안에서 부른다). 결과를 모르는 release_commit이 있으면 답하기 전에 그 결과를 같은 job_id로 확정한다
   // (v2 "재전달과 재대조"). 감독이 그 작업을 모르고(unknown) 실행 세대가 그 확정의 바로 앞 값일 때만 적용되지 않은 것으로 보고 원장대로
   // 답한다(#reconcile).
-  // true면 이 모듈이 맡았다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
-  async stopRecordLookup(requestId: string): Promise<boolean> {
+  // 늘 이 모듈이 맡는다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
+  // 재대조가 필요 없을 때의 답은 그 판단을 내린 이 원장 읽기로 만든다. 원장을 다시 읽어 답하면, 첫 읽기가 실패하고 다음 읽기가 풀기
+  // 준비를 보았을 때 열린 release_commit을 묻지 않고 정지 중으로 답한다(이미 풀린 감독이 같은 세대를 다시 정지로 적는다).
+  async stopRecordLookup(requestId: string): Promise<void> {
     const ledger = await readStopLedger(this.#deps.db);
-    if (ledger.state !== 'recorded' || ledger.phase !== 'release_prepared') return false;
-    const jobs = await readLinkJobs(this.#deps.db, ledger.generation);
-    if (!jobs) {
-      this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'jobs_unreadable' });
-      return true;
+    if (ledger.state === 'unreadable') return this.#withhold('ledger_unreadable');
+    if (ledger.state === 'recorded' && ledger.phase === 'release_prepared') {
+      const jobs = await readLinkJobs(this.#deps.db, ledger.generation);
+      if (!jobs) return this.#withhold('jobs_unreadable');
+      const commit = findJob(jobs, 'release_commit', lastReleaseAttempt(jobs));
+      if (commit && !(commit.state === 'confirmed' && commit.outcome !== 'released')) {
+        this.#asks.push(requestId);
+        if (!this.#reconciling) {
+          this.#reconciling = true;
+          void this.#reconcile(commit, ledger.generation).catch(error => {
+            this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
+          });
+        }
+        return;
+      }
     }
-    const commit = findJob(jobs, 'release_commit', lastReleaseAttempt(jobs));
-    if (!commit || (commit.state === 'confirmed' && commit.outcome !== 'released')) return false;
-    this.#asks.push(requestId);
-    if (!this.#reconciling) {
-      this.#reconciling = true;
-      void this.#reconcile(commit, ledger.generation).catch(error => {
-        this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
-      });
-    }
-    return true;
+    // 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
+    const answer = stopRecordReply(requestId, authorityRead(ledger));
+    if (answer === null) return this.#withhold('stop_prepared');
+    this.#channel.answer('stop_record', answer);
+  }
+
+  #withhold(reason: string): void {
+    this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason });
   }
 
   // 감독의 unknown만으로는 그 확정이 적용되지 않았음을 알 수 없다: 감독은 장부를 읽지 못해도 unknown으로 답한다. 그래서 같은 연결로
@@ -257,7 +329,8 @@ export class StopFollower {
       let outcome = commit.outcome;
       let notApplied = false;
       if (commit.state === 'open') {
-        const result = await this.#lookup(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
+        const asked = await this.#ask(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
+        const result = asked.result;
         if (result === 'unknown') {
           const epoch = await this.#channel.executionGeneration();
           const raises = commit.executionGeneration;
@@ -273,7 +346,10 @@ export class StopFollower {
           this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: 'release_unsettled' });
           this.#asks = [];
           return;
-        } else outcome = findJob(await readLinkJobs(this.#deps.db, generation) ?? [], 'release_commit', commit.attempt)?.outcome ?? null;
+        }
+        // 조회로 확인한 결과를 그대로 원장 쓰기까지 넘긴다. 작업 표를 다시 읽다 실패해 "결과 없음"으로 보면, 감독은 이미 풀렸는데 원장을
+        // 적지 않고 같은 세대의 정지로 답한다.
+        outcome = asked.outcome;
       }
       if (outcome === 'released' && !(await this.#commitRelease(generation))) { this.#asks = []; return; }
       this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome: notApplied ? 'not_applied' : outcome });
