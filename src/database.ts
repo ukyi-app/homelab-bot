@@ -2,7 +2,14 @@ import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 
 export interface QueryResult<T> { rows: T[] }
-export interface TransactionDeadline { expiresAt: number; now: () => number }
+// discard: 기한이 지나면 봇 쪽에서도 그 DB 연결을 버린다(서버가 세션을 끝내 쥔 잠금을 놓게). 서버 응답이 봇에 늦게 오는 동안에도
+// 잠금 보유 시간이 기한을 넘지 않게 하는 쪽(원장 표 잠금을 쥐는 링크 트랜잭션)만 켠다. now는 단조 시계여야 타이머와 어긋나지 않는다.
+// commitIf: COMMIT을 내기 바로 앞, 마지막 DB 왕복이 끝난 뒤의 동기 구간에서 부른다. 거짓이면 COMMIT 대신 되돌리고 CommitWithdrawn을
+// 던진다. 트랜잭션 안의 마지막 확인과 COMMIT 사이에도 기한 설정(SET LOCAL)의 응답을 기다리므로, 그 사이 사라질 수 있는 근거는 여기서 본다.
+export interface TransactionDeadline { expiresAt: number; now: () => number; discard?: boolean; commitIf?: () => boolean }
+export class CommitWithdrawn extends Error {
+  constructor() { super('commit_withdrawn'); }
+}
 export function remaining(deadline: TransactionDeadline): number {
   const ms = Math.floor(deadline.expiresAt - deadline.now());
   if (ms <= 0) throw new Error('inbox_deadline');
@@ -19,10 +26,20 @@ export class Postgres implements Database {
   }
   async transaction<T>(fn: (tx: Database) => Promise<T>, deadline?: TransactionDeadline): Promise<T> {
     const client = await this.pool.connect();
+    // 버림 기한은 빌린 직후, 첫 SQL(BEGIN)을 보내기 전에 건다. BEGIN의 응답부터 늦게 오면 그 뒤에 건 타이머는 끝내 걸리지 않아,
+    // 기한이 지나도 연결이 풀로 돌아가지 않고 같은 풀의 다른 일이 빌릴 칸을 잃는다. 빌리는 사이 기한이 다 갔으면 아무것도 보내지 않고 돌려준다.
+    const discardIn = deadline?.discard ? Math.floor(deadline.expiresAt - deadline.now()) : null;
+    if (discardIn !== null && discardIn <= 0) {
+      client.release();
+      throw new Error('inbox_deadline');
+    }
     // transaction_timeout은 세션을 끊는다(FATAL). 대여 중인 클라이언트의 error를 듣는 쪽이 없으면 uncaught로 프로세스가 죽는다.
     // 끊긴 클라이언트는 release 때 풀이 버리므로 여기서는 받아 두기만 한다.
     const sessionLost = () => {};
     client.on('error', sessionLost);
+    let discarded = false;
+    const discardTimer = discardIn === null ? undefined
+      : setTimeout(() => { discarded = true; client.release(new Error('transaction_deadline')); }, discardIn);
     const budget = async () => {
       if (deadline) {
         await client.query(`SET LOCAL statement_timeout = '${Math.min(1500, remaining(deadline))}ms'`);
@@ -42,18 +59,26 @@ export class Postgres implements Database {
       await client.query('BEGIN');
       // PostgreSQL 18 (platform contract) also bounds COMMIT and time between statements.
       if (deadline) await client.query(`SET LOCAL transaction_timeout = '${remaining(deadline)}ms'`);
+      if (deadline?.discard) {
+        // transaction_timeout은 서버가 문장을 끝내고 봇의 다음 명령을 기다리는 동안(idle in transaction)에도 센다. 같은 값을 idle 시한에도
+        // 두어 서버 판이 transaction_timeout을 모를 때도 잠금을 놓게 한다. 봇 쪽 타이머는 그 연결을 버려(release(오류) = 풀에서 빼고 끊음)
+        // 기다리던 질의를 실패시킨다.
+        await client.query(`SET LOCAL idle_in_transaction_session_timeout = '${remaining(deadline)}ms'`);
+      }
       await client.query("SET LOCAL statement_timeout = '1500ms'");
       await client.query("SET LOCAL lock_timeout = '1000ms'");
       const value = await fn(tx);
       await budget();
+      if (deadline?.commitIf && !deadline.commitIf()) throw new CommitWithdrawn();
       await client.query('COMMIT');
       return value;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;
     } finally {
+      clearTimeout(discardTimer);
       client.removeListener('error', sessionLost);
-      client.release();
+      if (!discarded) client.release();
     }
   }
 }
@@ -66,7 +91,7 @@ export const MIGRATIONS = Object.freeze(['001_foundation.sql', '002_denial_revis
   '017_change_pr.sql', '018_change_runtime.sql', '019_raw_input_retention.sql', '020_raw_text_retention.sql', '021_proposals.sql',
   '022_model_pause.sql', '023_review_request.sql', '024_question_options.sql', '025_change_guidance.sql',
   '026_change_self_fix.sql', '027_change_amendment.sql', '028_model_accounts.sql', '029_outbound_digest.sql',
-  '030_change_branch_trace.sql', '031_front_stop_ledger.sql']);
+  '030_change_branch_trace.sql', '031_front_stop_ledger.sql', '032_front_link_jobs.sql']);
 export const migrationVersion = (file: string) => Number.parseInt(file.slice(0, 3), 10);
 export async function appliedMigrations(db: Database): Promise<Set<number>> {
   const table = (await db.query<{ name: string | null }>("SELECT to_regclass('schema_migrations')::text AS name")).rows[0];

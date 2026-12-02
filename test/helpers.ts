@@ -2,7 +2,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { readFile } from 'node:fs/promises';
 import { generateKeyPairSync } from 'node:crypto';
 import type { Database } from '../src/database.js';
-import { remaining } from '../src/database.js';
+import { CommitWithdrawn, remaining } from '../src/database.js';
 import { Store } from '../src/store.js';
 import { PolicyGate } from '../src/policy.js';
 import type { Policy } from '../src/policy.js';
@@ -25,6 +25,7 @@ export async function localDatabase(path?: string): Promise<{ db: Database; pg: 
       const result = await fn({ query: (sql, params = []) => tx.query(sql, params),
         transaction: () => { throw new Error('nested'); } });
       if (deadline) remaining(deadline);
+      if (deadline?.commitIf && !deadline.commitIf()) throw new CommitWithdrawn();
       return result;
     }),
   };
@@ -58,6 +59,7 @@ export async function localDatabase(path?: string): Promise<{ db: Database; pg: 
   await pg.exec(await readFile('migrations/029_outbound_digest.sql', 'utf8'));
   await pg.exec(await readFile('migrations/030_change_branch_trace.sql', 'utf8'));
   await pg.exec(await readFile('migrations/031_front_stop_ledger.sql', 'utf8'));
+  await pg.exec(await readFile('migrations/032_front_link_jobs.sql', 'utf8'));
   return { db, pg };
 }
 export const thread: Scope = { guild: 'fixture-guild', channel: 'fixture-thread', parent: 'fixture-chat', kind: 'thread' };

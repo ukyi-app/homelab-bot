@@ -221,7 +221,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   log('olive_link', { mode: config.oliveLink ? 'on' : 'off' });
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, deps.oliveLink?.readFile ?? (path => readFileSync(path, 'utf8')), now()),
-    { db: deps.db, log, now, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods }) : undefined;
+    { db: deps.db, store, log, now, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods }) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.

@@ -3,11 +3,12 @@ import pg from 'pg';
 import { ADMIN_EXIT, ADMIN_SCHEMA, AdminUsage, parseAdminArgs, runAdmin } from './admin.js';
 import type { AdminCommand, AdminPorts, AdminReport } from './admin.js';
 import { ClaudeTaskBridge } from './claude-task-bridge.js';
-import { databasePoolConfig, loadPublisherConfig } from './config.js';
+import { ConfigError, databasePoolConfig, loadPublisherConfig } from './config.js';
 import type { Clock } from './contracts.js';
 import { Postgres } from './database.js';
 import { errorInfo } from './log.js';
 import { taskPrecondition } from './main.js';
+import { oliveLinkSwitch } from './olive-switch.js';
 import { PolicyGate, loadRuntimePolicy } from './policy.js';
 import { Store } from './store.js';
 import { TaskWorkerSigner } from './task-contracts.js';
@@ -16,7 +17,8 @@ import { PolicyTaskPlans } from './task-policy.js';
 
 // 관리 기능 진입점. `homelab bot`이 게시 서버 파드에서 `node dist/src/admin-main.js <명령> [ID]`로 부른다(셸을 거치지 않는다).
 // 비상 정지·해제·상태 보기·멈춘 작업 재개는 게시 서버 env 중 DATABASE_URL만 쓴다. 정책을 읽지 못하는 때에도 비상 정지가 되어야 해서다.
-// 차단과 unknown 해제만 그 동작일 때 정책·작업자 설정을 더 읽는다(adminPorts). Discord·모델 자격은 읽지 않는다.
+// 차단과 unknown 해제만 그 동작일 때 정책·작업자 설정을 더 읽는다(adminPorts). olive-stop은 현관 링크 스위치(OLIVE_LINK·OLIVE_LINK_ENVIRONMENT)만
+// 더 읽는다. Discord·모델 자격은 읽지 않는다.
 // stdout에는 결과 JSON 한 줄만 낸다. 오류 원문은 주소·값을 담을 수 있어 stderr에 오류 이름·코드만 남긴다.
 export type AdminOpen = (command: AdminCommand) => Promise<{ store: Store; close: () => Promise<void>; ports?: AdminPorts }>;
 // jsonLog는 stdout에 쓰므로 여기서는 쓰지 않는다. 호출자는 stdout 첫 줄을 결과로 읽는다.
@@ -28,6 +30,12 @@ const errorLog = (event: string, detail: Record<string, unknown>) =>
 // 작업 레인이 닫힌 배치는 브리지가 없어 runAdmin이 실패로 답한다. 게시 서버도 그때는 '/task-release'를 받지 않는다.
 export function adminPorts(command: AdminCommand, env: Readonly<Record<string, string | undefined>>, store: Store,
   now: Clock = Date.now, send: typeof fetch = fetch): AdminPorts {
+  if (command.name === 'olive-stop') {
+    // 링크 스위치는 게시 서버와 같은 env·같은 판정으로 본다. 판정에 문제가 있으면(빈 값 등) 원장을 건드리지 않고 failed로 끝난다(닫힌 쪽).
+    const decided = oliveLinkSwitch(env);
+    if (decided.problems.length) throw new ConfigError(decided.problems);
+    return decided.on ? { oliveLink: true } : {};
+  }
   if (command.name === 'block') return { gate: PolicyGate.fixed(loadRuntimePolicy(env.RUNTIME_POLICIES ?? '', now()), store.db, now) };
   if (command.name !== 'release') return {};
   const config = loadPublisherConfig(env, now());

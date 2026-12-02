@@ -1,11 +1,13 @@
-import type { Database } from './database.js';
+import { CommitWithdrawn } from './database.js';
+import type { Database, TransactionDeadline } from './database.js';
 import { stopRecordReply } from './olive-control-stop.js';
 import type { StopLedgerRead, StopRecordBody } from './olive-control-stop.js';
 import type { Store } from './store.js';
 
 // 현관 정지 원장(migrations/031_front_stop_ledger.sql)의 읽기와 단계 쓰기. 정지 기록의 유일한 권위다(D-76).
-// 쓰기는 관리 진입점(admin.ts)만 부른다. Discord 입구는 읽기만 한다(D-21: 걸기·풀기는 CLI 전용).
-// 단계마다 트랜잭션 하나다. v2 연결(F3)은 준비와 확정 사이에 감독에 보내는 정지·풀기 메시지를 끼운다.
+// 단계 쓰기는 관리 진입점(admin.ts)이 부른다. 링크가 켜진 배치에서는 released 한 단계를 링크(olive-link-stop.ts)도 쓴다: 감독이 풀기 확정을
+// released로 확인한 뒤이고, 시작하는 길은 여전히 CLI뿐이다. Discord 입구는 읽기만 한다(D-21: 걸기·풀기는 CLI 전용).
+// 단계마다 트랜잭션 하나다. 감독에 보내는 정지·풀기 메시지는 링크가 원장 마지막 행을 따라 보낸다(원장 행 뒤에 메시지).
 
 export const STOP_PHASES = Object.freeze(['stop_prepared', 'stopped', 'release_prepared', 'released'] as const);
 export type StopPhase = typeof STOP_PHASES[number];
@@ -68,16 +70,19 @@ export async function stopRecordAnswer(inReplyTo: string, db: Pick<Database, 'qu
 }
 
 // 단계 쓰기의 결과. changed: 이번에 행을 더함. stale: 원장이 그 단계를 받을 상태가 아님(아무것도 쓰지 않음).
-export type StopStep = { outcome: 'changed' | 'stale'; ledger: StopLedgerState };
+// withheld: 부른 쪽이 준 확인(current)이 원장 잠금 안에서 거짓이었다(아무것도 쓰지 않음).
+export type StopStep = { outcome: 'changed' | 'stale' | 'withheld'; ledger: StopLedgerState };
 
-// 트랜잭션 안에서 표를 잠그고 마지막 행을 읽는다. 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
-async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>): Promise<StopStep> {
-  return store.atomic(async s => {
-    await s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
-    const now = await readStopLedger(s.db);
-    if (now.state === 'unreadable') throw new StopLedgerUnreadable();
-    return step(s, now);
-  });
+// 트랜잭션 안에서만 부른다. 표를 잠그고 마지막 행을 읽는다: 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
+// 읽지 못하면 던져 트랜잭션을 되돌린다.
+export async function lockStopLedger(s: Store): Promise<Exclude<StopLedgerState, { state: 'unreadable' }>> {
+  await s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+  const now = await readStopLedger(s.db);
+  if (now.state === 'unreadable') throw new StopLedgerUnreadable();
+  return now;
+}
+async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>, deadline?: TransactionDeadline): Promise<StopStep> {
+  return store.atomic(async s => step(s, await lockStopLedger(s)), deadline);
 }
 async function append(s: Store, generation: number, phase: StopPhase, actor: string): Promise<StopStep> {
   await s.db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,$3,$4)', [generation, phase, actor, s.now()]);
@@ -102,6 +107,37 @@ export const prepareRelease = (store: Store, generation: number, actor: string) 
   now.state === 'recorded' && now.phase === 'stopped' && now.generation === generation
     ? append(s, generation, 'release_prepared', actor) : { outcome: 'stale', ledger: now });
 // 풀기 확정: 풀기 준비가 지금 세대에 남아 있을 때만. 그 사이 새 정지가 왔으면 stale이다.
-export const commitRelease = (store: Store, generation: number, actor: string) => locked(store, async (s, now) =>
-  now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation
-    ? append(s, generation, 'released', actor) : { outcome: 'stale', ledger: now });
+// current: 원장 잠금을 쥔 뒤 같은 트랜잭션(s)으로 묻는다. 거짓이면 쓰지 않고 withheld다(링크: 지금 연결에서 지금 감독이 그 확정을
+// released로 확인하지 않았다. olive-link-stop.ts의 #commitRelease).
+// live: INSERT를 내는 바로 그 동기 구간, INSERT가 돌아온 직후, 그리고 COMMIT을 내는 동기 구간(deadline.commitIf)에 부르는 동기 확인이다.
+// 잠금·원장 읽기·current 안의 질의, INSERT 뒤 COMMIT 앞의 기한 설정 응답을 기다리는 사이 부른 쪽의 근거가 사라질 수 있어서다(링크: 그 연결이
+// 닫히고 새 연결이 붙음). INSERT 전에 거짓이면 쓰지 않고, INSERT 뒤나 COMMIT 직전에 거짓이면 트랜잭션을 되돌린다. 모두 withheld다.
+// COMMIT 직전 확인은 deadline이 있을 때만 걸린다(링크는 늘 넘긴다).
+// deadline: 링크가 넘기는 잠금 보유 총시한(olive-link-stop.ts의 LINK_LOCK_HOLD_MS).
+// 커밋을 기다리는 사이에도 이 트랜잭션이 표 잠금을 쥐고 있다. 그래서 같은 잠금 안에서 원장을 읽어 답하는 쪽(링크의 권위 답)은 이 쓰기가
+// 커밋되면 그 원장을, 되돌려지면 앞 원장을 본다. 잠금 없이 읽은 원장으로 답하면 이 보장이 없다.
+export const commitRelease = async (store: Store, generation: number, actor: string, current?: (s: Store) => boolean | Promise<boolean>,
+  live?: () => boolean, deadline?: TransactionDeadline): Promise<StopStep> => {
+  let wrote: StopLedgerState | undefined;
+  const guarded = deadline && live ? { ...deadline, commitIf: () => wrote === undefined || live() } : deadline;
+  try {
+    return await locked(store, async (s, now) => {
+      if (!(now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation)) return { outcome: 'stale', ledger: now };
+      if (current && !(await current(s))) return { outcome: 'withheld', ledger: now };
+      // 아래 append는 첫 문장에서 INSERT를 내므로 이 확인과 INSERT 사이에 다른 일이 끼지 않는다.
+      if (live && !live()) return { outcome: 'withheld', ledger: now };
+      wrote = now;
+      const step = await append(s, generation, 'released', actor);
+      if (live && !live()) throw new ReleaseWithdrawn(now);
+      return step;
+    }, guarded);
+  } catch (error) {
+    if (error instanceof ReleaseWithdrawn) return { outcome: 'withheld', ledger: error.ledger };
+    if (error instanceof CommitWithdrawn && wrote !== undefined) return { outcome: 'withheld', ledger: wrote };
+    throw error;
+  }
+};
+// 트랜잭션을 되돌리려고 던진다(commitRelease 안에서만).
+class ReleaseWithdrawn extends Error {
+  constructor(readonly ledger: StopLedgerState) { super('release_withdrawn'); }
+}
