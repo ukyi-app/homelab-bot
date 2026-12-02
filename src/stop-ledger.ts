@@ -106,9 +106,10 @@ export const prepareRelease = (store: Store, generation: number, actor: string) 
   now.state === 'recorded' && now.phase === 'stopped' && now.generation === generation
     ? append(s, generation, 'release_prepared', actor) : { outcome: 'stale', ledger: now });
 // 풀기 확정: 풀기 준비가 지금 세대에 남아 있을 때만. 그 사이 새 정지가 왔으면 stale이다.
-// current: 원장 잠금을 쥔 뒤에 묻는다. 거짓이면 쓰지 않고 withheld다(링크: 그 released를 받은 연결이 이미 닫혔다).
-export const commitRelease = (store: Store, generation: number, actor: string, current?: () => boolean) => locked(store, async (s, now) => {
+// current: 원장 잠금을 쥔 뒤 같은 트랜잭션(s)으로 묻는다. 거짓이면 쓰지 않고 withheld다(링크: 지금 연결에서 지금 감독이 그 확정을
+// released로 확인하지 않았다. olive-link-stop.ts의 #commitRelease).
+export const commitRelease = (store: Store, generation: number, actor: string, current?: (s: Store) => boolean | Promise<boolean>) => locked(store, async (s, now) => {
   if (!(now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation)) return { outcome: 'stale', ledger: now };
-  if (current && !current()) return { outcome: 'withheld', ledger: now };
+  if (current && !(await current(s))) return { outcome: 'withheld', ledger: now };
   return append(s, generation, 'released', actor);
 });
