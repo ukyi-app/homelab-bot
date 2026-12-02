@@ -1,4 +1,4 @@
-import type { Database } from './database.js';
+import type { Database, TransactionDeadline } from './database.js';
 import { stopRecordReply } from './olive-control-stop.js';
 import type { StopLedgerRead, StopRecordBody } from './olive-control-stop.js';
 import type { Store } from './store.js';
@@ -80,8 +80,8 @@ export async function lockStopLedger(s: Store): Promise<Exclude<StopLedgerState,
   if (now.state === 'unreadable') throw new StopLedgerUnreadable();
   return now;
 }
-async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>): Promise<StopStep> {
-  return store.atomic(async s => step(s, await lockStopLedger(s)));
+async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>, deadline?: TransactionDeadline): Promise<StopStep> {
+  return store.atomic(async s => step(s, await lockStopLedger(s)), deadline);
 }
 async function append(s: Store, generation: number, phase: StopPhase, actor: string): Promise<StopStep> {
   await s.db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,$3,$4)', [generation, phase, actor, s.now()]);
@@ -111,10 +111,11 @@ export const prepareRelease = (store: Store, generation: number, actor: string) 
 // live: INSERT를 내는 바로 그 동기 구간과 INSERT가 돌아온 직후에 부르는 동기 확인이다. 잠금·원장 읽기·current 안의 질의를 기다리는 사이
 // 부른 쪽의 근거가 사라질 수 있어서다(링크: 그 연결이 닫히고 새 연결이 붙음). INSERT 전에 거짓이면 쓰지 않고, INSERT 뒤에 거짓이면
 // 트랜잭션을 되돌린다. 둘 다 withheld다.
+// deadline: 링크가 넘기는 잠금 보유 총시한(olive-link-stop.ts의 LINK_LOCK_HOLD_MS).
 // 커밋을 기다리는 사이에도 이 트랜잭션이 표 잠금을 쥐고 있다. 그래서 같은 잠금 안에서 원장을 읽어 답하는 쪽(링크의 권위 답)은 이 쓰기가
 // 커밋되면 그 원장을, 되돌려지면 앞 원장을 본다. 잠금 없이 읽은 원장으로 답하면 이 보장이 없다.
 export const commitRelease = async (store: Store, generation: number, actor: string, current?: (s: Store) => boolean | Promise<boolean>,
-  live?: () => boolean): Promise<StopStep> => {
+  live?: () => boolean, deadline?: TransactionDeadline): Promise<StopStep> => {
   try {
     return await locked(store, async (s, now) => {
       if (!(now.state === 'recorded' && now.phase === 'release_prepared' && now.generation === generation)) return { outcome: 'stale', ledger: now };
@@ -124,7 +125,7 @@ export const commitRelease = async (store: Store, generation: number, actor: str
       const step = await append(s, generation, 'released', actor);
       if (live && !live()) throw new ReleaseWithdrawn(now);
       return step;
-    });
+    }, deadline);
   } catch (error) {
     if (error instanceof ReleaseWithdrawn) return { outcome: 'withheld', ledger: error.ledger };
     throw error;

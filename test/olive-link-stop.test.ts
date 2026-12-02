@@ -1,10 +1,12 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import pg from 'pg';
 import type { KeyObject } from 'node:crypto';
 import * as tls from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import { parseAdminArgs, runAdmin } from '../src/admin.js';
+import { migrate, Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { insertLinkJob, readLinkJobs, releaseAttemptToOpen } from '../src/front-link-jobs.js';
 import type { LinkJob } from '../src/front-link-jobs.js';
@@ -501,11 +503,14 @@ test('재대조가 답하는 사이 온 stop_record_lookup도 같은 고리에�
   const atAnswer = new Promise<void>(resolve => { reached = resolve; });
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
-  const db: Pick<Database, 'query'> = {
-    query: async <R>(sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM front_stop_ledger ORDER BY seq DESC') && ++ledgerReads === 2) { reached(); await held; }
-      return local.db.query<R>(sql, params);
-    },
+  const hold = async (sql: string) => {
+    if (sql.includes('FROM front_stop_ledger ORDER BY seq DESC') && ++ledgerReads === 2) { reached(); await held; }
+  };
+  // 권위 답의 원장 읽기는 Store 트랜잭션 안에서 나가므로 트랜잭션 안의 질의도 같은 자리에서 붙든다.
+  const db: Database = {
+    query: async <R>(sql: string, params?: unknown[]) => { await hold(sql); return local.db.query<R>(sql, params); },
+    transaction: (fn, deadline) => local.db.transaction(tx => fn({ query: async <R>(sql: string, params?: unknown[]) => { await hold(sql); return tx.query<R>(sql, params); },
+      transaction: () => { throw new Error('nested'); } }), deadline),
   };
   const answers: Record<string, unknown>[] = [];
   let closed = false;
@@ -516,7 +521,7 @@ test('재대조가 답하는 사이 온 stop_record_lookup도 같은 고리에�
     // 풀기 확정의 실행 세대 2의 바로 앞 값: 적용 안 됨.
     executionGeneration: async () => 1,
   };
-  const follower = new StopFollower({ db, log: () => {}, now: Date.now, resendMinMs: 60_000, resendMaxMs: 60_000,
+  const follower = new StopFollower({ db, store: new Store(db, Date.now), log: () => {}, now: Date.now, resendMinMs: 60_000, resendMaxMs: 60_000,
     counts: { resends: 0, lookupTimeouts: 0, openJobs: 0, lastConfirmedAt: null } }, channel);
   try {
     await follower.stopRecordLookup('00000000-0000-4000-8000-000000000001');
@@ -524,8 +529,10 @@ test('재대조가 답하는 사이 온 stop_record_lookup도 같은 고리에�
     let reachedAnswer = false;
     void atAnswer.then(() => { reachedAnswer = true; });
     await waitFor(() => reachedAnswer, 2000);
-    await follower.stopRecordLookup('00000000-0000-4000-8000-000000000002');
+    // 둘째 물음의 판단도 원장 잠금을 쥔다. 첫 답의 트랜잭션이 잠금을 쥔 동안에는 기다리므로, 붙든 읽기를 놓은 뒤에 끝을 기다린다.
+    const second = follower.stopRecordLookup('00000000-0000-4000-8000-000000000002');
     release();
+    await second;
     await waitFor(() => answers.length >= 2, 2000);
     assert.deepEqual(answers.map(a => [a.in_reply_to, a.record]), [
       ['00000000-0000-4000-8000-000000000001', { state: 'recorded', generation: 1, stopped: true }],
@@ -1170,6 +1177,13 @@ test('전수 순서(불변식): 옛·새 연결의 확정 답 4×4 × 쓰기 완
         const counts = { resends: 0, lookupTimeouts: 0, openJobs: 0, lastConfirmedAt: null };
         const logs: { event: string; fields: Record<string, unknown> }[] = [];
         const tick = () => { clock += 10_000; };
+        // 정지 기록 물음을 실제로 발행하는 자리. 발행 순간의 연결·요청 ID·원장 세대를 따로 적는다(아래 기대값은 이 기록과 독립이다).
+        const issued: { conn: number; id: string; generation: number | null }[] = [];
+        const issue = async (conn: ReturnType<typeof answeringChannel>, each: StopFollower, id: 'b001' | 'b002' | 'b003') => {
+          const at = await readStopLedger(local.db);
+          issued.push({ conn: conn.channel.id, id, generation: at.state === 'recorded' ? at.generation : null });
+          await each.stopRecordLookup(`00000000-0000-4000-8000-00000000${id}`);
+        };
         // 옛 연결: 앞서 실은 release_commit을 묻고 답(oldAnswer)을 받는다.
         const old = answeringChannel(1, oldAnswer);
         closers.push(old.close);
@@ -1198,7 +1212,7 @@ test('전수 순서(불변식): 옛·새 연결의 확정 답 4×4 × 쓰기 완
         const freshFollower = follower(gatedDb(freshGate), fresh.channel, logs, counts);
         tick();
         if (path === 'tick') freshFollower.kick();
-        else await freshFollower.stopRecordLookup('00000000-0000-4000-8000-00000000b001');
+        else await issue(fresh, freshFollower, 'b001');
         await waitFor(() => freshGate.waiting || freshGate.done || fresh.channel.closed()
           || logs.some(l => l.fields.connection === 2 && ['olive_link_job_unsettled', 'olive_link_stop_record_withheld', 'olive_link_stop_record_reconciled',
             'olive_link_released', 'olive_link_release_unrecorded'].includes(l.event)) || fresh.answers.length > 0 || quiet(), 2000);
@@ -1211,7 +1225,7 @@ test('전수 순서(불변식): 옛·새 연결의 확정 답 4×4 × 쓰기 완
         await settle(30);
         // 다음 박자: 같은 새 연결이 다른 길로 다시 본다.
         tick();
-        if (path === 'tick') await freshFollower.stopRecordLookup('00000000-0000-4000-8000-00000000b002');
+        if (path === 'tick') await issue(fresh, freshFollower, 'b002');
         else freshFollower.kick();
         await settle(40);
         tick();
@@ -1226,7 +1240,7 @@ test('전수 순서(불변식): 옛·새 연결의 확정 답 4×4 × 쓰기 완
         thirdFollower.kick();
         await settle(40);
         tick();
-        await thirdFollower.stopRecordLookup('00000000-0000-4000-8000-00000000b003');
+        await issue(third, thirdFollower, 'b003');
         await settle(40);
         // 표에 먼저 끝난 확정 쓰기가 남는다. 지금 감독이 released를 답했고 표도 released일 때만 풀린다(불변식).
         const writers = timing === 'both_new_first' ? [newAnswer, oldAnswer] : [oldAnswer, newAnswer];
@@ -1244,16 +1258,21 @@ test('전수 순서(불변식): 옛·새 연결의 확정 답 4×4 × 쓰기 완
         const expectAsk = newAnswer === 'unknown' ? 'stopped'
           : newAnswer === 'silent' || stored !== newAnswer ? 'none'
           : newAnswer === 'released' ? 'released' : 'stopped';
-        const asked: [string, typeof fresh][] = [[path === 'tick' ? 'b002' : 'b001', fresh], ['b003', third]];
+        // 관측: 발행 기록(issue)과, 그 물음을 발행한 연결에서 받은 답. 다른 연결에 온 같은 ID의 답은 따로 모아 비어 있어야 한다.
+        const conns = new Map([[fresh.channel.id, fresh], [third.channel.id, third]]);
         const perAsk = (['b001', 'b002', 'b003'] as const).map(id => {
-          const issued = asked.find(([each]) => each === id);
-          const records = [fresh, third].flatMap(c => c.answers).filter(a => a.in_reply_to === `00000000-0000-4000-8000-00000000${id}`).map(a => a.record);
-          return [id, issued ? 'issued' : 'not_issued', records];
+          const at = issued.filter(each => each.id === id);
+          const reply = (c: typeof fresh) => c.answers.filter(a => a.in_reply_to === `00000000-0000-4000-8000-00000000${id}`).map(a => a.record);
+          const home = at.length === 1 ? conns.get(at[0]!.conn) : undefined;
+          const elsewhere = [...conns.values()].filter(c => c !== home).flatMap(reply);
+          return [id, at.map(each => [each.conn, each.generation]), home ? reply(home) : [], elsewhere];
         });
+        // 기대: 길(path)마다 정해진 발행 계획. b001은 물음 길, b002는 박자 길에서 둘째 연결(2)이, b003은 셋째 연결(3)이 세대 g에서 발행한다.
+        const plan: Record<'b001' | 'b002' | 'b003', number | null> = { b001: path === 'tick' ? null : 2, b002: path === 'tick' ? 2 : null, b003: 3 };
         const wantAsk = (['b001', 'b002', 'b003'] as const).map(id => {
-          const issued = asked.some(([each]) => each === id);
-          return [id, issued ? 'issued' : 'not_issued',
-            !issued || expectAsk === 'none' ? [] : [{ state: 'recorded', generation: g, stopped: expectAsk === 'stopped' }]];
+          const conn = plan[id];
+          return [id, conn === null ? [] : [[conn, g]],
+            conn === null || expectAsk === 'none' ? [] : [{ state: 'recorded', generation: g, stopped: expectAsk === 'stopped' }], []];
         });
         const got = [phase, intakeOpen(ledger), falseRelease, record.outcome, perAsk];
         const want = [expectReleased ? `released:${g}` : `release_prepared:${g}`, expectReleased, false, stored, wantAsk];
@@ -2092,4 +2111,385 @@ test('준비 미확인 경보는 최신 공유 상태로만 갱신한다: 새 �
     old.close();
     fresh.close();
   }
+});
+
+// ---- 여섯째 리뷰 고침: 같은 시나리오를 PGlite와 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓) 양쪽에서 돌린다. 실제 서버만 보여 주는
+// 것(다른 세션의 잠금 대기, 서버가 세션을 끊어 잠금을 놓음)은 PostgreSQL 칸에서만 단언한다.
+const PG_SOCKET = process.env.HOMELAB_TEST_PG_SOCKET;
+const PG_SKIP = PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
+// 질의 하나를 감싼다. inTx: 트랜잭션(원장 표 잠금) 안의 질의인가. run은 실제 질의를 낸다.
+type Hook = (sql: string, params: unknown[] | undefined, run: () => Promise<{ rows: unknown[] }>, inTx: boolean) => Promise<{ rows: unknown[] }>;
+interface Backend {
+  kind: 'pglite' | 'pg';
+  db: Database;
+  // serverOnly: 봇 쪽 연결 버림(release(오류))을 막아, 서버 쪽 시한(SET LOCAL)만으로 잠금이 풀리는지 본다(PostgreSQL만).
+  hooked(hook: Hook, tag?: string, serverOnly?: boolean): Database;
+  // 실제 PostgreSQL에서만: 별도 세션.
+  control?: pg.Pool;
+}
+type Gate = { open: () => void; promise: Promise<void> };
+const newGate = (): Gate => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { open, promise }; };
+async function bounded<T>(promise: Promise<T>, ms: number, name: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(name)), ms); })]); }
+  finally { clearTimeout(timer); }
+}
+async function pgliteBackend(run: (b: Backend) => Promise<void>): Promise<void> {
+  const local = await localDatabase();
+  try {
+    const hooked = (hook: Hook): Database => ({
+      query: (async (sql: string, params?: unknown[]) => hook(sql, params, () => local.db.query(sql, params), false)) as Database['query'],
+      transaction: (fn, deadline) => local.db.transaction(tx => fn({ query: (async (sql: string, params?: unknown[]) => hook(sql, params, () => tx.query(sql, params), true)) as Database['query'],
+        transaction: () => { throw new Error('nested'); } }), deadline),
+    });
+    await run({ kind: 'pglite', db: local.db, hooked });
+  } finally { await local.pg.close(); }
+}
+async function pgBackend(run: (b: Backend) => Promise<void>): Promise<void> {
+  assert.ok(PG_SOCKET);
+  const admin = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `f8_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  const pools: pg.Pool[] = [];
+  const pool = (tag: string) => {
+    const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, application_name: tag, max: 6, connectionTimeoutMillis: 5000 });
+    p.on('error', () => {});
+    pools.push(p);
+    return p;
+  };
+  try {
+    await admin.query(`CREATE DATABASE ${name}`);
+    const control = pool('f8-control');
+    const db = new Postgres(control);
+    await migrate(db);
+    const version = (await db.query<{ v: string }>("SELECT current_setting('server_version') AS v, current_setting('listen_addresses') AS tcp")).rows[0];
+    console.log('PostgreSQL', JSON.stringify(version));
+    const hooked = (hook: Hook, tag = 'f8-hooked', serverOnly = false): Database => {
+      const p = pool(tag);
+      return new Postgres({
+        query: (sql: string, params?: unknown[]) => hook(sql, params, () => p.query(sql, params), false),
+        connect: async () => {
+          const client = await p.connect();
+          return { query: (sql: string, params?: unknown[]) => hook(sql, params, () => client.query(sql, params), true),
+            on: (...args: Parameters<typeof client.on>) => client.on(...args), removeListener: (...args: Parameters<typeof client.removeListener>) => client.removeListener(...args),
+            release: (error?: Error) => client.release(serverOnly ? undefined : error) };
+        },
+      } as unknown as pg.Pool);
+    };
+    await run({ kind: 'pg', db, hooked, control });
+  } finally {
+    await Promise.all(pools.map(p => bounded(p.end(), 3000, 'pool end').catch(() => {})));
+    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+}
+// 같은 시나리오를 두 칸으로 건다. pgOnly면 PostgreSQL 칸만.
+function onBoth(name: string, body: (b: Backend) => Promise<void>, pgOnly = false) {
+  if (!pgOnly) test(`${name} [PGlite]`, () => pgliteBackend(body));
+  test(`${name} [PostgreSQL]`, { skip: PG_SKIP }, () => pgBackend(body));
+}
+const passThrough: Hook = (_sql, _params, run) => run();
+const peer = (b: Backend, db: Database, channel: StopChannel, logs: Logged[], extra: Partial<ConstructorParameters<typeof StopFollower>[0]> = {}) =>
+  new StopFollower({ db, store: new Store(db, Date.now), log: (event, fields = {}) => { logs.push({ event, fields }); }, now: Date.now,
+    resendMinMs: 60_000, resendMaxMs: 60_000, counts: newCounts(), ...extra }, channel);
+
+onBoth('재대조 대상 재확인(P1-1): G=1 작업을 대조하는 사이 원장이 G=2 풀기 준비(열린 확정)로 바뀌면, G=1의 결과로 답하지 않고 G=2 작업을 대조해 보류한다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  const oldId = (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit')!.jobId;
+  const first = newGate(), allow = newGate();
+  const asked: string[] = [], answers: Record<string, unknown>[] = [], logs: Logged[] = [];
+  let closed = false;
+  const channel: StopChannel = { id: 1, closed: () => closed, agreed: () => true, executionGeneration: async () => 1,
+    request: async (action, body) => {
+      if (action !== 'job_lookup') return null;
+      asked.push(String(body.job_id));
+      if (body.job_id === oldId) { first.open(); await bounded(allow.promise, 3000, 'G=1 조회'); return { ...body, status: { state: 'confirmed', result: { outcome: 'refused' } } }; }
+      return { ...body, status: { state: 'pending' } };
+    },
+    answer: (_action, body) => { answers.push(body as Record<string, unknown>); } };
+  const f = peer(b, b.db, channel, logs);
+  try {
+    await f.stopRecordLookup(ASK_1);
+    await bounded(first.promise, 2000, 'G=1 대조 시작');
+    await seedReleaseCommit(b.db, 2);
+    const newId = (await readLinkJobs(b.db, 2))!.find(j => j.action === 'release_commit')!.jobId;
+    await f.stopRecordLookup(ASK_2);
+    allow.open();
+    await waitFor(() => asked.includes(newId), 2000);
+    await settle(60);
+    await f.stopRecordLookup(ASK_3);
+    await settle(60);
+    assert.deepEqual(answers, []);
+    assert.ok(logs.some(l => l.event === 'olive_link_stop_record_retarget' && l.fields.generation === 2));
+    assert.deepEqual(logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason), ['release_unsettled', 'release_unsettled']);
+  } finally { allow.open(); closed = true; }
+});
+
+onBoth('재대조 대상 재확인(P1-1): 같은 세대에서 관리자 재시도로 시도 2가 열리면, 시도 1의 거절로 정지 답을 내지 않고 시도 2의 확정을 대조한다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  const oldId = (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit')!.jobId;
+  const first = newGate(), allow = newGate();
+  const asked: string[] = [], answers: Record<string, unknown>[] = [], logs: Logged[] = [];
+  let closed = false;
+  const channel: StopChannel = { id: 1, closed: () => closed, agreed: () => true, executionGeneration: async () => 1,
+    request: async (action, body) => {
+      if (action !== 'job_lookup') return null;
+      asked.push(String(body.job_id));
+      if (body.job_id === oldId) { first.open(); await bounded(allow.promise, 3000, '시도 1 조회'); return { ...body, status: { state: 'confirmed', result: { outcome: 'refused' } } }; }
+      return { ...body, status: { state: 'pending' } };
+    },
+    answer: (_action, body) => { answers.push(body as Record<string, unknown>); } };
+  const f = peer(b, b.db, channel, logs);
+  try {
+    await f.stopRecordLookup(ASK_1);
+    await bounded(first.promise, 2000, '시도 1 대조 시작');
+    await insertLinkJob(b.db, { action: 'release_prepare', stopGeneration: 1, attempt: 2, executionGeneration: null, createdBy: 'cli' }, 1);
+    await b.db.query("UPDATE front_link_jobs SET state='confirmed', outcome='prepared', prepared_execution_generation=2, settled_at=1, last_expires_at=2"
+      + " WHERE stop_generation=1 AND action='release_prepare' AND attempt=2");
+    await insertLinkJob(b.db, { action: 'release_commit', stopGeneration: 1, attempt: 2, executionGeneration: 2, createdBy: 'olive_link' }, 1);
+    const retryId = (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit' && j.attempt === 2)!.jobId;
+    allow.open();
+    await waitFor(() => asked.includes(retryId), 2000);
+    await settle(60);
+    assert.deepEqual(answers, []);
+    assert.ok(logs.some(l => l.event === 'olive_link_stop_record_retarget' && l.fields.generation === 1 && l.fields.attempt === 2));
+  } finally { allow.open(); closed = true; }
+});
+
+onBoth('잠금 보유 총시한(P1-2): 원장 잠금 안 작업 표 읽기의 결과가 늦게 오면 총시한에 그 트랜잭션을 버려 다른 세션이 잠금을 얻고, 늦게 온 읽기는 답을 싣지 않는다', async b => {
+  // 풀기 준비만 있고 확정 작업이 없는 원장: 작업 표 읽기 뒤 바로 정지 답을 만드는 길이다.
+  for (const phase of ['stop_prepared', 'stopped', 'release_prepared']) {
+    await b.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,'cli',1)", [phase]);
+  }
+  await insertLinkJob(b.db, { action: 'release_prepare', stopGeneration: 1, attempt: 1, executionGeneration: null, createdBy: 'cli' }, 1);
+  const hold = newGate(), reached = newGate();
+  let once = true;
+  const db = b.hooked(async (sql, _params, run, inTx) => {
+    const value = await run();
+    if (once && inTx && sql.includes('FROM front_link_jobs WHERE stop_generation')) { once = false; reached.open(); await bounded(hold.promise, 8000, '붙든 읽기'); }
+    return value;
+  }, 'f8-held-read');
+  const side = scriptedChannel(1, { commit: 'unknown', execution: 1 });
+  const logs: Logged[] = [];
+  const HOLD_MS = 800;
+  const f = peer(b, db, side.channel, logs, { lockHoldMs: HOLD_MS });
+  const started = performance.now();
+  const pending = f.stopRecordLookup(ASK_1);
+  try {
+    await bounded(reached.promise, 2000, '작업 표 읽기');
+    await bounded(pending, HOLD_MS + 1200, '총시한에 돌아옴');
+    const returned = Math.round(performance.now() - started);
+    let probe = 'skipped';
+    let holders: unknown[] = [];
+    if (b.kind === 'pg') {
+      // 별도 세션이 같은 잠금을 얻는다(lock_timeout 1초). 붙든 읽기는 아직 풀지 않았다.
+      probe = await new Postgres(b.control!).transaction(tx => tx.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE')).then(() => 'ok', (e: { code?: string }) => e.code ?? 'error');
+      holders = (await b.control!.query("SELECT a.state, l.mode FROM pg_locks l JOIN pg_stat_activity a USING(pid) WHERE a.application_name='f8-held-read' AND l.relation='front_stop_ledger'::regclass")).rows;
+    }
+    hold.open();
+    await settle(150);
+    console.log('LOCK-HOLD', b.kind, JSON.stringify({ returned, probe, holders, answers: side.answers.length }));
+    assert.ok(returned >= HOLD_MS - 50 && returned < HOLD_MS + 1200, String(returned));
+    if (b.kind === 'pg') { assert.equal(probe, 'ok'); assert.deepEqual(holders, []); }
+    assert.deepEqual(side.answers, []);
+    assert.ok(logs.some(l => l.event === 'olive_link_ledger_lock_expired'));
+  } finally { hold.open(); side.close(); await pending.catch(() => {}); }
+});
+
+onBoth('잠금 보유 총시한(P1-2, 서버 시한만): 봇이 그 DB 연결을 버리지 못해도 트랜잭션 안 SET LOCAL 시한으로 서버가 세션을 끝내 잠금을 놓는다', async b => {
+  // 풀기 준비만 있고 확정 작업이 없는 원장: 작업 표 읽기 뒤 바로 정지 답을 만드는 길이다.
+  for (const phase of ['stop_prepared', 'stopped', 'release_prepared']) {
+    await b.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,'cli',1)", [phase]);
+  }
+  await insertLinkJob(b.db, { action: 'release_prepare', stopGeneration: 1, attempt: 1, executionGeneration: null, createdBy: 'cli' }, 1);
+  const hold = newGate(), reached = newGate();
+  let once = true;
+  const db = b.hooked(async (sql, _params, run, inTx) => {
+    const value = await run();
+    if (once && inTx && sql.includes('FROM front_link_jobs WHERE stop_generation')) { once = false; reached.open(); await bounded(hold.promise, 8000, '붙든 읽기'); }
+    return value;
+  }, 'f8-held-read', true);
+  const side = scriptedChannel(1, { commit: 'unknown', execution: 1 });
+  const logs: Logged[] = [];
+  const HOLD_MS = 800;
+  const f = peer(b, db, side.channel, logs, { lockHoldMs: HOLD_MS });
+  const started = performance.now();
+  const pending = f.stopRecordLookup(ASK_1);
+  try {
+    await bounded(reached.promise, 2000, '작업 표 읽기');
+    await bounded(pending, HOLD_MS + 1200, '총시한에 돌아옴');
+    const returned = Math.round(performance.now() - started);
+    let probe = 'skipped';
+    let holders: unknown[] = [];
+    if (b.kind === 'pg') {
+      // 별도 세션이 같은 잠금을 얻는다(lock_timeout 1초). 붙든 읽기는 아직 풀지 않았다.
+      probe = await new Postgres(b.control!).transaction(tx => tx.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE')).then(() => 'ok', (e: { code?: string }) => e.code ?? 'error');
+      holders = (await b.control!.query("SELECT a.state, l.mode FROM pg_locks l JOIN pg_stat_activity a USING(pid) WHERE a.application_name='f8-held-read' AND l.relation='front_stop_ledger'::regclass")).rows;
+    }
+    hold.open();
+    await settle(150);
+    console.log('LOCK-HOLD-SERVER', b.kind, JSON.stringify({ returned, probe, holders, answers: side.answers.length }));
+    assert.ok(returned >= HOLD_MS - 50 && returned < HOLD_MS + 1200, String(returned));
+    if (b.kind === 'pg') { assert.equal(probe, 'ok'); assert.deepEqual(holders, []); }
+    assert.deepEqual(side.answers, []);
+    assert.ok(logs.some(l => l.event === 'olive_link_ledger_lock_expired'));
+  } finally { hold.open(); side.close(); await pending.catch(() => {}); }
+}, true);
+
+onBoth('답 기한(P2-1): 받은 때부터 정지 기록 답 기한이 지난 물음은 원장을 읽은 뒤에도 답하지 않고, 다음 물음은 답한다', async b => {
+  for (const phase of ['stop_prepared', 'stopped']) {
+    await b.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,'cli',1)", [phase]);
+  }
+  const hold = newGate(), reached = newGate();
+  let once = true;
+  const db = b.hooked(async (sql, _params, run, inTx) => {
+    const value = await run();
+    if (once && inTx && sql.includes('FROM front_stop_ledger ORDER BY seq DESC')) { once = false; reached.open(); await bounded(hold.promise, 3000, '붙든 원장 읽기'); }
+    return value;
+  });
+  const side = scriptedChannel(1, { commit: 'unknown', execution: 1 });
+  const logs: Logged[] = [];
+  const f = peer(b, db, side.channel, logs, { replyMs: 300 });
+  const pending = f.stopRecordLookup(ASK_1);
+  try {
+    await bounded(reached.promise, 2000, '원장 읽기');
+    await settle(450);
+    hold.open();
+    await bounded(pending, 2000, '첫 물음 끝');
+    await f.stopRecordLookup(ASK_2);
+    assert.deepEqual([recordsFor(side.answers, ASK_1), recordsFor(side.answers, ASK_2)], [[], [{ state: 'recorded', generation: 1, stopped: true }]]);
+    assert.deepEqual(logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason), ['reply_expired']);
+  } finally { hold.open(); side.close(); }
+});
+
+onBoth('수신 줄 분리(P2-1): 끝난 정지 기록 트랜잭션의 반환이 봇에 늦게 와도 같은 TLS 연결의 다음 물음은 그 반환을 기다리지 않고 답을 받는다', async b => {
+  for (const phase of ['stop_prepared', 'stopped']) {
+    await b.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,'cli',1)", [phase]);
+  }
+  const reached = newGate(), hold = newGate();
+  let arm = true;
+  const lateDb: Database = { query: (sql, params) => b.db.query(sql, params),
+    transaction: async (fn, deadline) => {
+      const result = await b.db.transaction(fn, deadline);
+      if (arm && result === 'answered') { arm = false; reached.open(); await bounded(hold.promise, 5000, '붙든 반환'); }
+      return result;
+    } };
+  const h = await harness({ db: { db: lateDb, pg: undefined as never }, periods: { tickMs: 1000, requestTimeoutMs: 10_000 } });
+  try {
+    await waitFor(() => h.sup.sides.some(s => s.handshake === 'agreed'), 3000);
+    const side = h.sup.sides.at(-1)!;
+    const records = (id: string) => side.frames.filter(f => f.header.action === 'stop_record' && f.body.in_reply_to === id).length;
+    const first = side.send('stop_record_lookup', {});
+    await bounded(reached.promise, 3000, '첫 트랜잭션 반환');
+    await waitFor(() => records(first) === 1, 1000);
+    const second = side.send('stop_record_lookup', {});
+    // 첫 반환은 아직 붙들려 있다. 줄이 그것을 기다리면 둘째 답이 오지 않는다.
+    await waitFor(() => records(second) === 1, 2000);
+    assert.equal(h.sup.sides.length, 1);
+    hold.open();
+  } finally { hold.open(); await h.link().stop(300); }
+});
+
+onBoth('송신 횟수(P2-2): 마지막 표 잠금의 반환 시점에 연결을 닫은 재전달 셋은 실제 송신이 아니라 세지 않고, 넷째 연결이 실제로 실어 released까지 간다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  await settleCommit(b.db, 1, 'released');
+  const shared: StopCounts = newCounts(), logs: Logged[] = [], sent: number[] = [];
+  for (let i = 1; i <= 4; i++) {
+    const sup: ScriptedSupervisor = { commit: 'unknown', execution: 1, applies: i === 4 };
+    const conn = scriptedChannel(i, sup, action => { if (action === 'release_commit') sent.push(i); });
+    let arm = false, closedAtLock = false;
+    const db = b.hooked(async (sql, _params, run) => {
+      const value = await run();
+      if (sql.startsWith('UPDATE front_link_jobs SET last_expires_at')) arm = true;
+      if (arm && sql.startsWith('LOCK TABLE') && i <= 3) { arm = false; closedAtLock = true; conn.close(); }
+      return value;
+    }, `f8-send-${i}`);
+    const f = peer(b, db, conn.channel, logs, { counts: shared });
+    f.kick();
+    await waitFor(() => closedAtLock || sent.includes(i), 3000);
+    await settle(60);
+    // 넷째 연결은 원장을 released로 적을 때까지 열어 둔다(그 연결이 받은 확인이 원장 올림의 근거다).
+    if (i === 4) await waitFor(async () => (await ledgerPhase(b.db)) === 'released:1', 3000).catch(error => { console.log('P2-2 logs', JSON.stringify(logs)); throw error; });
+    conn.close();
+  }
+  assert.deepEqual(sent, [4]);
+  assert.deepEqual([...shared.redeliveries!.values()], [1]);
+  assert.deepEqual(logs.filter(l => l.event === 'olive_link_release_redelivered').map(l => [l.fields.connection, l.fields.redeliveries]), [[4, 1]]);
+  assert.equal(logs.filter(l => l.event === 'olive_link_release_redeliver_exhausted').length, 0);
+});
+
+onBoth('송신 횟수(P2-2): 전송 포트가 쓰기 전에 거부한 재전달(동기 null)은 세지 않고, 제출한 송신만 센다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  await settleCommit(b.db, 1, 'released');
+  const shared: StopCounts = newCounts(), logs: Logged[] = [], submitted: number[] = [], refused: number[] = [];
+  for (let i = 1; i <= 4; i++) {
+    const sup: ScriptedSupervisor = { commit: 'unknown', execution: 1, applies: i === 4 };
+    const conn = scriptedChannel(i, sup);
+    // 실제 링크의 #request처럼: 쓰기 전에 거부하면 약속 대신 null을 동기로 돌려준다(앞 셋은 release_commit을 거부하고 연결을 닫는다).
+    const channel: StopChannel = { ...conn.channel, request: (action, body, job, issuedAt) => {
+      if (action === 'release_commit' && i <= 3) { refused.push(i); conn.close(); return null; }
+      if (action === 'release_commit') submitted.push(i);
+      return conn.channel.request(action, body, job, issuedAt);
+    } };
+    const f = peer(b, b.db, channel, logs, { counts: shared });
+    f.kick();
+    await waitFor(() => refused.includes(i) || submitted.includes(i), 3000);
+    await settle(60);
+    if (i === 4) await waitFor(async () => (await ledgerPhase(b.db)) === 'released:1', 3000).catch(error => { console.log('P2-2 logs', JSON.stringify(logs)); throw error; });
+    conn.close();
+  }
+  assert.deepEqual([refused, submitted, [...shared.redeliveries!.values()]], [[1, 2, 3], [4], [1]]);
+  assert.equal(logs.filter(l => l.event === 'olive_link_release_redeliver_exhausted').length, 0);
+});
+
+onBoth('Store 필수(P2-3): 다른 세션이 원장 잠금과 미커밋 released 행을 쥔 동안 정지 기록 답은 그 잠금을 기다리고, 커밋 뒤 그 원장(released)으로 답한다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  await settleCommit(b.db, 1, 'released');
+  const writer = await b.control!.connect();
+  const target = scriptedChannel(2, { commit: 'unknown', execution: 1 }), logs: Logged[] = [];
+  const f = peer(b, b.db, target.channel, logs);
+  try {
+    await writer.query('BEGIN');
+    await writer.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+    await writer.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'released','olive_link',1)");
+    const pending = f.stopRecordLookup(ASK_1);
+    await settle(300);
+    const before = target.answers.length;
+    await writer.query('COMMIT');
+    await bounded(pending, 2000, '잠금 뒤 답');
+    assert.deepEqual([before, recordsFor(target.answers, ASK_1)], [0, [{ state: 'recorded', generation: 1, stopped: false }]]);
+  } finally { await writer.query('ROLLBACK').catch(() => {}); writer.release(); target.close(); }
+}, true);
+
+onBoth('늦은 lost(P3-1): 닫힌 G=1 연결의 준비 조회가 G=2 경보 뒤에 늦게 돌아와도 최신 경보 상태를 바꾸지 못해, 경보는 G=2 한 번이다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  const counts: StopCounts = newCounts(), logs: Logged[] = [], gate = newGate(), reached = newGate();
+  let paused = false, arm = false, oldClosed = false, newClosed = false, clock = Date.now();
+  const oldDb = b.hooked(async (sql, _params, run, inTx) => {
+    const value = await run();
+    if (arm && !paused && !inTx && sql.includes('FROM front_link_jobs WHERE stop_generation')) { paused = true; reached.open(); await bounded(gate.promise, 4000, '옛 읽기'); }
+    return value;
+  }, 'f8-old');
+  const base = (id: number, closed: () => boolean): StopChannel => ({ id, closed, agreed: () => true, executionGeneration: async () => 1, answer: () => {},
+    request: async (action, body) => {
+      if (closed()) return 'lost';
+      if (action === 'job_lookup') { if (id === 1 && body.action === 'release_commit') arm = true; return { ...body, status: { state: 'unknown' } }; }
+      return null;
+    } });
+  const make = (channel: StopChannel, io: Database) => new StopFollower({ db: io, store: new Store(io, () => clock), now: () => clock, resendMinMs: 1, resendMaxMs: 1, counts,
+    log: (event, fields = {}) => { logs.push({ event, fields }); } }, channel);
+  const alerts = () => logs.filter(l => l.event === 'olive_link_release_prepare_unconfirmed');
+  try {
+    make(base(1, () => oldClosed), oldDb).kick();
+    await bounded(reached.promise, 2000, '옛 준비 조회');
+    oldClosed = true;
+    await seedReleaseCommit(b.db, 2);
+    const fresh = make(base(2, () => newClosed), b.db);
+    for (let i = 0; i < 2; i++) { clock += 10_000; fresh.kick(); await waitFor(() => counts.prepareUnconfirmed?.misses === i + 1, 2000); await settle(20); }
+    const before = { ...counts.prepareUnconfirmed };
+    gate.open();
+    await settle(100);
+    const after = { ...counts.prepareUnconfirmed };
+    assert.deepEqual(after, before);
+    assert.deepEqual(alerts().map(l => l.fields.generation), [2]);
+  } finally { gate.open(); oldClosed = true; newClosed = true; await settle(30); }
 });

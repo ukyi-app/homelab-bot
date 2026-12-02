@@ -7,6 +7,7 @@ import * as tls from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import type { Database } from '../src/database.js';
+import { Store } from '../src/store.js';
 import { freshIds, NonceBook, seal, verify } from '../src/olive-control.js';
 import type { AwaitedRequest, HandshakeState } from '../src/olive-control.js';
 import { encodeFrame, FrameDecoder } from '../src/olive-framing.js';
@@ -113,14 +114,21 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
     '/v/sup': pem(options.supervisorPublic ?? supervisorKeys.publicKey, 'spki') };
   const logs: LogLine[] = [];
   const now = options.now ?? Date.now;
+  const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
-    db: options.db ?? ledger([]), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
+    db, store: queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
     ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
   return { fake, link, logs, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
 }
 const running: (() => Promise<void>)[] = [];
+// 질의만 흉내 내는 DB 위의 Store. 링크의 권위 답은 늘 Store 트랜잭션(원장 표 잠금) 안에서 나가므로 시험도 같은 포트를 쓴다. 트랜잭션은 같은
+// 질의 길을 그대로 쓴다(잠금 순서는 이 파일이 아니라 olive-link-stop 시험의 몫이다).
+function queryStore(db: Pick<Database, 'query'>): Store {
+  const tx: Database = { query: (sql, params) => db.query(sql, params), transaction: fn => fn(tx) };
+  return new Store(tx, Date.now);
+}
 after(async () => { for (const stop of running) await stop(); });
 // 원장 읽기에만 rows를 준다. 작업 표(front_link_jobs) 읽기는 빈 표다.
 const ledger = (rows: unknown[]): Pick<Database, 'query'> => ({ query: async <T>(sql: string) => ({ rows: (sql.includes('front_stop_ledger') ? rows : []) as T[] }) });

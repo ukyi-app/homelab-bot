@@ -9,14 +9,17 @@
 // 약속(진행 중 쓰기 집합 등)으로 순서를 맞추지 않는다: 재시작하면 비고, 이미 커밋된 쓰기의 늦은 응답을 기다리게 된다.
 // 연결·프로세스에 남는 상태는 순서가 아니라 "지금 연결의 감독이 확인했다"는 근거뿐이고, 새 연결은 그 근거를 표와 지금 감독의 답으로 다시 만든다.
 // 함정: 받은 봉투는 연결의 받기 줄 하나에서 차례로 처리된다. 감독의 답(job_status)도 그 줄로 오므로, 이 모듈의 기다림은 모두 받기 줄 밖에서
-// 돈다. stop_record_lookup 처리(줄 안)가 재대조의 답을 기다리면 그 답이 줄 뒤에 막혀 늘 시간 초과다(교착).
-import type { Database } from './database.js';
+// 돈다. stop_record_lookup도 링크가 줄 밖으로 넘긴다: 줄 안에서 DB 응답을 기다리면 그 응답 하나가 늦을 때 같은 연결의 다음 물음과 감독의
+// 답이 모두 그 뒤에 막힌다.
+// 잠금 보유 총시한: 원장 표 잠금을 쥐는 트랜잭션마다 LINK_LOCK_HOLD_MS다(#bounded). 서버 시한과 연결 버림으로 잠금을 놓고, 기한 뒤에 돌아온
+// 읽기는 아무것도 싣지 않는다.
+import type { Database, TransactionDeadline } from './database.js';
 import { findJob, insertLinkJob, LINK_ENVELOPE_TTL_MS, lastReleaseAttempt, readLinkJobs, releaseAttemptToOpen, stepBody } from './front-link-jobs.js';
 import type { LinkJob, LinkStep } from './front-link-jobs.js';
 import type { Log } from './log.js';
 import type { Job } from './olive-control.js';
 import { stopRecordReply } from './olive-control-stop.js';
-import { authorityRead, commitRelease, lockStopLedger, readStopLedger, StopLedgerUnreadable } from './stop-ledger.js';
+import { authorityRead, commitRelease, lockStopLedger, StopLedgerUnreadable } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
 import type { Store } from './store.js';
 
@@ -25,9 +28,19 @@ export const LINK_ACTOR = 'olive_link';
 // 풀기 준비 조회가 연달아 이만큼 unknown이어야 olive_link_release_prepare_unconfirmed를 적는다(#checkPrepare).
 export const PREPARE_UNCONFIRMED_AFTER = 2;
 // 표는 released인데 지금 감독에 적용되지 않은 release_commit을 같은 job_id·본문으로 다시 싣는 상한(프로세스 하나에서 작업마다).
-// 송신과 같은 동기 구간에서, 송신 직전에 센다(#sendIfDue). 넘으면 olive_link_release_redeliver_exhausted를 한 번 적고 더 싣지 않는다
-// (접수는 닫힌 채 관리자가 본다). 세는 칸이 032에 없어 봇이 다시 뜨면 새로 센다: 같은 job_id·본문이라 감독에서 실행 세대를 두 번 올리지 않는다.
+// 세는 기준은 실제 제출이다(#sendIfDue): 전송 포트가 소켓 쓰기에 넘기지 못하고 거부한 송신은 세지 않고, 넘긴 송신은 그 뒤 COMMIT이나
+// 감독의 답을 잃어도 센다. 재전달은 늘 같은 job_id·본문·request_digest라 감독 장부에서 멱등이다(이미 확정한 같은 작업이면 저장된 결과를
+// 돌려주고 실행 세대를 다시 올리지 않는다). 그래서 이 상한은 안전 장치가 아니라 소음 상한이다. 넘으면
+// olive_link_release_redeliver_exhausted를 한 번 적고 더 싣지 않는다(접수는 닫힌 채 관리자가 본다). 세는 칸이 032에 없어 봇이 다시 뜨면 새로 센다.
 export const RELEASE_REDELIVER_LIMIT = 3;
+// 원장 표 잠금을 쥐는 링크 트랜잭션 하나의 총시한(봇 단조 시계, 트랜잭션을 시작하려는 때부터). 감독은 물음 하나를 25초 기다리고, 답이 없으면
+// 다음 주기에 다시 묻는다. 정상 트랜잭션은 잠금 대기(lock_timeout 1초)와 짧은 질의 몇 개라 1초 안팎이다. 같은 잠금을 관리 명령과 다른 연결의
+// 답도 쓰므로, 한 트랜잭션이 감독 시한의 1/5을 넘기면 끊어 그 물음은 보류하고 다음 물음이 시한 안에 답을 받을 여유를 남긴다.
+// 넘으면 서버(transaction_timeout·idle_in_transaction_session_timeout)와 봇(그 DB 연결 버림)이 함께 끊는다.
+export const LINK_LOCK_HOLD_MS = 5_000;
+// 정지 기록 물음을 받은 때부터 답을 내도 되는 기한(봇 단조 시계). 감독은 물음을 보낸 뒤 25초가 지나면 그 요청 ID를 지우고 늦은 답을 버린다.
+// 전송과 감독 쪽 처리 지연에 5초를 남긴다.
+export const STOP_RECORD_REPLY_MS = 20_000;
 
 export type StopPlan =
   | { kind: 'idle'; why: string }
@@ -87,12 +100,13 @@ export function planStop(ledger: StopLedgerState, jobs: readonly LinkJob[], agre
 }
 
 // 연결 하나에서 링크가 이 모듈에 주는 길. request는 봉투를 싣고 job_status 본문을 기다린다: 시한이 지나면 null, 연결이 닫히면 lost다.
-// job_lookup의 시한이 지나면 링크가 그 연결을 닫는다.
+// request가 약속 대신 null을 돌려주면 소켓 쓰기에 넘기기 전에 거부한 것이다(닫힌 연결 등). 이 구분은 동기라 부른 쪽이 같은 동기 구간에서
+// 실제 제출만 셀 수 있다(재전달 상한). job_lookup의 시한이 지나면 링크가 그 연결을 닫는다.
 export interface StopChannel {
   readonly id: number;
   closed(): boolean;
   agreed(): boolean;
-  request(action: LinkStep | 'job_lookup', body: Record<string, unknown>, job: Job, issuedAt?: number): Promise<Record<string, unknown> | null | 'lost'>;
+  request(action: LinkStep | 'job_lookup', body: Record<string, unknown>, job: Job, issuedAt?: number): Promise<Record<string, unknown> | null | 'lost'> | null;
   answer(action: 'stop_record', body: unknown): void;
   // 감독의 지금 실행 세대(execution_generation_lookup의 답). 시한이 지나거나 연결이 닫히면 null이다. 재대조의 판정에만 쓴다.
   executionGeneration(): Promise<number | null>;
@@ -109,16 +123,22 @@ export interface StopCounts {
   // 권위가 아니라 헛송신을 줄이는 표시다: 봇이 다시 떠 비어도, 어긋난 실행 세대의 확정은 감독이 답 없이 거절하고 그 뒤 #checkPrepare의
   // 준비 조회가 같은 충돌을 다시 잡는다.
   prepareConflicts?: Set<string>;
-  // release_commit마다 같은 job_id로 다시 실은 횟수(송신 직전에 센다, #sendIfDue). 연결이 바뀌어도 이어 센다.
+  // release_commit마다 같은 job_id로 다시 실은 횟수(전송 포트가 실제로 제출한 때 센다, #sendIfDue). 연결이 바뀌어도 이어 센다.
   redeliveries?: Map<string, number>;
 }
 
 export interface StopFollowerDeps {
   db: Pick<Database, 'query'>;
-  // 원장에 released를 적는 데 쓴다(트랜잭션). 없으면 released를 받아도 적지 못하고 기다린다.
-  store?: Store;
+  // 원장 표 잠금을 쥐는 트랜잭션(권위 답·송신·released 쓰기). 필수다: 잠금 없이 읽은 원장으로 답하면 다른 세션(관리자, 앞 프로세스)의
+  // 커밋 중인 쓰기보다 앞선 상태를 감독에 줄 수 있다.
+  store: Store;
   log: Log;
   now: () => number;
+  // 기한을 재는 단조 시계(ms). 없으면 performance.now다. now(벽시계)는 봉투 시각·작업 행에만 쓴다.
+  monotonic?: () => number;
+  // LINK_LOCK_HOLD_MS·STOP_RECORD_REPLY_MS를 시험에서만 줄인다.
+  lockHoldMs?: number;
+  replyMs?: number;
   resendMinMs: number;
   resendMaxMs: number;
   counts: StopCounts;
@@ -129,6 +149,11 @@ export interface StopFollowerDeps {
 type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost' | 'moved' | 'unreadable' | 'conflict';
 type Settled = { result: JobResult; outcome: string | null };
 type Reply = Record<string, unknown> | null | 'lost';
+// 정지 기록 물음 하나: 요청 ID와 답을 내도 되는 절대 기한(단조 시계).
+type Ask = { id: string; expiresAt: number };
+// 정지 기록 답보다 먼저 대조할 release_commit과 그것을 고른 원장의 세대·마지막 시도.
+type Target = { commit: LinkJob; generation: number; attempt: number };
+const EXPIRED: unique symbol = Symbol('lock_hold_expired');
 
 export class StopFollower {
   readonly #deps: StopFollowerDeps;
@@ -142,7 +167,7 @@ export class StopFollower {
   #reconciling = false;
   // 고리가 도는 동안 바로 다시 실으라는 요청이 왔다. 끝나면 기다림 없이 한 번 더 돈다.
   #again = false;
-  #asks: string[] = [];
+  #asks: Ask[] = [];
   // 이 연결에서 감독이 released로 확정해 준 release_commit의 job_id(#settle만 채운다). 원장 올림의 근거는 이것뿐이다(#commitRelease).
   readonly #releasedHere = new Set<string>();
   // 이 연결에서 이미 적은 olive_link_job_conflict(작업·답). 같은 충돌을 박자마다 다시 적지 않는다.
@@ -158,10 +183,13 @@ export class StopFollower {
   // refused로 답했다면 같은 작업을 다시 싣는 것은 거절된 풀기의 재시도이고, 그것은 관리자 off만 연다(D-230). 새 연결은 다시 묻는다.
   readonly #conflictHere = new Set<string>();
 
+  readonly #clock: () => number;
+
   constructor(deps: StopFollowerDeps, channel: StopChannel) {
     this.#deps = deps;
     this.#channel = channel;
     this.#delay = deps.resendMinMs;
+    this.#clock = deps.monotonic ?? (() => performance.now());
   }
 
   // 인사 직후와 박자마다 부른다. 이미 돌고 있거나 다시 보낼 때가 아니면 아무것도 하지 않는다. 받기 줄 밖에서 돈다.
@@ -265,7 +293,7 @@ export class StopFollower {
     await this.#deps.db.query("UPDATE front_link_jobs SET last_expires_at = $2 WHERE job_id = $1 AND state = 'open' AND (last_expires_at IS NULL OR last_expires_at < $2)",
       [job.jobId, issuedAt + LINK_ENVELOPE_TTL_MS]);
     const sending = await this.#sendIfDue(job, ref, issuedAt);
-    if (sending === 'moved' || sending === 'unreadable') return sending;
+    if (sending === 'moved' || sending === 'unreadable' || sending === 'lost') return sending;
     if (sentBefore) this.#deps.counts.resends++;
     const reply = await sending.reply;
     if (reply === 'lost') return 'lost';
@@ -277,13 +305,13 @@ export class StopFollower {
   }
 
   // 싣기 직전의 마지막 확인. 관리 명령과 같은 원장 잠금 안에서 원장과 작업 표를 다시 읽고, 지금도 이 작업이 보낼 차례일 때만 싣는다.
-  // 재전달(확정된 release_commit)은 상한을 이 자리에서 집행한다: 횟수를 올린 바로 그 동기 구간에서 싣는다. 싣기는 취소할 수 없으므로,
-  // 커밋을 기다린 뒤에 세면 그 사이 트랜잭션이 실패했을 때 나간 송신이 횟수에서 빠진다.
+  // 재전달(확정된 release_commit)은 상한을 이 자리에서 집행한다: 마지막 DB 대기 뒤 연결·잠금 기한을 다시 보고, 전송 포트가 실제로 제출한
+  // 송신만 같은 동기 구간에서 센다. 거부된 송신(닫힌 연결)은 세지 않고, 제출한 송신은 그 뒤 COMMIT이나 감독의 답을 잃어도 센다.
   // 앞 연결에서 실은 작업의 조회 답을 기다리는 사이 olive-stop on이 새 세대를 확정했으면 옛 풀기를 싣지 않는다(moved, 새 세대부터).
   // 함정: 잠금을 쥔 채 싣는다. 확인 뒤 잠금을 풀고 실으면, 그 틈에 확정된 새 정지가 성공을 돌려준 뒤에 옛 풀기가 감독에 간다.
   // 싣기는 기다리지 않는 쓰기라 잠금을 오래 쥐지 않는다. 답은 트랜잭션 밖에서 기다린다.
-  async #sendIfDue(job: LinkJob, ref: Job, issuedAt: number): Promise<'moved' | 'unreadable' | { reply: Promise<Reply> }> {
-    const decide = async (db: Pick<Database, 'query'>, ledger: StopLedgerState) => {
+  async #sendIfDue(job: LinkJob, ref: Job, issuedAt: number): Promise<'moved' | 'unreadable' | 'lost' | { reply: Promise<Reply> }> {
+    const decide = async (db: Pick<Database, 'query'>, ledger: StopLedgerState, live: () => boolean) => {
       if (ledger.state === 'unreadable') return 'unreadable' as const;
       const jobs = ledger.state === 'recorded' ? await readLinkJobs(db, ledger.generation) : [];
       if (!jobs) return 'unreadable' as const;
@@ -292,32 +320,55 @@ export class StopFollower {
         this.#deps.log('olive_link_send_moved', { connection: this.#channel.id, action: job.action });
         return 'moved' as const;
       }
-      if (job.state === 'confirmed' && !this.#countRedelivery(job)) return 'moved' as const;
-      return { reply: this.#channel.request(job.action, stepBody(job), ref, issuedAt) };
+      if (!live()) return 'unreadable' as const;
+      if (this.#channel.closed()) return 'lost' as const;
+      const redelivery = job.state === 'confirmed';
+      if (redelivery && !this.#mayRedeliver(job)) { this.#beat.delete(job.jobId); return 'moved' as const; }
+      const reply = this.#channel.request(job.action, stepBody(job), ref, issuedAt);
+      if (reply === null) return 'lost' as const;
+      if (redelivery) this.#countRedelivery(job);
+      return { reply };
     };
     return this.#locked(decide);
   }
 
   // 원장 표 잠금(SHARE ROW EXCLUSIVE, 원장 쓰기와 같은 모드라 서로 충돌한다)을 쥔 트랜잭션에서 원장을 새로 읽고 fn을 부른다. fn이 보내는
   // 것은 잠금을 쥔 채 나간다. 잠금은 트랜잭션이 끝날 때 놓는다.
-  // 시한: 풀 획득(실행 조립의 connectionTimeoutMillis)과 잠금 대기(트랜잭션의 lock_timeout)가 상한이다. 넘거나 DB가 실패하면 unreadable이고,
-  // 부른 쪽은 답하지 않고 보류한다(감독은 시한 뒤 다시 묻는다). 원장 쓰기 쪽은 잠금 안에서 감독 응답을 기다리지 않으므로, 받기 줄에서 이
-  // 잠금을 기다려도 같은 소켓의 응답을 기다리는 순환이 생기지 않는다.
-  // store가 없는 조립(쓰기 없음)은 잠금 없이 읽는다: 그 조립에는 이 프로세스가 기다릴 원장 쓰기가 없다.
-  async #locked<T>(fn: (db: Pick<Database, 'query'>, ledger: Exclude<StopLedgerState, { state: 'unreadable' }>) => Promise<T>): Promise<T | 'unreadable'> {
-    const store = this.#deps.store;
-    if (!store) {
-      const ledger = await readStopLedger(this.#deps.db);
-      return ledger.state === 'unreadable' ? 'unreadable' : fn(this.#deps.db, ledger);
-    }
+  // 시한: 풀 획득(실행 조립의 connectionTimeoutMillis), 잠금 대기(lock_timeout), 그리고 트랜잭션 전체의 총시한(#bounded)이다. 넘거나 DB가
+  // 실패하면 unreadable이고, 부른 쪽은 답하지 않고 보류한다(감독은 시한 뒤 다시 묻는다). fn은 싣기 직전 live()를 본다: 기한 뒤에 돌아온
+  // 읽기는 아무것도 싣지 않는다. 원장 쓰기 쪽은 잠금 안에서 감독 응답을 기다리지 않으므로 같은 소켓의 응답을 기다리는 순환이 생기지 않는다.
+  async #locked<T>(fn: (db: Pick<Database, 'query'>, ledger: Exclude<StopLedgerState, { state: 'unreadable' }>, live: () => boolean) => Promise<T>): Promise<T | 'unreadable'> {
     try {
-      return await store.atomic(async s => fn(s.db, await lockStopLedger(s)));
+      const result = await this.#bounded((deadline, live) => this.#deps.store.atomic(async s => fn(s.db, await lockStopLedger(s), live), deadline));
+      return result === EXPIRED ? 'unreadable' : result;
     } catch (error) {
       if (!(error instanceof StopLedgerUnreadable)) {
         this.#deps.log('olive_link_ledger_lock_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
       }
       return 'unreadable';
     }
+  }
+
+  // 원장 표 잠금을 쥐는 트랜잭션 하나에 총시한을 둔다. 서버 쪽: 트랜잭션 안 SET LOCAL transaction_timeout·idle_in_transaction_session_timeout
+  // (PostgreSQL 어댑터, 운영 DB는 PostgreSQL 18이라 둘 다 받는다). 봇 쪽: 같은 단조 시계 기한에 그 DB 연결을 버리고(discard), 여기서는
+  // 트랜잭션의 끝을 더 기다리지 않는다. 서버가 문장을 끝냈는데 결과가 봇에 늦게 오는 동안 서버는 다음 명령을 기다리며 잠금을 쥐므로,
+  // 문장 시한(statement_timeout)과 잠금 대기 시한(lock_timeout)만으로는 보유 시간의 상한이 없다.
+  // PGlite 시험 어댑터는 연결이 하나라 서버 설정이 없다: 봇 쪽 기한(여기와 Store.atomic의 질의마다 확인)만 적용된다.
+  async #bounded<T>(work: (deadline: TransactionDeadline, live: () => boolean) => Promise<T>): Promise<T | typeof EXPIRED> {
+    const holdMs = this.#deps.lockHoldMs ?? LINK_LOCK_HOLD_MS;
+    const deadline: TransactionDeadline = { expiresAt: this.#clock() + holdMs, now: this.#clock, discard: true };
+    let expired = false;
+    const live = () => !expired && this.#clock() < deadline.expiresAt;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<typeof EXPIRED>(resolve => { timer = setTimeout(() => { expired = true; resolve(EXPIRED); }, holdMs); });
+    const running = work(deadline, live);
+    // 기한 뒤에 끝난 트랜잭션의 실패를 받을 곳이 없다.
+    running.catch(() => {});
+    try {
+      const result = await Promise.race([running, late]);
+      if (result === EXPIRED) this.#deps.log('olive_link_ledger_lock_expired', { connection: this.#channel.id, hold_ms: holdMs });
+      return result;
+    } finally { clearTimeout(timer); }
   }
 
   // 감독이 이 풀기 확정을 답 없이 거절했고(같은 연결의 조회에는 답이 왔다) 그 작업을 모른다. 이 시도의 풀기 준비를 감독도 아는지 같은
@@ -331,16 +382,19 @@ export class StopFollower {
   // 링크는 스스로 새 시도를 열지 않는다(D-230).
   async #checkPrepare(commit: LinkJob): Promise<void> {
     const counts = this.#deps.counts;
+    const before = counts.prepareUnconfirmed;
     // 기록 뒤에도 묻기는 계속한다: 감독이 준비를 다시 읽게 되면 그 답(#settle)이 표와 다른 쌍을 잡아 그 세대로 확정을 싣지 않게 한다.
     const jobs = await readLinkJobs(this.#deps.db, commit.stopGeneration);
     const prepare = jobs ? findJob(jobs, 'release_prepare', commit.attempt) : undefined;
     if (!prepare || prepare.outcome !== 'prepared') return;
     const asked = await this.#ask(prepare, refOf(prepare));
-    // 함정: 공유 상태는 기다린 뒤에 읽는다. 기다리는 사이 새 연결이 같은 확정의 unknown을 세고 경보를 적었을 수 있어, 기다리기 전 값으로
-    // 덮으면 그 기록이 지워져 같은 경보가 다시 난다. 닫힌 연결이 받은 늦은 답은 세지 않는다. 답이 없었던 물음(lost: 시한·끊김)은 연속을
-    // 끊는 사실이라 연결이 닫혔어도 센다(이미 적은 기록은 그대로 둔다).
-    if (asked.result !== 'lost' && this.#channel.closed()) return;
+    // 함정: 공유 상태는 기다린 뒤에 읽는다. 기다리는 사이 다른 연결이 그 값을 바꿨으면(다른 확정의 기록, 같은 확정의 새 횟수) 이 결과는
+    // 늦은 것이라 버린다: 이전 작업·이전 연결의 결과로 덮으면 최신 경보 기록이 지워져 같은 경보가 다시 난다. 닫힌 연결의 답도 세지 않는다.
+    // 예외는 이 물음 자체에 답이 없어 연결이 닫힌 경우(lost: 조회 시한·끊김)다: 지금 작업의 유효한 무응답이라 연속을 끊는다. 그때도 기다리는
+    // 사이 다른 쪽이 공유 값을 바꿨으면 버린다.
     const latest = counts.prepareUnconfirmed;
+    if (latest !== before) return;
+    if (asked.result !== 'lost' && this.#channel.closed()) return;
     const seen = latest?.commit === commit.jobId ? latest : { commit: commit.jobId, misses: 0, logged: false };
     counts.prepareUnconfirmed = { ...seen, misses: asked.result === 'unknown' ? seen.misses + 1 : 0 };
     if (seen.logged || counts.prepareUnconfirmed.misses < PREPARE_UNCONFIRMED_AFTER) return;
@@ -355,7 +409,7 @@ export class StopFollower {
   }
 
   async #ask(job: LinkJob, ref: Job): Promise<Settled> {
-    const reply = await this.#channel.request('job_lookup', { ...ref }, ref);
+    const reply = await (this.#channel.request('job_lookup', { ...ref }, ref) ?? 'lost');
     if (reply === null || reply === 'lost') return { result: 'lost', outcome: null };
     return this.#settle(job, reply);
   }
@@ -449,15 +503,13 @@ export class StopFollower {
     return false;
   }
 
-  // 원장 잠금 안에서 싣기 바로 전에 부른다(#sendIfDue). 상한 안이면 횟수를 올리고 true, 아니면 싣지 않게 false다.
-  #countRedelivery(job: LinkJob): boolean {
-    if (!this.#mayRedeliver(job)) { this.#beat.delete(job.jobId); return false; }
+  // 원장 잠금 안에서 전송 포트가 제출한 바로 그 동기 구간에 부른다(#sendIfDue). 상한 확인(#mayRedeliver)은 제출 전에 한다.
+  #countRedelivery(job: LinkJob): void {
     const counts = this.#deps.counts.redeliveries ??= new Map<string, number>();
     const sent = (counts.get(job.jobId) ?? 0) + 1;
     counts.set(job.jobId, sent);
     this.#deps.log('olive_link_release_redelivered', { connection: this.#channel.id, generation: job.stopGeneration, attempt: job.attempt, redeliveries: sent });
     if (sent >= RELEASE_REDELIVER_LIMIT) this.#beat.delete(job.jobId);
-    return true;
   }
 
   // 작업 표에 저장된 이 작업의 확정 결과와 준비 결과의 실행 세대. 같은 job_id·동작·request_digest의 확정 행이 아니면 null, 읽지 못하면 undefined다.
@@ -487,8 +539,6 @@ export class StopFollower {
   // 그 사이 새 정지가 왔으면 stale이고 적지 않는다(정지가 이긴다).
   // not_applied: 물음에 지금 감독이 unknown이고 실행 세대가 E-1이었다(그 확정이 적용되지 않음). 부른 쪽이 재전달을 정한다.
   async #commitRelease(generation: number, commit: LinkJob): Promise<'released' | 'not_applied' | 'withheld'> {
-    const store = this.#deps.store;
-    if (!store) { this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id }); return 'withheld'; }
     // 묻기는 근거를 모으는 일일 뿐이다. 판정은 아래 잠금 안의 #confirmedHere 하나가 한다.
     if (!this.#releasedHere.has(commit.jobId) && !this.#channel.closed()) {
       const asked = await this.#ask(commit, refOf(commit));
@@ -500,7 +550,11 @@ export class StopFollower {
     // 잠금 안의 기다림(트랜잭션 시작, LOCK TABLE, 원장 SELECT, #confirmedHere의 작업 표 SELECT, INSERT, 커밋) 중 어디서든 연결이 바뀔 수
     // 있다. 그래서 INSERT를 내는 동기 구간과 INSERT 직후에 연결을 다시 본다(live). 커밋을 기다리는 사이 붙은 새 연결의 권위 답은 같은 표
     // 잠금을 기다리므로(#locked) 이 쓰기가 커밋되면 그 원장으로, 되돌려지면 앞 원장으로 답한다. 이 프로세스가 죽어도 DB가 순서를 지킨다.
-    const step = await commitRelease(store, generation, LINK_ACTOR, s => this.#confirmedHere(s, generation, commit.jobId), () => !this.#channel.closed());
+    const bounded = await this.#bounded((deadline, live) => commitRelease(this.#deps.store, generation, LINK_ACTOR,
+      s => this.#confirmedHere(s, generation, commit.jobId), () => live() && !this.#channel.closed(), deadline));
+    // 기한 뒤의 결과는 기다리지 않는다. 그 쓰기가 늦게 커밋됐으면 다음 박자가 원장에서 읽는다.
+    if (bounded === EXPIRED) return 'withheld';
+    const step = bounded;
     if (step.outcome === 'withheld') {
       this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id, reason: this.#channel.closed() ? 'connection_closed' : 'not_confirmed_here' });
       return 'withheld';
@@ -521,36 +575,52 @@ export class StopFollower {
       && prepare.preparedExecutionGeneration === commit.executionGeneration;
   }
 
-  // 감독의 stop_record_lookup(받기 줄 안에서 부른다). 결과를 모르는 release_commit이 있으면 답하기 전에 그 결과를 같은 job_id로 확정한다
-  // (v2 "재전달과 재대조"). 감독이 그 작업을 모르고(unknown) 실행 세대가 그 확정의 바로 앞 값일 때만 적용되지 않은 것으로 보고 원장대로
-  // 답한다(#reconcile).
-  // 늘 이 모듈이 맡는다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
+  // 감독의 stop_record_lookup. 링크가 검증을 마친 물음을 받기 줄 밖에서 넘긴다(받기 줄은 다음 봉투를 받는다). 받은 때부터
+  // STOP_RECORD_REPLY_MS가 이 물음의 절대 기한이고, 그 뒤에는 답하지 않는다(감독이 이미 그 요청 ID를 지웠다).
+  // 결과를 모르는 release_commit이 있으면 답하기 전에 그 결과를 같은 job_id로 확정한다(v2 "재전달과 재대조"). 감독이 그 작업을 모르고(unknown)
+  // 실행 세대가 그 확정의 바로 앞 값일 때만 적용되지 않은 것으로 보고 원장대로 답한다(#reconcile). 재대조는 연결마다 하나만 돈다.
   // 판단과 답은 원장 잠금을 쥔 한 트랜잭션에서 한다(#locked): 재대조가 필요 없을 때의 답은 그 판단을 내린 이 원장 읽기로 만들고, 잠금을
   // 쥔 채 보낸다. 원장을 다시 읽어 답하면, 첫 읽기가 실패하고 다음 읽기가 풀기 준비를 보았을 때 열린 release_commit을 묻지 않고 정지 중으로
   // 답한다(이미 풀린 감독이 같은 세대를 다시 정지로 적는다). 잠금을 얻지 못하면(시한·DB 실패) 답하지 않는다.
+  // 동시에 여러 물음이 돌 수 있다. 원장 순서와 송신 순서는 표 잠금이 정하고, 답은 물음마다 자기 요청 ID로 나간다.
   async stopRecordLookup(requestId: string): Promise<void> {
-    const step = await this.#locked(async (db, ledger) => {
-      if (ledger.state === 'recorded' && ledger.phase === 'release_prepared') {
-        const jobs = await readLinkJobs(db, ledger.generation);
-        if (!jobs) return 'jobs_unreadable' as const;
-        const commit = findJob(jobs, 'release_commit', lastReleaseAttempt(jobs));
-        if (commit && this.#mustAsk(commit)) return { commit, generation: ledger.generation };
-      }
-      // 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
-      const answer = stopRecordReply(requestId, authorityRead(ledger));
-      if (answer === null) return 'stop_prepared' as const;
-      this.#channel.answer('stop_record', answer);
-      return 'answered' as const;
-    });
+    const ask: Ask = { id: requestId, expiresAt: this.#clock() + (this.#deps.replyMs ?? STOP_RECORD_REPLY_MS) };
+    const step = await this.#locked((db, ledger, live) => this.#decide(db, ledger, [ask], live, null));
     if (step === 'answered') return;
     if (step === 'unreadable') return this.#withhold('ledger_unreadable');
-    if (typeof step === 'string') return this.#withhold(step);
-    this.#asks.push(requestId);
+    if (step === 'jobs_unreadable') return this.#withhold(step);
+    this.#asks.push(ask);
     if (this.#reconciling) return;
     this.#reconciling = true;
-    void this.#reconcile(step.commit, step.generation).catch(error => {
+    void this.#reconcile(step).catch(error => {
       this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
     });
+  }
+
+  // 원장 잠금 안에서 부른다. 지금 원장의 풀기 준비에 먼저 대조할 release_commit이 있으면 그 대상(세대·시도·작업)을 돌려주고, 없으면 이 원장
+  // 읽기로 asks에 답한다. reconciled: 방금 대조를 마친 대상. 지금 원장의 대상이 그것과 세대·마지막 시도·작업 ID까지 같을 때만 그 대조를
+  // 근거로 답한다. 하나라도 다르면(새 정지 세대, 관리자 재시도로 바뀐 시도) 그 대조는 다른 작업의 것이라 새 대상으로 다시 대조한다.
+  async #decide(db: Pick<Database, 'query'>, ledger: Exclude<StopLedgerState, { state: 'unreadable' }>, asks: readonly Ask[], live: () => boolean,
+    reconciled: Target | null): Promise<'answered' | 'jobs_unreadable' | Target> {
+    if (ledger.state === 'recorded' && ledger.phase === 'release_prepared') {
+      const jobs = await readLinkJobs(db, ledger.generation);
+      if (!jobs) return 'jobs_unreadable';
+      const attempt = lastReleaseAttempt(jobs);
+      const commit = findJob(jobs, 'release_commit', attempt);
+      const same = reconciled !== null && reconciled.generation === ledger.generation && reconciled.attempt === attempt
+        && reconciled.commit.jobId === commit?.jobId;
+      if (commit && !same && this.#mustAsk(commit)) return { commit, generation: ledger.generation, attempt };
+    }
+    // 마지막 DB 대기 뒤의 동기 구간에서 잠금 기한·물음 기한·연결을 보고 싣는다.
+    for (const ask of asks) {
+      if (!live()) { this.#withhold('lock_expired'); continue; }
+      if (this.#clock() >= ask.expiresAt) { this.#withhold('reply_expired'); continue; }
+      // 정지 준비 중이면 답하지 않는다. 감독은 모름으로 닫힌 채 다시 묻는다(D-76).
+      const answer = stopRecordReply(ask.id, authorityRead(ledger));
+      if (answer === null) this.#withhold('stop_prepared');
+      else this.#channel.answer('stop_record', answer);
+    }
+    return 'answered';
   }
 
   #withhold(reason: string): void {
@@ -563,57 +633,77 @@ export class StopFollower {
   // 다시 싣는다(#drive). 표가 refused면 다시 싣지 않는다(D-230: 거절된 풀기의 재시도는 관리자 off뿐이다). E 이상(적용됐는데 기록을 읽지
   // 못함), 그 밖의 값, 답 없음(시간 초과·끊김), pending은 답하지 않는다: 풀린 감독에 옛 정지를 주면 같은 세대를 다시 정지로 적는다.
   // 실행 세대의 답은 이 판정에만 쓰고 현관의 실행 세대로 받지 않는다.
+  // 대조를 마치면 답하기 직전에 원장 잠금 안에서 대상을 다시 본다(#decide). 기다리는 사이 대상이 바뀌었으면 남은 물음을 새 대상의 대조로 넘긴다.
   // 함정: #reconciling은 이 함수의 finally에서 내린다. 남은 물음을 본 마지막 검사와 같은 동기 구간이라, 그 뒤에 온 물음은 새 재대조를 띄운다.
-  async #reconcile(commit: LinkJob, generation: number): Promise<void> {
+  async #reconcile(first: Target): Promise<void> {
     try {
-      let outcome = commit.outcome;
-      let notApplied = false;
-      // 표의 released도 이 연결에서 지금 감독에게 받은 것이 아니면 열린 작업처럼 같은 job_id로 묻는다(#commitRelease의 불변식).
-      if (commit.state === 'open' || (commit.outcome === 'released' && !this.#releasedHere.has(commit.jobId)) || !this.#refusedHere.has(commit.jobId)
-        && commit.outcome === 'refused') {
-        const asked = await this.#ask(commit, refOf(commit));
-        const result = asked.result;
-        if (result === 'unknown') {
-          const applied = await this.#applied(commit);
-          if (applied !== 'not_applied') {
-            this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason: applied });
-            this.#asks = [];
-            return;
-          }
-          notApplied = true;
-          // 원장대로 답한다. 표에 다른 연결의 released가 있어도 지금 감독이 모르는 확정으로 원장을 올리지 않는다.
-          outcome = null;
-        } else if (result !== 'confirmed') {
-          // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
-          const reason = result === 'conflict' ? 'job_conflict' : result === 'unreadable' ? 'jobs_unreadable' : 'release_unsettled';
-          this.#deps.log('olive_link_stop_record_withheld', { connection: this.#channel.id, reason });
-          this.#asks = [];
+      let target = first;
+      for (;;) {
+        const settled = await this.#settleTarget(target);
+        if (settled === 'withheld') { this.#asks = []; return; }
+        const next = await this.#answerAsks(target);
+        if (next === null) {
+          if (settled === 'not_applied') this.#resendSoon();
           return;
-        } else {
-          // 조회로 확인하고 작업 표에 실제로 남은 결과(#settle)를 그대로 원장 쓰기까지 넘긴다. 작업 표를 다시 읽다 실패해 "결과 없음"으로 보면,
-          // 감독은 이미 풀렸는데 원장을 적지 않고 같은 세대의 정지로 답한다.
-          outcome = asked.outcome;
         }
+        this.#deps.log('olive_link_stop_record_retarget', { connection: this.#channel.id, generation: next.generation, attempt: next.attempt });
+        target = next;
       }
-      if (outcome === 'released' && (await this.#commitRelease(generation, commit)) !== 'released') { this.#asks = []; return; }
-      this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome: notApplied ? 'not_applied' : outcome });
-      // 답하는 사이 들어온 물음도 이 고리에서 답한다(비울 때까지). 답은 원장 잠금 안에서 새로 읽은 원장으로, 잠금을 쥔 채 보낸다.
-      while (this.#asks.length > 0) {
-        const answered = await this.#locked(async (_db, ledger) => {
-          for (let ask = this.#asks.shift(); ask !== undefined; ask = this.#asks.shift()) {
-            const answer = stopRecordReply(ask, authorityRead(ledger));
-            if (answer) this.#channel.answer('stop_record', answer);
-            else this.#withhold('ledger');
-          }
-        });
-        if (answered === 'unreadable') { this.#withhold('ledger_unreadable'); this.#asks = []; }
-      }
-      if (notApplied) this.#resendSoon();
     } catch (error) {
       this.#asks = [];
       throw error;
     } finally {
       this.#reconciling = false;
     }
+  }
+
+  // 대상 하나의 결과를 지금 감독에게 확정한다. withheld면 답하지 않는다(감독은 닫힌 채 같은 물음을 다시 한다).
+  async #settleTarget({ commit, generation }: Target): Promise<'answerable' | 'not_applied' | 'withheld'> {
+    let outcome = commit.outcome;
+    let notApplied = false;
+    // 표의 released도 이 연결에서 지금 감독에게 받은 것이 아니면 열린 작업처럼 같은 job_id로 묻는다(#commitRelease의 불변식).
+    if (commit.state === 'open' || (commit.outcome === 'released' && !this.#releasedHere.has(commit.jobId)) || !this.#refusedHere.has(commit.jobId)
+      && commit.outcome === 'refused') {
+      const asked = await this.#ask(commit, refOf(commit));
+      const result = asked.result;
+      if (result === 'unknown') {
+        const applied = await this.#applied(commit);
+        if (applied !== 'not_applied') {
+          this.#withhold(applied);
+          return 'withheld';
+        }
+        notApplied = true;
+        // 원장대로 답한다. 표에 다른 연결의 released가 있어도 지금 감독이 모르는 확정으로 원장을 올리지 않는다.
+        outcome = null;
+      } else if (result !== 'confirmed') {
+        this.#withhold(result === 'conflict' ? 'job_conflict' : result === 'unreadable' ? 'jobs_unreadable' : 'release_unsettled');
+        return 'withheld';
+      } else {
+        // 조회로 확인하고 작업 표에 실제로 남은 결과(#settle)를 그대로 원장 쓰기까지 넘긴다. 작업 표를 다시 읽다 실패해 "결과 없음"으로 보면,
+        // 감독은 이미 풀렸는데 원장을 적지 않고 같은 세대의 정지로 답한다.
+        outcome = asked.outcome;
+      }
+    }
+    if (outcome === 'released' && (await this.#commitRelease(generation, commit)) !== 'released') return 'withheld';
+    this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome: notApplied ? 'not_applied' : outcome });
+    return notApplied ? 'not_applied' : 'answerable';
+  }
+
+  // 대조를 마친 대상으로 남은 물음에 답한다(비울 때까지, 답하는 사이 들어온 물음도). 답은 원장 잠금 안에서 새로 읽은 원장으로, 잠금을
+  // 쥔 채 보낸다. 그 원장의 대상이 target과 다르면 답하지 않고 새 대상을 돌려준다(물음은 남긴다).
+  async #answerAsks(target: Target): Promise<Target | null> {
+    while (this.#asks.length > 0) {
+      const asks = this.#asks.splice(0);
+      const step = await this.#locked((db, ledger, live) => this.#decide(db, ledger, asks, live, target));
+      if (step === 'answered') continue;
+      if (step === 'unreadable' || step === 'jobs_unreadable') {
+        this.#withhold(step === 'unreadable' ? 'ledger_unreadable' : step);
+        this.#asks = [];
+        return null;
+      }
+      this.#asks.unshift(...asks);
+      return step;
+    }
+    return null;
   }
 }
