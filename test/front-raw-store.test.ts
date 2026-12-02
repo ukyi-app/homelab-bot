@@ -4,12 +4,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, readdirSync, readFileSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FRONT_RAW_BYTES_MAX, FRONT_RAW_QUOTED_MAX, FrontRawBytesError, frontRawBytes } from '../src/front-raw-bytes.js';
 import type { FrontRawMessage } from '../src/front-raw-bytes.js';
 import { frontRawConfig, frontRawPathProblem } from '../src/front-raw-config.js';
+import { createScanner, SyntaxKind } from 'typescript/unstable/ast';
 import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_ORPHAN_AGE_MS, FRONT_RAW_REF, FrontRawError, FrontRawStore, frontRawExpiresAt, frontRawSendable } from '../src/front-raw-store.js';
 import type { FrontRawDir, FrontRawIo } from '../src/front-raw-store.js';
 
@@ -27,10 +29,12 @@ const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('he
 interface Dirs { root: string; dir: string; copyDir: string }
 const markerText = (role: FrontRawDir) =>
   `${JSON.stringify({ format: 'homelab-bot-front-raw', version: 1, role, generation: randomUUID(), initializedAt: '2026-12-01T00:00:00Z' })}\n`;
+// 한 프로세스에서 같은 폴더를 여는 보관소는 하나라, 시험의 새 인스턴스(재시작)는 앞 인스턴스를 닫고 연다.
+const live = new WeakMap<Dirs, FrontRawStore>();
 async function withDirs(fn: (dirs: Dirs) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), 'front-raw-'));
+  const dirs = { root, dir: join(root, 'primary'), copyDir: join(root, 'copy') };
   try {
-    const dirs = { root, dir: join(root, 'primary'), copyDir: join(root, 'copy') };
     for (const [path, role] of [[dirs.dir, 'primary'], [dirs.copyDir, 'copy']] as const) {
       await mkdir(path);
       await chmod(path, 0o700);
@@ -38,7 +42,11 @@ async function withDirs(fn: (dirs: Dirs) => Promise<void>): Promise<void> {
       await chmod(join(path, FRONT_RAW_MARKER_FILE), 0o600);
     }
     await fn(dirs);
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    // 폴더를 지운 뒤 같은 inode가 다음 시험 폴더에 다시 쓰일 수 있어, 잡은 폴더를 먼저 놓는다.
+    await live.get(dirs)?.close();
+    await rm(root, { recursive: true, force: true });
+  }
 }
 const contents = async (path: string) => (await readdir(path)).filter(name => name !== FRONT_RAW_MARKER_FILE && name !== FRONT_RAW_CLOCK_FILE).sort();
 const floorOf = async (path: string) => Number((JSON.parse(await readFile(join(path, FRONT_RAW_CLOCK_FILE), 'utf8')) as { seenAt: string }).seenAt);
@@ -49,7 +57,7 @@ function tracing(dirs: Dirs, ops: string[], fail: (op: string) => string | undef
   const label = (path: string) => {
     const role = path === dirs.dir || path.startsWith(`${dirs.dir}/`) ? 'primary' : path === dirs.copyDir || path.startsWith(`${dirs.copyDir}/`) ? 'copy' : 'other';
     const name = path.split('/').pop()!;
-    const kind = path === dirs.dir || path === dirs.copyDir ? 'dir' : name === FRONT_RAW_MARKER_FILE ? 'marker' : name === FRONT_RAW_CLOCK_FILE ? 'clock'
+    const kind = path === dirs.dir || path === dirs.copyDir ? 'dir' : name === FRONT_RAW_MARKER_FILE ? 'marker' : name.startsWith(FRONT_RAW_CLOCK_FILE) ? 'clock'
       : name.endsWith('.tmp') ? 'tmp' : 'file';
     return `${role}:${kind}`;
   };
@@ -75,6 +83,7 @@ function tracing(dirs: Dirs, ops: string[], fail: (op: string) => string | undef
       return handle;
     }),
     link: (from, to) => step('link', to, () => link(from, to)),
+    rename: (from, to) => step('rename', to, () => rename(from, to)),
     unlink: path => step('unlink', path, () => unlink(path)),
     readdir: path => step('readdir', path, () => readdir(path)),
     lstat: path => step('lstat', path, () => lstat(path, { bigint: true })),
@@ -85,8 +94,11 @@ function tracing(dirs: Dirs, ops: string[], fail: (op: string) => string | undef
 const sameInode = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) => a.dev === b.dev && a.ino === b.ino;
 function store(dirs: Dirs, options: { io?: FrontRawIo; clock?: { now: number }; logs?: unknown[]; device?: 'default' } = {}) {
   const clock = options.clock ?? { now: T0 };
-  return new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, io: options.io,
+  void live.get(dirs)?.close();
+  const opened = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, io: options.io,
     sameDevice: options.device === 'default' ? undefined : sameInode, log: (event, detail) => { options.logs?.push({ event, detail }); } });
+  live.set(dirs, opened);
+  return opened;
 }
 const rejects = (promise: Promise<unknown>, expected: Record<string, unknown>) => assert.rejects(promise, (error: unknown) => {
   assert.ok(error instanceof FrontRawError, String(error));
@@ -176,12 +188,16 @@ test('고장: 어느 폴더의 생성(ENOSPC·inode 고갈)·쓰기·fsync·링�
   }
   for (const [point, code, reason, stage] of points) {
     await withDirs(async dirs => {
-      // 하한 파일을 먼저 만들어 둔다(처음 만들 때의 디렉터리 fsync가 고장 지점을 가로채지 않게).
-      await store(dirs).purgeExpired(T0);
+      // 하한 파일을 먼저 만들고 내구성을 확인해 둔다(하한의 디렉터리 fsync가 고장 지점을 가로채지 않게). 같은 인스턴스로 이어 쓴다.
       const ops: string[] = [];
+      let armed = false;
       let failed = false;
-      const io = tracing(dirs, ops, op => { if (op === point && !failed) { failed = true; return code; } return undefined; });
-      await rejects(store(dirs, { io }).put(BYTES, T0), { reason, stage, dir: point.split(':')[1], discarded: true });
+      const io = tracing(dirs, ops, op => { if (armed && op === point && !failed) { failed = true; return code; } return undefined; });
+      const raw = store(dirs, { io });
+      await raw.purgeExpired(T0);
+      armed = true;
+      ops.length = 0;
+      await rejects(raw.put(BYTES, T0), { reason, stage, dir: point.split(':')[1], discarded: true });
       assert.deepEqual(await contents(dirs.dir), [], point);
       assert.deepEqual(await contents(dirs.copyDir), [], point);
       if (point.includes(':primary:')) assert.deepEqual(ops.filter(op => /^(create|write|link):copy:/.test(op)), [], point);
@@ -556,15 +572,17 @@ test('F5 경로 교체: 확인한 폴더가 바뀌면 참조 없이 실패하고
 
 test('F6 삭제 내구성: 지운 뒤 디렉터리 fsync가 실패하면 overdue로 남고, 다음 정리가 지울 것이 없어도 다시 fsync해야 purged로 센다', async () => {
   await withDirs(async dirs => {
-    await store(dirs).put(BYTES, T0);
     const ops: string[] = [];
-    let fail = true;
+    let fail = false;
     const raw = store(dirs, { io: tracing(dirs, ops, op => fail && op === 'sync:primary:dir' ? 'EIO' : undefined) });
+    await raw.put(BYTES, T0);
+    fail = true;
     assert.deepEqual(await raw.purgeExpired(END), { purged: 1, overdue: 1, unreadable: 0, complete: false });
     fail = false;
     ops.length = 0;
     assert.deepEqual(await raw.purgeExpired(END + 1000), { purged: 1, overdue: 0, unreadable: 0, complete: true });
-    assert.deepEqual(ops.filter(op => op === 'sync:primary:dir'), ['sync:primary:dir']);
+    // 지울 것이 없는 이번 훑기도 목록을 읽은 뒤 디렉터리를 fsync한다.
+    assert.ok(ops.lastIndexOf('sync:primary:dir') > ops.indexOf('readdir:primary:dir'));
     assert.match(raw.metrics(), /homelab_bot_front_raw_purged_total 2\n/);
   });
   // 실패한 올리기의 흔적을 다른 정리가 먼저 지웠어도(전부 ENOENT) 그 디렉터리를 fsync한 뒤에야 discarded=true다.
@@ -581,21 +599,26 @@ test('F6 삭제 내구성: 지운 뒤 디렉터리 fsync가 실패하면 overdue
   });
 });
 
-test('F7 멈춘 쓰기: 쓰기가 한 시간 넘게 멈춰도 머리가 온전한 임시 파일은 다른 인스턴스의 정리가 기한 전에는 지우지 않는다', async () => {
+test('F7 멈춘 쓰기: 쓰기가 한 시간 넘게 멈춰도 머리가 온전한 임시 파일은 같은 보관소의 정리가 기한 전에는 지우지 않고, 둘째 보관소는 열리지 않는다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };
     const base = tracing(dirs, []);
     let first = true;
+    let raw0: FrontRawStore | undefined;
     const io: FrontRawIo = { ...base, link: async (from, to) => {
       if (first) {
         first = false;
         await utimes(from, T0 / 1000, T0 / 1000);
         clock.now = T0 + FRONT_RAW_ORPHAN_AGE_MS + 1;
-        assert.equal((await store(dirs, { clock }).purgeExpired()).purged, 0);
+        assert.equal((await raw0!.purgeExpired()).purged, 0);
+        // 같은 폴더를 여는 둘째 보관소는 거절한다(한 프로세스 한 보관소).
+        const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, sameDevice: sameInode, log: () => {} });
+        await rejects(second.read(`front-raw/${randomUUID()}`), { reason: 'in_use', dir: 'primary' });
       }
       return base.link(from, to);
     } };
-    const stored = await store(dirs, { clock, io }).put(BYTES, T0);
+    raw0 = store(dirs, { clock, io });
+    const stored = await raw0.put(BYTES, T0);
     assert.ok(await store(dirs, { clock }).read(stored.ref));
     // 쓰기가 끝난 뒤 남은 머리 온전한 임시 파일은 자기 기한에 지운다.
     const orphan = randomUUID();
@@ -633,10 +656,379 @@ test('F14 인용 배열: 길이를 한 번 잡고 숫자 인덱스로만 검증�
   assert.equal(lengthReads, 1);
 });
 
-// 운영 소스의 모듈 간선. import·export from·부수효과 import·문자열 동적 import를 따옴표 종류와 무관하게 읽는다.
-const SPECIFIER = /\bfrom\s*(['"])([^'"\n]+)\1|\bimport\s*(['"])([^'"\n]+)\3|\bimport\s*\(\s*(['"`])([^'"`\n$]+)\5\s*\)/g;
+// 아래는 둘째 리뷰의 재현(r2·extra)을 옮긴 것이다. 다른 인스턴스·다른 프로세스가 같은 폴더를 여는 재현은
+// 전제(한 프로세스 한 보관소)에 맞춰, 둘째 보관소를 거절하는지와 한 보관소 안에서 지키는지로 바꿨다.
+const SYSTEM: FrontRawIo = { open: (path, flags, mode) => open(path, flags, mode), link, rename, unlink, readdir: path => readdir(path),
+  lstat: path => lstat(path, { bigint: true }), uid: () => process.getuid!() };
+function opening(onOpen: (handle: FileHandle, path: string, flags: number) => Promise<void> | void, base: FrontRawIo = SYSTEM): FrontRawIo {
+  return { ...base, open: async (path, flags, mode) => { const handle = await base.open(path, flags, mode); await onOpen(handle, path, flags); return handle; } };
+}
+const probe = () => `front-raw/${randomUUID()}`;
+const floors = async (dirs: Dirs) => [await floorOf(dirs.dir), await floorOf(dirs.copyDir)];
+async function makeFolder(path: string, role: FrontRawDir): Promise<void> {
+  await mkdir(path, { mode: 0o700 });
+  await writeFile(join(path, FRONT_RAW_MARKER_FILE), markerText(role), { mode: 0o600 });
+}
+
+test('리뷰 r2 clock-overlap: 같은 폴더의 둘째 보관소는 in_use로 거절하고, 한 보관소 안에서 겹친 두 정리는 높은 하한을 남긴다', async () => {
+  await withDirs(async dirs => {
+    let delayed = false;
+    const raw = store(dirs, { io: opening(async (_handle, path) => {
+      if (!delayed && path.endsWith('.tmp') && path.includes(FRONT_RAW_CLOCK_FILE)) { delayed = true; await new Promise(resolve => setTimeout(resolve, 20)); }
+    }) });
+    await raw.purgeExpired(T0);
+    const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0 + 86_400_000, sameDevice: sameInode, log: () => {} });
+    await rejects(second.read(probe()), { reason: 'in_use', dir: 'primary' });
+    assert.equal((await second.purgeExpired()).complete, false);
+    delayed = false;
+    const [low, high] = await Promise.all([raw.purgeExpired(T0 + 1000), raw.purgeExpired(T0 + 86_400_000)]);
+    assert.ok(low.complete && high.complete);
+    assert.deepEqual(await floors(dirs), [T0 + 86_400_000, T0 + 86_400_000]);
+    // 닫은 보관소는 더 쓰지 않고, 닫은 뒤에는 다른 보관소가 연다.
+    await raw.close();
+    await rejects(raw.read(probe()), { reason: 'closed' });
+    assert.equal(await second.read(probe()), null);
+    await second.close();
+  });
+});
+
+test('리뷰 r2 clock-flush: 하한 fsync가 실패한 값은 믿지 않고, 다음 조회가 두 하한 파일을 다시 fsync한 뒤 연다', async () => {
+  await withDirs(async dirs => {
+    await store(dirs).purgeExpired(T0);
+    let phase = 0;
+    const synced: string[] = [];
+    const io = opening((handle, path) => {
+      if (!path.endsWith(FRONT_RAW_CLOCK_FILE)) return;
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => { if (phase === 1) synced.push(path); if (phase === 0) throw errno('EIO'); return sync(); };
+    });
+    assert.equal((await store(dirs, { io, clock: { now: T0 + 12 } }).purgeExpired()).complete, false);
+    phase = 1;
+    assert.equal(await store(dirs, { io, clock: { now: T0 + 12 } }).read(probe()), null);
+    assert.deepEqual(synced.sort(), [join(dirs.copyDir, FRONT_RAW_CLOCK_FILE), join(dirs.dir, FRONT_RAW_CLOCK_FILE)].sort());
+    assert.deepEqual(await floors(dirs), [T0 + 12, T0 + 12]);
+  });
+});
+
+test('리뷰 r2 clock-zero: 이미 있던 하한을 0바이트로 자르면 손상으로 읽기를 닫는다', async () => {
+  await withDirs(async dirs => {
+    await store(dirs).purgeExpired(T0);
+    await writeFile(join(dirs.dir, FRONT_RAW_CLOCK_FILE), '');
+    await rejects(store(dirs).read(probe()), { reason: 'corrupt', stage: 'clock', dir: 'primary' });
+  });
+});
+
+test('리뷰 r2 clock-observed: 이미 만료된 입력을 거절해도 그 시각을 두 하한에 남긴다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    await store(dirs, { clock }).purgeExpired();
+    clock.now = END;
+    await rejects(store(dirs, { clock }).put(BYTES, T0), { reason: 'expired' });
+    assert.deepEqual(await floors(dirs), [END, END]);
+  });
+});
+
+test('리뷰 r2 put-tail: 사본 폴더 핸들을 닫는 동안 만료되면 참조 없이 두 파일을 폐기한다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: END - 2 };
+    const raw = store(dirs, { clock, io: opening((handle, path) => {
+      if (path !== dirs.copyDir) return;
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); if (clock.now === END - 1) clock.now = END; };
+    }) });
+    await raw.purgeExpired();
+    clock.now = END - 1;
+    await rejects(raw.put(BYTES, T0), { reason: 'expired_during_write', discarded: true });
+    assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[], []]);
+  });
+});
+
+test('리뷰 r2 discard-directory: 원래 폴더를 옮겨 남은 임시 파일을 확인할 수 없으면 discarded=false', async () => {
+  await withDirs(async dirs => {
+    const parked = join(dirs.root, 'parked');
+    const raw = store(dirs, { io: opening((handle, path) => {
+      if (!path.startsWith(`${dirs.copyDir}/`) || !path.endsWith('.tmp') || path.includes(FRONT_RAW_CLOCK_FILE)) return;
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); await rename(dirs.copyDir, parked); };
+    }) });
+    await rejects(raw.put(BYTES, T0), { reason: 'replaced', discarded: false });
+    assert.equal((await readdir(parked)).filter(name => name.endsWith('.tmp') && !name.includes(FRONT_RAW_CLOCK_FILE)).length, 1);
+    assert.deepEqual(await contents(dirs.dir), []);
+  });
+});
+
+test('리뷰 r2 pending-scan·pending-dir: fsync 못 한 삭제는 그 디렉터리를 fsync할 때까지 남고, 새 디렉터리의 fsync로 확정하지 않는다', async () => {
+  await withDirs(async dirs => {
+    let phase = 0;
+    const base = opening((handle, path) => { if (path === dirs.dir && phase === 1) handle.sync = async () => { throw errno('EIO'); }; });
+    const raw = store(dirs, { io: { ...base, readdir: async path => { if (phase === 2 && path === dirs.dir) throw errno('EIO'); return readdir(path); } } });
+    await raw.put(BYTES, T0);
+    phase = 1;
+    assert.deepEqual(await raw.purgeExpired(END), { purged: 1, overdue: 1, unreadable: 0, complete: false });
+    phase = 2;
+    assert.deepEqual(await raw.purgeExpired(END + 1), { purged: 0, overdue: 1, unreadable: 0, complete: false });
+    phase = 3;
+    assert.deepEqual(await raw.purgeExpired(END + 2), { purged: 1, overdue: 0, unreadable: 0, complete: true });
+  });
+  await withDirs(async dirs => {
+    let fail = false;
+    const raw = store(dirs, { io: opening((handle, path) => { if (path === dirs.dir && fail) handle.sync = async () => { throw errno('EIO'); }; }) });
+    await raw.put(BYTES, T0);
+    fail = true;
+    assert.deepEqual(await raw.purgeExpired(END), { purged: 1, overdue: 1, unreadable: 0, complete: false });
+    await rename(dirs.dir, join(dirs.root, 'previous'));
+    await makeFolder(dirs.dir, 'primary');
+    fail = false;
+    assert.deepEqual(await raw.purgeExpired(END + 1), { purged: 0, overdue: 1, unreadable: 0, complete: false });
+    assert.match(raw.metrics(), /homelab_bot_front_raw_overdue 1\n/);
+  });
+});
+
+test('리뷰 r2 partial-temp: 열린 빈 임시 파일은 같은 프로세스의 정리와 겹쳐도 지우지 않고 쓰기를 마친다(둘째 보관소는 열리지 않는다)', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    let raw: FrontRawStore | undefined;
+    raw = store(dirs, { clock, io: opening(async (handle, path, flags) => {
+      if (!path.startsWith(`${dirs.dir}/.`) || !path.endsWith('.tmp') || !(flags & constants.O_CREAT)) return;
+      await handle.utimes(T0 / 1000, T0 / 1000);
+      clock.now = T0 + FRONT_RAW_ORPHAN_AGE_MS + 1;
+      const other = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, sameDevice: sameInode, log: () => {} });
+      assert.deepEqual(await other.purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
+      assert.equal((await raw!.purgeExpired()).purged, 0);
+    }) });
+    await raw.purgeExpired();
+    assert.match((await raw.put(BYTES, T0)).ref, FRONT_RAW_REF);
+  });
+});
+
+test('리뷰 r2 short-header: 머리를 짧게 읽어도 개행까지 다시 읽어 만료 전 정상 원문을 지우지 않는다', async () => {
+  await withDirs(async dirs => {
+    const stored = await store(dirs).put(BYTES, T0);
+    const path = join(dirs.dir, stored.ref.slice(10));
+    const raw = store(dirs, { io: opening((handle, opened) => {
+      if (opened !== path) return;
+      let first = true;
+      const read = handle.read.bind(handle) as (buffer: Buffer, offset: number, length: number, position: number) => Promise<{ bytesRead: number }>;
+      (handle as unknown as { read: unknown }).read = async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const size = first ? 12 : length;
+        first = false;
+        return read(buffer, offset, size, position);
+      };
+    }) });
+    assert.deepEqual(await raw.purgeExpired(T0 + 1), { purged: 0, overdue: 0, unreadable: 0, complete: true });
+    assert.deepEqual(await contents(dirs.dir), [stored.ref.slice(10)]);
+  });
+});
+
+test('리뷰 r2 same-device: 기본 장치 판정으로 같은 디스크면 잊기·정리는 지울 것은 지우되 완료로 보고하지 않는다', async () => {
+  await withDirs(async dirs => {
+    const stored = await store(dirs).put(BYTES, T0);
+    const raw = store(dirs, { device: 'default' });
+    await rejects(raw.read(probe()), { reason: 'same_device' });
+    await rejects(raw.forget(stored.ref), { reason: 'same_device' });
+    assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[], []]);
+    assert.equal((await raw.purgeExpired(T0)).complete, false);
+  });
+});
+
+test('리뷰 r2 purge-clock·extra purge-before-marker: 재시작 뒤 시계를 모르거나 표식보다 이르면 디스크 하한까지 지우고 완료는 아니다', async () => {
+  for (const now of [Number.NaN, T0 - 1]) {
+    await withDirs(async dirs => {
+      const clock = { now: T0 };
+      await store(dirs, { clock }).put(BYTES, T0);
+      clock.now = END;
+      assert.equal(await store(dirs, { clock }).read(probe()), null);
+      assert.deepEqual(await store(dirs, { clock: { now } }).purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: false });
+      assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[], []]);
+    });
+  }
+  // 하한도 시계도 없으면 지우지 않는다.
+  await withDirs(async dirs => {
+    await store(dirs).put(BYTES, T0);
+    assert.deepEqual(await store(dirs, { clock: { now: Number.NaN } }).purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
+  });
+});
+
+test('리뷰 r2 metadata-names: 표식과 하한만 있는 폴더는 정리 뒤에도 그 둘만 남는다', async () => {
+  await withDirs(async dirs => {
+    await store(dirs).purgeExpired(T0);
+    for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual((await readdir(path)).sort(), [FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE]);
+  });
+});
+
+test('리뷰 extra clock-end-error: 읽기 끝의 만료를 하한에 남기지 못하면 실패하고, 다음 조회가 먼저 그 시각까지 올린다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const stored = await store(dirs, { clock }).put(BYTES, T0);
+    clock.now = END - 1;
+    let late = false;
+    const raw = store(dirs, { clock, io: opening((handle, path) => {
+      if (path === join(dirs.dir, stored.ref.slice(10))) { late = true; clock.now = END; }
+      if (late && path.endsWith(`${FRONT_RAW_CLOCK_FILE}.tmp`)) handle.write = async () => { throw errno('EIO'); };
+    }) });
+    await rejects(raw.read(stored.ref), { reason: 'io', stage: 'clock' });
+    late = false;
+    const next = store(dirs, { clock });
+    // 새 인스턴스(재시작)라 메모리의 시각은 없지만, 같은 인스턴스라면 다음 조회가 먼저 올린다.
+    assert.equal(await next.read(stored.ref), null);
+    assert.deepEqual(await floors(dirs), [END, END]);
+  });
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    let fail = false;
+    const raw = store(dirs, { clock, io: opening((handle, path) => {
+      if (fail && path.endsWith(`${FRONT_RAW_CLOCK_FILE}.tmp`)) handle.write = async () => { throw errno('EIO'); };
+    }) });
+    const stored = await raw.put(BYTES, T0);
+    clock.now = END;
+    fail = true;
+    await rejects(raw.put(BYTES, T0), { reason: 'expired' });
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+    // 하한에 못 남긴 시각보다 이른 시계로는 같은 인스턴스가 열지 않는다.
+    clock.now = END - 1;
+    await rejects(raw.read(stored.ref), { reason: 'clock_regressed' });
+    fail = false;
+    clock.now = END;
+    assert.equal(await raw.read(probe()), null);
+    assert.deepEqual(await floors(dirs), [END, END]);
+  });
+});
+
+test('리뷰 extra read-at: 시작 시각 인자를 넘긴 읽기도 I/O 뒤에는 시계를 다시 본다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const stored = await store(dirs, { clock }).put(BYTES, T0);
+    clock.now = END - 1;
+    const raw = store(dirs, { clock, io: opening((_handle, path) => { if (path === join(dirs.dir, stored.ref.slice(10))) clock.now = END; }) });
+    assert.equal(await raw.read(stored.ref, END - 1), null);
+    assert.deepEqual(await floors(dirs), [END, END]);
+  });
+});
+
+test('리뷰 extra metrics-scan: 폴더 목록을 읽지 못한 정리는 지표에서 직전 성공과 구별된다', async () => {
+  await withDirs(async dirs => {
+    let fail = false;
+    const raw = store(dirs, { io: { ...SYSTEM, readdir: async path => { if (fail && path === dirs.dir) throw errno('EIO'); return readdir(path); } } });
+    await raw.purgeExpired(T0);
+    const before = raw.metrics();
+    assert.match(before, /homelab_bot_front_raw_purge_unscanned_dirs 0\n/);
+    assert.match(before, /homelab_bot_front_raw_purge_last_complete 1\n/);
+    fail = true;
+    assert.equal((await raw.purgeExpired(T0 + 1)).complete, false);
+    assert.match(raw.metrics(), /homelab_bot_front_raw_purge_unscanned_dirs 1\n/);
+    assert.match(raw.metrics(), /homelab_bot_front_raw_purge_last_complete 0\n/);
+  });
+});
+
+test('리뷰 extra copy-ready: 주 폴더가 없으면 장치를 비교하지 못한 사본을 준비로 표시하지 않는다', async () => {
+  await withDirs(async dirs => {
+    await rename(dirs.dir, join(dirs.root, 'offline'));
+    const raw = store(dirs, { device: 'default' });
+    assert.equal((await raw.purgeExpired(T0)).complete, false);
+    assert.match(raw.metrics(), /homelab_bot_front_raw_dir_ready\{dir="copy"\} 0\n/);
+  });
+});
+
+test('리뷰 extra damaged-size: 크기가 1~65,536 밖인 머리는 읽기와 정리 모두 깨진 것으로 본다', async () => {
+  for (const size of [-1, 0, 65_537]) {
+    await withDirs(async dirs => {
+      const raw = store(dirs);
+      const stored = await raw.put(BYTES, T0);
+      const path = join(dirs.dir, stored.ref.slice(10));
+      const bytes = await readFile(path);
+      const newline = bytes.indexOf(10);
+      const header = { ...JSON.parse(bytes.subarray(0, newline).toString('utf8')) as Record<string, unknown>, size };
+      await writeFile(path, Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`), bytes.subarray(newline + 1)]));
+      await rejects(raw.read(stored.ref), { reason: 'corrupt' });
+      assert.equal((await raw.purgeExpired(T0)).purged, 1, String(size));
+    });
+  }
+});
+
+test('리뷰 extra default-io: 기본 시계·파일 I/O로 쓰고 읽고, 사본 폴더가 빠지면 읽기를 닫고, 돌려놓으면 잊기·정리가 완료된다', async () => {
+  await withDirs(async dirs => {
+    live.set(dirs, new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: sameInode, log: () => {} }));
+    const raw = live.get(dirs)!;
+    const date = Date.now();
+    const stored = await raw.put(BYTES, date);
+    assert.equal((await raw.read(stored.ref))?.receivedAt, date);
+    await rename(dirs.copyDir, join(dirs.root, 'offline'));
+    await rejects(raw.read(stored.ref), { reason: 'missing', dir: 'copy' });
+    await rename(join(dirs.root, 'offline'), dirs.copyDir);
+    assert.equal(await raw.forget(stored.ref), true);
+    assert.deepEqual(await raw.purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: true });
+  });
+});
+
+test('리뷰 extra quota: 원문 디렉터리 fsync의 EDQUOT는 양쪽 역할 모두 no_space/dirsync이고 폐기를 마친다', async () => {
+  for (const role of ['dir', 'copyDir'] as const) {
+    await withDirs(async dirs => {
+      let armed = false;
+      const raw = store(dirs, { io: opening((handle, path) => {
+        if (path !== dirs[role]) return;
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => { if (armed) { armed = false; throw errno('EDQUOT'); } return sync(); };
+      }) });
+      await raw.purgeExpired(T0);
+      armed = true;
+      await rejects(raw.put(BYTES, T0), { reason: 'no_space', stage: 'dirsync', discarded: true });
+      assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[], []]);
+    });
+  }
+});
+
+test('리뷰 extra clock-name-flush: 하한을 만든 뒤 디렉터리 fsync가 실패했으면 다음 인스턴스가 두 폴더 모두 다시 fsync한다', async () => {
+  await withDirs(async dirs => {
+    const tries: string[][] = [[], [], []];
+    let phase = 0;
+    const io = opening((handle, path) => {
+      if (path !== dirs.dir && path !== dirs.copyDir) return;
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => { tries[phase]!.push(path === dirs.dir ? 'primary' : 'copy'); if (phase < 2) throw errno('EIO'); return sync(); };
+    });
+    const results: string[] = [];
+    for (phase = 0; phase < 3; phase++) results.push(await store(dirs, { io }).read(probe()).then(() => 'ok', (error: FrontRawError) => error.reason));
+    assert.deepEqual(results, ['io', 'io', 'ok']);
+    assert.deepEqual(tries[2]!.sort(), ['copy', 'primary']);
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+  });
+});
+
+// 운영 소스의 모듈 간선. TypeScript 스캐너의 토큰으로 읽어 주석·문자열 안의 글자는 간선이 되지 않고, 지정자 앞뒤의 주석·줄바꿈도 건너뛴다.
+// from·부수효과 import 뒤의 문자열, import(…)·require(…)의 첫 문자열 인자를 모은다. 스캐너는 문맥을 모르므로
+// 정규식과 템플릿 리터럴은 앞 토큰으로 다시 스캔한다(토큰 흐름이 어긋나면 닫히지 않은 토큰으로 드러나 실패한다).
+const ENDS_EXPRESSION = new Set<SyntaxKind>([SyntaxKind.Identifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral, SyntaxKind.StringLiteral,
+  SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail, SyntaxKind.RegularExpressionLiteral, SyntaxKind.CloseParenToken,
+  SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken, SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword, SyntaxKind.TrueKeyword,
+  SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken]);
 export function moduleSpecifiers(text: string): string[] {
-  return [...text.matchAll(SPECIFIER)].map(match => match[2] ?? match[4] ?? match[6]!);
+  const scanner = createScanner(true);
+  scanner.setText(text);
+  const tokens: { kind: SyntaxKind; value: string }[] = [];
+  const braces: ('brace' | 'template')[] = [];
+  for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
+    const previous = tokens.at(-1)?.kind;
+    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) && (previous === undefined || !ENDS_EXPRESSION.has(previous))) {
+      kind = scanner.reScanSlashToken();
+    } else if (kind === SyntaxKind.TemplateHead || kind === SyntaxKind.OpenBraceToken) {
+      braces.push(kind === SyntaxKind.TemplateHead ? 'template' : 'brace');
+    } else if (kind === SyntaxKind.CloseBraceToken && braces.pop() === 'template') {
+      kind = scanner.reScanTemplateToken(false);
+      if (kind === SyntaxKind.TemplateMiddle) braces.push('template');
+    }
+    if (scanner.isUnterminated()) throw new Error(`unterminated token at ${scanner.getTokenStart()}`);
+    tokens.push({ kind, value: scanner.getTokenValue() });
+  }
+  const literal = (token?: { kind: SyntaxKind }) => token?.kind === SyntaxKind.StringLiteral || token?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
+  const found: string[] = [];
+  tokens.forEach((token, i) => {
+    const next = tokens[i + 1];
+    const after = tokens[i + 2];
+    if ((token.kind === SyntaxKind.FromKeyword || token.kind === SyntaxKind.ImportKeyword) && literal(next)) found.push(next!.value);
+    else if ((token.kind === SyntaxKind.ImportKeyword || (!literal(token) && token.value === 'require'))
+      && next?.kind === SyntaxKind.OpenParenToken && literal(after)) found.push(after!.value);
+  });
+  return found;
 }
 const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
 const sources = (readdirSync(SRC, { recursive: true }) as string[]).filter(name => name.endsWith('.ts'))
@@ -651,7 +1043,13 @@ test('정적(꺼짐 근거): 새 모듈 셋 밖의 운영 소스는 어떤 꼴�
     "import { a } from './a.js';", 'import "./b.js";', "export * from './c.js';", 'export { d } from "./d.js";',
     "const e = await import('./e.js');", 'await import("./f.js");', 'import(`./g.js`);', "import type { H } from './sub/h.js';",
     "import {\n  i,\n} from './i.js';", 'import(variable);',
-  ].join('\n')), ['./a.js', './b.js', './c.js', './d.js', './e.js', './f.js', './g.js', './sub/h.js', './i.js']);
+    // 지정자 앞뒤의 주석·줄바꿈, import = require.
+    'void import(/* 모듈 선택 */ "./j.js");', 'import /* 부수효과 */ "./k.js";', 'export {\n  l,\n} from // 줄 주석\n  "./l.js";', "import m = require('./m.js');",
+    // 주석·문자열·정규식·템플릿 안의 글자는 간선이 아니고, 그 뒤의 토큰도 어긋나지 않는다.
+    "// import './x.js';", "/* import('./y.js') */", 'const s = "import(\'./z.js\')";', "const r = /['\"]/g;", 'const t = `${"{"}${a} import("./w.js")`;',
+    "const q = a / b / c; import('./n.js');",
+  ].join('\n')), ['./a.js', './b.js', './c.js', './d.js', './e.js', './f.js', './g.js', './sub/h.js', './i.js', './j.js', './k.js', './l.js', './m.js', './n.js']);
+  assert.throws(() => moduleSpecifiers('const s = "닫히지 않음'), /unterminated/);
   assert.ok(edges.length > 100, String(edges.length));
   assert.ok(edges.some(edge => edge.from === 'main.ts'));
   const outside = edges.filter(edge => NEW_MODULES.includes(edge.to) && !NEW_MODULES.includes(edge.from));
