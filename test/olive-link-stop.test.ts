@@ -2813,6 +2813,140 @@ for (const [code, limit] of [['57014', 'statement_timeout'], ['55P03', 'lock_tim
   }, true);
 }
 
+// 실패한 답 트랜잭션이 판정하려던 물음만 보류된다. BEGIN의 응답만 붙들어(서버는 BEGIN을 마치고 잠금 없이 기다린다) 봇 쪽 총시한으로
+// G=1의 마지막 답 트랜잭션을 끝내고, 그 사이 G=2 원장에서 합류한 물음이 자기 대상으로 대조해 답을 받는지 본다.
+onBoth('답 트랜잭션 실패: G=1 마지막 답 트랜잭션의 BEGIN 응답이 늦어 총시한으로 끝나도, 그 사이 합류한 G=2 첫 물음은 버리지 않고 G=2 작업을 대조해 한 번 답한다', async b => {
+  await seedReleaseCommit(b.db, 1);
+  const jobOf = async (generation: number) => (await readLinkJobs(b.db, generation))!.find(j => j.action === 'release_commit')!.jobId;
+  const oldId = await jobOf(1);
+  const reached = newGate(), release = newGate();
+  const calls: string[] = [], answers: Record<string, unknown>[] = [], logs: Logged[] = [];
+  let updated = false, paused = false, joined = false, closed = false;
+  const db = b.hooked(async (sql, params, run, inTx) => {
+    if (inTx && sql === 'BEGIN' && updated && !paused) {
+      paused = true;
+      const value = await run();
+      reached.open();
+      await bounded(release.promise, 6000, '붙든 BEGIN 응답');
+      return value;
+    }
+    const value = await run();
+    if (!inTx && sql.startsWith("UPDATE front_link_jobs SET state = 'confirmed'") && params?.[0] === oldId) updated = true;
+    if (inTx && sql.includes('FROM front_link_jobs WHERE stop_generation') && Number(params?.[0]) === 2) joined = true;
+    return value;
+  }, 'f11-answer-tx');
+  const channel: StopChannel = { id: 1, closed: () => closed, agreed: () => true, executionGeneration: async () => 1,
+    request: async (action, body) => {
+      if (action !== 'job_lookup') return null;
+      calls.push(String(body.job_id));
+      return { ...body, status: { state: 'confirmed', result: { outcome: 'refused' } } };
+    },
+    answer: (_action, body) => { answers.push(body as Record<string, unknown>); } };
+  const f = peer(b, db, channel, logs, { lockHoldMs: 1500 });
+  try {
+    const asked1 = f.stopRecordLookup(ASK_1);
+    await bounded(reached.promise, 3000, 'G=1 답 트랜잭션의 BEGIN');
+    await seedReleaseCommit(b.db, 2);
+    const newId = await jobOf(2);
+    const asked2 = f.stopRecordLookup(ASK_2);
+    await waitFor(() => joined, 1000);
+    await bounded(Promise.all([asked1, asked2]), 5000, '두 물음 끝');
+    assert.deepEqual([recordsFor(answers, ASK_1), recordsFor(answers, ASK_2)], [[], [{ state: 'recorded', generation: 2, stopped: true }]]);
+    assert.deepEqual(calls, [oldId, newId]);
+    assert.ok(logs.some(l => l.event === 'olive_link_ledger_lock_expired'));
+    assert.deepEqual(logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason), ['ledger_unreadable']);
+  } finally { release.open(); closed = true; }
+}, true);
+
+// 감독이 먼저 닫은 연결의 두 작업을 실제 PostgreSQL 잠금 하나씩으로 붙든다. 멈춤은 붙든 작업이 끝날 때까지 기다리고, 그 잠금만 풀면 반환한다.
+const drainPeriods: Partial<LinkPeriods> = { tickMs: 60_000, requestTimeoutMs: 10_000, reconnectMinMs: 10_000, reconnectMaxMs: 10_000 };
+onBoth('멈춤 기다림(따라잡기): 인사 직후 따라잡기가 받은 job_status의 확정 쓰기가 다른 세션의 행 잠금을 기다리는 사이 감독이 닫아도, stop은 그 쓰기가 끝날 때 반환한다', async b => {
+  const control = b.control!;
+  await seedReleaseCommit(b.db, 1);
+  const commit = (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit')!;
+  const blocker = await control.connect();
+  const db = b.hooked(passThrough, 'f11-drive');
+  const waiting = async () => (await control.query("SELECT 1 FROM pg_stat_activity WHERE application_name = 'f11-drive' AND cardinality(pg_blocking_pids(pid)) > 0")).rowCount;
+  let h: Awaited<ReturnType<typeof harness>> | undefined;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT job_id FROM front_link_jobs WHERE job_id = $1 FOR UPDATE', [commit.jobId]);
+    h = await harness({ db: { db, pg: undefined as never }, periods: drainPeriods });
+    h.sup.model.book.set(commit.jobId, { action: 'release_commit', digest: commit.requestDigest, result: { outcome: 'refused' } });
+    await waitFor(async () => (await waiting()) === 1, 3000);
+    const side = h.sup.sides.at(-1)!;
+    side.socket.end();
+    await waitFor(() => h!.link().state() === 'waiting', 2000);
+    const started = performance.now();
+    let returned = false;
+    const stopping = h.link().stop(1000).then(() => { returned = true; });
+    await settle(150);
+    const during = { returned, waiting: await waiting(), state: (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit')!.state };
+    await blocker.query('ROLLBACK');
+    await stopping;
+    const elapsed = Math.round(performance.now() - started);
+    const stored = (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit')!;
+    assert.deepEqual(during, { returned: false, waiting: 1, state: 'open' });
+    assert.ok(elapsed >= 140 && elapsed < 1000, String(elapsed));
+    assert.deepEqual([stored.state, stored.outcome], ['confirmed', 'refused']);
+  } finally {
+    await blocker.query('ROLLBACK').catch(() => {});
+    blocker.release();
+    await h?.link().stop(300);
+  }
+}, true);
+
+onBoth('멈춤 기다림(재대조): 재대조가 답을 보낸 뒤 그 트랜잭션이 COMMIT 전에 원장 잠금을 쥔 사이 감독이 닫아도, stop은 그 트랜잭션이 끝날 때 반환한다', async b => {
+  const control = b.control!;
+  const reached = newGate(), release = newGate();
+  let updated = false, sawJobs = false, paused = false, pid = 0;
+  const db = b.hooked(async (sql, params, run, inTx) => {
+    if (inTx && sawJobs && !paused && sql.startsWith('SET LOCAL statement_timeout')) {
+      // 답을 보낸 뒤 COMMIT 직전의 시한 설정이다. 서버는 이것을 마치고 원장 잠금을 쥔 채 다음 명령을 기다린다.
+      paused = true;
+      const value = await run();
+      const holder = await control.query<{ pid: number }>("SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
+        + " WHERE a.application_name = 'f11-final' AND l.relation = 'front_stop_ledger'::regclass AND l.mode = 'ShareRowExclusiveLock' AND l.granted");
+      pid = holder.rows[0]?.pid ?? 0;
+      reached.open();
+      await bounded(release.promise, 4000, '붙든 COMMIT 전 설정');
+      return value;
+    }
+    const value = await run();
+    if (!inTx && sql.startsWith("UPDATE front_link_jobs SET state = 'confirmed'")) updated = true;
+    if (inTx && updated && sql.includes('FROM front_link_jobs WHERE stop_generation')) sawJobs = true;
+    return value;
+  }, 'f11-final');
+  const h = await harness({ db: { db, pg: undefined as never }, periods: drainPeriods });
+  try {
+    await waitFor(() => h.link().state() === 'agreed', 3000);
+    await settle(100);
+    await seedReleaseCommit(b.db, 1);
+    const commit = (await readLinkJobs(b.db, 1))!.find(j => j.action === 'release_commit')!;
+    h.sup.model.book.set(commit.jobId, { action: 'release_commit', digest: commit.requestDigest, result: { outcome: 'refused' } });
+    const side = h.sup.sides.at(-1)!;
+    const ask = side.send('stop_record_lookup', {});
+    await bounded(reached.promise, 3000, 'COMMIT 전 설정');
+    await waitFor(() => side.frames.some(f => f.header.action === 'stop_record' && f.body.in_reply_to === ask), 2000);
+    side.socket.end();
+    await waitFor(() => h.link().state() === 'waiting', 2000);
+    const started = performance.now();
+    let returned = false;
+    const stopping = h.link().stop(1000).then(() => { returned = true; });
+    await settle(150);
+    const probe = await b.db.transaction(tx => tx.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE NOWAIT')).then(() => 'ok', (error: { code?: string }) => error.code);
+    const during = { returned, held: pid > 0, probe };
+    release.open();
+    await stopping;
+    const elapsed = Math.round(performance.now() - started);
+    const after = (await control.query("SELECT 1 FROM pg_locks WHERE pid = $1 AND relation = 'front_stop_ledger'::regclass", [pid])).rowCount;
+    assert.deepEqual(during, { returned: false, held: true, probe: '55P03' });
+    assert.ok(elapsed >= 140 && elapsed < 1000, String(elapsed));
+    assert.equal(after, 0);
+    assert.deepEqual(side.frames.find(f => f.body.in_reply_to === ask)?.body.record, { state: 'recorded', generation: 1, stopped: true });
+  } finally { release.open(); await h.link().stop(300); }
+}, true);
+
 onBoth('늦은 lost: 닫힌 G=1 연결의 준비 조회가 G=2의 첫 준비 조회 도중에 먼저 돌아와도 G=2의 unknown 표본을 지우지 못해, 경보는 G=2 둘째 unknown에서 한 번이다', async b => {
   await seedReleaseCommit(b.db, 1);
   const counts: StopCounts = newCounts(), logs: Logged[] = [];

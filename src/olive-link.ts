@@ -411,8 +411,9 @@ export class OliveLink {
     conn.awaiting.clear();
     for (const request of waiting) request.settle?.('lost');
     conn.socket.destroy();
-    // 닫힌 연결에는 새 받기 처리가 붙지 않는다(#onData·#receive가 closed를 본다). 그래서 지금의 줄과 넘긴 물음이 그 연결에 남은 전부다.
-    const drained = Promise.all([conn.queue, ...conn.detached]).then(() => {}, () => {});
+    // 닫힌 연결에는 새 받기 처리도 새 따라잡기도 붙지 않는다(#onData·#receive·kick이 closed를 본다). 그래서 지금의 줄, 넘긴 물음, 돌고 있는
+    // 따라잡기 고리(인사·박자의 kick, 받기 줄 밖에서 작업 표를 쓰고 원장 잠금을 쥔다)가 그 연결에 남은 전부다.
+    const drained = Promise.all([conn.queue, ...conn.detached, conn.follower.settled()]).then(() => {}, () => {});
     this.#draining.add(drained);
     void drained.finally(() => { this.#draining.delete(drained); });
     this.#ports.log('olive_link_closed', { connection: conn.id, reason, ...(detail ? { detail } : {}) });

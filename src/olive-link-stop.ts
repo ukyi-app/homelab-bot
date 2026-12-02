@@ -150,7 +150,7 @@ type JobResult = 'confirmed' | 'pending' | 'unknown' | 'lost' | 'moved' | 'unrea
 type Settled = { result: JobResult; outcome: string | null };
 type Reply = Record<string, unknown> | null | 'lost';
 // 정지 기록 물음 하나: 요청 ID, 답을 내도 되는 절대 기한(단조 시계), 합류 때 원장 잠금 안에서 확인한 대조 대상, 그리고 답·보류·취소가
-// 정해졌을 때 부르는 done(링크가 이 물음을 받기 상한과 멈출 때의 기다림에 세는 동안을 끝낸다).
+// 정해지고 그 판정을 낸 원장 트랜잭션이 끝났을 때 부르는 done(링크가 이 물음을 받기 상한과 멈출 때의 기다림에 세는 동안을 끝낸다).
 type Ask = { id: string; expiresAt: number; target: Target | null; done: () => void };
 // 정지 기록 답보다 먼저 대조할 release_commit과 그것을 고른 원장의 세대·마지막 시도.
 type Target = { commit: LinkJob; generation: number; attempt: number };
@@ -170,6 +170,8 @@ export class StopFollower {
   // 고리가 도는 동안 바로 다시 실으라는 요청이 왔다. 끝나면 기다림 없이 한 번 더 돈다.
   #again = false;
   #asks: Ask[] = [];
+  // 지금 도는 따라잡기 고리(kick). 링크가 연결을 닫을 때 그 끝을 기다린다(settled).
+  #driveRun: Promise<void> = Promise.resolve();
   // 이 연결에서 감독이 released로 확정해 준 release_commit의 job_id(#settle만 채운다). 원장 올림의 근거는 이것뿐이다(#commitRelease).
   readonly #releasedHere = new Set<string>();
   // 이 연결에서 이미 적은 olive_link_job_conflict(작업·답). 같은 충돌을 박자마다 다시 적지 않는다.
@@ -198,13 +200,20 @@ export class StopFollower {
   kick(): void {
     if (this.#driving || this.#channel.closed() || this.#deps.now() < this.#retryAt) return;
     this.#driving = true;
-    void this.#drive().catch(error => {
+    this.#driveRun = this.#drive().catch(error => {
       this.#deps.log('olive_link_stop_failed', { connection: this.#channel.id, error: error instanceof Error ? error.name : 'unknown' });
       this.#later();
     }).finally(() => {
       this.#driving = false;
       if (this.#again) { this.#again = false; this.#retryAt = 0; this.kick(); }
     });
+  }
+
+  // 이 연결에서 시작한 따라잡기 고리가 끝날 때(작업 표 쓰기·원장 트랜잭션의 COMMIT까지) 끝난다. 고리 끝에서 다시 돈 고리도 기다린다.
+  // 닫힌 연결에서는 새 고리가 시작되지 않으므로(kick이 closed를 본다) 닫은 뒤 부르면 유한하다.
+  async settled(): Promise<void> {
+    let run: Promise<void>;
+    do { run = this.#driveRun; await run; } while (run !== this.#driveRun);
   }
 
   // 다음 박자를 기다리지 않고 곧 다시 싣는다. 고리가 돌고 있으면 그 고리가 끝난 뒤 한 번 더 돈다(그 고리의 #later가 미룬 시각을 지운다).
@@ -586,8 +595,8 @@ export class StopFollower {
   // 답한다(이미 풀린 감독이 같은 세대를 다시 정지로 적는다). 잠금을 얻지 못하면(시한·DB 실패) 답하지 않는다.
   // 동시에 여러 물음이 돌 수 있다. 원장 순서와 송신 순서는 표 잠금이 정하고, 답은 물음마다 자기 요청 ID로 나간다.
   // receivedAt: 링크가 완성된 틀을 받기 줄에 올린 때(이 모듈의 기한 시계와 같은 단조 시계). 줄에서 기다린 시간과 검증에
-  // 쓴 시간도 감독의 25초 안에서 흐르므로 기한은 그 시각부터 잰다. 돌려주는 약속은 이 물음의 답·보류·취소가 정해질 때 끝난다: 재대조로
-  // 넘어간 물음도 그때까지 링크의 받기 상한과 멈출 때의 기다림에 남는다.
+  // 쓴 시간도 감독의 25초 안에서 흐르므로 기한은 그 시각부터 잰다. 돌려주는 약속은 이 물음의 답·보류·취소가 정해지고 그 판정을 낸 원장
+  // 트랜잭션이 COMMIT까지 끝날 때 끝난다: 재대조로 넘어간 물음도 그때까지 링크의 받기 상한과 멈출 때의 기다림에 남는다.
   async stopRecordLookup(requestId: string, receivedAt = this.#clock()): Promise<void> {
     let done!: () => void;
     const finished = new Promise<void>(resolve => { done = resolve; });
@@ -609,7 +618,9 @@ export class StopFollower {
   }
 
   // 원장 잠금 안에서 부른다. 지금 원장의 풀기 준비에 먼저 대조할 release_commit이 있으면 그 대상(세대·시도·작업)을 돌려주고, 없으면 이 원장
-  // 읽기로 asks에 답한다. reconciled: 방금 대조를 마친 대상. 지금 원장의 대상이 그것과 세대·마지막 시도·작업 ID까지 같을 때만 그 대조를
+  // 읽기로 asks에 답한다. ask.done()은 부르지 않는다: 답을 보낸 뒤에도 이 트랜잭션은 COMMIT까지 원장 잠금을 쥐므로, 부른 쪽이 트랜잭션이
+  // 끝난 뒤에 부른다(그 전에 끝내면 링크의 멈춤 기다림이 잠금을 쥔 트랜잭션을 놓친다).
+  // reconciled: 방금 대조를 마친 대상. 지금 원장의 대상이 그것과 세대·마지막 시도·작업 ID까지 같을 때만 그 대조를
   // 근거로 답한다. 하나라도 다르면(새 정지 세대, 관리자 재시도로 바뀐 시도) 그 대조는 다른 작업의 것이라 새 대상으로 다시 대조한다.
   async #decide(db: Pick<Database, 'query'>, ledger: Exclude<StopLedgerState, { state: 'unreadable' }>, asks: readonly Ask[], live: () => boolean,
     reconciled: Target | null): Promise<'answered' | 'jobs_unreadable' | Target> {
@@ -632,7 +643,6 @@ export class StopFollower {
         if (answer === null) this.#withhold('stop_prepared');
         else this.#channel.answer('stop_record', answer);
       }
-      ask.done();
     }
     return 'answered';
   }
@@ -721,15 +731,20 @@ export class StopFollower {
 
   // 대조를 마친 대상으로 남은 물음에 답한다(비울 때까지, 답하는 사이 들어온 물음도). 답은 원장 잠금 안에서 새로 읽은 원장으로, 잠금을
   // 쥔 채 보낸다. 그 원장의 대상이 target과 다르면 답하지 않고 새 대상을 돌려준다(물음은 남긴다).
+  // 답 트랜잭션이 실패하면(시한·DB 실패) 그 트랜잭션이 판정하려고 떼어 낸 물음만 보류로 끝낸다. 그 트랜잭션을 기다리는 사이 합류한 물음은
+  // 그 실패와 무관하고 자기 기한이 남았으므로, 합류할 때 본 자기 대상으로 다시 대조한다(그 대상을 돌려준다).
   async #answerAsks(target: Target): Promise<Target | null> {
     while (this.#asks.length > 0) {
       const asks = this.#asks.splice(0);
       const step = await this.#locked((db, ledger, live) => this.#decide(db, ledger, asks, live, target));
-      if (step === 'answered') continue;
+      if (step === 'answered') {
+        for (const ask of asks) ask.done();
+        continue;
+      }
       if (step === 'unreadable' || step === 'jobs_unreadable') {
         this.#withhold(step === 'unreadable' ? 'ledger_unreadable' : step);
-        for (const ask of [...asks, ...this.#asks.splice(0)]) ask.done();
-        return null;
+        for (const ask of asks) ask.done();
+        return this.#asks[0]?.target ?? null;
       }
       // 잠금 안에서 본 지금 원장의 대상으로 넘긴다. 그 대상의 보류는 이 물음들에도 적용된다.
       for (const ask of asks) ask.target = step;
