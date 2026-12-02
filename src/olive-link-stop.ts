@@ -19,6 +19,9 @@ import type { Store } from './store.js';
 export const LINK_ACTOR = 'olive_link';
 // 풀기 준비 조회가 연달아 이만큼 unknown이어야 olive_link_release_prepare_unconfirmed를 적는다(#checkPrepare).
 export const PREPARE_UNCONFIRMED_AFTER = 2;
+// 표는 released인데 지금 감독에 적용되지 않은 release_commit을 같은 job_id·본문으로 다시 싣는 상한(링크 하나에서 작업마다, #redeliver).
+// 넘으면 olive_link_release_redeliver_exhausted를 한 번 적고 더 싣지 않는다(접수는 닫힌 채 관리자가 본다).
+export const RELEASE_REDELIVER_LIMIT = 3;
 
 export type StopPlan =
   | { kind: 'idle'; why: string }
@@ -26,8 +29,12 @@ export type StopPlan =
   | { kind: 'commit_release'; generation: number; job: LinkJob }
   | { kind: 'check_prepare'; job: LinkJob };
 
+// 다시 실을 release_commit(commits)과 이 연결에서 지금 감독이 표와 같은 쌍으로 확인한 release_prepare(prepared). planStop의 redeliver.
+export interface Redeliver { commits: ReadonlySet<string>; prepared: ReadonlySet<string> }
+
 const idle = (why: string): StopPlan => ({ kind: 'idle', why });
 const NONE: ReadonlySet<string> = new Set();
+const NO_REDELIVER: Redeliver = { commits: NONE, prepared: NONE };
 const refOf = (job: LinkJob): Job => ({ job_id: job.jobId, action: job.action, request_digest: job.requestDigest });
 const want = (jobs: readonly LinkJob[], action: LinkStep, attempt = 1, executionGeneration: number | null = null): StopPlan =>
   ({ kind: 'send', action, attempt, executionGeneration, job: findJob(jobs, action, attempt) });
@@ -37,8 +44,10 @@ const want = (jobs: readonly LinkJob[], action: LinkStep, attempt = 1, execution
 // 풀기는 통과하므로, 그 거절이 풀기를 막지 않게 건너뛴다.
 // held: 준비 결과(prepared와 실행 세대의 쌍)가 감독의 답과 어긋난 release_prepare의 job_id(#settle). 감독이 표와 같은 쌍을 답할 때까지
 // 그 실행 세대로 release_commit을 싣지 않고 지금 감독에 그 준비를 다시 묻는다(check_prepare).
+// redeliver: 표는 released인데 이 연결의 감독에 적용되지 않았다고 확인한 release_commit(#reconcile). 새 시도가 아니라 같은 job_id·본문의
+// 재전달이다(D-230 밖). 그 시도의 준비를 이 연결에서 같은 쌍으로 확인한 뒤에만 싣는다.
 export function planStop(ledger: StopLedgerState, jobs: readonly LinkJob[], agreed: boolean, skipped: ReadonlySet<string>, now: number,
-  held: ReadonlySet<string> = NONE): StopPlan {
+  held: ReadonlySet<string> = NONE, redeliver: Redeliver = NO_REDELIVER): StopPlan {
   if (ledger.state !== 'recorded' || ledger.phase === 'released') return idle('not_stopped');
   const settled = (action: LinkStep) => findJob(jobs, action)?.state === 'confirmed';
   if (ledger.phase === 'stop_prepared') return settled('stop_prepare') ? idle('stop_prepare_confirmed') : want(jobs, 'stop_prepare');
@@ -49,7 +58,11 @@ export function planStop(ledger: StopLedgerState, jobs: readonly LinkJob[], agre
   const attempt = lastReleaseAttempt(jobs);
   const prepare = findJob(jobs, 'release_prepare', attempt);
   const commit = findJob(jobs, 'release_commit', attempt);
-  if (commit?.outcome === 'released') return { kind: 'commit_release', generation: ledger.generation, job: commit };
+  if (commit?.outcome === 'released') {
+    if (!agreed || !redeliver.commits.has(commit.jobId) || prepare?.outcome !== 'prepared') return { kind: 'commit_release', generation: ledger.generation, job: commit };
+    if (held.has(prepare.jobId) || !redeliver.prepared.has(prepare.jobId)) return { kind: 'check_prepare', job: prepare };
+    return want(jobs, 'release_commit', attempt, prepare.preparedExecutionGeneration);
+  }
   if (attempt === 0 || prepare?.outcome === 'refused' || commit?.outcome === 'refused') {
     const reopen = releaseAttemptToOpen(jobs, LINK_ACTOR, now);
     return reopen === null ? idle(attempt === 0 ? 'release_attempt_missing' : 'release_refused') : want(jobs, 'release_prepare', reopen);
@@ -88,6 +101,13 @@ export interface StopCounts {
   prepareUnconfirmed?: { commit: string; misses: number; logged: boolean };
   // 준비 결과가 감독의 답과 어긋난 release_prepare의 job_id(planStop의 held). 링크에 하나라 새 연결도 그 감독이 같은 쌍을 답할 때까지 막힌다.
   prepareConflicts?: Set<string>;
+  // 확정 결과가 감독의 답과 어긋난 release_commit의 job_id. 표가 refused여도 여기 있으면 stop_record_lookup마다 지금 감독에 다시 묻는다.
+  commitConflicts?: Set<string>;
+  // 두 막힘은 지금 연결이 받은 일치 답으로만 풀린다(#confirmed). 닫힌 연결의 늦은 쓰기 반환은 풀지 못한다.
+  // release_commit마다 같은 job_id로 다시 실은 횟수(#redeliver). 연결이 바뀌어도 이어 센다.
+  redeliveries?: Map<string, number>;
+  // 진행 중인 원장 released 쓰기(#commitRelease). 새 연결의 권위 답과 따라잡기는 이것이 끝난 뒤의 원장으로 한다(#afterWrites).
+  releaseWrites?: Set<Promise<unknown>>;
 }
 
 export interface StopFollowerDeps {
@@ -124,6 +144,9 @@ export class StopFollower {
   readonly #releasedHere = new Set<string>();
   // 이 연결에서 이미 적은 olive_link_job_conflict(작업·답). 같은 충돌을 박자마다 다시 적지 않는다.
   readonly #conflictsLogged = new Set<string>();
+  // 이 연결에서 지금 감독이 표와 같은 쌍으로 확인한 release_prepare(#confirmed)와, 이 연결의 감독에 다시 실을 release_commit(#reconcile).
+  readonly #preparedHere = new Set<string>();
+  readonly #redeliver = new Set<string>();
 
   constructor(deps: StopFollowerDeps, channel: StopChannel) {
     this.#deps = deps;
@@ -156,12 +179,13 @@ export class StopFollower {
   async #drive(): Promise<void> {
     const { db, log, now } = this.#deps;
     for (let round = 0; round < 8 && !this.#channel.closed(); round++) {
+      await this.#afterWrites();
       const ledger = await readStopLedger(db);
       if (ledger.state === 'unreadable') return this.#later();
       const jobs = ledger.state === 'recorded' ? await readLinkJobs(db, ledger.generation) : [];
       if (!jobs) return this.#later();
       this.#deps.counts.openJobs = jobs.filter(job => job.state === 'open').length;
-      const plan = planStop(ledger, jobs, this.#channel.agreed(), this.#skipped, now(), this.#held());
+      const plan = planStop(ledger, jobs, this.#channel.agreed(), this.#skipped, now(), this.#held(), this.#redeliverView());
       if (plan.kind === 'idle') { this.#delay = this.#deps.resendMinMs; return; }
       if (plan.kind === 'commit_release') {
         if (!(await this.#commitRelease(plan.generation, plan.job))) return this.#later();
@@ -221,6 +245,7 @@ export class StopFollower {
     const sending = await this.#sendIfDue(job, ref, issuedAt);
     if (sending === 'moved' || sending === 'unreadable') return sending;
     if (sentBefore) this.#deps.counts.resends++;
+    if (job.state === 'confirmed') this.#countRedelivery(job);
     const reply = await sending.reply;
     if (reply === 'lost') return 'lost';
     if (reply !== null) return (await this.#settle(job, reply)).result;
@@ -239,7 +264,7 @@ export class StopFollower {
       if (ledger.state === 'unreadable') return 'unreadable' as const;
       const jobs = ledger.state === 'recorded' ? await readLinkJobs(db, ledger.generation) : [];
       if (!jobs) return 'unreadable' as const;
-      const plan = planStop(ledger, jobs, this.#channel.agreed(), this.#skipped, this.#deps.now(), this.#held());
+      const plan = planStop(ledger, jobs, this.#channel.agreed(), this.#skipped, this.#deps.now(), this.#held(), this.#redeliverView());
       if (plan.kind !== 'send' || plan.job?.jobId !== job.jobId) {
         this.#deps.log('olive_link_send_moved', { connection: this.#channel.id, action: job.action });
         return 'moved' as const;
@@ -268,13 +293,13 @@ export class StopFollower {
   async #checkPrepare(commit: LinkJob): Promise<void> {
     const counts = this.#deps.counts;
     const seen = counts.prepareUnconfirmed?.commit === commit.jobId ? counts.prepareUnconfirmed : { commit: commit.jobId, misses: 0, logged: false };
-    if (seen.logged) return;
+    // 기록 뒤에도 묻기는 계속한다: 감독이 준비를 다시 읽게 되면 그 답(#settle)이 표와 다른 쌍을 잡아 그 세대로 확정을 싣지 않게 한다.
     const jobs = await readLinkJobs(this.#deps.db, commit.stopGeneration);
     const prepare = jobs ? findJob(jobs, 'release_prepare', commit.attempt) : undefined;
     if (!prepare || prepare.outcome !== 'prepared') return;
     const asked = await this.#ask(prepare, refOf(prepare));
     counts.prepareUnconfirmed = { ...seen, misses: asked.result === 'unknown' ? seen.misses + 1 : 0 };
-    if (counts.prepareUnconfirmed.misses < PREPARE_UNCONFIRMED_AFTER) return;
+    if (seen.logged || counts.prepareUnconfirmed.misses < PREPARE_UNCONFIRMED_AFTER) return;
     counts.prepareUnconfirmed.logged = true;
     this.#deps.log('olive_link_release_prepare_unconfirmed', { connection: this.#channel.id, generation: commit.stopGeneration, attempt: commit.attempt,
       execution_generation: commit.executionGeneration, misses: counts.prepareUnconfirmed.misses });
@@ -316,6 +341,7 @@ export class StopFollower {
     }
     if (stored === null || stored.outcome !== outcome || stored.prepared !== prepared) {
       if (job.action === 'release_prepare') this.#held().add(job.jobId);
+      if (job.action === 'release_commit') { this.#commitConflicts().add(job.jobId); this.#redeliver.delete(job.jobId); }
       const key = `${job.jobId}:${outcome}:${prepared ?? ''}`;
       if (!this.#conflictsLogged.has(key)) {
         this.#conflictsLogged.add(key);
@@ -327,15 +353,61 @@ export class StopFollower {
     return this.#confirmed(job, stored.outcome);
   }
 
-  // 이 연결의 감독이 표와 같은 결과로 확정해 준 작업. 원장 올림의 근거(#releasedHere)와 준비 충돌의 풀림(held)은 여기서만 바뀐다.
+  // 이 연결의 감독이 표와 같은 결과로 확정해 준 작업. 원장 올림의 근거(#releasedHere)와 충돌의 풀림(held·commitConflicts)은 여기서만 바뀐다.
+  // 함정: 감독의 답을 받고 작업 표 쓰기가 돌아오는 사이 연결이 바뀔 수 있다. 링크 전체의 막힘은 지금 연결일 때만 푼다: 닫힌 연결의 늦은
+  // 반환이 지금 감독이 방금 잡은 충돌을 지우면 다음 박자가 어긋난 실행 세대로 확정을 싣는다.
   #confirmed(job: LinkJob, outcome: string): Settled {
-    if (job.action === 'release_commit' && outcome === 'released') this.#releasedHere.add(job.jobId);
-    if (job.action === 'release_prepare') this.#held().delete(job.jobId);
+    if (job.action === 'release_commit' && outcome === 'released') { this.#releasedHere.add(job.jobId); this.#redeliver.delete(job.jobId); }
+    if (!this.#channel.closed()) {
+      if (job.action === 'release_prepare') { this.#held().delete(job.jobId); this.#preparedHere.add(job.jobId); }
+      if (job.action === 'release_commit') this.#commitConflicts().delete(job.jobId);
+    }
     return { result: 'confirmed', outcome };
   }
 
   #held(): Set<string> {
     return this.#deps.counts.prepareConflicts ??= new Set<string>();
+  }
+
+  #commitConflicts(): Set<string> {
+    return this.#deps.counts.commitConflicts ??= new Set<string>();
+  }
+
+  #redeliverView(): Redeliver {
+    return { commits: this.#redeliver, prepared: this.#preparedHere };
+  }
+
+  // 표는 released인데 이 연결의 감독이 그 확정을 모르고 실행 세대가 그 앞 값이다(#reconcile). 같은 job_id·본문으로 다시 싣게 표시한다.
+  // 이 연결에서만 유효하다(새 연결의 감독은 다시 판정한다). 상한을 넘었으면 표시하지 않고 한 번 적는다.
+  #markRedeliver(commit: LinkJob): void {
+    const counts = this.#deps.counts.redeliveries ??= new Map<string, number>();
+    const sent = counts.get(commit.jobId) ?? 0;
+    if (sent >= RELEASE_REDELIVER_LIMIT) {
+      if (sent === RELEASE_REDELIVER_LIMIT) {
+        counts.set(commit.jobId, sent + 1);
+        this.#deps.log('olive_link_release_redeliver_exhausted', { connection: this.#channel.id, generation: commit.stopGeneration, attempt: commit.attempt,
+          redeliveries: RELEASE_REDELIVER_LIMIT });
+      }
+      return;
+    }
+    this.#redeliver.add(commit.jobId);
+    // 방금 같은 job_id로 물었다. 실을 때 앞 연결의 작업처럼 먼저 묻지 않는다(#run).
+    this.#looked.add(commit.jobId);
+  }
+
+  #countRedelivery(job: LinkJob): void {
+    const counts = this.#deps.counts.redeliveries ??= new Map<string, number>();
+    const sent = (counts.get(job.jobId) ?? 0) + 1;
+    counts.set(job.jobId, sent);
+    this.#deps.log('olive_link_release_redelivered', { connection: this.#channel.id, generation: job.stopGeneration, attempt: job.attempt, redeliveries: sent });
+    if (sent >= RELEASE_REDELIVER_LIMIT) this.#redeliver.delete(job.jobId);
+  }
+
+  // 진행 중인 원장 released 쓰기가 모두 끝날 때까지 기다린다(성공·실패 무관). 원장을 읽어 감독에 답하거나 따라잡기를 정하기 전에 부른다.
+  // 쓰기를 맡은 연결이 커밋을 기다리는 사이 닫히고 새 연결이 붙으면, 새 연결이 쓰기 전 원장으로 답한 직후 원장이 바뀔 수 있어서다.
+  async #afterWrites(): Promise<void> {
+    const writes = this.#deps.counts.releaseWrites;
+    if (writes && writes.size > 0) await Promise.allSettled([...writes]);
   }
 
   // 작업 표에 저장된 이 작업의 확정 결과와 준비 결과의 실행 세대. 같은 job_id·동작·request_digest의 확정 행이 아니면 null, 읽지 못하면 undefined다.
@@ -368,7 +440,14 @@ export class StopFollower {
     if (!store) { this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id }); return false; }
     // 묻기는 근거를 모으는 일일 뿐이다. 판정은 아래 잠금 안의 #confirmedHere 하나가 한다.
     if (!this.#releasedHere.has(commit.jobId) && !this.#channel.closed()) await this.#ask(commit, refOf(commit));
-    const step = await commitRelease(store, generation, LINK_ACTOR, s => this.#confirmedHere(s, generation, commit.jobId));
+    // 잠금 안의 기다림(트랜잭션 시작, LOCK TABLE, 원장 SELECT, #confirmedHere의 작업 표 SELECT, INSERT, 커밋) 중 어디서든 연결이 바뀔 수
+    // 있다. 그래서 INSERT를 내는 동기 구간과 INSERT 직후에 연결을 다시 본다(live). 커밋을 기다리는 동안은 이 쓰기를 releaseWrites에 두어
+    // 새 연결이 그 뒤에 답하게 한다(#afterWrites). 연결은 앞 연결이 닫힌 뒤에만 생기므로, live를 지난 쓰기는 늘 이 집합에 먼저 들어 있다.
+    const write = commitRelease(store, generation, LINK_ACTOR, s => this.#confirmedHere(s, generation, commit.jobId), () => !this.#channel.closed());
+    const writes = this.#deps.counts.releaseWrites ??= new Set<Promise<unknown>>();
+    writes.add(write);
+    let step: Awaited<typeof write>;
+    try { step = await write; } finally { writes.delete(write); }
     if (step.outcome === 'withheld') {
       this.#deps.log('olive_link_release_unrecorded', { connection: this.#channel.id, reason: this.#channel.closed() ? 'connection_closed' : 'not_confirmed_here' });
       return false;
@@ -395,14 +474,17 @@ export class StopFollower {
   // 늘 이 모듈이 맡는다(답하거나 답하지 않는다). 재대조는 받기 줄 밖에서 연결마다 하나만 돈다.
   // 재대조가 필요 없을 때의 답은 그 판단을 내린 이 원장 읽기로 만든다. 원장을 다시 읽어 답하면, 첫 읽기가 실패하고 다음 읽기가 풀기
   // 준비를 보았을 때 열린 release_commit을 묻지 않고 정지 중으로 답한다(이미 풀린 감독이 같은 세대를 다시 정지로 적는다).
+  // 표가 refused여도 지금 감독이 released로 답해 충돌로 보류한 작업(commitConflicts)은 충돌이 풀릴 때까지 매번 다시 묻는다. 표대로
+  // stopped:true를 주면 이미 풀린 감독이 같은 세대를 다시 정지로 적는다.
   async stopRecordLookup(requestId: string): Promise<void> {
+    await this.#afterWrites();
     const ledger = await readStopLedger(this.#deps.db);
     if (ledger.state === 'unreadable') return this.#withhold('ledger_unreadable');
     if (ledger.state === 'recorded' && ledger.phase === 'release_prepared') {
       const jobs = await readLinkJobs(this.#deps.db, ledger.generation);
       if (!jobs) return this.#withhold('jobs_unreadable');
       const commit = findJob(jobs, 'release_commit', lastReleaseAttempt(jobs));
-      if (commit && !(commit.state === 'confirmed' && commit.outcome !== 'released')) {
+      if (commit && (commit.state === 'open' || commit.outcome === 'released' || this.#commitConflicts().has(commit.jobId))) {
         this.#asks.push(requestId);
         if (!this.#reconciling) {
           this.#reconciling = true;
@@ -436,7 +518,7 @@ export class StopFollower {
       let outcome = commit.outcome;
       let notApplied = false;
       // 표의 released도 이 연결에서 지금 감독에게 받은 것이 아니면 열린 작업처럼 같은 job_id로 묻는다(#commitRelease의 불변식).
-      if (commit.state === 'open' || (commit.outcome === 'released' && !this.#releasedHere.has(commit.jobId))) {
+      if (commit.state === 'open' || (commit.outcome === 'released' && !this.#releasedHere.has(commit.jobId)) || this.#commitConflicts().has(commit.jobId)) {
         const asked = await this.#ask(commit, { job_id: commit.jobId, action: commit.action, request_digest: commit.requestDigest });
         const result = asked.result;
         if (result === 'unknown') {
@@ -450,6 +532,8 @@ export class StopFollower {
           }
           notApplied = true;
           // 원장대로 답한다. 표에 다른 연결의 released가 있어도 지금 감독이 모르는 확정으로 원장을 올리지 않는다.
+          // 표가 released면 열린 작업이 아니라 그대로는 다시 싣지 않으므로, 같은 job_id·본문의 재전달로 표시한다(#markRedeliver).
+          if (commit.outcome === 'released') this.#markRedeliver(commit);
           outcome = null;
         } else if (result !== 'confirmed') {
           // 답하지 않는다. 감독은 닫힌 채 같은 물음을 다시 한다.
@@ -465,6 +549,7 @@ export class StopFollower {
       if (outcome === 'released' && !(await this.#commitRelease(generation, commit))) { this.#asks = []; return; }
       this.#deps.log('olive_link_stop_record_reconciled', { connection: this.#channel.id, outcome: notApplied ? 'not_applied' : outcome });
       // 답하는 사이 들어온 물음도 이 고리에서 답한다(비울 때까지).
+      await this.#afterWrites();
       for (let ask = this.#asks.shift(); ask !== undefined; ask = this.#asks.shift()) {
         const answer = await stopRecordAnswer(ask, this.#deps.db);
         if (answer) this.#channel.answer('stop_record', answer);
