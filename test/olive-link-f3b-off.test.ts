@@ -95,6 +95,7 @@ test('정적: 관리 진입점·관리 명령이 직접 가져오는 링크 쪽 
   assert.doesNotMatch(f2, /LinkJob|linkView|front_link_jobs|withLink/);
   assert.match(admin, /ports\.oliveLink === true \? runLinkedOliveStop\(store, command\.action\) : runOliveStop\(store, command\.action\)/);
   const names = readdirSync(SRC).filter(n => n.endsWith('.ts'));
-  // 작업 표를 읽고 쓰는 SQL은 작업 표 모듈과 링크 정지 모듈에만 있다.
-  assert.deepEqual(names.filter(n => /(FROM|INTO|UPDATE)\s+front_link_jobs/.test(read(n))).sort(), ['front-link-jobs.ts', 'olive-link-stop.ts']);
+  // 작업 표를 읽고 쓰는 SQL은 작업 표 모듈과 링크 정지 모듈에만 있다. 입력 작업 표 모듈은 released 확정 행의 실행 세대를 읽기만 한다.
+  assert.deepEqual(names.filter(n => /(FROM|INTO|UPDATE)\s+front_link_jobs/.test(read(n))).sort(), ['front-input-jobs.ts', 'front-link-jobs.ts', 'olive-link-stop.ts']);
+  assert.deepEqual(names.filter(n => /(INTO|UPDATE)\s+front_link_jobs/.test(read(n))).sort(), ['front-link-jobs.ts', 'olive-link-stop.ts']);
 });

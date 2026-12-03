@@ -16,6 +16,8 @@ import type { LinkPeriods, LinkTimers } from '../src/olive-link.js';
 import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
+import { inputBody, inputByMessage, insertInput } from '../src/front-input-jobs.js';
+import { localDatabase } from './helpers.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
 // O08 F3a 가짜 감독 루프백: 127.0.0.1 임시 포트의 실제 TLS 1.3 위에서 링크의 인사·조회 답·틀 거절·재연결·옛 기다림 버림·감독 신원 거절.
@@ -55,6 +57,8 @@ class SupervisorSide {
     socket.on('error', () => {});
   }
   actions(): string[] { return this.frames.map(f => (f.header as { action: string }).action); }
+  // 인사 뒤 링크가 스스로 싣는 실행 세대 조회(agreed마다 한 번)를 뺀 봉투. 그 조회는 olive-link-input 시험이 따로 본다.
+  replies(): string[] { return this.actions().filter(action => action !== 'execution_generation_lookup'); }
   // 현관이 보낸 i번째 봉투를 감독의 받는 쪽 문맥으로 검증한다.
   check(i: number) {
     return verify(this.frames[i], { now: this.fake.now(), expectedRecipient: 'supervisor', publicKeyFor: s => s === 'front-door' ? frontKeys.publicKey : undefined,
@@ -102,7 +106,7 @@ type LogLine = { event: string; fields: Record<string, unknown> };
 
 async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
-  timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued } = {}) {
+  timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store } = {}) {
   const pki = makePki('olive-test-ca', options.from);
   const fake = new FakeSupervisor(pki, (options.supervisorCert ?? (p => p.supervisor()))(pki), options.now);
   await fake.start();
@@ -116,7 +120,7 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   const now = options.now ?? Date.now;
   const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
-    db, store: queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
+    db, store: options.store ?? queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
     ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
@@ -210,8 +214,9 @@ test('작업 조회: 감독의 job_lookup에는 같은 작업을 되풀이한 jo
   await waitFor(() => h.link.state() === 'agreed');
   const job = { job_id: '00000000-0000-4000-8000-0000000000bb', action: 'publication_candidate', request_digest: 'b'.repeat(64) };
   const asked = side.send('job_lookup', job);
-  await waitFor(() => side.frames.length === 2);
-  const reply = side.check(1);
+  // 인사 뒤 링크가 먼저 싣는 실행 세대 조회는 olive-link-input 시험이 따로 본다.
+  await waitFor(() => side.actions().includes('job_status'));
+  const reply = side.check(side.actions().indexOf('job_status'));
   assert.ok(reply.ok);
   assert.equal(reply.action, 'job_status');
   assert.deepEqual(reply.body, { in_reply_to: asked, ...job, status: { state: 'unknown' } });
@@ -228,8 +233,8 @@ test('인사 전: 인사 답 전에 온 조회는 handshake_required로 거절�
   side.replyHandshake();
   await waitFor(() => h.link.state() === 'agreed');
   side.send('stop_record_lookup', {});
-  await waitFor(() => side.frames.length === 2);
-  assert.deepEqual(side.actions(), ['handshake', 'stop_record']);
+  await waitFor(() => side.actions().includes('stop_record'));
+  assert.deepEqual(side.replies(), ['handshake', 'stop_record']);
 });
 
 test('틀 거절: 중복 키·64KiB+1·길이 0이면 연결을 닫고 다시 붙어 새 연결은 인사부터 한다', async () => {
@@ -382,7 +387,7 @@ test('처리기 없는 조회: 검증을 지난 감독 조회에 처리기가 �
   // 받은 차례대로 처리하므로 뒤 조회의 답이 오면 앞 조회의 처리는 끝났다.
   side.send('stop_record_lookup', {});
   await waitFor(() => side.actions().includes('stop_record'));
-  assert.deepEqual(side.actions(), ['handshake', 'stop_record']);
+  assert.deepEqual(side.replies(), ['handshake', 'stop_record']);
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_unhandled').map(l => l.fields), [{ action: 'job_lookup' }]);
   assert.equal(h.logs.filter(l => l.event === 'olive_link_effect_ignored' || l.event === 'olive_link_rejected').length, 0);
   assert.equal(closedWith(h.logs), undefined);
@@ -397,7 +402,7 @@ test('관측 조회: 검증을 지난 observation_lookup에는 처리기가 없�
   // 받은 차례대로 처리하므로 뒤 조회의 답이 오면 앞 조회의 처리는 끝났다.
   side.send('stop_record_lookup', {});
   await waitFor(() => side.actions().includes('stop_record'));
-  assert.deepEqual(side.actions(), ['handshake', 'stop_record']);
+  assert.deepEqual(side.replies(), ['handshake', 'stop_record']);
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_unhandled').map(l => l.fields), [{ action: 'observation_lookup' }]);
   assert.equal(h.logs.filter(l => l.event === 'olive_link_effect_ignored' || l.event === 'olive_link_rejected').length, 0);
   assert.equal(closedWith(h.logs), undefined);
@@ -417,7 +422,7 @@ test('원문 조회: 검증을 지난 source_fetch에는 처리기가 없어 답
   // 받은 차례대로 처리하므로 뒤 조회의 답이 오면 앞 조회의 처리는 끝났다.
   side.send('stop_record_lookup', {});
   await waitFor(() => side.actions().includes('stop_record'));
-  assert.deepEqual(side.actions(), ['handshake', 'stop_record']);
+  assert.deepEqual(side.replies(), ['handshake', 'stop_record']);
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_unhandled').map(l => l.fields), [{ action: 'source_fetch' }]);
   assert.equal(h.logs.filter(l => l.event === 'olive_link_effect_ignored' || l.event === 'olive_link_rejected').length, 0);
   assert.equal(closedWith(h.logs), undefined);
@@ -428,7 +433,7 @@ test('원문 조회: 검증을 지난 source_fetch에는 처리기가 없어 답
 test('정적: 링크 모듈(src/olive-link*.ts)에 원문 조회 두 동작을 답하거나 묻는 코드가 0줄이다', () => {
   const src = fileURLToPath(new URL('../../src/', import.meta.url));
   const modules = readdirSync(src).filter(name => /^olive-link.*\.ts$/.test(name)).sort();
-  assert.deepEqual(modules, ['olive-link-config.ts', 'olive-link-stop.ts', 'olive-link.ts']);
+  assert.deepEqual(modules, ['olive-link-config.ts', 'olive-link-input.ts', 'olive-link-stop.ts', 'olive-link.ts']);
   for (const name of modules) {
     const lines = readFileSync(src + name, 'utf8').split('\n').filter(line => /source_(?:fetch|chunk)|sourceFetch|sourceChunk/i.test(line));
     assert.deepEqual(lines, [], name);
@@ -495,4 +500,42 @@ test('재연결 박자: 인사 직후 끊기면 간격이 계속 늘고, 인사 
   }
   const min = PERIODS.reconnectMinMs;
   assert.deepEqual(delays, [min, min * 2, min * 4, min]);
+});
+
+// O08 F10a: 인사 뒤 실행 세대 조회와 영속, 입력의 싣기와 확정. 감독의 답을 기다리는 동안 같은 연결의 다른 물음에 답한다(수신 루프 밖).
+test('입력(F10a): agreed마다 실행 세대를 묻고 033에 적으며, 입력은 저장된 본문으로 싣고 그 답을 기다리는 동안에도 정지 기록 물음에 답한다', async () => {
+  const local = await localDatabase();
+  running.push(async () => { await local.pg.close(); });
+  const h = await harness({ db: local.db, store: new Store(local.db) });
+  const side = await agreedSide(h);
+  await waitFor(() => side.actions().includes('execution_generation_lookup'));
+  assert.equal(side.actions().filter(a => a === 'execution_generation_lookup').length, 1);
+  const lookup = side.frames[side.actions().indexOf('execution_generation_lookup')]!;
+  assert.deepEqual(bodyOf(lookup), {});
+  side.send('execution_generation_reply', { in_reply_to: (lookup.header as { request_id: string }).request_id, generation: 4 });
+  const seen = async () => (await local.db.query<{ g: string }>('SELECT generation::text AS g FROM front_execution_generation')).rows[0]?.g;
+  for (let i = 0; i < 200 && await seen() !== '4'; i++) await settle(10);
+  assert.equal(await seen(), '4');
+  // 입력 행을 배정하고 깨운다.
+  await insertInput(local.db, { messageId: '7301', scope: { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null }, actorId: 'fixture-owner', sourceRef: 'front-raw/00000000-0000-4000-8000-00000000f10a',
+    sourceDigest: 'e'.repeat(64), receivedAt: Date.now(), stopGeneration: 0 }, Date.now());
+  const job = (await inputByMessage(local.db, '7301'))!;
+  h.link.kickInputs();
+  await waitFor(() => side.actions().includes('input_submit'));
+  const frame = side.frames[side.actions().indexOf('input_submit')]!;
+  const checked = verify(frame, { now: Date.now(), expectedRecipient: 'supervisor', publicKeyFor: s => s === 'front-door' ? frontKeys.publicKey : undefined,
+    handshake: 'agreed', intakeOpen: true, generations: { stop: { known: true, current: 0, prepared: null }, execution: { known: true, current: 4, prepared: null } },
+    awaiting: () => undefined, nonces: new NonceBook(Date.now) });
+  assert.ok(checked.ok, JSON.stringify(checked));
+  assert.deepEqual(bodyOf(frame), inputBody(job));
+  // 감독이 그 답을 붙든 채 정지 기록을 묻는다. 링크는 답한다.
+  side.send('stop_record_lookup', {});
+  await waitFor(() => side.actions().includes('stop_record'));
+  const state = async () => (await local.db.query<{ state: string; outcome: string | null }>('SELECT state, outcome FROM front_input_jobs')).rows[0];
+  assert.deepEqual(await state(), { state: 'open', outcome: null });
+  side.send('job_status', { in_reply_to: (frame.header as { request_id: string }).request_id, job_id: job.jobId, action: 'input_submit',
+    request_digest: job.requestDigest, status: { state: 'confirmed', result: { outcome: 'queued' } } });
+  for (let i = 0; i < 200 && (await state())?.state !== 'confirmed'; i++) await settle(10);
+  assert.deepEqual(await state(), { state: 'confirmed', outcome: 'queued' });
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_rejected').length, 0);
 });

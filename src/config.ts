@@ -10,6 +10,8 @@ import { RESTORE_EPOCH } from './external-task-links.js';
 import { ENVIRONMENT_ID } from './external-task-receiver.js';
 import { oliveLinkConfig } from './olive-link-config.js';
 import type { OliveLinkSettings } from './olive-link-config.js';
+import { frontRawConfig } from './front-raw-config.js';
+import type { FrontRawSettings } from './front-raw-config.js';
 
 // 게시 서버 env. 비밀은 Infisical /apps/homelab-bot/ → 공유 차트 secretKeyRef, 주소는 차트 values env.
 // 주소도 기본값을 두지 않는다. 하나라도 없거나 틀리면 기동하지 않고, 오류에는 키 이름과 사유만 남긴다(값은 남기지 않는다).
@@ -56,6 +58,9 @@ export interface PublisherConfig {
   colleagueEnabled?: boolean;
   // 현관 → 감독 v2 연결. null(또는 없음)이면 꺼짐이고 링크·키 파일 읽기·타이머가 없다. 켜짐 판정은 olive-link-config.ts의 oliveLinkSwitch.
   oliveLink?: OliveLinkSettings | null;
+  // 현관 원문 보관소의 두 폴더. 링크를 켰을 때만 읽는다(꺼져 있으면 키를 읽지도 않는다). 켰는데 둘 다 없으면 null이고, 그때는
+  // 입력 갈래만 닫힌다(정지·조회 확인은 그대로). 하나만 있거나 틀리면 기동을 거절한다(front-raw-config.ts).
+  frontRaw?: FrontRawSettings | null;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -108,11 +113,13 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const externalTask = externalTaskConfig(env, problems);
   const changePr = changePrConfig(env, problems);
   const oliveLink = oliveLinkConfig(env, problems);
+  // 보관소 키는 링크가 켜졌을 때만 읽는다(꺼짐·잘못 켠 스위치에서는 읽지 않는다).
+  const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   if (problems.length || !policy || !workerKey) throw new ConfigError(problems.length ? problems : ['unknown']);
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}) };
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}) };
 }
 function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;

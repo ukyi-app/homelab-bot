@@ -388,12 +388,16 @@ test('stop_record 재대조 (가): 감독이 release_commit을 모르고(unknown
   await h.admin('off');
   await waitFor(() => h.sup.effects('release_commit').length >= 1);
   const side = h.sup.sides.at(-1)!;
+  // 인사 뒤 링크가 스스로 묻는 실행 세대 조회(olive-link-input)가 나간 뒤에 재대조를 시작한다. 그래야 그 뒤의 조회는 재대조의 것이다.
+  await waitFor(() => side.actions().includes('execution_generation_lookup'));
+  const before = side.actions().length;
   side.send('stop_record_lookup', {});
   await waitFor(() => side.records.length > 0, 8000);
   const answeredAt = h.sup.effects('release_commit').length;
   assert.deepEqual(h.sup.sides.flatMap(s => s.records), [{ state: 'recorded', generation: 1, stopped: true }]);
   // job_lookup의 unknown 뒤 실행 세대를 묻고(답 1 = E-1), 그 뒤에 답했다.
-  const actions = side.actions();
+  const actions = side.actions().slice(before);
+  assert.equal(actions.filter(a => a === 'execution_generation_lookup').length, 1);
   assert.ok(actions.includes('job_lookup') && actions.indexOf('job_lookup') < actions.indexOf('execution_generation_lookup'));
   assert.ok(actions.indexOf('execution_generation_lookup') < actions.indexOf('stop_record'));
   assert.equal(await h.phase(), 'release_prepared:1');
@@ -730,7 +734,8 @@ test('재연결 조회를 기다리는 사이 새 정지: release_commit(1)의 j
     h.sup.lookupGate = null;
     open();
     await waitFor(async () => confirmed(await h.jobs(2), 'stop_commit'), 5000);
-    assert.deepEqual(side.actions().filter(a => a !== 'handshake'), ['job_lookup', 'stop_prepare', 'stop_commit']);
+    // 인사 뒤 실행 세대 조회는 정지 따라잡기와 따로 돈다(olive-link-input 시험이 본다).
+    assert.deepEqual(side.actions().filter(a => a !== 'handshake' && a !== 'execution_generation_lookup'), ['job_lookup', 'stop_prepare', 'stop_commit']);
     assert.deepEqual([h.sup.model.execution, h.sup.model.current, await h.phase()], [1, 2, 'stopped:2']);
     assert.equal(h.sup.model.applied.filter(a => a === 'release_commit').length, 0);
     assert.ok(h.logs.some(l => l.event === 'olive_link_send_moved' && l.fields.action === 'release_commit'));
@@ -1483,7 +1488,8 @@ test('죽은 감독: 효과 시한 뒤 job_lookup도 답이 없으면 곧바로 
   await h.admin('on');
   await waitFor(() => h.logs.some(l => l.event === 'olive_link_closed'), 8000);
   assert.deepEqual(h.logs.find(l => l.event === 'olive_link_closed')?.fields, { connection: 1, reason: 'stale' });
-  const timeouts = h.logs.filter(l => l.event === 'olive_link_request_timeout').map(l => l.fields.action);
+  // 인사 뒤 실행 세대 조회의 답보다 감독이 먼저 조용해지면 그 조회도 시한을 넘긴다. 그 시한은 연결을 닫지 않으므로 여기서는 뺀다.
+  const timeouts = h.logs.filter(l => l.event === 'olive_link_request_timeout' && l.fields.action !== 'execution_generation_lookup').map(l => l.fields.action);
   assert.deepEqual(timeouts, ['stop_prepare', 'job_lookup']);
   assert.match(h.link().metrics(), /homelab_bot_olive_link_lookup_timeouts_total 1\n/);
   h.sup.model.silent = false;
@@ -1502,7 +1508,7 @@ test('봇 재시작 뒤: 앞 프로세스가 실은 작업은 새 링크가 같�
   h.sup.model.ignore.clear();
   await waitFor(async () => confirmed(await h.jobs(1), 'stop_commit'));
   const sides = h.sup.sides;
-  const fresh = sides.at(-1)!.frames.filter(f => f.header.action !== 'handshake');
+  const fresh = sides.at(-1)!.frames.filter(f => f.header.action !== 'handshake' && f.header.action !== 'execution_generation_lookup');
   assert.deepEqual([fresh[0]!.header.action, fresh[0]!.body.job_id], ['job_lookup', before[0]!.jobId]);
   assert.equal(fresh[1]!.header.action, 'stop_prepare');
   assert.equal(fresh[1]!.body.job_id, before[0]!.jobId);
@@ -2663,6 +2669,8 @@ onBoth('받은 시각 기한: 한꺼번에 받은 정지 기록 물음은 받기
   try {
     // 링크가 인사 답의 검증(원장 읽기)까지 마친 뒤에 늦춘다: 감독 쪽 인사 상태는 답을 보낼 때 바뀌어 그보다 이르다.
     await waitFor(() => h.link().state() === 'agreed', 3000);
+    // 인사 뒤 실행 세대 조회의 답도 받기 줄의 원장 읽기를 한 번 거친다. 그 답을 받아 적은 뒤에 늦춘다(시계 이동에 섞이지 않게).
+    for (let i = 0; i < 300 && !(await b.db.query<{ n: number }>('SELECT count(*)::int AS n FROM front_execution_generation')).rows[0]!.n; i++) await new Promise(resolve => setTimeout(resolve, 10));
     const side = h.sup.sides.at(-1)!;
     const withheld = () => h.logs.filter(l => l.event === 'olive_link_stop_record_withheld');
     const answered = (id: string) => side.frames.filter(f => f.header.action === 'stop_record' && f.body.in_reply_to === id).length;

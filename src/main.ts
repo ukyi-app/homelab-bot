@@ -29,6 +29,8 @@ import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { FrontIntake } from './front-intake.js';
+import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
+import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
 import type { DiscordApi } from './discord-protocol.js';
 import { ExternalTaskCommands } from './external-task-commands.js';
 import type { ExternalTaskCommandHandler } from './external-task-commands.js';
@@ -180,6 +182,8 @@ export interface PublisherDeps {
   change?: Pick<ChangeAssemblyOptions, 'createWriter' | 'deployTargets' | 'periods' | 'verificationPollMs' | 'instrument'>;
   // olive 링크의 시험 주입 자리. 켜져 있을 때만 쓴다(꺼져 있으면 어느 것도 부르지 않는다).
   oliveLink?: Pick<OliveLinkPorts, 'connect' | 'timers' | 'periods'> & { readFile?: (path: string) => string };
+  // 원문 보관소의 시험 주입 자리. 링크를 켰고 보관소 설정이 있을 때만 부른다.
+  frontRaw?: { open?: (settings: NonNullable<PublisherConfig['frontRaw']>) => FrontRawPort };
 }
 export interface Publisher {
   // externalEvents는 R08을 켰을 때만 있다.
@@ -221,9 +225,17 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   log('olive_link', { mode: config.oliveLink ? 'on' : 'off' });
   // 링크는 기동 때 재료를 읽은 이 함수로 주기마다 다시 읽는다(D-231). 꺼져 있으면 아무도 부르지 않는다.
   const readOliveFile = deps.oliveLink?.readFile ?? ((path: string) => readFileSync(path, 'utf8'));
+  // 감독 접수대(말 → 감독 입력·취소, 원문 보관소와 정리 타이머). 링크를 켰을 때만 만든다. 보관소 설정이 없으면 보관소 없이 만들어
+  // 입력 갈래만 닫는다(기동을 거절하면 시험 클러스터에서 정지·조회 확인까지 막힌다).
+  const deskTimers: DeskTimers = deps.oliveLink?.timers ?? { setInterval: (fn, ms) => setInterval(fn, ms),
+    clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>) };
+  const desk = config.oliveLink ? new FrontOliveDesk(deps.db,
+    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
-    { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods }) : undefined;
+    { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
+      forgetRaw: desk ? ref => desk.forget(ref) : undefined }) : undefined;
+  if (desk && oliveLink) desk.attach(oliveLink);
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
@@ -612,7 +624,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
-          front: new FrontIntake(store, gate, reader, frontCutoff.signal, log), publisher: new DiscordPublisher(store, gate, protocol) };
+          front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk), publisher: new DiscordPublisher(store, gate, protocol) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -708,8 +720,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   });
   gateway.start();
   if (oliveLink) {
-    health.watchOliveLink(() => oliveLink.metrics());
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? ''));
     oliveLink.start();
+    desk?.start();
   }
   log('publisher_started', { ports, policyRevision: config.policy.revision, services: SERVICES.length });
 
@@ -733,7 +746,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     // 원장: 위에서 루프가 멈춰 새 tick·resume·재열기가 없다. close()가 줄 선 쓰기를 마친 뒤 파일을 닫고 잠금을 놓는다.
     // 남은 기한(최소 1초)까지만 기다린다. 못 마쳐도 프로세스가 끝나면 잠금 연결이 닫혀 PostgreSQL이 세션 잠금을 푼다.
     await Promise.all([Promise.race([kubernetes.close(), sleep(1000)]),
-      t20 && Promise.race([t20.ledger.close().catch(error => log('ledger_close_failed', errorInfo(error))), sleep(Math.max(1000, left()))])]);
+      t20 && Promise.race([t20.ledger.close().catch(error => log('ledger_close_failed', errorInfo(error))), sleep(Math.max(1000, left()))]),
+      // 보관소는 말 입구가 멈춘 뒤에 닫는다(본 시각을 하한에 남기고 폴더를 놓는다).
+      desk && Promise.race([desk.stop(), sleep(Math.max(1000, left()))])]);
     log('publisher_stopped');
   })() };
 }

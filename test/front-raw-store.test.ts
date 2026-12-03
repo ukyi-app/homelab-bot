@@ -16,7 +16,7 @@ import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_ORPHAN_AGE_MS, F
 import type { FrontRawDir, FrontRawIo } from '../src/front-raw-store.js';
 
 // X2a 현관 원문 보관소(D-201·D-22): 파일마다 만료 메타데이터, 두 디스크 쓰기 순서와 중단·고장, 표식·장치, 만료 가림·시계, 정리,
-// 원문 바이트 꼴. 보관소는 아직 어디에도 조립하지 않으므로 꺼짐 근거는 정적 시험이다(맨 끝).
+// 원문 바이트 꼴. 꺼짐 근거의 정적 부분(누가 보관소 모듈을 가져오나)은 맨 끝이고, 실행 대조(env·I/O·타이머 0)는 front-input-f10a 시험이다.
 
 // 계약 v2의 원문 참조 꼴(schema.ts SOURCE_REF). 보관소의 참조가 이 꼴 안에 드는지 본다.
 const CONTRACT_SOURCE_REF = /^[a-z][a-z0-9-]{0,31}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -1607,7 +1607,7 @@ test('닫기 반환값: 한쪽 하한에만 남아도 close()는 성공하되 �
   });
 });
 
-test('정적(꺼짐 근거): 새 모듈 셋 밖의 운영 소스는 어떤 꼴로도 새 모듈을 가져오지 않는다', () => {
+test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스는 기동 설정(설정 함수)과 접수대(보관소·바이트)뿐이고, 접수대는 링크를 켰을 때만 만든다', () => {
   // 읽는 꼴이 넓은지 먼저 본다.
   assert.deepEqual(moduleSpecifiers([
     "import { a } from './a.js';", 'import "./b.js";', "export * from './c.js';", 'export { d } from "./d.js";',
@@ -1625,11 +1625,21 @@ test('정적(꺼짐 근거): 새 모듈 셋 밖의 운영 소스는 어떤 꼴�
   assert.throws(() => moduleSpecifiers('const s = "닫히지 않음'), /unterminated/);
   assert.ok(edges.length > 100, String(edges.length));
   assert.ok(edges.some(edge => edge.from === 'main.ts'));
-  const outside = edges.filter(edge => NEW_MODULES.includes(edge.to) && !NEW_MODULES.includes(edge.from));
-  assert.deepEqual(outside, []);
+  const key = (edge: { from: string; to: string }) => `${edge.from}>${edge.to}`;
+  const outside = [...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && !NEW_MODULES.includes(edge.from)).map(key))].sort();
+  assert.deepEqual(outside, ['config.ts>front-raw-config.ts', 'front-olive-desk.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-config.ts'].sort());
   // 새 모듈 셋 안에서 허용한 간선은 보관소 → 설정 하나다.
-  assert.deepEqual(edges.filter(edge => NEW_MODULES.includes(edge.to)), [{ from: 'front-raw-store.ts', to: 'front-raw-config.ts' }]);
-  for (const name of ['main.ts', 'config.ts', 'health.ts', 'front-intake.ts']) assert.doesNotMatch(sources.find(s => s.name === name)!.text, /front-raw|FrontRaw|FRONT_RAW/, name);
+  assert.deepEqual(edges.filter(edge => NEW_MODULES.includes(edge.to) && NEW_MODULES.includes(edge.from)), [{ from: 'front-raw-store.ts', to: 'front-raw-config.ts' }]);
+  // 접수대를 값으로 가져오는 곳은 조립(main.ts) 하나이고, 말 입구는 타입만 가져온다.
+  const deskImporters = [...new Set(edges.filter(edge => edge.to === 'front-olive-desk.ts').map(edge => edge.from))].sort();
+  assert.deepEqual(deskImporters, ['front-intake.ts', 'main.ts']);
+  assert.match(sources.find(s => s.name === 'front-intake.ts')!.text, /^import type \{ FrontOliveDesk \} from '\.\/front-olive-desk\.js';$/m);
+  const main = sources.find(s => s.name === 'main.ts')!.text;
+  assert.equal(main.match(/new FrontOliveDesk\(/g)?.length, 1);
+  assert.match(main, /const desk = config\.oliveLink \? new FrontOliveDesk\(/);
+  // 기동 설정은 링크 설정이 있을 때만 보관소 키를 읽는다.
+  assert.match(sources.find(s => s.name === 'config.ts')!.text, /const frontRaw = oliveLink \? frontRawConfig\(env, problems\) : null;/);
+  for (const name of ['main.ts', 'health.ts', 'front-intake.ts']) assert.doesNotMatch(sources.find(s => s.name === name)!.text, /front-raw-|FrontRawStore|FRONT_RAW_/, name);
   assert.doesNotMatch(sources.find(s => s.name === 'front-raw-config.ts')!.text, /from 'node:fs/);
   assert.doesNotMatch(sources.find(s => s.name === 'front-raw-bytes.ts')!.text, /^import /m);
 });
