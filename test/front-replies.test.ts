@@ -186,6 +186,51 @@ async function pageMachine(d: Database): Promise<void> {
     ['sent', 'sent', 'blocked', 'unknown', 'unknown']);
 }
 
+// 429로 미룬 쪽만 발송 시작을 지우고 pending으로 돌아간다(Discord가 메시지를 만들지 않았다는 확정 답). 트리거는 429를 볼 수 없어
+// 같은 UPDATE의 표시(사유 낱말, pause_count 1 증가, available_at 뒤로)를 요구하고, 표시 없는 되돌림·결과 모름·메시지 ID가 있는 쪽은 거절한다.
+async function rateLimitedRetry(d: Database): Promise<void> {
+  const job = await insertJob(d, { page_count: 3 });
+  for (let i = 0; i < 3; i++) await insertPage(d, job, i);
+  const page = (i: number, set: string, params: unknown[] = []) => d.query(`UPDATE front_reply_pages SET ${set} WHERE job_id = $1 AND page_index = ${i}`, [job, ...params]);
+  const lease = (i: number, digest = String(i).repeat(64)) => page(i, "state = 'sending', lease_token = 'tok', lease_until = $2, dispatch_started = true, sent_digest = $3",
+    [NOW + 30_000, digest]);
+  const pause = (i: number, reason: string | null, count: number, at: number) =>
+    page(i, "state = 'pending', dispatch_started = false, pause_reason = $2, pause_count = $3, available_at = $4", [reason, count, at]);
+  const row = async (i: number) => (await d.query<{ state: string; dispatch_started: boolean; sent_digest: string | null; pause_count: number }>(
+    'SELECT state, dispatch_started, sent_digest, pause_count FROM front_reply_pages WHERE job_id = $1 AND page_index = $2', [job, i])).rows[0]!;
+  // 0: 표시가 모자란 되돌림은 모두 거절, 429 꼴은 통과 → 같은 바이트로 다시 발송 시작 → 한 번 더 429 → 다시 보내 sent.
+  await lease(0);
+  await assert.rejects(page(0, "state = 'pending', dispatch_started = false"), /front_reply_pages_dispatch/, '표시 없음');
+  await assert.rejects(pause(0, 'discord_rate_limit', 0, NOW + 2_000), /front_reply_pages_dispatch/, 'pause_count 그대로');
+  await assert.rejects(pause(0, 'discord_rate_limit', 2, NOW + 2_000), /front_reply_pages_dispatch/, 'pause_count 2 증가');
+  await assert.rejects(pause(0, 'before_dispatch', 1, NOW + 2_000), /front_reply_pages_dispatch/, '429 아닌 사유');
+  await assert.rejects(pause(0, null, 1, NOW + 2_000), /front_reply_pages_dispatch/, '사유 없음');
+  await assert.rejects(pause(0, 'discord_rate_limit', 1, NOW), /front_reply_pages_dispatch/, 'available_at 그대로');
+  await assert.rejects(page(0, "state = 'pending', pause_reason = 'discord_rate_limit', pause_count = 1, available_at = $2", [NOW + 2_000]),
+    /front_reply_pages_redispatch/, '발송 시작 유지');
+  assert.deepEqual(await row(0), { state: 'sending', dispatch_started: true, sent_digest: '0'.repeat(64), pause_count: 0 });
+  await pause(0, 'discord_rate_limit', 1, NOW + 2_000);
+  assert.deepEqual(await row(0), { state: 'pending', dispatch_started: false, sent_digest: '0'.repeat(64), pause_count: 1 });
+  await assert.rejects(lease(0, '9'.repeat(64)), /front_reply_pages_dispatch/, '다른 바이트로 다시 보냄');
+  await lease(0);
+  await pause(0, 'discord_rate_limit', 2, NOW + 5_000);
+  await lease(0);
+  await page(0, "state = 'sent', external_id = '111', lease_token = NULL, lease_until = NULL");
+  // 1: 메시지 ID가 있는 쪽은 429 꼴로도 되돌리지 못한다.
+  await lease(1);
+  await page(1, "external_id = '333'");
+  await assert.rejects(pause(1, 'discord_rate_limit', 1, NOW + 2_000), /front_reply_pages_dispatch/);
+  await assert.rejects(page(1, "state = 'pending', dispatch_started = false, external_id = NULL, pause_reason = 'discord_rate_limit', pause_count = 1, available_at = $2",
+    [NOW + 2_000]), /front_reply_pages_dispatch/);
+  // 2: 결과 모름(unknown)은 429 꼴로도 pending으로 못 간다.
+  await lease(2);
+  await page(2, "state = 'unknown', lease_token = NULL, lease_until = NULL");
+  await assert.rejects(pause(2, 'discord_rate_limit', 1, NOW + 2_000), /front_reply_pages_dispatch/);
+  await assert.rejects(page(2, "state = 'pending', pause_reason = 'discord_rate_limit', pause_count = 1, available_at = $2", [NOW + 2_000]), /front_reply_pages_unknown/);
+  assert.deepEqual((await d.query<{ state: string }>('SELECT state FROM front_reply_pages WHERE job_id = $1 ORDER BY page_index', [job])).rows.map(r => r.state),
+    ['sent', 'sending', 'unknown']);
+}
+
 test('이관 034 작업 행 제약: 지우기·비우기 거절, 식별 칸 고정, 확정 한 번, page_count 한 번, attempts 1씩, next_attempt_at 커지기만, 확정 뒤 재시도 칸도 고정', async () => {
   const { db: d } = await db();
   const job = await insertJob(d, {});
@@ -282,9 +327,10 @@ test('이관 034 쪽 행 제약: 쪽 수를 적은 열린 답 글에만·그 안
   assert.equal(MAX_REPLY_PAGES, 32);
 });
 
-test('이관 034 쪽 행 상태 기계: 첫 상태로만 생기고, 결과 모름은 sent·blocked로만, 발송을 시작한 쪽은 pending으로 못 간다', async () => {
+test('이관 034 쪽 행 상태 기계: 첫 상태로만 생기고, 결과 모름은 sent·blocked로만, 발송을 시작한 쪽은 429로 미룬 꼴(표시 필수)만 pending으로 간다', async () => {
   const { db: d } = await db();
   await pageMachine(d);
+  await rateLimitedRetry(d);
 });
 
 // ---- 받기·조회(장부)
@@ -727,13 +773,14 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
   });
 });
 
-test('실제 PostgreSQL: 034 쪽 행 상태 기계·열린 행의 refusal 거절, 쪽 쓰기와 부모 확정은 엇갈리지 않는다(FOR SHARE)', realPg, async () => {
+test('실제 PostgreSQL: 034 쪽 행 상태 기계(429 꼴 되돌림 포함)·열린 행의 refusal 거절, 쪽 쓰기와 부모 확정은 엇갈리지 않는다(FOR SHARE)', realPg, async () => {
   const { Postgres } = await import('../src/database.js');
   await withRealPg(async pool => {
     const a = new Postgres(pool());
     assert.equal((await migrate(a)).at(-1), 34);
     await openRefusalRejected(a);
     await pageMachine(a);
+    await rateLimitedRetry(a);
     const job = await insertJob(a, { page_count: 1 });
     const insertSql = "INSERT INTO front_reply_pages(job_id,page_index,delivery_key,page_digest,state,available_at,created_at) VALUES ($1,0,$2,repeat('f',64),'pending',$3,$3)";
     const confirmSql = "UPDATE front_output_jobs SET state = 'confirmed', outcome = 'refused', refusal = 'front_reply_unresolved', settled_at = $2 WHERE job_id = $1";

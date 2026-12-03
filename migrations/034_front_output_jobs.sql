@@ -6,6 +6,8 @@ BEGIN;
 -- 033(front_input_jobs)과 외래 키를 두지 않는다: 이 현관이 모르는 입력을 가리키는 후보도 refused로 적어야 같은 job_lookup에 같은 답을 준다.
 -- 대신 받을 때와 보낼 때 033을 읽어 대조한다(033은 읽기만 한다).
 -- 행은 지우지 않는다(032·033과 같음). 평문이 없어 7일 정리 대상이 아니다. 스위치가 꺼진 배치에서는 아무도 쓰지 않는다(빈 표).
+-- 쪽 행의 발송 시작·보낸 바이트 digest·메시지 ID는 한 번 적으면 그대로다. 예외는 발송 중 429로 미룬 쪽 하나뿐이다: 발송 시작을 지우고
+-- pending으로 돌아가 같은 바이트를 다시 보낸다. 429는 Discord가 메시지를 만들지 않았다는 확정 답이라 중복이 아니다(기존 outbox와 같은 길).
 CREATE TABLE IF NOT EXISTS front_output_jobs (
   -- 감독이 정한 소문자 UUID. 032·033과 달리 판(v4)을 가리지 않는다: 계약은 소문자 UUID만 요구하고 이 ID는 감독이 만든다.
   job_id text PRIMARY KEY CHECK (job_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
@@ -58,7 +60,7 @@ CREATE INDEX IF NOT EXISTS front_output_jobs_open ON front_output_jobs (next_att
 
 -- 답 글의 Discord 쪽 하나가 한 행이다. delivery_key가 발송 키다(Discord nonce·본문 꼬리 표식의 원천, 지금 outbox와 같은 식).
 -- 같은 쪽을 두 번 보내지 않는 근거: lease 하나, 발송 시작(dispatch_started)·보낸 바이트 digest(sent_digest) 한 번, 결과 모름은 다시 보내지 않고
--- 표식 검색으로만 확정한다(트리거가 받친다). 쪽 글자는 두지 않는다(쪽 지문 page_digest만).
+-- 표식 검색으로만 확정한다(트리거가 받친다). 429로 미룬 쪽만 발송 시작을 지우고 다시 보낸다. 쪽 글자는 두지 않는다(쪽 지문 page_digest만).
 CREATE TABLE IF NOT EXISTS front_reply_pages (
   job_id text NOT NULL REFERENCES front_output_jobs (job_id),
   page_index integer NOT NULL CHECK (page_index >= 0 AND page_index < 32),
@@ -118,9 +120,15 @@ CREATE TRIGGER front_output_jobs_guard BEFORE UPDATE OR DELETE ON front_output_j
 -- 쪽 행은 쪽 수를 적은 열린 답 글에만, 그 쪽 수 안의 번호로만, 아직 보낸 적 없는 첫 상태(pending, 발송 기록·lease 없음)로만 생긴다.
 -- 바뀔 수 있는 것은 발송 상태 칸이다. sent·blocked는 끝 상태이고, 발송 시작·보낸 바이트 digest·Discord 메시지 ID는 한 번 적으면 그대로다.
 -- 결과 모름(unknown)은 표식 대조로 sent, 못 찾으면 blocked로만 끝나고, 발송을 시작한 쪽은 pending(다시 보냄)으로 돌아가지 않는다.
+-- 예외는 하나다: 발송 중(sending)에 429를 받은 쪽은 발송 시작을 지우고 pending으로 돌아간다. 429는 Discord가 메시지를 만들지 않았다는
+-- 확정 답이라 다시 보내도 중복이 아니다. sent_digest는 그대로 남아 다시 보낼 때도 같은 바이트여야 한다.
+-- 트리거는 429였는지 볼 수 없다. 그래서 같은 UPDATE가 기존 outbox pauseDelivery 꼴의 표시를 남겨야 한다: pause_reason
+-- 'discord_rate_limit', pause_count 1 증가, available_at을 뒤로. 표시 없는 되돌림(lease 만료를 pending으로 잘못 돌리는 정리 박자 등),
+-- 결과 모름, 메시지 ID가 있는 쪽의 되돌림은 그대로 거절된다.
 CREATE OR REPLACE FUNCTION front_reply_pages_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   parent record;
+  rate_limited boolean;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     -- FOR SHARE: 외래 키 검사의 잠금은 부모의 키 아닌 칸 UPDATE를 막지 않는다. 이 잠금이 없으면 부모 확정과 엇갈려
@@ -146,7 +154,12 @@ BEGIN
     OR NEW.page_digest IS DISTINCT FROM OLD.page_digest OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
     RAISE EXCEPTION 'front_reply_pages_fixed' USING ERRCODE = 'OJ001';
   END IF;
-  IF (OLD.dispatch_started AND NOT NEW.dispatch_started)
+  -- 429로 미룬 꼴. pause_count는 앞 사유와 상관없이 1 오른다: 표시 없는 UPDATE와 가르는 칸이라 같은 사유일 때만 세면 가를 수 없다.
+  -- COALESCE: pause_reason이 NULL이면 식이 NULL이 되고, 아래 NOT rate_limited도 NULL이라 거절이 빠진다.
+  rate_limited := COALESCE(OLD.state = 'sending' AND OLD.dispatch_started AND OLD.external_id IS NULL
+    AND NEW.state = 'pending' AND NOT NEW.dispatch_started AND NEW.external_id IS NULL
+    AND NEW.pause_reason = 'discord_rate_limit' AND NEW.pause_count = OLD.pause_count + 1 AND NEW.available_at > OLD.available_at, false);
+  IF (OLD.dispatch_started AND NOT NEW.dispatch_started AND NOT rate_limited)
     OR (OLD.sent_digest IS NOT NULL AND NEW.sent_digest IS DISTINCT FROM OLD.sent_digest)
     OR (OLD.external_id IS NOT NULL AND NEW.external_id IS DISTINCT FROM OLD.external_id) THEN
     RAISE EXCEPTION 'front_reply_pages_dispatch' USING ERRCODE = 'OJ001';
@@ -155,8 +168,8 @@ BEGIN
   IF OLD.state = 'unknown' AND NEW.state NOT IN ('unknown','sent','blocked') THEN
     RAISE EXCEPTION 'front_reply_pages_unknown' USING ERRCODE = 'OJ001';
   END IF;
-  -- 발송을 시작한 쪽은 Discord에 닿았을 수 있다. lease가 지나면 pending이 아니라 unknown이다.
-  IF OLD.dispatch_started AND NEW.state = 'pending' THEN
+  -- 발송을 시작한 쪽은 Discord에 닿았을 수 있다. lease가 지나면 pending이 아니라 unknown이다. 429로 미룬 꼴만 예외다.
+  IF OLD.dispatch_started AND NEW.state = 'pending' AND NOT rate_limited THEN
     RAISE EXCEPTION 'front_reply_pages_redispatch' USING ERRCODE = 'OJ001';
   END IF;
   RETURN NEW;
