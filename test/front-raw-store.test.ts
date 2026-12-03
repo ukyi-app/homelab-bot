@@ -1402,6 +1402,60 @@ test('두 하한 사이의 시계: 늦은 하한보다 이른 시계는 지난 �
   }
 });
 
+test('한쪽 하한 읽기 오류: 주 하한 열기가 한 번 실패해도 읽은 사본 하한에는 관측을 남긴다(지난 입력은 원래 오류, 닫기는 성공)', async () => {
+  const floorText = (seenAt: number) => `${JSON.stringify({ format: 'homelab-bot-front-raw-clock', version: 1, seenAt: String(seenAt).padStart(16, '0') })}\n`;
+  const failingPrimaryFloor = (dirs: Dirs, state: { armed: boolean; faults: number }): FrontRawIo => ({ ...SYSTEM,
+    open: async (path, flags, mode) => {
+      if (state.armed && !state.faults && path === join(dirs.dir, FRONT_RAW_CLOCK_FILE)) { state.faults++; throw errno('EIO'); }
+      return open(path, flags, mode);
+    } });
+  await withDirs(async dirs => {
+    await writeFile(join(dirs.dir, FRONT_RAW_CLOCK_FILE), floorText(T0), { mode: 0o600 });
+    await writeFile(join(dirs.copyDir, FRONT_RAW_CLOCK_FILE), floorText(T0), { mode: 0o600 });
+    const state = { armed: true, faults: 0 };
+    const raw = store(dirs, { clock: { now: T0 + 10 }, io: failingPrimaryFloor(dirs, state) });
+    await rejects(raw.put(BYTES, T0 + 10 - 168 * HOUR), { reason: 'io', stage: 'clock', dir: 'primary' });
+    assert.equal(state.faults, 1);
+    assert.deepEqual(await floors(dirs), [T0, T0 + 10]);
+    assert.equal(await raw.close(), undefined);
+    assert.deepEqual(await floors(dirs), [T0 + 10, T0 + 10]);
+  });
+  await withDirs(async dirs => {
+    let tick = T0;
+    const state = { armed: false, faults: 0 };
+    const raw = store(dirs, { clock: { get now() { return tick++; } } as { now: number }, io: failingPrimaryFloor(dirs, state) });
+    assert.equal(await raw.read(probe()), null);
+    assert.deepEqual(await floors(dirs), [T0, T0]);
+    state.armed = true;
+    assert.equal(await raw.close(), undefined);
+    assert.equal(state.faults, 1);
+    assert.deepEqual(await floors(dirs), [T0, T0 + 1]);
+  });
+});
+
+test('확인한 늦은 하한: 사본 하한을 확인한 인스턴스는 다음 읽기에서 사본 하한을 읽지 못해도 그보다 이른 시계를 주 하한에 쓰지 않는다', async () => {
+  const floorText = (seenAt: number) => `${JSON.stringify({ format: 'homelab-bot-front-raw-clock', version: 1, seenAt: String(seenAt).padStart(16, '0') })}\n`;
+  await withDirs(async dirs => {
+    await writeFile(join(dirs.dir, FRONT_RAW_CLOCK_FILE), floorText(T0), { mode: 0o600 });
+    await writeFile(join(dirs.copyDir, FRONT_RAW_CLOCK_FILE), floorText(T0 + 20), { mode: 0o600 });
+    let armed = false;
+    let faults = 0;
+    const raw = store(dirs, { clock: { now: T0 + 10 }, io: { ...SYSTEM,
+      open: async (path, flags, mode) => {
+        if (armed && !faults && path === join(dirs.copyDir, FRONT_RAW_CLOCK_FILE)) { faults++; throw errno('EIO'); }
+        return open(path, flags, mode);
+      } } });
+    await rejects(raw.read(probe()), { reason: 'clock_regressed' });
+    assert.deepEqual(await floors(dirs), [T0, T0 + 20]);
+    armed = true;
+    await rejects(raw.read(probe()), { reason: 'clock_regressed' });
+    assert.equal(faults, 1);
+    assert.deepEqual(await floors(dirs), [T0, T0 + 20]);
+    assert.equal(await raw.close(), undefined);
+    assert.deepEqual(await floors(dirs), [T0, T0 + 20]);
+  });
+});
+
 test('먼저 얻은 가림 시각: 호출자가 부르기 전에 얻은 at이 실제 시계보다 조금 일러도 가림으로만 쓰고, 앞서 본 시각보다 이르면 clock_regressed다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };

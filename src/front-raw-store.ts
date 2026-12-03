@@ -27,7 +27,8 @@
 // 하한은 임시 이름에 쓰고 fsync한 뒤 rename하고 디렉터리를 fsync한다. 그래서 하한 이름이 가리키는 파일은 언제나 완성된 한 줄이고,
 // 비었거나 꼴이 틀리면 손상으로 닫는다. 파일·디렉터리 fsync를 이 프로세스가 확인한 값만 내구 값으로 믿는다. 확인하지 않은 값
 // (fsync가 실패한 뒤 보이는 값, 재시작 뒤 처음 보는 값)은 읽을 때 파일과 디렉터리를 다시 fsync하고, 성공해야 연산을 연다.
-// 읽기·쓰기·지난 입력은 두 하한의 최댓값보다 이른 시계면 닫는다(다시 재지 않는다). 그 표본은 다음 연산·close()도 하한에 쓰지 않는다.
+// 읽기·쓰기·지난 입력은 두 하한의 최댓값보다 이른 시계면 닫는다(다시 재지 않는다). 이번에 읽지 못한 하한은 이 프로세스가 전에
+// 내구성을 확인한 값으로 센다. 거절한 표본은 다음 연산·close()도 하한에 쓰지 않는다.
 // 그래서 재시작한 새 인스턴스의 시계가 되감겨도, 한 번 만료를 본 원문은 다시 열리지 않는다.
 // 모르면 닫는다:
 // - 원문을 내주는 근거는 그 연산이 실제로 본 시계뿐이다. 시작과 끝(마지막 I/O 뒤) 시계가 모두 만료 전이고, 끝 시계가 시작 때 본 시계·
@@ -629,15 +630,17 @@ export class FrontRawStore {
     return now;
   }
   // 두 하한을 읽어 now가 어느 하한보다 이르면 되감긴 시계다. 다시 재지 않는다: 첫 표본이 이 연산의 판정 기준이다.
+  // 이번에 읽지 못한 하한도 이 인스턴스가 전에 내구성을 확인한 값으로 판정에 넣는다. 읽기 오류 한 번으로 늦은 하한을 잊으면
+  // 거절했던 표본을 다른 쪽 하한에 쓰게 된다.
   // 읽은 하한은 폴더마다 따로 now까지 올린다(한쪽 하한을 읽거나 올리지 못해도 다른 쪽은 올려 본 뒤 실패한다).
-  // 돌려주는 값은 올리기 전 두 하한의 최댓값이다(없으면 -Infinity).
+  // 돌려주는 값은 올리기 전 두 하한(읽은 값과 확인했던 값)의 최댓값이다(없으면 -Infinity).
   private async raiseFloors(dirs: OpenDir[], now: number): Promise<number> {
     let failure: unknown;
     const current: [OpenDir, number][] = [];
     for (const dir of dirs) {
       try { current.push([dir, await this.readFloor(dir)]); } catch (error) { failure ??= error; }
     }
-    const floor = Math.max(-Infinity, ...current.map(([, value]) => value));
+    const floor = Math.max(this.durableValue('primary'), this.durableValue('copy'), ...current.map(([, value]) => value));
     if (floor > now) {
       // 첫 표본이 내구 하한보다 이르면 되감긴 시계다. 미확인 관측은 모두 이 표본 이하라 그 하한이 이미 덮는다.
       // 버려서 다음 연산·close()가 거절한 표본을 하한에 쓰지 않게 한다.
@@ -743,6 +746,7 @@ export class FrontRawStore {
   // 장치가 다름을 확인한 쌍에서만 부른다. 먼저 두 하한을 읽어, 미확인 관측이 그중 늦은 하한보다 이르면 되감긴 시계였으니 버리고
   // clock_regressed를 돌려준다(늦은 하한이 이미 그 시각을 덮으니 어느 하한에도 쓰지 않는다). 한쪽 하한을 읽지 못하면 읽은 하한과
   // 이 프로세스가 내구성을 확인했던 값으로 판정한다. 그다음 두 표식과 대조하고(adopt) 믿은 시각을 읽은 폴더마다 따로 남기며 첫 오류를 돌려준다.
+  // 표식 대조와 기록은 앞선 오류와 무관하게 돈다. 한쪽 하한 읽기 오류로 대조를 건너뛰면 다른 쪽 정상 디스크에도 관측이 남지 않는다.
   // 표식보다 이른 관측을 버린 것도 오류다(clock_regressed): 그 연산의 판정 근거를 확인하지 못했다.
   private async persist(opened: OpenDir[]): Promise<FrontRawError | undefined> {
     let failure: FrontRawError | undefined;
@@ -755,7 +759,8 @@ export class FrontRawStore {
       this.pending = -Infinity;
       failure ??= new FrontRawError('clock_regressed', 'clock');
     }
-    failure ??= this.adopt(opened);
+    const stale = this.adopt(opened);
+    failure ??= stale;
     const target = this.highWater;
     if (Number.isFinite(target)) {
       for (const [dir, value] of current) {

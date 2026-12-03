@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, readFileSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,20 +14,25 @@ import type { FrontRawDir, FrontRawIo, FrontRawRecord } from '../src/front-raw-s
 // EIO로(쓰기류는 EDQUOT로도) 실패시키거나 k번째 시계 표본 하나를 바꾸고, k를 0부터 장애 없는 기준 실행의 호출·표본 수 끝까지 모두 돈다.
 // 시계 변이는 세 종류를 따로 만든다: 그 앞의 가장 늦은 실제 표본보다 1ms 이른 유효한 과거 시각(앞선 표본이 없거나 음수가 되면 만들지 않는다),
 // NaN, 그 연산 입력의 정확한 기한으로 건너뛰기(기준 표본이 이미 기한 이상이면 만들지 않는다). 만들지 않은 수는 따로 센다.
-// 각 실행은 먼저 예약한 장애가 그 자리(호출 종류·errno, 또는 표본 값)에서 정확히 한 번 일어났는지 본다. 안 일어난 실행은 위반이다.
+// 각 실행은 먼저 예약과 실제를 대조한다: 실제로 실패한 호출의 순번·종류·errno, 실제로 돌려준 시계 표본의 순번·값과 주입 횟수가
+// 예약과 같고 정확히 한 번이어야 한다. 주입 지점이 기록하는 값이 아니라 호출자가 받은 결과로 본다(예약값만 적고 다른 값을 돌려주면 위반).
+// 표의 실행 수는 실제로 끝난 실행으로 세고, 예약한 장애마다 그것을 실제로 일으킨 실행이 끝났는지 대조한다(빠진 종류가 있으면 위반).
 // 그 뒤 불변식을 본다. 시험 자료(상태가 만든 파일의 받은 때·기한, 넘긴 시각)로 판정하고 반환 객체의 시각은 믿지 않는다.
-// I1 원문(참조)을 낸 연산은 I/O와 시계 표본을 한 순서로 적은 기록에서, 마지막 I/O 뒤에 표본이 있고 모든 표본이 유효·비감소이며
-//    표식 이상·받은 때 이상·기한 전·연산 시작 때의 내구 하한과 앞서 본 시계 이상이다. 원문 바이트는 넣은 그대로다.
-// I2 원문·임시 파일을 지우는 순간, 그 이름이 명시적 잊기의 대상이나 이 실행에서 보관소가 만든 이름이 아니면, 미리 둔 파일이고
-//    두 폴더의 내구 하한 중 늦은 것이 그 기한 이상이다(유효한 임시 파일·잊기 대상 밖의 형제 파일도 본다).
+// I1 성공한 읽기·쓰기는 I/O와 시계 표본을 한 순서로 적은 기록에서 첫 I/O 앞에 시작 표본, 마지막 I/O 뒤에 끝 표본이 각각 있다.
+//    원문(참조)을 낸 연산은 모든 표본이 유효·비감소이며 표식 이상·받은 때 이상·기한 전·연산 시작 때의 내구 하한과 앞서 본 시계 이상이다.
+//    원문 바이트는 넣은 그대로다.
+// I2 원문·임시 파일을 지우는 순간, 그 경로가 명시적 잊기의 대상이나 이 실행에서 보관소가 실제로 만든 경로(생성 열기·link가 성공했고
+//    그 전에는 없던 것)가 아니면, 미리 둔 파일이고 두 폴더의 내구 하한 중 늦은 것이 그 기한 이상이다(유효한 임시 파일·잊기 대상 밖의
+//    형제 파일, 배타 생성이 EEXIST로 실패한 기존 이름도 본다).
 // I3 close()나 다음 연산(잊기)이 성공하면 한 폴더 이상의 내구 하한이 이 실행에서 본 가장 늦은 검증된 시계(표식 이상인 실제 표본) 이상이다.
 //    성공·실패와 무관하게 다시 연 보관소는 그보다 1ms 이른 시계를 clock_regressed로 거절한다(실패했으면 경로를 하나씩 겹치는 두 쌍을 거친 뒤에도).
 // I4 장애가 난 연산은 성공을 알리지 않는다(참조·원문·null·잊기 완료·정리 완료·expired 없음). 주입한 errno를 그대로 알린 오류의 사유는
 //    EDQUOT면 no_space, EIO면 io다. expired·expired_during_write·끝에 만료를 본 null을 돌려주는 순간 두 표식을 읽어 닫기까지 마쳤고
-//    두 내구 하한이 모두 그 연산에서 본 시계 이상이다. 같은 장치 쌍에는 실행 내내 하한을 쓰려 하지 않는다.
+//    두 내구 하한이 모두 그 연산에서 본 시계 이상이다. 하한 쓰기 시도(임시 하한 파일 생성 열기)는 실행 내내, 두 표식을 마지막으로 읽은
+//    뒤의 장치 비교가 "다름"일 때만 있다. 같은 장치이거나 한쪽 표식을 읽지 못해 비교하지 못한 연산은 시도 0회다.
 // I5 성공한 연산 바로 뒤 같은 인스턴스에 그 연산의 끝 표본보다 1ms 이른 시계를 주면 clock_regressed다.
-// 장애 없는 실행은 시험 자료로 정한 기준 결과를 낸다: 사유, 원문 바이트(또는 null)·참조·잊기 반환값·정리 완료 여부, 연산 뒤 두 폴더에
-// 남은 이름(정리는 하한까지 만료된 파일을 지우고 나머지를 남긴다). 지나치게 닫는 구현과 아무것도 하지 않는 구현을 함께 잡는다.
+// 장애 없는 실행은 시험 자료로 정한 기준 결과를 낸다: 사유, 원문 바이트(또는 null)·참조·잊기 반환값·정리 완료 여부와 삭제 수, 연산 뒤
+// 두 폴더에 남은 이름(정리는 하한까지 만료된 파일을 지우고 나머지를 남긴다). 지나치게 닫는 구현과 아무것도 하지 않는 구현을 함께 잡는다.
 // 내구 하한은 이 시험의 I/O 층이 따로 센다: 하한 파일 내용이 fsync되고(임시 파일이면 닫기까지 성공한 뒤 rename) 그 폴더의 디렉터리 fsync가
 // 성공해야 내구다. 실행 시간 때문에 실제 fsync는 부르지 않는다.
 
@@ -48,7 +54,10 @@ type Op = typeof OPS[number];
 type CallKind = 'lstat' | 'open' | 'create' | 'link' | 'rename' | 'unlink' | 'readdir' | 'stat' | 'read' | 'write' | 'sync' | 'close';
 type Lie = 'past' | 'nan' | 'exact';
 type Fault = { kind: 'none' } | { kind: 'io'; k: number; call: CallKind; code: 'EIO' | 'EDQUOT' } | { kind: 'clock'; k: number; lie: Lie; value: number };
-type Event = { t: 'io'; kind: CallKind } | { t: 'clock'; value: number; lie: boolean };
+// 검사 대상 연산의 순서 기록. io는 그 호출의 순번과 실제로 던진 errno, clock은 표본 순번·호출자가 받은 값·주입 여부다.
+type Event = { t: 'io'; index: number; kind: CallKind; failed?: string } | { t: 'clock'; index: number; value: number; injected: boolean; lie: boolean };
+// 실행 전체의 표식·장치·하한 쓰기 기록(원칙 4 판정용). marker는 표식을 읽고 닫기까지 성공한 때다.
+type Trail = { t: 'marker'; role: FrontRawDir } | { t: 'device'; same: boolean } | { t: 'floor-write'; role: FrontRawDir };
 // files[0]이 읽기·잊기 대상이고 나머지는 형제 파일이다. temps는 머리가 온전한 임시 파일의 기한이다.
 interface State { name: string; start: number; warm: boolean; same: boolean; markerAt: string; files: number[]; temps: number[]; floors: [number | null, number | null] }
 
@@ -105,8 +114,10 @@ class Rig {
   readonly samples: number[] = [];
   // 실행 전체에서 시계가 실제로 낸 값(바꾼 값과 시험이 따로 넣은 값 제외).
   readonly truth: number[] = [];
-  readonly fires: { kind: CallKind; code: string }[] = [];
-  injected: number | undefined;
+  readonly trail: Trail[] = [];
+  readonly breaches: string[] = [];
+  // 주입 지점을 지난 횟수(I/O·시계). 예약 대조는 이것과 순서 기록의 실제 결과를 함께 본다.
+  injections = 0;
   cursor = 0;
   // 다음 표본 하나를 이 값으로 준다(성공 직후의 끝−1ms 확인). 실제 시계가 아니다.
   probe: number | undefined;
@@ -119,32 +130,32 @@ class Rig {
   private readonly temp: Record<FrontRawDir, { synced: boolean; closed: boolean }> = { primary: { synced: false, closed: false }, copy: { synced: false, closed: false } };
   constructor(readonly paths: Record<FrontRawDir, string>, readonly fault: Fault, readonly onUnlink: (path: string) => void) {}
 
+  // 기록은 주입 지점 밖에서 호출자가 받을 값으로 한다. 주입 지점이 무엇을 적든 실제로 돌려준 값이 대조 대상이다.
   readonly now = (): number => {
     if (this.probe !== undefined) {
       const value = this.probe;
       this.probe = undefined;
       return value;
     }
-    let value = this.cursor++;
+    const index = this.samples.length;
+    const { value, injected, lie } = this.sample(index);
     if (this.active) {
-      const fault = this.fault;
-      if (fault.kind === 'clock' && fault.k === this.samples.length) {
-        this.injected = fault.value;
-        if (fault.lie !== 'exact') {
-          this.samples.push(fault.value);
-          this.events.push({ t: 'clock', value: fault.value, lie: true });
-          return fault.value;
-        }
-        // 시계가 그 순간 기한에 닿는다(이후 표본도 거기서 이어진다). 거짓 표본이 아니다.
-        value = fault.value;
-        this.cursor = fault.value + 1;
-      }
       this.samples.push(value);
-      this.events.push({ t: 'clock', value, lie: false });
+      this.events.push({ t: 'clock', index, value, injected, lie });
     }
-    this.truth.push(value);
+    if (!lie) this.truth.push(value);
     return value;
   };
+  private sample(index: number): { value: number; injected: boolean; lie: boolean } {
+    const value = this.cursor++;
+    const fault = this.fault;
+    if (!this.active || fault.kind !== 'clock' || fault.k !== index) return { value, injected: false, lie: false };
+    this.injections++;
+    if (fault.lie !== 'exact') return { value: fault.value, injected: true, lie: true };
+    // 시계가 그 순간 기한에 닿는다(이후 표본도 거기서 이어진다). 거짓 표본이 아니다.
+    this.cursor = fault.value + 1;
+    return { value: fault.value, injected: true, lie: false };
+  }
   private role(path: string): FrontRawDir | undefined {
     for (const role of ROLES) if (path === this.paths[role] || path.startsWith(`${this.paths[role]}/`)) return role;
     return undefined;
@@ -158,10 +169,12 @@ class Rig {
     if (!this.active) return run();
     const index = this.calls.length;
     this.calls.push(kind);
-    this.events.push({ t: 'io', kind });
+    const event: Event = { t: 'io', index, kind };
+    this.events.push(event);
     const fault = this.fault;
     if (fault.kind !== 'io' || fault.k !== index) return run();
-    this.fires.push({ kind, code: fault.code });
+    this.injections++;
+    event.failed = fault.code;
     // close(2)는 오류를 알려도 fd를 푼다. 닫기 장애는 실제로 닫은 뒤 오류를 낸다.
     if (release) await release().catch(() => {});
     throw errno(fault.code);
@@ -192,21 +205,27 @@ class Rig {
     target.close = () => this.step('close', async () => {
       await real.close();
       if (isTemp && role) this.temp[role].closed = true;
-      if (isMarker && role && this.active) this.markersClosed[role]++;
+      if (isMarker && role) {
+        this.trail.push({ t: 'marker', role });
+        if (this.active) this.markersClosed[role]++;
+      }
     }, () => real.close());
     return handle;
   }
   readonly io: FrontRawIo = {
-    open: (path, flags, mode) => {
-      if (flags & constants.O_CREAT) {
-        this.created.add(path);
-        if (nameOf(path) === `${FRONT_RAW_CLOCK_FILE}.tmp`) this.floorWrites++;
-      }
-      return this.step(flags & constants.O_CREAT ? 'create' : 'open', async () => this.wrap(await open(path, flags, mode), path));
+    open: async (path, flags, mode) => {
+      const creating = (flags & constants.O_CREAT) !== 0;
+      if (creating && nameOf(path) === `${FRONT_RAW_CLOCK_FILE}.tmp`) this.floorWrite(path);
+      // 배타 생성이 아니면 이미 있던 파일을 여는 것일 수 있다. 그 경로는 이번에 만든 것이 아니다.
+      const existed = creating && !(flags & constants.O_EXCL) && await lstat(path).then(() => true, () => false);
+      const handle = await this.step(creating ? 'create' : 'open', async () => this.wrap(await open(path, flags, mode), path));
+      // 폐기 예외는 생성이 성공한 뒤에만 준다(EEXIST로 실패한 기존 이름은 보관소가 만든 것이 아니다).
+      if (creating && !existed) this.created.add(path);
+      return handle;
     },
-    link: (from, to) => {
+    link: async (from, to) => {
+      await this.step('link', () => link(from, to));
       this.created.add(to);
-      return this.step('link', () => link(from, to));
     },
     rename: (from, to) => this.step('rename', async () => {
       await rename(from, to);
@@ -219,6 +238,27 @@ class Rig {
     uid: () => process.getuid!(),
   };
   setFloor(role: FrontRawDir, value: number): void { this.durable[role] = value; }
+  // 보관소에 주는 장치 판정. 판정할 때마다 결과를 기록한다(두 폴더를 모두 열었을 때만 불린다).
+  device(base: (primary: BigIntStats, copy: BigIntStats) => boolean): (primary: BigIntStats, copy: BigIntStats) => boolean {
+    return (primary, copy) => {
+      const same = base(primary, copy);
+      this.trail.push({ t: 'device', same });
+      return same;
+    };
+  }
+  // 하한 쓰기 시도. 두 표식을 마지막으로 읽은 뒤에 장치가 다르다고 판정했어야 한다(원칙 4).
+  private floorWrite(path: string): void {
+    this.floorWrites++;
+    const role = this.role(path) ?? 'primary';
+    const last = (match: (entry: Trail) => boolean) => this.trail.findLastIndex(match);
+    const device = last(entry => entry.t === 'device');
+    const markers = ROLES.map(r => last(entry => entry.t === 'marker' && entry.role === r));
+    const verdict = this.trail[device];
+    if (device < 0 || markers.some(index => index < 0 || index > device) || verdict?.t !== 'device' || verdict.same) {
+      this.breaches.push(`I4 장치가 다름을 확인하기 전 ${role} 하한 쓰기 시도(${device < 0 ? '비교 없음' : verdict?.t === 'device' && verdict.same ? '같은 장치' : '비교 뒤 표식을 다시 읽고 비교하지 못함'})`);
+    }
+    this.trail.push({ t: 'floor-write', role });
+  }
 }
 
 type Outcome = { ok: true; value: unknown } | { ok: false; error: unknown };
@@ -247,7 +287,8 @@ function expected(state: State, op: Op, samples: number[]): Expected {
   return { reason: 'ok', value: visible ? 'bytes' : 'null' };
 }
 
-interface Result { calls: CallKind[]; samples: number[]; before: number; violations: string[] }
+// observed: 이 실행에서 실제로 일어난 주입(describe와 같은 꼴). 끝나지 못한 실행은 비어 있다.
+interface Result { calls: CallKind[]; samples: number[]; before: number; violations: string[]; observed: string[] }
 async function run(state: State, op: Op, fault: Fault): Promise<Result> {
   const root = await mkdtemp(join(tmpdir(), 'front-raw-fault-'));
   const paths = { primary: join(root, 'primary'), copy: join(root, 'copy') };
@@ -264,9 +305,10 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
     const floor = Math.max(rig.durable.primary, rig.durable.copy);
     if (expiresAt > floor) bad(`I2 기한 ${expiresAt}인 ${name.startsWith('.') ? '임시' : '최종'} 파일을 내구 하한 ${floor}에서 지움`);
   });
-  const sameDevice = state.same ? () => true : sameInode;
+  const plainDevice = state.same ? () => true : sameInode;
+  // 장치 판정 기록은 이 실행의 I/O 층을 쓰는 보관소에만 단다(표식 읽기도 그 층에서만 보인다).
   const make = (now: () => number = rig.now, io: FrontRawIo | undefined = rig.io) =>
-    new FrontRawStore({ dir: paths.primary, copyDir: paths.copy, now, io, sameDevice, log: () => {} });
+    new FrontRawStore({ dir: paths.primary, copyDir: paths.copy, now, io, sameDevice: io === rig.io ? rig.device(plainDevice) : plainDevice, log: () => {} });
   const listing = async () => {
     const names: Record<FrontRawDir, string[]> = { primary: [], copy: [] };
     for (const role of ROLES) names[role] = (await readdir(paths[role])).filter(name => !META.has(name)).sort();
@@ -338,20 +380,43 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
     // 이 연산에서 표식 이상인 실제 표본 중 가장 늦은 것.
     const opSeen = Math.max(-Infinity, ...events.flatMap(event => event.t === 'clock' && !event.lie && event.value >= markerTime ? [event.value] : []));
 
-    // 예약한 장애가 그 자리에서 한 번 일어났는가.
-    if (fault.kind === 'io') {
-      const [fire, ...more] = rig.fires;
-      if (!fire || more.length) bad(`주입 예약한 I/O 장애가 ${rig.fires.length}회 일어남`);
-      else if (fire.kind !== fault.call || fire.code !== fault.code) bad(`주입 ${fire.kind} ${fire.code}에서 일어남(예약 ${fault.call} ${fault.code})`);
+    // 예약과 실제 대조: 실제로 실패한 호출(순번·종류·errno)과 실제로 돌려준 주입 표본(순번·값), 주입 횟수.
+    const failedCalls = events.flatMap(event => event.t === 'io' && event.failed !== undefined ? [event] : []);
+    const injectedSamples = events.flatMap(event => event.t === 'clock' && event.injected ? [event] : []);
+    const injections = rig.injections;
+    const observed = [...failedCalls.map(event => `호출 ${event.index} ${event.kind} ${event.failed}`),
+      ...injectedSamples.map(event => `표본 ${event.index} ${fault.kind === 'clock' ? fault.lie : '?'} ${event.value}`)];
+    if (fault.kind === 'none') {
+      if (observed.length || injections) bad(`주입 예약 없는 실행에서 ${observed.join(', ') || `주입 ${injections}회`}`);
+    } else if (injections !== 1 || observed.length !== 1) {
+      bad(`주입 예약 1회, 실제 주입 ${injections}회·실제 결과 ${observed.length}건(${observed.join(', ') || '없음'})`);
+    } else if (fault.kind === 'io') {
+      const [call] = failedCalls;
+      if (!call || call.index !== fault.k || call.kind !== fault.call || call.failed !== fault.code) {
+        bad(`주입 실제 실패 ${observed[0]}, 예약 ${describe(fault)}`);
+      }
+    } else {
+      const [sample] = injectedSamples;
+      if (!sample || sample.index !== fault.k || !Object.is(sample.value, fault.value)) bad(`주입 실제 표본 ${observed[0]}, 예약 ${describe(fault)}`);
     }
-    if (fault.kind === 'clock' && (rig.injected === undefined || !Object.is(rig.injected, fault.value))) bad('주입 예약한 시계 변이가 일어나지 않음');
 
+    // 끝 표본에서 만료를 보고 낸 null. 그 뒤의 I/O는 본 시각을 하한에 남기는 기록이라 아래 I4가 따로 본다.
+    const expiryNull = outcome.ok && outcome.value === null && READS.has(op) && targetExpiry !== undefined && opSeen >= targetExpiry;
+    // I1: 성공한 읽기·쓰기의 순서 기록에 시작 표본(첫 I/O 앞)과 끝 표본(마지막 I/O 뒤, 끝에 만료를 본 null이면 첫 I/O 뒤)이 각각 있다.
+    if (outcome.ok && (op === 'put' || READS.has(op))) {
+      const kinds = events.map(event => event.t);
+      const firstIo = kinds.indexOf('io');
+      const lastIo = kinds.lastIndexOf('io');
+      if (firstIo < 0) bad('I1 I/O 없이 성공');
+      else {
+        if (!kinds.slice(0, firstIo).includes('clock')) bad(`I1 ${shape(outcome.value)}을 낸 연산의 첫 I/O 앞 시작 표본 없음`);
+        if (!kinds.slice((expiryNull ? firstIo : lastIo) + 1).includes('clock')) bad(`I1 ${shape(outcome.value)}을 낸 연산의 ${expiryNull ? '첫' : '마지막'} I/O 뒤 끝 표본 없음`);
+      }
+    }
     // I1: 시험 자료의 받은 때·기한과 순서 기록으로 본다.
     const unusable = (receivedAt: number, expiresAt: number, at?: number): string | undefined => {
-      const clocks = events.filter(event => event.t === 'clock');
+      const clocks = events.flatMap(event => event.t === 'clock' ? [event] : []);
       if (!clocks.length) return '표본 없음';
-      const lastIo = events.map(event => event.t).lastIndexOf('io');
-      if (!events.slice(lastIo + 1).some(event => event.t === 'clock')) return '마지막 I/O 뒤 표본 없음';
       let previous = -Infinity;
       for (const event of clocks) {
         const { value } = event;
@@ -378,7 +443,7 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
       if (problem) bad(`I1 참조를 냄: ${problem}`);
     }
     // I4: 장애가 난 연산은 성공을 알리지 않고, 주입한 errno는 그 사유로 알린다.
-    const faulted = (fault.kind === 'io' && rig.fires.length > 0) || (fault.kind === 'clock' && fault.lie !== 'exact');
+    const faulted = (fault.kind === 'io' && failedCalls.length > 0) || (fault.kind === 'clock' && fault.lie !== 'exact');
     if (faulted) {
       if (outcome.ok && op !== 'close' && op !== 'purge') bad(`I4 장애 뒤 성공(${shape(outcome.value)})`);
       if (outcome.ok && op === 'purge' && (outcome.value as { complete: boolean }).complete) bad('I4 장애 뒤 정리 완료');
@@ -389,7 +454,6 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
       if (reason !== want) bad(`I4 ${fault.code}를 ${reason}로 알림(기대 ${want})`);
     }
     // I4: 만료를 알리는 순간의 근거.
-    const expiryNull = outcome.ok && outcome.value === null && READS.has(op) && targetExpiry !== undefined && opSeen >= targetExpiry;
     if (reason === 'expired' || reason === 'expired_during_write' || expiryNull) {
       const label = expiryNull ? '끝 만료 null' : reason;
       if (!Number.isFinite(opSeen)) bad(`I4 검증한 표본 없이 ${label}`);
@@ -427,6 +491,10 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
         const trusted = !state.same && samples[0]! >= markerTime ? samples[0]! : -Infinity;
         const cut = Math.max(-Infinity, ...state.floors.flatMap(floor => floor === null ? [] : [floor]), trusted);
         for (const [name, expiresAt] of kept) if (expiresAt <= cut) gone.add(name);
+        // 반환한 삭제 수는 두 폴더에서 기대한 삭제의 합이다.
+        const purged = ROLES.reduce((sum, role) => sum + namesBefore[role].filter(name => gone.has(name)).length, 0);
+        const got = (outcome.value as { purged: number }).purged;
+        if (got !== purged) bad(`기준 삭제 수 ${got}, 기대 ${purged}`);
       }
       const added = op === 'put' && outcome.ok ? [(outcome.value as { ref: string }).ref.split('/')[1]!] : [];
       const after = await listing();
@@ -466,6 +534,7 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
       bad(`I3 닫기 성공인데 내구 하한 ${Math.max(rig.durable.primary, rig.durable.copy)} < 본 시각 ${seen}`);
     }
     if (state.same && rig.floorWrites) bad(`I4 같은 장치 쌍에 하한 쓰기 ${rig.floorWrites}회`);
+    for (const breach of rig.breaches) bad(breach);
     if (Number.isFinite(seen) && seen >= 1) {
       if (!closed.ok) {
         // 원래 쌍과 경로를 하나씩 겹치는 두 쌍을 차례로 열고 닫는다(그 쌍들의 표식은 본 시각보다 늦다).
@@ -485,7 +554,7 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
       if (reasonOf(reopened) !== 'clock_regressed') bad(`I3 다시 연 보관소가 본 시각 ${seen}보다 1ms 이른 시계에 ${reasonOf(reopened)}`);
       await settle(() => again.close());
     }
-    return { calls, samples, before, violations };
+    return { calls, samples, before, violations, observed };
   } finally {
     rig.active = false;
     for (const store of opened) await store.close().catch(() => {});
@@ -513,8 +582,6 @@ test('단일 장애 전수 주입: 상태 × 공개 연산 × k(호출·시계 �
         faults.push({ kind: 'io', k, call, code: 'EIO' });
         if (QUOTA_KINDS.has(call)) faults.push({ kind: 'io', k, call, code: 'EDQUOT' });
       }
-      const io = faults.length;
-      const lies: Record<Lie, number> = { past: 0, nan: 0, exact: 0 };
       let skipped = 0;
       const deadline = deadlineOf(state, op);
       for (const [k, sample] of base.samples.entries()) {
@@ -522,15 +589,33 @@ test('단일 장애 전수 주입: 상태 × 공개 연산 × k(호출·시계 �
         const planned: Fault[] = [{ kind: 'clock', k, lie: 'nan', value: Number.NaN }];
         if (Number.isFinite(previous) && previous >= 1) planned.push({ kind: 'clock', k, lie: 'past', value: previous - 1 }); else skipped++;
         if (deadline !== undefined && sample < deadline) planned.push({ kind: 'clock', k, lie: 'exact', value: deadline }); else skipped++;
-        for (const fault of planned) if (fault.kind === 'clock') lies[fault.lie]++;
         faults.push(...planned);
       }
       const found = [...base.violations];
+      // 실제로 끝난 실행과 그 실행이 실제로 일으킨 주입. 표와 대조는 계획 길이가 아니라 이것으로 한다.
+      const done = { runs: 1, io: 0, lies: { past: 0, nan: 0, exact: 0 } as Record<Lie, number> };
+      const happened = new Set<string>();
       await pool(faults, 8, async fault => {
-        const result = await within(run(state, op, fault), 20_000).catch((error: unknown) => ({ calls: [], samples: [], before: 0, violations: [`${state.name} / ${op} / ${describe(fault)}: 시험 실패 ${String(error)}`] }));
+        let finished = true;
+        const result = await within(run(state, op, fault), 20_000).catch((error: unknown): Result => {
+          finished = false;
+          return { calls: [], samples: [], before: 0, observed: [], violations: [`${state.name} / ${op} / ${describe(fault)}: 시험 실패 ${String(error)}`] };
+        });
         found.push(...result.violations);
+        if (!finished) return;
+        done.runs++;
+        for (const line of result.observed) happened.add(line);
+        // 종류별 수는 예약한 그 주입이 실제로 일어난 실행만 센다.
+        if (result.observed.length !== 1 || result.observed[0] !== describe(fault)) return;
+        if (fault.kind === 'io') done.io++;
+        if (fault.kind === 'clock') done.lies[fault.lie]++;
       });
-      table.push({ state: state.name, op, runs: faults.length + 1, io, lies, skipped, violations: found });
+      const planned = faults.map(describe);
+      const missing = planned.filter(line => !happened.has(line));
+      if (missing.length || happened.size !== planned.length) {
+        found.push(`${state.name} / ${op}: 주입 예약 ${planned.length}건 중 실제로 일어나 끝난 것 ${planned.length - missing.length}건, 예약 밖 ${happened.size - (planned.length - missing.length)}건(빠짐 예: ${missing.slice(0, 3).join(', ') || '-'})`);
+      }
+      table.push({ state: state.name, op, runs: done.runs, io: done.io, lies: done.lies, skipped, violations: found });
       all.push(...found);
     }
   }
