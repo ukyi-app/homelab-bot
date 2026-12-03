@@ -184,7 +184,8 @@ test('쓰기 순서: 두 폴더 표식 확인 → 주 임시 파일 배타 생�
     const one = (role: string) => [`create:${role}:tmp`, `write:${role}:tmp`, `sync:${role}:tmp`, `link:${role}:file`, `unlink:${role}:tmp`, `sync:${role}:dir`];
     // 경로 대조(lstat)와 하한 파일은 따로 본다.
     const main = ops.filter(op => !op.startsWith('lstat:') && !op.endsWith(':clock'));
-    assert.deepEqual(main, ['open:primary:dir', 'open:primary:marker', 'open:copy:dir', 'open:copy:marker',
+    // 첫 연산은 먼저 두 폴더 잠금 핸들을 연다.
+    assert.deepEqual(main, ['open:primary:dir', 'open:copy:dir', 'open:primary:dir', 'open:primary:marker', 'open:copy:dir', 'open:copy:marker',
       'sync:primary:dir', 'sync:copy:dir', ...one('primary'), ...one('copy')]);
     // 하한은 원문을 쓰기 전에 두 폴더 모두 올린다(처음이라 만들고 디렉터리 fsync).
     assert.ok(ops.indexOf('sync:copy:clock') < ops.indexOf('create:primary:tmp'));
@@ -683,7 +684,7 @@ test('인용 배열: 길이를 한 번 잡고 숫자 인덱스로만 검증·복
 });
 
 // 아래 시험은 한 프로세스·한 모듈 인스턴스에서 같은 폴더 쌍을 여는 보관소가 하나라는 전제 안의 동작만 본다:
-// 둘째 보관소를 거절하는지와 한 보관소 안에서 지키는지. 다른 프로세스·worker가 같은 폴더를 여는 경우는 전제 밖이다.
+// 둘째 보관소를 거절하는지와 한 보관소 안에서 지키는지. 다른 프로세스가 같은 폴더를 여는 경우(폴더 잠금)는 front-raw-purge.test.ts가 본다.
 const SYSTEM: FrontRawIo = { open: (path, flags, mode) => open(path, flags, mode), link, rename, unlink, readdir: path => readdir(path),
   lstat: path => lstat(path, { bigint: true }), uid: () => process.getuid!() };
 function opening(onOpen: (handle: FileHandle, path: string, flags: number) => Promise<void> | void, base: FrontRawIo = SYSTEM): FrontRawIo {
@@ -705,7 +706,7 @@ test('clock-overlap: 같은 폴더의 둘째 보관소는 in_use로 거절하고
     await raw.purgeExpired(T0);
     const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0 + 86_400_000, sameDevice: sameInode, log: () => {} });
     await rejects(second.read(probe()), { reason: 'in_use', dir: 'primary' });
-    assert.equal((await second.purgeExpired()).complete, false);
+    await rejects(second.purgeExpired(), { reason: 'in_use', stage: 'lock', dir: 'primary' });
     delayed = false;
     const [low, high] = await Promise.all([raw.purgeExpired(T0 + 1000), raw.purgeExpired(T0 + 86_400_000)]);
     assert.ok(low.complete && high.complete);
@@ -823,7 +824,7 @@ test('partial-temp: 열린 빈 임시 파일이 한 시간 넘게 멈춰도 같�
       await handle.utimes(T0 / 1000, T0 / 1000);
       clock.now = T0 + FRONT_RAW_ORPHAN_AGE_MS + 1;
       const other = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, io: tracing(dirs, ops), sameDevice: sameInode, log: () => {} });
-      assert.deepEqual(await within(other.purgeExpired()), { purged: 0, overdue: 0, unreadable: 0, complete: false });
+      await within(rejects(other.purgeExpired(), { reason: 'in_use', stage: 'lock', dir: 'primary' }));
       later = raw!.purgeExpired();
     }) });
     await raw.purgeExpired();
@@ -1052,9 +1053,7 @@ test('쌍 점유: 첫 열기가 I/O를 기다리는 동안 둘째 보관소는 �
     await within(entered.promise);
     const ops: string[] = [];
     const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, io: tracing(dirs, ops), sameDevice: sameInode, log: () => {} });
-    let purge: Awaited<ReturnType<FrontRawStore['purgeExpired']>>;
-    try { purge = await within(second.purgeExpired()); } finally { hold.open(); }
-    assert.deepEqual(purge, { purged: 0, overdue: 0, unreadable: 0, complete: false });
+    try { await within(rejects(second.purgeExpired(), { reason: 'in_use', stage: 'lock', dir: 'primary' })); } finally { hold.open(); }
     await rejects(second.read(probe()), { reason: 'in_use', dir: 'primary' });
     assert.deepEqual(ops, []);
     assert.equal(await within(reading), null);
@@ -1567,7 +1566,7 @@ const sources = (readdirSync(SRC, { recursive: true }) as string[]).filter(name 
   .map(name => ({ name: name.split('\\').join('/'), text: readFileSync(join(SRC, name), 'utf8') }));
 const edges = sources.flatMap(source => moduleSpecifiers(source.text).filter(spec => spec.startsWith('.'))
   .map(spec => ({ from: source.name, to: posix.normalize(posix.join(posix.dirname(source.name), spec)).replace(/\.js$/, '.ts') })));
-const NEW_MODULES = ['front-raw-store.ts', 'front-raw-bytes.ts', 'front-raw-config.ts'];
+const NEW_MODULES = ['front-raw-store.ts', 'front-raw-bytes.ts', 'front-raw-config.ts', 'front-raw-purge.ts', 'front-raw-purge-main.ts'];
 
 test('닫기 반환값: 한쪽 하한에만 남아도 close()는 성공하되 다른 쪽을 한 번 더 시도하고, 같은 장치에서 남길 수 없는 시각이 있으면 same_device로 실패한다', async () => {
   // 읽기 끝의 만료가 주 하한에만 남고 사본 하한 rename이 실패한 상태에서 닫는다.
@@ -1628,8 +1627,11 @@ test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스�
   const key = (edge: { from: string; to: string }) => `${edge.from}>${edge.to}`;
   const outside = [...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && !NEW_MODULES.includes(edge.from)).map(key))].sort();
   assert.deepEqual(outside, ['config.ts>front-raw-config.ts', 'front-olive-desk.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-config.ts'].sort());
-  // 새 모듈 셋 안에서 허용한 간선은 보관소 → 설정 하나다.
-  assert.deepEqual(edges.filter(edge => NEW_MODULES.includes(edge.to) && NEW_MODULES.includes(edge.from)), [{ from: 'front-raw-store.ts', to: 'front-raw-config.ts' }]);
+  // 새 모듈 셋 안에서 허용한 간선은 보관소 → 설정과 봇 밖 정리 작업 → 진입 모듈·보관소·설정뿐이다.
+  assert.deepEqual([...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && NEW_MODULES.includes(edge.from)).map(edge => `${edge.from} -> ${edge.to}`))].sort(), [
+    'front-raw-purge-main.ts -> front-raw-purge.ts', 'front-raw-purge.ts -> front-raw-config.ts', 'front-raw-purge.ts -> front-raw-store.ts',
+    'front-raw-store.ts -> front-raw-config.ts',
+  ]);
   // 접수대를 값으로 가져오는 곳은 조립(main.ts) 하나이고, 말 입구는 타입만 가져온다.
   const deskImporters = [...new Set(edges.filter(edge => edge.to === 'front-olive-desk.ts').map(edge => edge.from))].sort();
   assert.deepEqual(deskImporters, ['front-intake.ts', 'main.ts']);

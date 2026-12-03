@@ -53,6 +53,11 @@ RUN apt-get update \
   && test "$(command -v git)" = /usr/bin/git \
   && test "$(git --version)" = "git version 2.47.3" \
   && test ! -e /etc/claude-code
+# 원문 보관소가 두 폴더 잠금에 util-linux flock을 절대 경로 /usr/bin/flock으로 부른다(src/front-raw-store.ts). util-linux는 Debian 필수
+# 패키지라 따로 설치하지 않고 기반 이미지 digest가 버전을 고정한다. 없으면 여기서 빌드가 멈춰 배포 전에 드러난다.
+# 기반 이미지를 올려 버전이 바뀌면 이 값을 올리고 두 프로세스 잠금 시험(test/front-raw-purge.test.ts)을 다시 확인한다.
+RUN test "$(command -v flock)" = /usr/bin/flock \
+  && test "$(flock --version)" = "flock from util-linux 2.41.5"
 COPY --from=runtime --chown=root:root /app/node_modules ./node_modules
 COPY --from=runtime --chown=root:root /app/dist/src ./dist/src
 COPY --from=runtime --chown=root:root /app/package.json ./

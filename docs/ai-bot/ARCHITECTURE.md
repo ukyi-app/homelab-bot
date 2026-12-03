@@ -1485,6 +1485,7 @@ README에 있던 운영 세부 중 §1~13과 다른 `docs/ai-bot/` 문서에 없
 ```sh
 npm run build
 node dist/src/migrate-main.js   # DATABASE_URL만 필요. 적용된 버전은 건너뛴다
+node dist/src/front-raw-purge-main.js   # FRONT_RAW_DIR·FRONT_RAW_COPY_DIR만 필요. 원문 보관소 정리 한 번(봇이 폴더를 쥐고 있으면 건너뜀)
 node dist/src/main.js           # 게시 서버. 8080(/readyz·/metrics·/github), 8081(/alerts), R08을 켜면 8082(/external-task-events)
 ```
 
@@ -1534,6 +1535,7 @@ WORKER_EXECUTOR=codex WORKER_MODEL=cli-default WORKER_CREDENTIAL_KEY=CODEX_AUTH_
 | `src/alerts.ts`, `src/health.ts`, `src/http.ts` | Alertmanager 사건 요약, 8080/8081 수신기, readiness·Gateway 지표·조건부 하트비트 |
 | `src/main.ts`, `src/config.ts`, `src/log.ts` | 게시 서버 진입점(T16b): env 설정, pg Pool, 수신기·루프·Gateway 조립, SIGTERM 정리 |
 | `src/migrate-main.ts` | 마이그레이션 진입점(차트 `migration.command`), advisory lock |
+| `src/front-raw-purge-main.ts`, `src/front-raw-purge.ts` | 봇 밖 원문 정리 작업 진입점(시험 클러스터 CronJob command `["node", "dist/src/front-raw-purge-main.js"]`). env `FRONT_RAW_DIR`·`FRONT_RAW_COPY_DIR`만 읽고(링크 스위치 무관) 보관소 `purgeExpired()` 한 번 → `close()` → 기록 `front_raw_purge_job` 한 줄. DB·Discord·원장·자격·리스너·타이머 없음. 종료 코드 0 완료 또는 건너뜀(봇이 폴더 잠금을 쥠), 1 미완료·보관소 오류·닫기 실패, 2 설정 오류. 봇과의 배제는 보관소의 폴더 flock(`src/front-raw-store.ts` 전제 1) |
 | `src/admin-main.ts`, `src/admin.ts` | 관리 기능 진입점(C05). homelab `homelab bot --apply`가 게시 서버 파드에서 `node /app/dist/src/admin-main.js <동작> [ID]`로 부른다. 비상 정지·비상 정지 해제·상태 보기(`Store.control`)와 멈춘 작업 재개(`Store.adminResumeJob`, C32)는 DATABASE_URL만 읽는다. 차단(`PolicyGate.deny`)은 env `RUNTIME_POLICIES`를 더 읽고, unknown 해제(`ClaudeTaskBridge.adminRelease`)는 게시 서버 설정 전체를 같은 규칙으로 읽어 같은 작업 브리지를 만든다(`adminPorts`, 작업 레인이 닫힌 배치는 실패 1). 셋 모두 owner·대화를 대조하지 않고 '/' 경로와 같은 상태·소멸 확인을 거친다. 감사 행위자 `cli`, stdout은 `homelab-bot-admin/v1` JSON 한 줄(결과 이름·상태 값) |
 | `src/gateway.ts`, `src/commands.ts` | Gateway 세션(IDENTIFY·heartbeat·RESUME·재연결·예산), FOUNDATION slash 명령 등록 |
 | `src/read-transports.ts`, `src/catalog.ts` | Grafana·Kubernetes API(Argo CD Application CR 포함) 읽기 transport와 응답 투영, 서비스·질의 템플릿 |
