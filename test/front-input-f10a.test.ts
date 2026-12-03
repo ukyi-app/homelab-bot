@@ -61,6 +61,7 @@ function fakeStore() {
       return { ref: `front-raw/${randomUUID()}`, digest: sha(bytes), expiresAt: receivedAt + FRONT_RAW_RETENTION_MS };
     },
     forget: async ref => { state.forgets.push(ref); return true; },
+    read: async () => null,
     purgeExpired: async () => { state.purges++; if (state.purge instanceof Error) throw state.purge; return state.purge; },
     metrics: () => '',
     close: async () => { state.closed++; },
@@ -631,7 +632,7 @@ test('꺼짐(env 없음·명시적 off) 게시 서버: 보관소 열기·보관�
     assert.deepEqual(s.calls, { open: 0, timers: 0, connect: 0, readFile: 0 }, JSON.stringify(off));
     assert.deepEqual([store.state.puts.length, store.state.purges, store.state.forgets.length, store.state.closed], [0, 0, 0, 0]);
     assert.equal(logs.filter(l => l.event.startsWith('front_raw') || l.event.startsWith('front_input')).length, 0);
-    assert.doesNotMatch(metrics, /front_input|front_raw/);
+    assert.doesNotMatch(metrics, /front_input|front_raw|source_fetch|source_unanswered/);
   }
   // 켜짐 대조군: 같은 주입 자리로 보관소를 한 번 열고, 첫 정리를 돌고, 접수대 타이머를 건다.
   const { makePki, FRONT_DOOR_NS } = await import('./olive-link-certs.js');
@@ -651,6 +652,8 @@ test('꺼짐(env 없음·명시적 off) 게시 서버: 보관소 열기·보관�
   assert.equal(store.state.closed, 1);
   assert.deepEqual(logs.find(l => l.event === 'front_raw')?.fields, { mode: 'configured' });
   assert.match(metrics, /homelab_bot_front_input_ready 1/);
+  // 원문 조회 응답기도 켜짐에서만 조립된다(지표가 그 근거).
+  assert.match(metrics, /homelab_bot_olive_link_source_fetch_total\{result="chunk"\} 0\n/);
 });
 
 test('꺼짐 말 입구: 접수대가 없으면 "아니"와 새 부탁 모두 지금의 고정 안내이고 outbox 행이 바이트까지 같다(시각·ID 고정)', async () => {

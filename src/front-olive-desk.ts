@@ -12,7 +12,7 @@ import type { Database } from './database.js';
 import type { Log } from './log.js';
 
 // 보관소에서 접수대가 쓰는 면. 시험이 장애를 주입할 때만 바꾼다.
-export type FrontRawPort = Pick<FrontRawStore, 'put' | 'forget' | 'purgeExpired' | 'metrics' | 'close'>;
+export type FrontRawPort = Pick<FrontRawStore, 'put' | 'read' | 'forget' | 'purgeExpired' | 'metrics' | 'close'>;
 // 링크에서 접수대가 쓰는 면.
 export interface DeskLink {
   // 지금 연결이 인사를 마쳤고 정책이 같은가.
@@ -70,6 +70,10 @@ export class FrontOliveDesk {
   }
 
   ready(): boolean { return this.#ready; }
+
+  // 원문 조회 응답기(front-source-responder.ts)가 읽을 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
+  // 같은 보관소 인스턴스라 읽기는 쓰기·정리·잊기와 한 줄로 차례로 돈다.
+  source(): Pick<FrontRawPort, 'read'> | null { return this.store && this.#ready ? this.store : null; }
 
   // 받은 말 하나를 감독 입력으로 배정한다. 같은 메시지가 이미 배정됐으면 그 행을 그대로 쓴다(새 원문·새 job_id 없음).
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.

@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicKey, generateKeyPairSync, X509Certificate } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, X509Certificate } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import * as tls from 'node:tls';
@@ -16,7 +16,11 @@ import type { LinkPeriods, LinkTimers } from '../src/olive-link.js';
 import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
-import { inputBody, inputByMessage, insertInput } from '../src/front-input-jobs.js';
+import { inputBody, inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
+import { FrontSourceResponder } from '../src/front-source-responder.js';
+import type { SourceReader } from '../src/front-source-responder.js';
+import { FRONT_RAW_RETENTION_MS } from '../src/front-raw-store.js';
+import { PolicyGate } from '../src/policy.js';
 import { localDatabase } from './helpers.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
@@ -68,8 +72,9 @@ class SupervisorSide {
   send(action: string, body: unknown): string {
     const { requestId, nonce } = freshIds();
     const envelope = seal({ sender: 'supervisor', recipient: 'front-door', action, requestId, nonce, issuedAt: this.fake.now(), body }, supervisorKeys.privateKey);
-    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다.
+    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다. 원문 조각은 물은 본문을 되풀이해야 받아진다.
     if (action.endsWith('_lookup')) this.awaiting.set(requestId, { action, job: action === 'job_lookup' ? body as AwaitedRequest['job'] : null });
+    if (action === 'source_fetch') this.awaiting.set(requestId, { action, job: null, body });
     this.raw(Buffer.from(JSON.stringify(envelope)));
     return requestId;
   }
@@ -106,7 +111,8 @@ type LogLine = { event: string; fields: Record<string, unknown> };
 
 async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
-  timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store } = {}) {
+  timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store;
+  sources?: FrontSourceResponder } = {}) {
   const pki = makePki('olive-test-ca', options.from);
   const fake = new FakeSupervisor(pki, (options.supervisorCert ?? (p => p.supervisor()))(pki), options.now);
   await fake.start();
@@ -121,7 +127,7 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
     db, store: options.store ?? queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
-    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff });
+    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
   return { fake, link, logs, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
@@ -410,9 +416,8 @@ test('관측 조회: 검증을 지난 observation_lookup에는 처리기가 없�
   assert.equal(h.fake.sides.length, 1);
 });
 
-// 원문 응답기는 아직 열지 않는다: 원문을 내주려면 발행 기록·대화·권한·만료·잊음·정지의 대조가 먼저 있어야 하고, 그 처리기는 이 링크 밖이다.
-// 검증기는 두 동작을 받아도 되는 메시지로 가르지만 링크는 답하지도 묻지도 않는다.
-test('원문 조회: 검증을 지난 source_fetch에는 처리기가 없어 답 0건, olive_link_unhandled 1건, 연결은 그대로다', async () => {
+// 원문 응답기는 접수대가 있을 때만 조립이 넘긴다(main.ts). 응답기를 넘기지 않은 링크는 검증만 하고 답하지도 묻지도 않는다.
+test('원문 조회(응답기 없음): 검증을 지난 source_fetch에는 처리기가 없어 답 0건, olive_link_unhandled 1건, 연결은 그대로다', async () => {
   const h = await harness();
   const side = await agreedSide(h);
   side.send('source_fetch', {
@@ -430,14 +435,140 @@ test('원문 조회: 검증을 지난 source_fetch에는 처리기가 없어 답
   assert.equal(h.fake.sides.length, 1);
 });
 
-test('정적: 링크 모듈(src/olive-link*.ts)에 원문 조회 두 동작을 답하거나 묻는 코드가 0줄이다', () => {
+test('정적: 링크 모듈(src/olive-link*.ts)에서 원문 조회 두 동작 이름을 쓰는 코드는 olive-link.ts의 넘기기 갈래 두 줄뿐이다(감독에 원문을 묻는 코드 0줄)', () => {
   const src = fileURLToPath(new URL('../../src/', import.meta.url));
   const modules = readdirSync(src).filter(name => /^olive-link.*\.ts$/.test(name)).sort();
   assert.deepEqual(modules, ['olive-link-config.ts', 'olive-link-input.ts', 'olive-link-stop.ts', 'olive-link.ts']);
   for (const name of modules) {
-    const lines = readFileSync(src + name, 'utf8').split('\n').filter(line => /source_(?:fetch|chunk)|sourceFetch|sourceChunk/i.test(line));
-    assert.deepEqual(lines, [], name);
+    const lines = readFileSync(src + name, 'utf8').split('\n').filter(line => /'source_(?:fetch|chunk)'/.test(line)).map(line => line.trim());
+    assert.deepEqual(lines, name === 'olive-link.ts' ? [
+      "if (handled && v.action === 'source_fetch' && this.#ports.sources) {",
+      "reply: reply => this.#send(conn, 'source_chunk', reply) !== null,",
+    ] : [], name);
   }
+});
+
+// O08 F10b-1: 원문 조회 응답기를 넘긴 링크. 실제 TLS 위에서 B-F05 벡터 조각, 느린 보관소 읽기 동안의 정지 기록 답, 연결당 동시 처리 상한.
+const SOURCE_VECTOR = JSON.parse(readFileSync(new URL('../../test/fixtures/olive-control-v2/content/b-f05-input-v1.json', import.meta.url), 'utf8')) as
+  { bytes_b64url: string; sha256: string };
+// blockLink: 링크 쪽 DB 질의를 linkDb.blocked인 동안 붙든다(받기 줄을 채우는 시험). 응답기는 막지 않은 DB를 그대로 쓴다.
+async function sourceHarness(options: { blockLink?: boolean } = {}) {
+  const local = await localDatabase();
+  running.push(async () => { await local.pg.close(); });
+  const bytes = Buffer.from(SOURCE_VECTOR.bytes_b64url, 'base64url');
+  const ref = 'front-raw/00000000-0000-4000-8000-0000000f10b1';
+  const receivedAt = Date.now();
+  await insertInput(local.db, { messageId: '7401', scope: { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null }, actorId: 'fixture-owner',
+    sourceRef: ref, sourceDigest: createHash('sha256').update(bytes).digest('hex'), receivedAt, stopGeneration: 0 }, receivedAt);
+  const job = (await inputByMessage(local.db, '7401'))!;
+  await settleJob(local.db, 'front_input_jobs', job.jobId, 'queued', receivedAt);
+  // 느린 보관소: hold가 참이면 release 전까지 읽기를 붙든다.
+  const raw = { hold: false, reads: 0, release: () => {} };
+  const reader: SourceReader = { read: async () => {
+    raw.reads++;
+    if (raw.hold) await new Promise<void>(resolve => { const prev = raw.release; raw.release = () => { prev(); resolve(); }; });
+    return { bytes: Buffer.from(bytes), digest: job.sourceDigest, receivedAt, expiresAt: receivedAt + FRONT_RAW_RETENTION_MS };
+  } };
+  const store = new Store(local.db);
+  const gate = PolicyGate.fixed({ revision: 'fixture-v1', confirmedAt: 0, owner: 'fixture-owner', guild: 'fixture-guild', conversationChannel: 'fixture-chat',
+    notificationChannel: 'fixture-notifications', dmEnabled: null, services: ['fixture-service'] }, local.db);
+  const sources = new FrontSourceResponder({ db: local.db, gate, conversation: scope => store.conversation(scope), raw: () => reader, now: Date.now, log: () => {} });
+  const linkDb = { blocked: false, release: () => {} };
+  const unblocked = new Promise<void>(resolve => { linkDb.release = resolve; });
+  const blockable: Pick<Database, 'query'> = { query: (async (sql: string, params?: unknown[]) => {
+    if (linkDb.blocked) await unblocked;
+    return local.db.query(sql, params);
+  }) as Database['query'] };
+  const h = await harness(options.blockLink ? { db: blockable, store: queryStore(blockable), sources } : { db: local.db, store, sources });
+  const fetch = { input_job_id: job.jobId, source_ref: ref, source_digest: job.sourceDigest, offset: 0 };
+  return { h, raw, fetch, bytes, linkDb };
+}
+
+test('원문 조회(F10b-1): 접수 확정된 입력에 B-F05 벡터 조각을 감독 검증기가 받는 봉투로 답한다(실제 TLS)', async () => {
+  const { h, fetch, bytes } = await sourceHarness();
+  const side = await agreedSide(h);
+  const asked = side.send('source_fetch', fetch);
+  await waitFor(() => side.actions().includes('source_chunk'));
+  const checked = side.check(side.actions().indexOf('source_chunk'));
+  assert.ok(checked.ok, JSON.stringify(checked));
+  assert.deepEqual(checked.body, { in_reply_to: asked, ...fetch, piece: { state: 'chunk', total: 53, chunk_b64url: SOURCE_VECTOR.bytes_b64url } });
+  assert.deepEqual(Buffer.from(SOURCE_VECTOR.bytes_b64url, 'base64url'), bytes);
+  assert.match(h.link.metrics(), /homelab_bot_olive_link_source_fetch_total\{result="chunk"\} 1\n/);
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_unhandled' || l.event === 'olive_link_rejected').length, 0);
+  assert.doesNotMatch(JSON.stringify(h.logs), new RegExp(SOURCE_VECTOR.bytes_b64url.slice(0, 12)));
+});
+
+test('원문 조회(F10b-1): 보관소 읽기가 붙들린 동안에도 같은 연결의 정지 기록 물음에 답하고, 풀리면 조각을 낸다(받기 줄 밖)', async () => {
+  const { h, raw, fetch } = await sourceHarness();
+  const side = await agreedSide(h);
+  raw.hold = true;
+  side.send('source_fetch', fetch);
+  await waitFor(() => raw.reads === 1);
+  side.send('stop_record_lookup', {});
+  await waitFor(() => side.actions().includes('stop_record'));
+  assert.equal(side.actions().includes('source_chunk'), false);
+  raw.release();
+  await waitFor(() => side.actions().includes('source_chunk'));
+  assert.ok(side.actions().indexOf('stop_record') < side.actions().indexOf('source_chunk'));
+});
+
+test('원문 조회(F10b-1): 연결당 동시 처리는 LINK_LIMITS.sourceFetches개이고 넘는 물음은 답하지 않으며(busy) 연결은 그대로다', async () => {
+  const { h, raw, fetch } = await sourceHarness();
+  const side = await agreedSide(h);
+  raw.hold = true;
+  for (let i = 0; i <= LINK_LIMITS.sourceFetches; i++) side.send('source_fetch', fetch);
+  await waitFor(() => raw.reads === LINK_LIMITS.sourceFetches);
+  side.send('stop_record_lookup', {});
+  await waitFor(() => side.actions().includes('stop_record'));
+  assert.match(h.link.metrics(), /homelab_bot_olive_link_source_unanswered_total\{reason="busy"\} 1\n/);
+  raw.release();
+  await waitFor(() => side.actions().filter(a => a === 'source_chunk').length === LINK_LIMITS.sourceFetches);
+  await settle();
+  assert.equal(side.actions().filter(a => a === 'source_chunk').length, LINK_LIMITS.sourceFetches);
+  assert.equal(raw.reads, LINK_LIMITS.sourceFetches);
+  assert.equal(closedWith(h.logs), undefined);
+  // 처리가 끝나면 다시 받는다.
+  raw.hold = false;
+  side.send('source_fetch', fetch);
+  await waitFor(() => side.actions().filter(a => a === 'source_chunk').length === LINK_LIMITS.sourceFetches + 1);
+});
+
+test('원문 조회(F10b-1): 넘긴 조회는 받기 상한에 센다. 읽기가 붙들린 조회 4개 + 처리 전 봉투 60개면 그대로, 하나 더 오면 receive_overflow', async () => {
+  const { h, raw, fetch, linkDb } = await sourceHarness({ blockLink: true });
+  try {
+    const side = await agreedSide(h);
+    raw.hold = true;
+    for (let i = 0; i < LINK_LIMITS.sourceFetches; i++) side.send('source_fetch', fetch);
+    await waitFor(() => raw.reads === LINK_LIMITS.sourceFetches);
+    // 링크 쪽 DB를 막아 정지 기록 물음이 끝나지 않고 받기 상한에 남게 한다.
+    linkDb.blocked = true;
+    for (let i = 0; i < LINK_LIMITS.receiveQueue - LINK_LIMITS.sourceFetches; i++) side.send('stop_record_lookup', {});
+    await settle(300);
+    assert.equal(closedWith(h.logs), undefined);
+    side.send('stop_record_lookup', {});
+    await waitFor(() => closedWith(h.logs) !== undefined);
+    assert.deepEqual(closedWith(h.logs), { connection: 1, reason: 'receive_overflow' });
+  } finally {
+    linkDb.release();
+    raw.release();
+  }
+});
+
+test('원문 조회(F10b-1): link.stop()은 보관소 읽기가 붙들린 조회가 끝날 때까지 기한 안에서 기다린다', async () => {
+  const { h, raw, fetch } = await sourceHarness();
+  const side = await agreedSide(h);
+  raw.hold = true;
+  side.send('source_fetch', fetch);
+  await waitFor(() => raw.reads === 1);
+  let stopped = false;
+  const stopping = h.link.stop(5_000).then(() => { stopped = true; });
+  await settle(300);
+  assert.equal(stopped, false);
+  raw.release();
+  // 풀린 조회는 닫힌 연결이라 답하지 않고 끝나며, stop은 기한(5초)보다 먼저 돌아온다.
+  await waitFor(() => stopped, 2_000);
+  await stopping;
+  assert.equal(side.actions().includes('source_chunk'), false);
 });
 
 test('받기 줄 상한: 처리 전 봉투가 LINK_LIMITS.receiveQueue개면 그대로, 하나 더 오면 receive_overflow로 닫는다', async () => {
