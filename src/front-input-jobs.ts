@@ -2,6 +2,7 @@
 // 말 입구(front-olive-desk.ts)가 행을 배정하고, 링크(olive-link-input.ts)가 그 행을 감독에 싣고 결과를 적는다.
 // TLS·연결·원문 보관소 코드를 가져오지 않는다.
 import { randomUUID } from 'node:crypto';
+import type { Scope } from './contracts.js';
 import type { Database } from './database.js';
 import { digestOf } from './olive-control-canonical.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
@@ -16,7 +17,10 @@ export type CancelOutcome = 'cancelled' | 'not_found';
 export interface InputJob {
   jobId: string;
   messageId: string;
+  guildId: string | null;
   channelId: string;
+  parentId: string | null;
+  scopeKind: Scope['kind'];
   actorId: string;
   sourceRef: string;
   sourceDigest: string;
@@ -64,17 +68,21 @@ const REF = /^front-raw\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-
 // 꼴이 틀린 행이 하나라도 있으면 표 전체를 읽지 못한 것으로 본다(모르는 행을 건너뛰고 판단하지 않는다).
 function inputOf(row: Record<string, unknown>): InputJob | undefined {
   const jobId = text(row.job_id, UUID4); const messageId = text(row.message_id, ID); const channelId = text(row.channel_id, ID);
+  const guildId = row.guild_id === null ? null : text(row.guild_id, ID); const parentId = row.parent_id === null ? null : text(row.parent_id, ID);
+  const scopeKind = row.scope_kind === 'thread' || row.scope_kind === 'channel' || row.scope_kind === 'dm' ? row.scope_kind : undefined;
   const actorId = text(row.actor_id, ID); const sourceRef = text(row.source_ref, REF); const sourceDigest = text(row.source_digest, DIGEST);
   const requestDigest = text(row.request_digest, DIGEST);
   const receivedAt = count(row.received_at, 0); const expiresAt = count(row.expires_at, 0); const stopGeneration = count(row.stop_generation, 0);
   const lastExpiresAt = count(row.last_expires_at, 0); const createdAt = count(row.created_at, 0);
   if (!jobId || !messageId || !channelId || !actorId || !sourceRef || !sourceDigest || !requestDigest) return undefined;
+  if (guildId === undefined || parentId === undefined || !scopeKind || (scopeKind === 'dm') !== (guildId === null)
+    || (scopeKind === 'thread') !== (parentId !== null)) return undefined;
   if (typeof receivedAt !== 'number' || typeof expiresAt !== 'number' || typeof stopGeneration !== 'number' || lastExpiresAt === undefined
     || typeof createdAt !== 'number' || expiresAt !== receivedAt + INPUT_RETENTION_MS) return undefined;
   if (row.state !== 'open' && row.state !== 'confirmed') return undefined;
   const outcome = row.outcome === null ? null : row.outcome === 'queued' || row.outcome === 'refused' || row.outcome === 'lapsed' ? row.outcome : undefined;
   if (outcome === undefined || (outcome === null) !== (row.state === 'open')) return undefined;
-  return { jobId, messageId, channelId, actorId, sourceRef, sourceDigest, receivedAt, expiresAt, stopGeneration, requestDigest,
+  return { jobId, messageId, guildId, channelId, parentId, scopeKind, actorId, sourceRef, sourceDigest, receivedAt, expiresAt, stopGeneration, requestDigest,
     state: row.state, outcome, lastExpiresAt, createdAt };
 }
 function cancelOf(row: Record<string, unknown>): CancelJob | undefined {
@@ -92,11 +100,15 @@ function all<T>(rows: Record<string, unknown>[], of: (row: Record<string, unknow
   return out.every((row): row is T => row !== undefined) ? out : null;
 }
 
-const INPUT_SELECT = 'SELECT job_id, message_id, channel_id, actor_id, source_ref, source_digest, received_at::text AS received_at,'
+const INPUT_SELECT = 'SELECT job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source_ref, source_digest, received_at::text AS received_at,'
   + ' expires_at::text AS expires_at, stop_generation::text AS stop_generation, request_digest, state, outcome,'
   + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at FROM front_input_jobs';
 const CANCEL_SELECT = 'SELECT job_id, input_job_id, message_id, request_digest, state, outcome, last_expires_at::text AS last_expires_at,'
   + ' created_at::text AS created_at FROM front_input_cancels';
+
+// 입력을 받은 대화 범위. 말 입구가 받은 Scope 그대로라 같은 권한 검사(PolicyGate.authorize)에 다시 넣을 수 있다.
+export const inputScope = (job: Pick<InputJob, 'guildId' | 'channelId' | 'parentId' | 'scopeKind'>): Scope =>
+  ({ guild: job.guildId, channel: job.channelId, parent: job.parentId, kind: job.scopeKind });
 
 // 질의 실패는 던진다(일시 장애는 부른 쪽이 다루게). 꼴이 틀린 행이면 null이다.
 export async function inputByMessage(db: Db, messageId: string): Promise<InputJob | null | undefined> {
@@ -106,14 +118,15 @@ export async function inputByMessage(db: Db, messageId: string): Promise<InputJo
 }
 
 // 입력 하나를 배정한다. 같은 메시지 행이 이미 있으면 쓰지 않고 false다(두 처리가 겹쳐도 하나). 부른 쪽은 다시 읽어 실제 행을 쓴다.
-export async function insertInput(db: Db, spec: { messageId: string; channelId: string; actorId: string; sourceRef: string; sourceDigest: string;
+export async function insertInput(db: Db, spec: { messageId: string; scope: Scope; actorId: string; sourceRef: string; sourceDigest: string;
   receivedAt: number; stopGeneration: number }, now: number, jobId: string = randomUUID()): Promise<boolean> {
   const expiresAt = spec.receivedAt + INPUT_RETENTION_MS;
   const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
-  const rows = (await db.query('INSERT INTO front_input_jobs(job_id,message_id,channel_id,actor_id,source,source_ref,source_digest,received_at,expires_at,'
-    + "stop_generation,request_digest,state,created_at) VALUES ($1,$2,$3,$4,'admin',$5,$6,$7,$8,$9,$10,'open',$11) ON CONFLICT (message_id) DO NOTHING RETURNING job_id",
-  [jobId, spec.messageId, spec.channelId, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
-    requestDigest, now])).rows;
+  const rows = (await db.query('INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,parent_id,scope_kind,actor_id,source,source_ref,source_digest,'
+    + "received_at,expires_at,stop_generation,request_digest,state,created_at) VALUES ($1,$2,$12,$3,$13,$14,$4,'admin',$5,$6,$7,$8,$9,$10,'open',$11)"
+    + ' ON CONFLICT (message_id) DO NOTHING RETURNING job_id',
+  [jobId, spec.messageId, spec.scope.channel, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
+    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind])).rows;
   return rows.length === 1;
 }
 
@@ -123,6 +136,10 @@ export async function openInputs(db: Db): Promise<InputJob[] | null> {
 }
 export async function openCancels(db: Db): Promise<CancelJob[] | null> {
   return all((await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE state = 'open' ORDER BY created_at, job_id`)).rows, cancelOf);
+}
+// 그 입력에 취소가 적혔는가(열렸든 확정됐든).
+export async function inputWithdrawn(db: Db, inputJobId: string): Promise<boolean> {
+  return (await db.query('SELECT 1 FROM front_input_cancels WHERE input_job_id = $1', [inputJobId])).rows.length > 0;
 }
 export async function inputById(db: Db, jobId: string): Promise<InputJob | null | undefined> {
   const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE job_id = $1`, [jobId])).rows;

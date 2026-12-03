@@ -144,7 +144,7 @@ export class FrontIntake {
     // 감독 갈래: 접수대가 있고, 관리 요청·조회가 아니고, 원장이 열렸을 때만. 링크 인사·보관소 준비는 접수대가 본다.
     // 본문의 정지 세대는 열린 원장의 세대다(기록 없음이면 0, 풀린 세대면 그 세대).
     const submitted = !action && !closed && !lookup && this.olive && ledger && ledger.state !== 'unreadable'
-      ? await this.olive.submit({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor, request, quoted,
+      ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
         stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0 }) === 'accepted' : false;
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,

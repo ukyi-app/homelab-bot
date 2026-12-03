@@ -8,11 +8,15 @@ import type { Database } from '../src/database.js';
 import { migrate } from '../src/database.js';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import type { PublisherConfig } from '../src/config.js';
+import { ScopeSchema } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { FRONT_TEXT, FrontIntake, cancelRequest } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskTimers, FrontRawPort } from '../src/front-olive-desk.js';
-import { INPUT_RETENTION_MS, cancelBody, inputBody, inputByMessage, insertCancel, insertInput, knownExecutionGeneration, openCancels, openInputs } from '../src/front-input-jobs.js';
+import { INPUT_RETENTION_MS, cancelBody, inputBody, inputByMessage, inputScope, insertCancel, insertInput, knownExecutionGeneration, openCancels, openInputs } from '../src/front-input-jobs.js';
+import { LINK_ENVELOPE_TTL_MS } from '../src/front-link-jobs.js';
+import { CLOCK_SKEW_MS } from '../src/olive-control-limits.js';
+import { PolicyGate } from '../src/policy.js';
 import type { InputJob } from '../src/front-input-jobs.js';
 import { frontRawBytes } from '../src/front-raw-bytes.js';
 import { FRONT_RAW_RETENTION_MS, FRONT_RAW_SEND_MARGIN_MS } from '../src/front-raw-store.js';
@@ -22,7 +26,7 @@ import { INPUT_SEND_MARGIN_MS, InputFollower, syncExecutionGeneration } from '..
 import type { InputChannel } from '../src/olive-link-input.js';
 import { startPublisher } from '../src/main.js';
 import type { LinkTimers } from '../src/olive-link.js';
-import { fixture, localDatabase } from './helpers.js';
+import { fixture, localDatabase, thread } from './helpers.js';
 import { publisherConfig } from './t20-harness.js';
 
 // O08 F10a 현관 말 → 감독 접수: 이관 033의 제약, B-F05 바이트·digest, 말 입구의 입력·취소 갈래와 조건, 링크의 싣기·조회·확정(수신 루프 밖),
@@ -113,7 +117,7 @@ test('이관 033: 032까지 있는 DB에 033만 더하고 세 표는 비어 있�
 
 test('이관 033 제약: 같은 메시지는 한 행, 지우기·비우기·식별 칸 고치기·확정 행 고치기·시한 내리기를 거절하고, 취소는 입력마다 하나다', async () => {
   const { db: d, pg } = await db();
-  const spec = { messageId: '5001', channelId: 'fixture-chat', actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: 1000, stopGeneration: 0 };
+  const spec = { messageId: '5001', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: 1000, stopGeneration: 0 };
   assert.equal(await insertInput(d, spec, 1), true);
   assert.equal(await insertInput(d, { ...spec, sourceRef: `front-raw/${randomUUID()}` }, 2), false);
   const row = (await inputByMessage(d, '5001'))!;
@@ -121,13 +125,22 @@ test('이관 033 제약: 같은 메시지는 한 행, 지우기·비우기·식�
   assert.equal(row.requestDigest, digestOf(inputBody(row)));
   await assert.rejects(d.query('DELETE FROM front_input_jobs'), /front_input_jobs_append_only/);
   await assert.rejects(pg.exec('TRUNCATE front_input_jobs CASCADE'), /front_input_jobs_append_only/);
-  for (const set of ["stop_generation=1", "source_ref='front-raw/00000000-0000-4000-8000-000000000001'", "message_id='5002'", "request_digest=repeat('b',64)", "channel_id='x'"]) {
+  for (const set of ["stop_generation=1", "source_ref='front-raw/00000000-0000-4000-8000-000000000001'", "message_id='5002'", "request_digest=repeat('b',64)", "channel_id='x'",
+    "guild_id='other-guild'", "parent_id='fixture-chat'", "scope_kind='dm'"]) {
     await assert.rejects(d.query(`UPDATE front_input_jobs SET ${set}`), /front_input_jobs_fixed/, set);
   }
   // 원문 칸은 없다. 만료는 받은 때 + 168시간이 아니면 행이 들어가지 않는다.
-  await assert.rejects(d.query("INSERT INTO front_input_jobs(job_id,message_id,channel_id,actor_id,source,source_ref,source_digest,received_at,expires_at,stop_generation,request_digest,state,created_at)"
-    + " VALUES ($1,'5003','c','a','admin',$2,repeat('a',64),1,2,0,repeat('a',64),'open',1)", [randomUUID(), `front-raw/${randomUUID()}`]));
-  await d.query('UPDATE front_input_jobs SET last_expires_at = 50');
+  const raw = (id: string, scope: { guild: string | null; parent: string | null; kind: string }, expiresAt = 1 + INPUT_RETENTION_MS) =>
+    d.query("INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,parent_id,scope_kind,actor_id,source,source_ref,source_digest,received_at,expires_at,"
+      + "stop_generation,request_digest,state,created_at) VALUES ($1,$2,$3,'c',$4,$5,'a','admin',$6,repeat('a',64),1,$7,0,repeat('a',64),'open',1)",
+    [randomUUID(), id, scope.guild, scope.parent, scope.kind, `front-raw/${randomUUID()}`, expiresAt]);
+  await assert.rejects(raw('5003', { guild: 'g', parent: null, kind: 'channel' }, 2), /check constraint/);
+  // 대화 범위의 종류와 빈 칸의 짝: DM만 서버가 없고, 스레드만 부모가 있다. 종류는 Scope의 셋뿐이다.
+  for (const [id, scope] of [['5004', { guild: 'g', parent: null, kind: 'dm' }], ['5005', { guild: null, parent: null, kind: 'channel' }],
+    ['5006', { guild: 'g', parent: null, kind: 'thread' }], ['5007', { guild: 'g', parent: 'p', kind: 'channel' }], ['5008', { guild: null, parent: 'p', kind: 'dm' }],
+    ['5009', { guild: 'g', parent: null, kind: 'group' }]] as const) {
+    await assert.rejects(raw(id, scope), /check constraint/, id);
+  }  await d.query('UPDATE front_input_jobs SET last_expires_at = 50');
   await assert.rejects(d.query('UPDATE front_input_jobs SET last_expires_at = 40'), /front_input_jobs_expiry/);
   assert.equal(await insertCancel(d, { inputJobId: row.jobId, messageId: '5010' }, 3), true);
   assert.equal(await insertCancel(d, { inputJobId: row.jobId, messageId: '5011' }, 4), false);
@@ -229,6 +242,51 @@ test('보관소 실패: put이 실패하면 받을 수 없음 안내, 행 0, 경
   assert.match(h.desk.metrics(), /homelab_bot_front_input_ready 0/);
 });
 
+test('033 대화 범위: 스레드·채널·DM에서 받은 입력 행만으로 Scope를 다시 만들면 ScopeSchema를 지나고 같은 권한 검사를 통과한다', async () => {
+  const h = await intake();
+  const policy = await h.f.gate.current();
+  const gate = PolicyGate.fixed({ ...policy, dmEnabled: true }, h.d.db, h.f.now);
+  const front = new FrontIntake(h.f.store, gate, h.f.reader, undefined, () => {}, h.desk);
+  const dm: Scope = { kind: 'dm', guild: null, channel: 'fixture-dm', parent: null };
+  for (const scope of [thread, chat, dm]) {
+    const message = say('부탁 하나', { scope });
+    assert.equal((await front.receive(message)).outcome, 'submitted', scope.kind);
+    const row = (await inputByMessage(h.d.db, message.id))!;
+    const rebuilt = ScopeSchema.parse(inputScope(row));
+    assert.deepEqual(rebuilt, scope);
+    await gate.authorize(row.actorId, rebuilt);
+  }
+  // 다시 만든 범위로도 지금 입구처럼 거절된다: DM이 꺼진 정책에서는 DM 행의 범위가 통과하지 않는다.
+  const dmRow = (await openInputs(h.d.db))!.find(r => r.scopeKind === 'dm')!;
+  await assert.rejects(h.f.gate.authorize(dmRow.actorId, inputScope(dmRow)), /denied/);
+});
+
+test('행 넣기 예외: 커밋된 뒤의 예외면 원문을 남기고, 행이 없으면 잊고, 다시 읽기도 실패하면 잊지 않는다', async () => {
+  for (const [mode, kept] of [['after', true], ['before', false], ['reread', true]] as const) {
+    const { db: real } = await db();
+    let thrown = false;
+    const faulty = { query: (async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith('INSERT INTO front_input_jobs')) {
+        // 커밋 응답 전에 연결이 끊긴 것처럼: 서버에서는 들어갔을 수도(after·reread), 아닐 수도(before) 있다.
+        if (mode !== 'before') await real.query(sql, params);
+        thrown = true;
+        throw new Error('connection_lost');
+      }
+      if (mode === 'reread' && thrown) throw new Error('connection_lost');
+      return real.query(sql, params);
+    }) as Database['query'] };
+    const store = fakeStore();
+    const desk = new FrontOliveDesk(faulty, store.port, () => 1_800_000_000_000, () => {}, manualTimers().timers);
+    desk.attach({ agreed: () => true, kickInputs: () => {} });
+    desk.start();
+    await waitFor(() => desk.ready());
+    await assert.rejects(desk.submit({ messageId: '6201', actorId: OWNER, scope: chat, request: '부탁 하나', quoted: [], stopGeneration: 0 }), /connection_lost/, mode);
+    const rows = (await real.query<{ source_ref: string }>('SELECT source_ref FROM front_input_jobs')).rows;
+    assert.equal(rows.length, mode === 'before' ? 0 : 1, mode);
+    assert.equal(store.state.forgets.length, kept ? 0 : 1, mode);
+  }
+});
+
 // ---- 취소 갈래
 
 test('취소: 인용 밖 "아니"만 같은 대화·같은 사람의 마지막 부탁을 가리키고, 정지 안내보다 먼저이며, 두 번째는 새 행이 없다', async () => {
@@ -280,17 +338,17 @@ function channel(reply: (sent: Sent) => Record<string, unknown> | null) {
 const status = (s: Sent, state: Record<string, unknown>) => ({ in_reply_to: 'x', job_id: s.body.job_id, action: s.action === 'job_lookup' ? s.body.action : s.action,
   request_digest: (s.job as { request_digest: string }).request_digest, status: state });
 const confirmed = (outcome: string) => (s: Sent) => status(s, { state: 'confirmed', result: { outcome } });
-async function follower(d: Database, reply: (sent: Sent) => Record<string, unknown> | null, now = { t: 1_800_000_000_000 }) {
+async function follower(d: Pick<Database, 'query'>, reply: (sent: Sent) => Record<string, unknown> | null, now = { t: 1_800_000_000_000 }) {
   const { sent, ch } = channel(reply);
   const forgets: string[] = [];
   const logs: string[] = [];
   const f = new InputFollower({ db: d, log: event => { logs.push(event); }, now: () => now.t, resendMinMs: 0, resendMaxMs: 0,
     forget: async ref => { forgets.push(ref); } }, ch);
   const drive = async () => { f.kick(); await f.settled(); };
-  return { sent, forgets, logs, drive, now };
+  return { sent, forgets, logs, drive, now, f };
 }
 async function seed(d: Database, messageId = '6001', receivedAt = 1_800_000_000_000, stopGeneration = 0): Promise<InputJob> {
-  await insertInput(d, { messageId, channelId: 'fixture-chat', actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt, stopGeneration }, receivedAt);
+  await insertInput(d, { messageId, scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt, stopGeneration }, receivedAt);
   return (await inputByMessage(d, messageId))!;
 }
 const stateOf = async (d: Database, table: string, jobId: string) =>
@@ -344,22 +402,124 @@ test('따라잡기: 접수가 닫혔으면 싣지 않고, 실은 적 없이 세�
   assert.deepEqual(await stateOf(d, 'front_input_jobs', sentJob.jobId), { state: 'confirmed', outcome: 'lapsed' });
 });
 
-test('따라잡기: 취소는 그 입력을 실은 뒤에 input_cancel로 싣고(정지 중에도), cancelled를 적는다', async () => {
+test('따라잡기: 취소는 감독이 입력을 queued로 확정한 뒤에만 input_cancel로 싣고(정지 중에도) cancelled를 적는다', async () => {
   const { db: d } = await db();
   const job = await seed(d);
+  // 감독은 입력을 받았지만 답이 없었다(시한). 그 뒤 취소가 적히고 접수가 닫혔다.
+  const sup = { lookup: 'pending' as 'pending' | 'queued' };
+  const f = await follower(d, s => s.action === 'input_cancel' ? confirmed('cancelled')(s)
+    : s.action === 'job_lookup' ? (sup.lookup === 'queued' ? confirmed('queued')(s) : status(s, { state: 'pending' })) : null);
+  await f.drive();
+  assert.deepEqual(f.sent.map(s => s.action), ['input_submit']);
   await insertCancel(d, { inputJobId: job.jobId, messageId: '6100' }, 1_800_000_000_001);
   const [cancel] = (await openCancels(d))!;
   await d.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,$2,1)', ['stop_prepared', 'cli']);
-  const f = await follower(d, s => s.action === 'input_cancel' ? confirmed('cancelled')(s) : null);
+  // 입력이 아직 열렸으면(감독이 pending) 취소를 싣지 않는다. 입력도 다시 싣지 않고 묻기만 한다.
   await f.drive();
-  // 입력은 접수가 닫혀 아직 싣지 않았다. 취소도 기다린다.
-  assert.equal(f.sent.length, 0);
-  await d.query('UPDATE front_input_jobs SET last_expires_at = 1');
+  assert.deepEqual(f.sent.map(s => s.action), ['input_submit', 'job_lookup']);
+  assert.deepEqual(await stateOf(d, 'front_input_cancels', cancel!.jobId), { state: 'open', outcome: null });
+  // 감독이 queued라 답하면 그 뒤에 취소를 싣는다. 취소는 세대가 없어 정지 중에도 싣는다.
+  sup.lookup = 'queued';
   await f.drive();
-  // 실었던 입력은 접수가 닫혀 다시 싣지 않고 job_lookup으로 묻는다. 취소는 세대가 없어 정지 중에도 싣는다.
-  assert.deepEqual(f.sent.map(s => s.action), ['job_lookup', 'input_cancel']);
-  assert.deepEqual(f.sent[1]!.body, { job_id: cancel!.jobId, input_job_id: job.jobId });
+  assert.deepEqual(f.sent.map(s => s.action), ['input_submit', 'job_lookup', 'job_lookup', 'input_cancel']);
+  assert.deepEqual(f.sent[3]!.body, { job_id: cancel!.jobId, input_job_id: job.jobId });
+  assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'confirmed', outcome: 'queued' });
   assert.deepEqual(await stateOf(d, 'front_input_cancels', cancel!.jobId), { state: 'confirmed', outcome: 'cancelled' });
+  assert.deepEqual(f.forgets, []);
+});
+
+test('따라잡기: 한 번도 싣지 않은 입력에 취소가 적히면 싣지 않고 lapsed로 끝내고 원문을 잊으며, 취소도 싣지 않고 not_found다', async () => {
+  const { db: d } = await db();
+  const job = await seed(d);
+  await insertCancel(d, { inputJobId: job.jobId, messageId: '6101' }, 1_800_000_000_001);
+  const [cancel] = (await openCancels(d))!;
+  const f = await follower(d, confirmed('queued'));
+  await f.drive();
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'confirmed', outcome: 'lapsed' });
+  assert.deepEqual(await stateOf(d, 'front_input_cancels', cancel!.jobId), { state: 'confirmed', outcome: 'not_found' });
+  assert.deepEqual(f.forgets, [job.sourceRef]);
+});
+
+test('따라잡기: 입력이 답 없이 거절된 뒤 취소가 적히고 감독이 회복해 그 입력을 모르면, 입력을 다시 싣지 않고 봉투 시한 뒤 lapsed이며 취소는 싣지 않는다', async () => {
+  const { db: d } = await db();
+  const job = await seed(d);
+  // 가짜 감독: 복원 중에는 input_submit을 답 없이 거절하고, input_cancel은 세대가 없어 받는다(모르는 입력이면 not_found).
+  const sup = { restoring: true, inputs: new Set<unknown>() };
+  const now = { t: 1_800_000_000_000 };
+  const f = await follower(d, s => {
+    if (s.action === 'input_submit') {
+      if (sup.restoring) return null;
+      sup.inputs.add(s.body.job_id);
+      return confirmed('queued')(s);
+    }
+    if (s.action === 'input_cancel') return confirmed(sup.inputs.has(s.body.input_job_id) ? 'cancelled' : 'not_found')(s);
+    return sup.inputs.has(s.body.job_id) ? confirmed('queued')(s) : status(s, { state: 'unknown' });
+  }, now);
+  await f.drive();
+  await insertCancel(d, { inputJobId: job.jobId, messageId: '6102' }, now.t + 1);
+  const [cancel] = (await openCancels(d))!;
+  sup.restoring = false;
+  // 감독이 모른다고 답해도 봉투 시한(+허용폭) 전에는 끝내지 않는다(옛 봉투가 아직 받아들여질 수 있다).
+  await f.drive(); await f.drive();
+  assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'open', outcome: null });
+  now.t += LINK_ENVELOPE_TTL_MS + CLOCK_SKEW_MS;
+  await f.drive();
+  assert.deepEqual(f.sent.map(s => s.action), ['input_submit', 'job_lookup', 'job_lookup', 'job_lookup']);
+  assert.equal(sup.inputs.size, 0);
+  assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'confirmed', outcome: 'lapsed' });
+  assert.deepEqual(await stateOf(d, 'front_input_cancels', cancel!.jobId), { state: 'confirmed', outcome: 'not_found' });
+  assert.deepEqual(f.forgets, [job.sourceRef]);
+});
+
+test('따라잡기: lapsed 판정은 job_lookup을 묻기 직전 시각으로 한다(답이 늦게 와 그 사이 시한이 지나도 끝내지 않는다)', async () => {
+  const { db: d } = await db();
+  const job = await seed(d);
+  const now = { t: 1_800_000_000_000 };
+  const late = { ms: 0 };
+  const f = await follower(d, s => {
+    if (s.action !== 'job_lookup') return null;
+    now.t += late.ms;
+    return status(s, { state: 'unknown' });
+  }, now);
+  await f.drive();
+  const deadline = (await inputByMessage(d, job.messageId))!.lastExpiresAt! + CLOCK_SKEW_MS;
+  // 세대가 바뀌어 다시 실을 수 없다.
+  for (const phase of ['stop_prepared', 'stopped', 'release_prepared', 'released']) {
+    await d.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,$2,1)', [phase, 'cli']);
+  }
+  now.t = deadline - 1;
+  late.ms = 5_000;
+  await f.drive();
+  assert.deepEqual(f.sent.map(s => s.action), ['input_submit', 'job_lookup']);
+  assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'open', outcome: null });
+  late.ms = 0;
+  await f.drive();
+  assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'confirmed', outcome: 'lapsed' });
+});
+
+test('따라잡기 박자: 열린 행이 없으면 박자(poll)는 표를 읽지 않고, 열린 행이 남은 동안만 다시 돈다. kick은 늘 돈다', async () => {
+  const { db: d } = await db();
+  let reads = 0;
+  const counted = { query: (async (sql: string, params?: unknown[]) => {
+    if (sql.includes('front_input_jobs') || sql.includes('front_input_cancels')) reads++;
+    return d.query(sql, params);
+  }) as Database['query'] };
+  const h = await follower(counted, () => null);
+  const tick = async () => { h.f.poll(); await h.f.settled(); };
+  await tick();
+  const idle = reads;
+  assert.ok(idle > 0);
+  await tick(); await tick();
+  assert.equal(reads, idle);
+  // 새 행은 접수대의 kick으로 실린다. 답이 없어 열린 채 남으면 박자가 다시 돈다(job_lookup으로 잇는다).
+  await seed(d);
+  await h.drive();
+  assert.deepEqual(h.sent.map(s => s.action), ['input_submit']);
+  const before = reads;
+  await tick();
+  assert.ok(reads > before);
+  assert.deepEqual(h.sent.map(s => s.action), ['input_submit', 'job_lookup']);
 });
 
 // ---- 실행 세대 영속
@@ -380,6 +540,24 @@ test('실행 세대: 본 값을 033에 더 높은 값만 적고, 작은 답은 �
   assert.deepEqual(await syncExecutionGeneration(deps, async () => 6), { known: true, current: 7, prepared: null });
   assert.equal((await d.query<{ generation: string }>('SELECT generation::text AS generation FROM front_execution_generation')).rows[0]!.generation, '3');
   assert.deepEqual(await syncExecutionGeneration(deps, async () => 9), { known: true, current: 9, prepared: null });
+  assert.equal((await d.query<{ generation: string }>('SELECT generation::text AS generation FROM front_execution_generation')).rows[0]!.generation, '9');
+});
+
+test('실행 세대: 아는 값을 읽지 못한 바퀴에서는 감독 답으로 권위 값을 정하지 않고(모름) 적지도 않으며, 다음 바퀴에 다시 정한다', async () => {
+  const { db: d } = await db();
+  await d.query('INSERT INTO front_execution_generation(singleton,generation,observed_at) VALUES (true,9,1)');
+  const logs: string[] = [];
+  let down = true;
+  const flaky = { query: (async (sql: string, params?: unknown[]) => {
+    if (down) throw new Error('connection_lost');
+    return d.query(sql, params);
+  }) as Database['query'] };
+  const deps = { db: flaky, log: (event: string) => { logs.push(event); }, now: () => 5 };
+  // 되돌린 감독 장부의 작은 답(4)을 받아도 이 연결의 권위 값이 되지 않는다.
+  assert.deepEqual(await syncExecutionGeneration(deps, async () => 4), { known: false });
+  assert.deepEqual(logs, ['olive_link_execution_unreadable']);
+  down = false;
+  assert.deepEqual(await syncExecutionGeneration(deps, async () => 4), { known: true, current: 9, prepared: null });
   assert.equal((await d.query<{ generation: string }>('SELECT generation::text AS generation FROM front_execution_generation')).rows[0]!.generation, '9');
 });
 
@@ -510,7 +688,7 @@ test('실제 PostgreSQL: 033 이관, 두 연결이 같은 메시지를 동시에
     assert.equal(ran.at(-1), 33);
     const version = (await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v;
     assert.match(version, /^18\./);
-    const spec = (ref: string) => ({ messageId: '9001', channelId: 'fixture-chat', actorId: OWNER, sourceRef: ref, sourceDigest: 'f'.repeat(64), receivedAt: 1000, stopGeneration: 0 });
+    const spec = (ref: string) => ({ messageId: '9001', scope: chat, actorId: OWNER, sourceRef: ref, sourceDigest: 'f'.repeat(64), receivedAt: 1000, stopGeneration: 0 });
     // 두 연결이 같은 메시지를 동시에 넣는다(각자 다른 원문 참조·job_id). 하나만 들어가고 다른 쪽은 false다.
     for (let round = 0; round < 20; round++) {
       const message = String(9100 + round);

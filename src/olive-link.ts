@@ -477,7 +477,7 @@ export class OliveLink {
       }
     }
     if (conn.handshake !== 'none') conn.follower.kick();
-    if (conn.handshake === 'agreed') conn.inputs.kick();
+    if (conn.handshake === 'agreed') conn.inputs.poll();
   }
 
   // 접수대(front-olive-desk.ts)가 보는 면. 새 입력은 지금 연결이 인사를 마쳤고 정책이 같을 때만 배정한다.

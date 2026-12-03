@@ -7,13 +7,17 @@ BEGIN;
 -- 입력 하나 = Discord 메시지 하나 = 한 행(message_id UNIQUE). 같은 메시지가 다시 오면(Gateway 재전달, 재시작 뒤 대조) 새 행·새 원문을 만들지 않고
 -- 이 행의 job_id·참조·digest·만료를 그대로 쓴다. 본문(job_id, stop_generation, source, source_ref)은 첫 배정 때 굳는다:
 -- 재전달은 같은 본문이고, 정지 세대가 바뀐 뒤에는 옛 본문이 계약에서 거절되므로 같은 job_id·request_digest의 job_lookup으로만 묻는다.
--- outcome: queued·refused는 감독이 확정한 결과, lapsed는 현관이 적는 끝이다(세대가 바뀌었거나 원문이 전송 여유 안으로 들어와 다시 보낼 수 없고,
--- 감독도 그 작업을 모른다고 답했으며 실은 봉투가 모두 시한을 지났다. 한 번도 싣지 않았으면 물을 것 없이 lapsed다).
+-- outcome: queued·refused는 감독이 확정한 결과, lapsed는 현관이 적는 끝이다(세대가 바뀌었거나 원문이 전송 여유 안으로 들어왔거나 취소가 적혀
+-- 다시 보내지 않고, 감독도 그 작업을 모른다고 답했으며 실은 봉투가 모두 시한을 지났다. 한 번도 싣지 않았으면 물을 것 없이 lapsed다).
 CREATE TABLE IF NOT EXISTS front_input_jobs (
   job_id text PRIMARY KEY CHECK (job_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
   message_id text NOT NULL UNIQUE CHECK (message_id ~ '^[0-9A-Za-z_-]{1,64}$'),
-  -- 받은 대화(채널·스레드·DM의 채널 ID)와 보낸 사람. 취소가 같은 대화·같은 사람의 입력만 고르는 데 쓴다.
+  -- 받은 대화 범위(src/contracts.ts Scope의 네 칸과 같다)와 보낸 사람. 원문 조회 응답이 다른 표나 Discord 없이 이 행만으로 Scope를 다시 만들어
+  -- 지금 입구와 같은 권한 검사(src/policy.ts authorize)를 하게 둔다. 취소는 channel_id·actor_id로 같은 대화·같은 사람의 입력을 고른다.
+  guild_id text CHECK (guild_id ~ '^[0-9A-Za-z_-]{1,64}$'),
   channel_id text NOT NULL CHECK (channel_id ~ '^[0-9A-Za-z_-]{1,64}$'),
+  parent_id text CHECK (parent_id ~ '^[0-9A-Za-z_-]{1,64}$'),
+  scope_kind text NOT NULL CHECK (scope_kind IN ('thread','channel','dm')),
   actor_id text NOT NULL CHECK (actor_id ~ '^[0-9A-Za-z_-]{1,64}$'),
   -- 지금은 관리자 요청만 낸다. 경보 출처 입력은 이 조각 밖이라 넓힐 때 CHECK를 바꾸는 이관을 둔다.
   source text NOT NULL CHECK (source IN ('admin')),
@@ -32,14 +36,19 @@ CREATE TABLE IF NOT EXISTS front_input_jobs (
   created_at bigint NOT NULL CHECK (created_at >= 0),
   settled_at bigint CHECK (settled_at >= 0),
   CHECK ((state = 'confirmed') = (outcome IS NOT NULL)),
-  CHECK ((state = 'confirmed') = (settled_at IS NOT NULL))
+  CHECK ((state = 'confirmed') = (settled_at IS NOT NULL)),
+  -- 종류와 빈 칸의 짝은 권한 검사가 받아들이는 꼴과 같다: DM만 서버가 없고, 스레드만 부모 채널이 있다. 입력은 그 검사를 지난 말에서만 배정된다.
+  CHECK ((scope_kind = 'dm') = (guild_id IS NULL)),
+  CHECK ((scope_kind = 'thread') = (parent_id IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS front_input_jobs_open ON front_input_jobs (created_at) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS front_input_jobs_conversation ON front_input_jobs (channel_id, actor_id, received_at);
 
 -- 취소 하나 = 한 행. 입력 행에 끼우지 않는다: 입력 행은 확정되면 어느 칸도 바뀌지 않는데, 취소는 입력이 확정된 뒤에도 온다.
 -- 입력 하나에 취소는 하나다(input_job_id UNIQUE). 같은 메시지의 재전달도 새 행을 만들지 않는다(message_id UNIQUE).
--- outcome은 감독이 확정한 결과뿐이다. cancelled는 "감독 장부가 그 입력에 취소를 적었다"이고 이미 도는 실행이 멈췄다는 뜻이 아니다.
+-- 취소는 입력이 queued로 확정된 뒤에만 싣고, outcome은 그때 감독이 확정한 결과다. cancelled는 "감독 장부가 그 입력에 취소를 적었다"이고
+-- 이미 도는 실행이 멈췄다는 뜻이 아니다. 입력이 refused·lapsed로 끝났으면 싣지 않고 현관이 not_found를 적는다: 감독 큐에 그 입력이 없어
+-- 취소할 것이 없다는 같은 뜻이고, 감독이 답한 not_found와는 입력 행의 끝 값(refused·lapsed)으로 가른다.
 CREATE TABLE IF NOT EXISTS front_input_cancels (
   job_id text PRIMARY KEY CHECK (job_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
   input_job_id text NOT NULL UNIQUE REFERENCES front_input_jobs (job_id),
@@ -67,6 +76,7 @@ BEGIN
     RAISE EXCEPTION 'front_input_jobs_settled' USING ERRCODE = 'IJ001';
   END IF;
   IF NEW.job_id IS DISTINCT FROM OLD.job_id OR NEW.message_id IS DISTINCT FROM OLD.message_id OR NEW.channel_id IS DISTINCT FROM OLD.channel_id
+    OR NEW.guild_id IS DISTINCT FROM OLD.guild_id OR NEW.parent_id IS DISTINCT FROM OLD.parent_id OR NEW.scope_kind IS DISTINCT FROM OLD.scope_kind
     OR NEW.actor_id IS DISTINCT FROM OLD.actor_id OR NEW.source IS DISTINCT FROM OLD.source OR NEW.source_ref IS DISTINCT FROM OLD.source_ref
     OR NEW.source_digest IS DISTINCT FROM OLD.source_digest OR NEW.received_at IS DISTINCT FROM OLD.received_at
     OR NEW.expires_at IS DISTINCT FROM OLD.expires_at OR NEW.stop_generation IS DISTINCT FROM OLD.stop_generation

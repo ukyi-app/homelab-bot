@@ -4,7 +4,7 @@
 // 정지 따라잡기(olive-link-stop.ts)와 달리 원장 표 잠금을 쥐지 않는다: 입력은 감독에 주는 권위 답이 아니고, 감독이 받는 순간 자기 접수·정지 세대로
 // 다시 거른다(intake_closed·generation_mismatch). 싣기 직전에 원장을 다시 읽어 접수가 열렸고 세대가 본문과 같을 때만 싣는다.
 import { CLOCK_SKEW_MS } from './olive-control-limits.js';
-import { cancelBody, inputBody, inputById, knownExecutionGeneration, openCancels, openInputs, raiseExecutionGeneration, raiseSent, settleJob } from './front-input-jobs.js';
+import { cancelBody, inputBody, inputById, inputWithdrawn, knownExecutionGeneration, openCancels, openInputs, raiseExecutionGeneration, raiseSent, settleJob } from './front-input-jobs.js';
 import type { CancelJob, InputJob, InputTable } from './front-input-jobs.js';
 import { LINK_ENVELOPE_TTL_MS } from './front-link-jobs.js';
 import type { Database } from './database.js';
@@ -51,6 +51,10 @@ export class InputFollower {
   readonly #wait = new Map<string, { at: number; gap: number }>();
   // 이 연결에서 이미 실은 작업. 실은 뒤에는 같은 본문을 다시 싣지 않고 job_lookup으로 묻는다(재연결하면 새 따라잡기라 다시 싣는다).
   readonly #sent = new Set<string>();
+  // 지난 바퀴가 열린 행을 남겼거나 표를 읽지 못했는가. 박자는 이때만 다시 돌린다(poll). 새 행은 접수대가 kick으로 알리고(kickInputs),
+  // 인사 뒤에는 새 따라잡기가 처음부터 돈다. 함정: 할 일 없이 박자마다 표를 읽으면 같은 DB를 쓰는 정지 따라잡기·받기 줄의 원장 읽기가
+  // 그만큼 밀려, 느린 환경에서 job_lookup 답이 시한을 넘겨 연결이 닫힌다.
+  #pending = true;
 
   constructor(private readonly deps: InputFollowerDeps, private readonly channel: InputChannel) {}
 
@@ -62,10 +66,13 @@ export class InputFollower {
       do {
         this.#again = false;
         try { await this.#drive(); }
-        catch (error) { this.deps.log('olive_link_input_failed', { error: error instanceof Error ? error.name : 'unknown' }); }
+        catch (error) { this.#pending = true; this.deps.log('olive_link_input_failed', { error: error instanceof Error ? error.name : 'unknown' }); }
       } while (this.#again && !this.channel.closed());
     })().finally(() => { this.#running = null; });
   }
+
+  // 박자의 깨움. 남은 일이 있을 때만 kick한다.
+  poll(): void { if (this.#pending) this.kick(); }
 
   settled(): Promise<void> { return this.#running ?? Promise.resolve(); }
 
@@ -73,7 +80,8 @@ export class InputFollower {
   async #drive(): Promise<void> {
     if (!this.channel.agreed()) return;
     const [inputs, cancels] = await Promise.all([openInputs(this.deps.db), openCancels(this.deps.db)]);
-    if (!inputs || !cancels) { this.deps.log('olive_link_input_unreadable'); return; }
+    if (!inputs || !cancels) { this.#pending = true; this.deps.log('olive_link_input_unreadable'); return; }
+    this.#pending = inputs.length + cancels.length > 0;
     const items: ({ kind: 'input'; job: InputJob } | { kind: 'cancel'; job: CancelJob })[] = [
       ...inputs.map(job => ({ kind: 'input' as const, job })), ...cancels.map(job => ({ kind: 'cancel' as const, job }))];
     items.sort((a, b) => a.job.createdAt - b.job.createdAt || (a.kind === b.kind ? 0 : a.kind === 'input' ? -1 : 1));
@@ -91,35 +99,44 @@ export class InputFollower {
     const ledger = await readStopLedger(this.deps.db);
     const generation = openGeneration(ledger);
     const sendable = now < job.expiresAt && job.expiresAt - now > INPUT_SEND_MARGIN_MS;
-    // 같은 본문을 실을 수 있는 동안: 원장이 열렸고, 세대가 본문과 같고, 원문 만료까지 전송 여유가 남았다.
-    if (generation === job.stopGeneration && sendable && !this.#sent.has(job.jobId)) {
+    // 취소가 적힌 입력은 감독에 새로 넣지 않는다(관리자가 거둔 부탁). 실은 적이 있으면 묻기만 하고, 감독이 큐에 넣었다고 답하면
+    // 그 뒤 취소가 실린다. 감독이 모르면 봉투 시한이 지난 뒤 lapsed로 끝낸다.
+    const withdrawn = await inputWithdrawn(this.deps.db, job.jobId);
+    // 같은 본문을 실을 수 있는 동안: 취소가 없고, 원장이 열렸고, 세대가 본문과 같고, 원문 만료까지 전송 여유가 남았다.
+    if (!withdrawn && generation === job.stopGeneration && sendable && !this.#sent.has(job.jobId)) {
       return this.#send('front_input_jobs', job.jobId, 'input_submit', inputBody(job), job.requestDigest, outcome => outcome === 'queued' || outcome === 'refused', job);
     }
-    // 한 번도 싣지 않았는데 다시는 같은 본문을 실을 수 없다(세대가 바뀌었거나 원문이 여유 안으로 들어왔다): 감독은 그 작업을 모른다.
-    const stale = (generation !== null && generation !== job.stopGeneration) || !sendable;
+    // 한 번도 싣지 않았는데 다시는 같은 본문을 싣지 않는다(취소가 적혔거나 세대가 바뀌었거나 원문이 여유 안으로 들어왔다): 감독은 그 작업을 모른다.
+    const stale = withdrawn || (generation !== null && generation !== job.stopGeneration) || !sendable;
     if (job.lastExpiresAt === null) {
       if (stale) return this.#settle('front_input_jobs', job.jobId, 'lapsed', job);
       return 'waiting';
     }
     // 실은 적이 있으면 같은 job_id·request_digest로 묻는다(세대가 바뀐 뒤의 재전달은 옛 세대라 거절되므로 v2 규칙대로 조회).
-    const reply = await this.#lookup(job.jobId, 'input_submit', job.requestDigest);
+    // unknown은 물은 때의 사실이라 시한 비교도 묻기 직전 시각으로 한다. 답을 받은 뒤의 시각이면 답이 늦는 사이 시한이 지나
+    // 그 사이 받아들여진 옛 봉투를 놓친다.
+    const askedAt = this.deps.now();
+    const reply = await this.#lookup(job.jobId, 'input_submit', job.requestDigest, askedAt);
     if (reply === 'lost') return 'lost';
     const result = settledOutcome(reply, ['queued', 'refused']);
     if (result) return this.#settle('front_input_jobs', job.jobId, result, job);
-    // 감독이 모르고, 다시 같은 본문을 실을 수 없고, 실은 봉투가 모두 감독 시계로도 시한을 지났다: 앞으로도 큐에 들 수 없다.
-    if (isUnknown(reply) && stale && job.lastExpiresAt + CLOCK_SKEW_MS <= this.deps.now()) return this.#settle('front_input_jobs', job.jobId, 'lapsed', job);
+    // 감독이 모르고, 다시 같은 본문을 싣지 않으며, 실은 봉투가 모두 감독 시계로도 시한을 지났다: 앞으로도 큐에 들 수 없다.
+    if (isUnknown(reply) && stale && job.lastExpiresAt + CLOCK_SKEW_MS <= askedAt) return this.#settle('front_input_jobs', job.jobId, 'lapsed', job);
     // 감독이 모르지만 같은 본문을 다시 실을 수 있으면 이 연결에서도 다시 싣는다.
     if (isUnknown(reply) && !stale) this.#sent.delete(job.jobId);
     this.#backoff(job.jobId);
     return 'waiting';
   }
 
-  // 취소는 그 입력을 한 번이라도 실었거나 그 입력이 끝난 뒤에만 싣는다(감독이 입력보다 취소를 먼저 받으면 not_found로 끝난다).
-  // 세대를 싣지 않으므로 접수가 닫혀도 같은 본문을 다시 실을 수 있다.
+  // 취소는 감독이 그 입력을 queued로 확정한 뒤에만 싣는다. 실었다는 것만으로는 감독이 받았는지 모른다: 감독이 입력만 답 없이 거절하는 구간
+  // (복원 1단계·접수 닫힘)에도 취소는 받으므로, 먼저 실린 취소가 not_found로 굳고 입력은 뒤에 queued가 될 수 있다.
+  // 열린 입력은 #input이 새로 싣지 않고 끝을 정한다. 세대를 싣지 않으므로 접수가 닫혀도 같은 본문을 다시 실을 수 있다.
   async #cancel(job: CancelJob): Promise<'settled' | 'waiting' | 'lost'> {
     const input = await inputById(this.deps.db, job.inputJobId);
     if (!input) { this.deps.log('olive_link_input_unreadable'); return 'waiting'; }
-    if (input.state === 'open' && input.lastExpiresAt === null) return 'waiting';
+    if (input.state === 'open') return 'waiting';
+    // 감독 큐에 들지 않은 입력(refused·lapsed)에는 취소할 것이 없다. 싣지 않고 not_found로 끝낸다(033 front_input_cancels 주석).
+    if (input.state === 'confirmed' && input.outcome !== 'queued') return this.#settle('front_input_cancels', job.jobId, 'not_found');
     if (!this.#sent.has(job.jobId)) {
       return this.#send('front_input_cancels', job.jobId, 'input_cancel', cancelBody(job), job.requestDigest, outcome => outcome === 'cancelled' || outcome === 'not_found');
     }
@@ -152,8 +169,8 @@ export class InputFollower {
     return 'waiting';
   }
 
-  async #lookup(jobId: string, action: string, requestDigest: string): Promise<Reply> {
-    const pending = this.channel.request('job_lookup', { job_id: jobId, action, request_digest: requestDigest }, refOf(jobId, action, requestDigest), this.deps.now());
+  async #lookup(jobId: string, action: string, requestDigest: string, issuedAt = this.deps.now()): Promise<Reply> {
+    const pending = this.channel.request('job_lookup', { job_id: jobId, action, request_digest: requestDigest }, refOf(jobId, action, requestDigest), issuedAt);
     if (pending === null) return 'lost';
     return pending;
   }
@@ -187,10 +204,12 @@ function settledOutcome<T extends string>(reply: Reply, names: readonly T[]): T 
 // 인사가 agreed가 될 때마다 감독의 실행 세대를 묻고, 받은 값을 아는 값과 v2 받아들이기 규칙으로 합쳐 더 높은 값만 033에 적는다.
 // 아는 값 = 033 행과 032 released 확정 행의 최댓값(front-input-jobs.ts knownExecutionGeneration). 작은 답은 낮추지 않고 기록만 남긴다.
 // 돌려주는 값은 이 연결이 받은 봉투를 검증할 실행 세대 권위 값이다(모르면 known: false).
+// 아는 값을 읽지 못한 바퀴에서는 정하지 않고 모름을 돌려준다(묻지도 않는다): 아는 값 없이 받으면 되돌린 감독 장부의 작은 답이 권위 값이 되어
+// 옛 실행의 봉투가 검증을 지난다. 다음 인사·재대조 때 다시 정한다.
 export async function syncExecutionGeneration(deps: Pick<InputFollowerDeps, 'db' | 'log' | 'now'>, ask: () => Promise<number | null>): Promise<GenerationAuthority> {
   let known: GenerationAuthority;
   try { known = await knownExecutionGeneration(deps.db); }
-  catch { deps.log('olive_link_execution_unreadable'); known = { known: false }; }
+  catch { deps.log('olive_link_execution_unreadable'); return { known: false }; }
   const answer = await ask();
   const adopted = adoptExecutionGeneration(known, answer === null ? { answered: false, cause: 'timeout' } : { answered: true, generation: answer });
   if (adopted.regressed) deps.log('olive_link_execution_regressed', { known: known.known ? known.current : null, answered: answer });

@@ -388,15 +388,18 @@ test('stop_record 재대조 (가): 감독이 release_commit을 모르고(unknown
   await h.admin('off');
   await waitFor(() => h.sup.effects('release_commit').length >= 1);
   const side = h.sup.sides.at(-1)!;
+  // 인사 뒤 링크가 스스로 묻는 실행 세대 조회(olive-link-input)가 나간 뒤에 재대조를 시작한다. 그래야 그 뒤의 조회는 재대조의 것이다.
+  await waitFor(() => side.actions().includes('execution_generation_lookup'));
+  const before = side.actions().length;
   side.send('stop_record_lookup', {});
   await waitFor(() => side.records.length > 0, 8000);
   const answeredAt = h.sup.effects('release_commit').length;
   assert.deepEqual(h.sup.sides.flatMap(s => s.records), [{ state: 'recorded', generation: 1, stopped: true }]);
   // job_lookup의 unknown 뒤 실행 세대를 묻고(답 1 = E-1), 그 뒤에 답했다.
-  const actions = side.actions();
-  // 인사 뒤 링크가 스스로 묻는 실행 세대 조회(olive-link-input)는 앞에 있을 수 있어 재대조의 조회는 마지막 것으로 본다.
-  assert.ok(actions.includes('job_lookup') && actions.indexOf('job_lookup') < actions.lastIndexOf('execution_generation_lookup'));
-  assert.ok(actions.lastIndexOf('execution_generation_lookup') < actions.indexOf('stop_record'));
+  const actions = side.actions().slice(before);
+  assert.equal(actions.filter(a => a === 'execution_generation_lookup').length, 1);
+  assert.ok(actions.includes('job_lookup') && actions.indexOf('job_lookup') < actions.indexOf('execution_generation_lookup'));
+  assert.ok(actions.indexOf('execution_generation_lookup') < actions.indexOf('stop_record'));
   assert.equal(await h.phase(), 'release_prepared:1');
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_stop_record_reconciled').map(l => l.fields.outcome), ['not_applied']);
   assert.equal(h.logs.filter(l => l.event === 'olive_link_stop_record_withheld').length, 0);

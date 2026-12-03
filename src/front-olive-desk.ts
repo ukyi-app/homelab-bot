@@ -7,6 +7,7 @@ import { FrontRawBytesError, frontRawBytes } from './front-raw-bytes.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
+import type { Scope } from './contracts.js';
 import type { Database } from './database.js';
 import type { Log } from './log.js';
 
@@ -73,7 +74,8 @@ export class FrontOliveDesk {
   // 받은 말 하나를 감독 입력으로 배정한다. 같은 메시지가 이미 배정됐으면 그 행을 그대로 쓴다(새 원문·새 job_id 없음).
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.
   // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 행을 넣지 못했으면 방금 만든 원문을 잊는다.
-  async submit(message: DeskMessage & { request: string; quoted: readonly string[]; stopGeneration: number }): Promise<SubmitResult> {
+  // scope는 말 입구가 권한 검사를 마친 대화 범위 그대로다(033 행에 네 칸으로 남는다).
+  async submit(message: Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number }): Promise<SubmitResult> {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }
@@ -101,10 +103,13 @@ export class FrontOliveDesk {
     }
     let inserted: boolean;
     try {
-      inserted = await insertInput(this.db, { messageId: message.messageId, channelId: message.channelId, actorId: message.actorId,
+      inserted = await insertInput(this.db, { messageId: message.messageId, scope: message.scope, actorId: message.actorId,
         sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration }, this.now());
     } catch (error) {
-      await this.forget(stored.ref);
+      // 질의가 던져도 서버에서는 커밋됐을 수 있다(커밋 응답 전에 연결이 끊김). 다시 읽어 이 참조를 쓰는 행이 없다고 확인될 때만 잊는다.
+      // 다시 읽지 못하면 잊지 않는다: 행이 가리키는 원문을 지우면 그 입력은 끝까지 원문 없이 남고, 행 없는 원문은 168시간 만료에 정리된다.
+      const row = await inputByMessage(this.db, message.messageId).catch(() => null);
+      if (row !== null && row?.sourceRef !== stored.ref) await this.forget(stored.ref);
       throw error;
     }
     // 다른 처리가 같은 메시지를 먼저 배정했다. 그 행의 원문을 쓰고 이것은 참조가 나가지 않은 채 잊는다.

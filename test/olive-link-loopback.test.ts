@@ -517,7 +517,7 @@ test('입력(F10a): agreed마다 실행 세대를 묻고 033에 적으며, 입�
   for (let i = 0; i < 200 && await seen() !== '4'; i++) await settle(10);
   assert.equal(await seen(), '4');
   // 입력 행을 배정하고 깨운다.
-  await insertInput(local.db, { messageId: '7301', channelId: 'fixture-chat', actorId: 'fixture-owner', sourceRef: 'front-raw/00000000-0000-4000-8000-00000000f10a',
+  await insertInput(local.db, { messageId: '7301', scope: { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null }, actorId: 'fixture-owner', sourceRef: 'front-raw/00000000-0000-4000-8000-00000000f10a',
     sourceDigest: 'e'.repeat(64), receivedAt: Date.now(), stopGeneration: 0 }, Date.now());
   const job = (await inputByMessage(local.db, '7301'))!;
   h.link.kickInputs();
