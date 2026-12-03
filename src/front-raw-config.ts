@@ -1,5 +1,5 @@
-// 현관 원문 보관소의 두 폴더 설정. 아직 기동 설정(config.ts)에 잇지 않았다: env 읽기·보관소 조립·정리 타이머는 말 입구를 잇는 조각의 몫이다.
-// 이을 때의 규칙: olive 링크 스위치(oliveLinkSwitch)가 켜졌을 때만 읽는다. 꺼져 있으면 아래 키를 읽지도 않는다.
+// 현관 원문 보관소의 두 폴더 설정. 기동 설정(config.ts)이 링크를 켰을 때만 부르고, 조립·정리 타이머는 접수대(front-olive-desk.ts)가 한다.
+// 규칙: olive 링크 스위치(oliveLinkSwitch)가 켜졌을 때만 읽는다. 꺼져 있으면 아래 키를 읽지도 않는다.
 // 켜졌는데 둘 다 없으면 보관소를 만들지 않는다(폴더를 붙이기 전의 시험 환경). 하나만 있거나 틀리면 기동을 거절한다.
 import { posix } from 'node:path';
 import { oliveLinkSwitch } from './olive-link-config.js';

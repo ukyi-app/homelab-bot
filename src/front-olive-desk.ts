@@ -1,0 +1,181 @@
+// 말 입구(front-intake.ts)와 감독 링크 사이의 접수대. olive 링크를 켰을 때만 조립한다(main.ts). 꺼져 있으면 이 모듈의 어떤 것도 만들지 않고,
+// 말 입구는 지금의 고정 안내 그대로다.
+// 하는 것: 받은 말의 원문을 원문 보관소에 넣고 입력 행(033)을 배정하기, 취소 행을 적기, 보관소 정리 타이머와 준비 판정, 링크를 깨우기.
+// 감독에 싣고 결과를 적는 일은 링크(olive-link-input.ts)가 한다. 이 모듈은 감독의 답을 기다리지 않는다(Gateway 이벤트 차례를 막지 않게).
+import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
+import { FrontRawBytesError, frontRawBytes } from './front-raw-bytes.js';
+import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
+import type { FrontRawSettings } from './front-raw-config.js';
+import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
+import type { Database } from './database.js';
+import type { Log } from './log.js';
+
+// 보관소에서 접수대가 쓰는 면. 시험이 장애를 주입할 때만 바꾼다.
+export type FrontRawPort = Pick<FrontRawStore, 'put' | 'forget' | 'purgeExpired' | 'metrics' | 'close'>;
+// 링크에서 접수대가 쓰는 면.
+export interface DeskLink {
+  // 지금 연결이 인사를 마쳤고 정책이 같은가.
+  agreed(): boolean;
+  // 새 행이 생겼으니 싣기를 시도하라는 신호. 기다리지 않는다.
+  kickInputs(): void;
+}
+export interface DeskTimers {
+  setInterval(fn: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
+}
+
+// 운영 조립이 쓰는 보관소. 만들기만 하고 I/O는 없다(첫 연산이 폴더를 연다).
+export const openFrontRaw = (settings: FrontRawSettings, now: () => number, log: Log): FrontRawPort =>
+  new FrontRawStore({ dir: settings.dir, copyDir: settings.copyDir, now, log });
+
+// 준비되지 않은 보관소를 다시 보는 간격. 준비된 뒤에는 정리 주기(1시간)만 돈다.
+export const FRONT_RAW_PROBE_EVERY_MS = 60_000;
+const INPUT_FAULTS: ReadonlySet<string> = new Set(['too_large', 'empty', 'expired', 'expired_during_write', 'invalid_time']);
+
+export type SubmitResult = 'accepted' | 'unavailable';
+export type CancelResult = 'recorded' | 'already' | 'none';
+export interface DeskMessage { messageId: string; channelId: string; actorId: string }
+
+export class FrontOliveDesk {
+  // 마지막 정리가 두 폴더를 끝까지 보고 남은 일 없이 끝났는가. 아니면 입력 갈래만 닫는다(정지·조회 확인은 링크가 계속한다).
+  #ready = false;
+  #purging: Promise<void> | null = null;
+  #lastPurgeAt = -Infinity;
+  #timer: unknown = null;
+  #stopped = false;
+  #link: DeskLink | null = null;
+  readonly #counts = { accepted: 0, unavailable: 0, putFailed: 0, cancels: 0 };
+
+  // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
+  constructor(private readonly db: Pick<Database, 'query'>, private readonly store: FrontRawPort | null, private readonly now: () => number,
+    private readonly log: Log, private readonly timers: DeskTimers) {}
+
+  // 링크와 접수대는 서로를 가리킨다. 링크를 만든 뒤 한 번 잇는다.
+  attach(link: DeskLink): void { this.#link = link; }
+
+  start(): void {
+    if (!this.store) { this.log('front_raw', { mode: 'unconfigured' }); return; }
+    this.log('front_raw', { mode: 'configured' });
+    void this.#probe();
+    this.#timer = this.timers.setInterval(() => { void this.#probe(); }, FRONT_RAW_PROBE_EVERY_MS);
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    if (this.#timer !== null) this.timers.clearInterval(this.#timer);
+    this.#timer = null;
+    await this.#purging;
+    if (this.store) await this.store.close().catch(error => this.#alert('close', error));
+  }
+
+  ready(): boolean { return this.#ready; }
+
+  // 받은 말 하나를 감독 입력으로 배정한다. 같은 메시지가 이미 배정됐으면 그 행을 그대로 쓴다(새 원문·새 job_id 없음).
+  // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.
+  // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 행을 넣지 못했으면 방금 만든 원문을 잊는다.
+  async submit(message: DeskMessage & { request: string; quoted: readonly string[]; stopGeneration: number }): Promise<SubmitResult> {
+    const existing = await inputByMessage(this.db, message.messageId);
+    if (existing === null) throw new Error('front_input_jobs_malformed');
+    if (existing) { this.#link?.kickInputs(); return 'accepted'; }
+    if (!this.store || !this.#ready || !this.#link?.agreed()) { this.#counts.unavailable++; return 'unavailable'; }
+    let bytes: Buffer;
+    try { bytes = frontRawBytes({ request: message.request, quoted: message.quoted }); }
+    catch (error) {
+      this.#counts.unavailable++;
+      this.log('front_input_refused', { reason: error instanceof FrontRawBytesError ? error.reason : 'unknown' });
+      return 'unavailable';
+    }
+    const receivedAt = this.now();
+    let stored: FrontRawStored;
+    try { stored = await this.store.put(bytes, receivedAt); }
+    catch (error) {
+      this.#counts.putFailed++;
+      this.#counts.unavailable++;
+      this.#alert('put', error);
+      // 폴더·장치·공간 쪽 실패면 다음 확인까지 입력 갈래를 닫는다. 입력 하나의 꼴·시각 실패는 보관소가 준비되지 않았다는 뜻이 아니다.
+      if (!(error instanceof FrontRawError && INPUT_FAULTS.has(error.reason)) && this.#ready) {
+        this.#ready = false;
+        this.log('front_raw_ready', { ready: false });
+      }
+      return 'unavailable';
+    }
+    let inserted: boolean;
+    try {
+      inserted = await insertInput(this.db, { messageId: message.messageId, channelId: message.channelId, actorId: message.actorId,
+        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration }, this.now());
+    } catch (error) {
+      await this.forget(stored.ref);
+      throw error;
+    }
+    // 다른 처리가 같은 메시지를 먼저 배정했다. 그 행의 원문을 쓰고 이것은 참조가 나가지 않은 채 잊는다.
+    if (!inserted) await this.forget(stored.ref);
+    this.#counts.accepted++;
+    this.#link?.kickInputs();
+    return 'accepted';
+  }
+
+  // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다
+  // (행은 지속 기록되고 링크가 인사를 마치면 싣는다). 가리키는 입력의 규칙은 cancelTarget(front-input-jobs.ts).
+  async cancel(message: DeskMessage): Promise<CancelResult> {
+    const existing = await cancelByMessage(this.db, message.messageId);
+    if (existing === null) throw new Error('front_input_cancels_malformed');
+    if (existing) return 'recorded';
+    const target = await cancelTarget(this.db, { channelId: message.channelId, actorId: message.actorId }, this.now());
+    if (target === null) throw new Error('front_input_jobs_malformed');
+    if (target.kind === 'none') return 'none';
+    if (target.kind === 'cancelled') return 'already';
+    const inserted = await insertCancel(this.db, { inputJobId: target.input.jobId, messageId: message.messageId }, this.now());
+    if (!inserted) {
+      // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었다.
+      const mine = await cancelByMessage(this.db, message.messageId);
+      return mine ? 'recorded' : 'already';
+    }
+    this.#counts.cancels++;
+    this.#link?.kickInputs();
+    return 'recorded';
+  }
+
+  // 감독이 거절했거나(refused) 보낼 수 없게 끝난(lapsed) 입력의 원문, 행을 넣지 못한 원문을 두 폴더에서 지운다.
+  // 실패하면 경보만 남긴다: 원문은 자기 만료에 정리가 지운다.
+  async forget(ref: string): Promise<boolean> {
+    if (!this.store) return false;
+    try { return await this.store.forget(ref); }
+    catch (error) { this.#alert('forget', error); return false; }
+  }
+
+  metrics(): string {
+    return `homelab_bot_front_input_ready ${Number(this.#ready)}\n`
+      + `homelab_bot_front_input_total{result="accepted"} ${this.#counts.accepted}\n`
+      + `homelab_bot_front_input_total{result="unavailable"} ${this.#counts.unavailable}\n`
+      + `homelab_bot_front_input_put_failed_total ${this.#counts.putFailed}\n`
+      + `homelab_bot_front_input_cancels_total ${this.#counts.cancels}\n`
+      + (this.store?.metrics() ?? '');
+  }
+
+  // 준비되지 않았으면 매번, 준비됐으면 정리 주기마다 정리를 돈다. 정리 결과가 준비 판정이다: 두 폴더의 표식·소유·권한·장치를 모두 확인하고
+  // 끝까지 훑어 남은 일이 없을 때만 준비다(같은 장치·표식 없음·여유 공간 없음은 모두 준비가 아니다). 정리는 한 번에 하나만 돈다.
+  async #probe(): Promise<void> {
+    if (this.#stopped || !this.store || this.#purging) return;
+    if (this.#ready && this.now() - this.#lastPurgeAt < FRONT_RAW_PURGE_EVERY_MS) return;
+    const store = this.store;
+    this.#purging = (async () => {
+      let result: FrontRawPurge | undefined;
+      try { result = await store.purgeExpired(); }
+      catch (error) { this.#alert('purge', error); }
+      this.#lastPurgeAt = this.now();
+      const ready = result?.complete === true;
+      if (result && result.purged) this.log('front_raw_purged', { purged: result.purged });
+      if (result && !result.complete) this.log('front_raw_alert', { op: 'purge', reason: 'incomplete', overdue: result.overdue, unreadable: result.unreadable });
+      if (ready !== this.#ready) this.log('front_raw_ready', { ready });
+      this.#ready = ready;
+    })().finally(() => { this.#purging = null; });
+    await this.#purging;
+  }
+
+  // 경보는 기존 길(구조화 기록 + 지표)로만 낸다. 사유·단계·폴더 역할·errno 이름만 싣고 원문·참조·digest는 싣지 않는다.
+  #alert(op: string, error: unknown): void {
+    if (error instanceof FrontRawError) {
+      this.log('front_raw_alert', { op, reason: error.reason, stage: error.stage, ...(error.dir ? { dir: error.dir } : {}), ...(error.code ? { code: error.code } : {}) });
+    } else this.log('front_raw_alert', { op, reason: 'unknown', error: error instanceof Error ? error.name : 'unknown' });
+  }
+}

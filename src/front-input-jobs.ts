@@ -1,0 +1,194 @@
+// 현관 링크의 입력 묶음 작업 표와 실행 세대 행(migrations/033_front_input_jobs.sql)의 읽기·쓰기.
+// 말 입구(front-olive-desk.ts)가 행을 배정하고, 링크(olive-link-input.ts)가 그 행을 감독에 싣고 결과를 적는다.
+// TLS·연결·원문 보관소 코드를 가져오지 않는다.
+import { randomUUID } from 'node:crypto';
+import type { Database } from './database.js';
+import { digestOf } from './olive-control-canonical.js';
+import type { GenerationAuthority } from './olive-control-generations.js';
+
+type Db = Pick<Database, 'query'>;
+
+// 원문 보관소의 보존 기한과 같은 값(받은 때 + 정확히 168시간). 033의 CHECK와 같고, 시험이 보관소 상수와 같은지 본다.
+export const INPUT_RETENTION_MS = 168 * 3_600_000;
+export type InputOutcome = 'queued' | 'refused' | 'lapsed';
+export type CancelOutcome = 'cancelled' | 'not_found';
+
+export interface InputJob {
+  jobId: string;
+  messageId: string;
+  channelId: string;
+  actorId: string;
+  sourceRef: string;
+  sourceDigest: string;
+  receivedAt: number;
+  expiresAt: number;
+  stopGeneration: number;
+  requestDigest: string;
+  state: 'open' | 'confirmed';
+  outcome: InputOutcome | null;
+  lastExpiresAt: number | null;
+  createdAt: number;
+}
+export interface CancelJob {
+  jobId: string;
+  inputJobId: string;
+  messageId: string;
+  requestDigest: string;
+  state: 'open' | 'confirmed';
+  outcome: CancelOutcome | null;
+  lastExpiresAt: number | null;
+  createdAt: number;
+}
+
+// 효과 본문. 첫 배정 때 굳고 재전달은 같은 본문이라 같은 request_digest다. 원문은 싣지 않는다(참조·digest·만료만).
+export function inputBody(job: Pick<InputJob, 'jobId' | 'stopGeneration' | 'sourceRef' | 'sourceDigest' | 'expiresAt'>): Record<string, unknown> {
+  return { job_id: job.jobId, stop_generation: job.stopGeneration, source: 'admin',
+    source_ref: { ref: job.sourceRef, digest: job.sourceDigest, expires_at: job.expiresAt } };
+}
+export const cancelBody = (job: Pick<CancelJob, 'jobId' | 'inputJobId'>): Record<string, unknown> =>
+  ({ job_id: job.jobId, input_job_id: job.inputJobId });
+
+const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const DIGEST = /^[0-9a-f]{64}$/;
+const BIGINT = /^(0|[1-9][0-9]{0,15})$/;
+const count = (value: unknown, min: number): number | null | undefined => {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !BIGINT.test(value)) return undefined;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= min ? n : undefined;
+};
+const text = (value: unknown, re: RegExp): string | undefined => typeof value === 'string' && re.test(value) ? value : undefined;
+const ID = /^[0-9A-Za-z_-]{1,64}$/;
+const REF = /^front-raw\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+// 꼴이 틀린 행이 하나라도 있으면 표 전체를 읽지 못한 것으로 본다(모르는 행을 건너뛰고 판단하지 않는다).
+function inputOf(row: Record<string, unknown>): InputJob | undefined {
+  const jobId = text(row.job_id, UUID4); const messageId = text(row.message_id, ID); const channelId = text(row.channel_id, ID);
+  const actorId = text(row.actor_id, ID); const sourceRef = text(row.source_ref, REF); const sourceDigest = text(row.source_digest, DIGEST);
+  const requestDigest = text(row.request_digest, DIGEST);
+  const receivedAt = count(row.received_at, 0); const expiresAt = count(row.expires_at, 0); const stopGeneration = count(row.stop_generation, 0);
+  const lastExpiresAt = count(row.last_expires_at, 0); const createdAt = count(row.created_at, 0);
+  if (!jobId || !messageId || !channelId || !actorId || !sourceRef || !sourceDigest || !requestDigest) return undefined;
+  if (typeof receivedAt !== 'number' || typeof expiresAt !== 'number' || typeof stopGeneration !== 'number' || lastExpiresAt === undefined
+    || typeof createdAt !== 'number' || expiresAt !== receivedAt + INPUT_RETENTION_MS) return undefined;
+  if (row.state !== 'open' && row.state !== 'confirmed') return undefined;
+  const outcome = row.outcome === null ? null : row.outcome === 'queued' || row.outcome === 'refused' || row.outcome === 'lapsed' ? row.outcome : undefined;
+  if (outcome === undefined || (outcome === null) !== (row.state === 'open')) return undefined;
+  return { jobId, messageId, channelId, actorId, sourceRef, sourceDigest, receivedAt, expiresAt, stopGeneration, requestDigest,
+    state: row.state, outcome, lastExpiresAt, createdAt };
+}
+function cancelOf(row: Record<string, unknown>): CancelJob | undefined {
+  const jobId = text(row.job_id, UUID4); const inputJobId = text(row.input_job_id, UUID4); const messageId = text(row.message_id, ID);
+  const requestDigest = text(row.request_digest, DIGEST);
+  const lastExpiresAt = count(row.last_expires_at, 0); const createdAt = count(row.created_at, 0);
+  if (!jobId || !inputJobId || !messageId || !requestDigest || lastExpiresAt === undefined || typeof createdAt !== 'number') return undefined;
+  if (row.state !== 'open' && row.state !== 'confirmed') return undefined;
+  const outcome = row.outcome === null ? null : row.outcome === 'cancelled' || row.outcome === 'not_found' ? row.outcome : undefined;
+  if (outcome === undefined || (outcome === null) !== (row.state === 'open')) return undefined;
+  return { jobId, inputJobId, messageId, requestDigest, state: row.state, outcome, lastExpiresAt, createdAt };
+}
+function all<T>(rows: Record<string, unknown>[], of: (row: Record<string, unknown>) => T | undefined): T[] | null {
+  const out = rows.map(of);
+  return out.every((row): row is T => row !== undefined) ? out : null;
+}
+
+const INPUT_SELECT = 'SELECT job_id, message_id, channel_id, actor_id, source_ref, source_digest, received_at::text AS received_at,'
+  + ' expires_at::text AS expires_at, stop_generation::text AS stop_generation, request_digest, state, outcome,'
+  + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at FROM front_input_jobs';
+const CANCEL_SELECT = 'SELECT job_id, input_job_id, message_id, request_digest, state, outcome, last_expires_at::text AS last_expires_at,'
+  + ' created_at::text AS created_at FROM front_input_cancels';
+
+// 질의 실패는 던진다(일시 장애는 부른 쪽이 다루게). 꼴이 틀린 행이면 null이다.
+export async function inputByMessage(db: Db, messageId: string): Promise<InputJob | null | undefined> {
+  const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE message_id = $1`, [messageId])).rows;
+  if (rows.length === 0) return undefined;
+  return all(rows, inputOf)?.[0] ?? null;
+}
+
+// 입력 하나를 배정한다. 같은 메시지 행이 이미 있으면 쓰지 않고 false다(두 처리가 겹쳐도 하나). 부른 쪽은 다시 읽어 실제 행을 쓴다.
+export async function insertInput(db: Db, spec: { messageId: string; channelId: string; actorId: string; sourceRef: string; sourceDigest: string;
+  receivedAt: number; stopGeneration: number }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  const expiresAt = spec.receivedAt + INPUT_RETENTION_MS;
+  const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
+  const rows = (await db.query('INSERT INTO front_input_jobs(job_id,message_id,channel_id,actor_id,source,source_ref,source_digest,received_at,expires_at,'
+    + "stop_generation,request_digest,state,created_at) VALUES ($1,$2,$3,$4,'admin',$5,$6,$7,$8,$9,$10,'open',$11) ON CONFLICT (message_id) DO NOTHING RETURNING job_id",
+  [jobId, spec.messageId, spec.channelId, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
+    requestDigest, now])).rows;
+  return rows.length === 1;
+}
+
+// 링크가 아직 확정하지 않은 행. 만든 차례대로다(취소는 그 입력 뒤에 만들어진다). 꼴이 틀린 행이 있으면 null.
+export async function openInputs(db: Db): Promise<InputJob[] | null> {
+  return all((await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE state = 'open' ORDER BY created_at, job_id`)).rows, inputOf);
+}
+export async function openCancels(db: Db): Promise<CancelJob[] | null> {
+  return all((await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE state = 'open' ORDER BY created_at, job_id`)).rows, cancelOf);
+}
+export async function inputById(db: Db, jobId: string): Promise<InputJob | null | undefined> {
+  const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE job_id = $1`, [jobId])).rows;
+  if (rows.length === 0) return undefined;
+  return all(rows, inputOf)?.[0] ?? null;
+}
+
+// 취소가 가리키는 입력: 같은 대화(channel_id)·같은 사람의 가장 최근 입력 하나, 단 원문 만료 전인 것만.
+// 그 입력이 이미 끝났으면(refused·lapsed) 취소할 것이 없다. 더 오래된 입력으로 넘어가지 않는다: "아니" 한 번이 관리자가 보지 않은
+// 옛 부탁을 거두지 않게, 취소는 늘 그 대화의 마지막 부탁 하나만 가리킨다.
+export type CancelTarget = { kind: 'none' } | { kind: 'cancelled'; cancel: CancelJob } | { kind: 'input'; input: InputJob };
+export async function cancelTarget(db: Db, scope: { channelId: string; actorId: string }, now: number): Promise<CancelTarget | null> {
+  const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE channel_id = $1 AND actor_id = $2 AND expires_at > $3`
+    + ' ORDER BY received_at DESC, created_at DESC, job_id DESC LIMIT 1', [scope.channelId, scope.actorId, now])).rows;
+  if (rows.length === 0) return { kind: 'none' };
+  const input = all(rows, inputOf)?.[0];
+  if (!input) return null;
+  const cancels = (await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE input_job_id = $1`, [input.jobId])).rows;
+  if (cancels.length) {
+    const cancel = all(cancels, cancelOf)?.[0];
+    return cancel ? { kind: 'cancelled', cancel } : null;
+  }
+  if (input.outcome === 'refused' || input.outcome === 'lapsed') return { kind: 'none' };
+  return { kind: 'input', input };
+}
+export async function cancelByMessage(db: Db, messageId: string): Promise<CancelJob | null | undefined> {
+  const rows = (await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE message_id = $1`, [messageId])).rows;
+  if (rows.length === 0) return undefined;
+  return all(rows, cancelOf)?.[0] ?? null;
+}
+// 취소 하나를 적는다. 같은 메시지나 같은 입력의 취소가 이미 있으면 쓰지 않고 false다.
+export async function insertCancel(db: Db, spec: { inputJobId: string; messageId: string }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  const requestDigest = digestOf(cancelBody({ jobId, inputJobId: spec.inputJobId }));
+  const rows = (await db.query("INSERT INTO front_input_cancels(job_id,input_job_id,message_id,request_digest,state,created_at) VALUES ($1,$2,$3,$4,'open',$5)"
+    + ' ON CONFLICT DO NOTHING RETURNING job_id', [jobId, spec.inputJobId, spec.messageId, requestDigest, now])).rows;
+  return rows.length === 1;
+}
+
+export type InputTable = 'front_input_jobs' | 'front_input_cancels';
+// 봉투를 싣기 전에 그 봉투의 시한을 적는다(낮추지 않는다). 적지 못하면 싣지 않는다: 시한을 모르는 봉투가 나가면 lapsed 판정이 이르다.
+export async function raiseSent(db: Db, table: InputTable, jobId: string, expiresAt: number): Promise<boolean> {
+  const rows = (await db.query(`UPDATE ${table} SET last_expires_at = GREATEST(COALESCE(last_expires_at, 0), $2) WHERE job_id = $1 AND state = 'open' RETURNING job_id`,
+    [jobId, expiresAt])).rows;
+  return rows.length === 1;
+}
+// 확정은 한 번뿐이다. 이미 확정된 행이면 false(앞선 확정이 이긴다).
+export async function settleJob(db: Db, table: InputTable, jobId: string, outcome: InputOutcome | CancelOutcome, now: number): Promise<boolean> {
+  const rows = (await db.query(`UPDATE ${table} SET state = 'confirmed', outcome = $2, settled_at = $3 WHERE job_id = $1 AND state = 'open' RETURNING job_id`,
+    [jobId, outcome, now])).rows;
+  return rows.length === 1;
+}
+
+// 현관이 아는 실행 세대: 033의 행과 032의 released 확정 행(release_commit의 execution_generation) 중 큰 값. 둘 다 없으면 모름이다.
+// 읽지 못하면 던진다(모르는 값을 지어내지 않는다).
+export async function knownExecutionGeneration(db: Db): Promise<GenerationAuthority> {
+  const row = (await db.query<{ seen: string | null; released: string | null }>("SELECT (SELECT generation::text FROM front_execution_generation) AS seen,"
+    + " (SELECT max(execution_generation)::text FROM front_link_jobs WHERE action = 'release_commit' AND outcome = 'released') AS released")).rows[0];
+  const values = [row?.seen ?? null, row?.released ?? null].map(value => count(value, 1));
+  if (values.some(value => value === undefined)) throw new Error('execution_generation_malformed');
+  const known = values.filter((value): value is number => typeof value === 'number');
+  return known.length ? { known: true, current: Math.max(...known), prepared: null } : { known: false };
+}
+// 본 값을 적는다. 이미 같거나 큰 값이 있으면 아무것도 바꾸지 않는다(033 트리거도 낮추기를 거절한다).
+export async function raiseExecutionGeneration(db: Db, generation: number, now: number): Promise<boolean> {
+  const rows = (await db.query('INSERT INTO front_execution_generation(singleton,generation,observed_at) VALUES (true,$1,$2)'
+    + ' ON CONFLICT (singleton) DO UPDATE SET generation = EXCLUDED.generation, observed_at = EXCLUDED.observed_at'
+    + ' WHERE front_execution_generation.generation < EXCLUDED.generation RETURNING generation', [generation, now])).rows;
+  return rows.length === 1;
+}

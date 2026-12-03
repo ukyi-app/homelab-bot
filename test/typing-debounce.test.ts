@@ -16,7 +16,7 @@ let logs: { event: string; detail?: Record<string, unknown> }[];
 before(async () => { database = await localDatabase(); });
 beforeEach(async () => {
   const tables = (await database.pg.query<{ tablename: string }>(
-    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs')")).rows.map(r => r.tablename);
+    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation')")).rows.map(r => r.tablename);
   await database.pg.exec(`TRUNCATE ${tables.join(',')} RESTART IDENTITY CASCADE`);
   f = await fixture(database.db); logs = [];
 });

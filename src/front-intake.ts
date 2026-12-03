@@ -8,11 +8,12 @@ import type { Store } from './store.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
+import type { FrontOliveDesk } from './front-olive-desk.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
-// 옛 작업 큐·모델 레인(DiscordIngress → store.accept)으로 넘기지 않는다. 감독으로 넘길 길(v2 연결)이 생기면
-// unavailable 자리에서 넘긴다. 원문을 events에 남기지 않아 보존 정리가 맡을 원문도 생기지 않는다.
+// 옛 작업 큐·모델 레인(DiscordIngress → store.accept)으로 넘기지 않는다. olive 링크를 켰으면(접수대가 있으면) unavailable 자리에서
+// 감독 입력으로 넘기고, 취소 낱말은 정지 안내보다 먼저 취소 갈래로 간다. 원문은 events·outbox가 아니라 원문 보관소에만 간다.
 
 // discord.md §1·§9의 고정 안내 꼴(해요체 한 문장). 모델을 거치지 않는다.
 export const FRONT_TEXT = Object.freeze({
@@ -20,7 +21,18 @@ export const FRONT_TEXT = Object.freeze({
   unavailable: '지금은 부탁을 받을 수 없어요.',
   stopped: '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.',
   alive: LOOKUP_TEXT.alive,
+  // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다.
+  accepted: '부탁을 받았어요.',
+  // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻).
+  cancelled: '마지막 부탁의 취소를 적었어요.',
+  nothingToCancel: '취소할 부탁이 없어요.',
 });
+type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel'>;
+
+// 진행 중인 그 대화의 부탁을 거두는 말(discord.md §2: "취소"·"멈춰"·"아니"). 인용 밖 요청 글 전체가 이 낱말일 때만 맞는다:
+// "아니 그게 아니라 상태 알려줘"처럼 문장 속 "아니"는 새 부탁이다. 인용 안의 "아니"는 splitQuotes가 요청에서 뗀다.
+const CANCEL = /^(?:아니(?:야|요)?|멈춰(?:요)?|그만(?:해)?|취소(?:해)?(?:\s*(?:줘|주세요))?)[\s.!~]*$/u;
+export const cancelRequest = (request: string): boolean => CANCEL.test(request.trim());
 
 // Discord에서 받지 않는 관리 요청(D-09·D-21·D-28): 비상 정지 걸기·풀기, 계정 전환·등록·삭제, 권한 변경, 자동 진단 끄기.
 // 명시어 뒤에 동작 낱말이 올 때만 맞는다("비상 정지 상태 알려줘"는 아니다). 놓친 말도 모델로 가지 않고 관리 효과는 CLI에만 있어서,
@@ -77,14 +89,17 @@ export type FrontOutcome =
   | { outcome: 'admin_refused'; action: AdminAction; request: string; quoted: string[] }
   | { outcome: 'lookup'; view: LookupView; request: string; quoted: string[] }
   | { outcome: 'unavailable'; request: string; quoted: string[] }
+  | { outcome: 'submitted'; request: string; quoted: string[] }
+  | { outcome: 'cancel'; result: 'recorded' | 'already' | 'none'; request: string; quoted: string[] }
   // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
   | { outcome: 'intake_closed'; reason: 'stopped' | 'unreadable'; request: string; quoted: string[] };
 
 export class FrontIntake {
   private readonly lookups: PlainLookup;
   // cutoff: 종료 기한. abort되면 기다리던 조회를 버리고 같은 키의 고정 안내로 답한다(정상 종료가 DB를 닫기 전에 답 한 행을 남기게).
+  // olive: 감독 접수대. 링크를 켰을 때만 조립이 넘긴다. 없으면 취소·입력 갈래가 없고 답은 지금의 고정 안내 그대로다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
-    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog) {
+    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -104,6 +119,16 @@ export class FrontIntake {
     if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     const action = adminRequest(request);
+    // 취소 갈래는 정지 안내보다 먼저다: 감독은 접수가 닫혀도(정지 중) 취소를 받는다(v2 input_cancel). 관리 요청 거절은 그보다 앞이다.
+    // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
+    const cancel = !action && this.olive && cancelRequest(request)
+      ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
+    if (cancel) {
+      await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
+        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
+          classification: 'safe_summary', replyTo: input.id } });
+      return { outcome: 'cancel', result: cancel, request, quoted };
+    }
     // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절 말고는 조회도 하지 않고 고정 안내 한 줄이다.
     // 원장을 읽지 못해도 닫힌 쪽으로 보지만, 정지가 적힌 것은 아니라 정지 문구 대신 일반 "받을 수 없음"으로 답하고 로그를 남긴다.
     // 기록이 없거나 마지막 정지가 풀렸으면 원장이 없던 때와 같다.
@@ -116,13 +141,19 @@ export class FrontIntake {
     // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
     const answer = lookup && await this.answer(input.actor, input.scope, lookup);
     const reply = answer && !('unanswered' in answer) ? answer : undefined;
+    // 감독 갈래: 접수대가 있고, 관리 요청·조회가 아니고, 원장이 열렸을 때만. 링크 인사·보관소 준비는 접수대가 본다.
+    // 본문의 정지 세대는 열린 원장의 세대다(기록 없음이면 0, 풀린 세대면 그 세대).
+    const submitted = !action && !closed && !lookup && this.olive && ledger && ledger.state !== 'unreadable'
+      ? await this.olive.submit({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor, request, quoted,
+        stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0 }) === 'accepted' : false;
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
-      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : closed ? FRONT_TEXT.unavailable : reply?.content ?? FRONT_TEXT.unavailable,
+      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : closed ? FRONT_TEXT.unavailable : submitted ? FRONT_TEXT.accepted : reply?.content ?? FRONT_TEXT.unavailable,
         classification: 'safe_summary', replyTo: input.id } });
     if (action) return { outcome: 'admin_refused', action, request, quoted };
     if (closed) return { outcome: 'intake_closed', reason: closed, request, quoted };
+    if (submitted) return { outcome: 'submitted', request, quoted };
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
   }
   // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).

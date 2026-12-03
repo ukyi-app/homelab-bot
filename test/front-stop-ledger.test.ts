@@ -74,7 +74,7 @@ test('migration 031 030까지 있는 DB: 031만 더하고 기존 표의 행은 �
     const db = migrationDatabase(pg);
     await db.query("INSERT INTO controls(key,value) VALUES ('scheduler_emergency', 'true')", []);
     const before = (await db.query('SELECT key,value FROM controls ORDER BY key', [])).rows;
-    assert.deepEqual(await migrate(db), [31, 32]);
+    assert.deepEqual(await migrate(db), [31, 32, 33]);
     assert.deepEqual((await db.query('SELECT key,value FROM controls ORDER BY key', [])).rows, before);
     assert.deepEqual(await readStopLedger(db), { state: 'absent' });
     assert.equal((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM schema_migrations WHERE version=31', [])).rows[0]!.n, 1);

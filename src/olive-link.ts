@@ -1,9 +1,9 @@
 // 현관 → 감독 v2 연결(olive 링크). 감독 Service에 상호 TLS 연결 하나를 열고(D-66), 연결마다 인사부터 한 뒤 감독의 조회에 답한다.
 // 이 조각이 하는 것: 연결·재연결, 인사, stop_record_lookup → stop_record, 감독의 job_lookup → job_status(unknown),
-// 정지 원장을 따라 감독에 정지·풀기 효과 보내기(olive-link-stop.ts, 연결마다 하나), 재료 파일 다섯을 주기마다 다시 읽어 바뀌고 한 벌로
-// 맞으면 통째로 바꾼 뒤 새 재료로 다시 붙기(D-231. 맞지 않으면 옛 재료 그대로 + 경보 기록).
-// 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인, 실행 세대 조회의 답을
-// 현관의 실행 세대로 받기(정지 기록 재대조의 판정에만 묻는다).
+// 정지 원장을 따라 감독에 정지·풀기 효과 보내기(olive-link-stop.ts, 연결마다 하나), 입력 표(033)를 따라 감독에 입력·취소 효과 보내기
+// (olive-link-input.ts, 연결마다 하나), 인사가 agreed일 때마다 실행 세대를 묻고 더 높은 값을 033에 적어 이 연결의 검증 권위 값으로 쓰기,
+// 재료 파일 다섯을 주기마다 다시 읽어 바뀌고 한 벌로 맞으면 통째로 바꾼 뒤 새 재료로 다시 붙기(D-231. 맞지 않으면 옛 재료 그대로 + 경보 기록).
+// 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
 import { readFileSync } from 'node:fs';
@@ -21,6 +21,8 @@ import type { MaterialVerdict, OliveLinkMaterial, OliveLinkSettings } from './ol
 import { checkSupervisor, supervisorUri } from './olive-tls.js';
 import type { TlsMaterial } from './olive-tls.js';
 import { LINK_LOCK_HOLD_MS, STOP_RECORD_REPLY_MS, StopFollower } from './olive-link-stop.js';
+import { InputFollower, syncExecutionGeneration } from './olive-link-input.js';
+import type { GenerationAuthority } from './olive-control-generations.js';
 import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
@@ -99,6 +101,8 @@ export interface OliveLinkPorts {
   // 함께 멈춘다. Secret 볼륨은 tmpfs지만 ConfigMap 볼륨(신뢰 묶음·감독 키)의 기본 매체는 노드 디스크라, 노드 디스크가 늦으면 그만큼 늦는다.
   // 주기마다 작은 파일 다섯이라 이 비용을 받는다.
   readFile?: (path: string) => string;
+  // 감독이 큐에 넣지 않은 입력의 원문을 잊는 자리(접수대). 없으면 원문은 자기 만료에 정리된다.
+  forgetRaw?: (ref: string) => Promise<unknown>;
 }
 
 // 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다.
@@ -112,6 +116,9 @@ interface Connection {
   readonly decoder: FrameDecoder;
   readonly awaiting: Map<string, Waiting>;
   readonly follower: StopFollower;
+  readonly inputs: InputFollower;
+  // 이 연결이 받은 감독 효과를 검증할 실행 세대. 인사 뒤 조회(syncExecutionGeneration)가 정한다. 그 전에는 모름이다.
+  execution: GenerationAuthority;
   handshake: HandshakeState;
   verified: boolean;
   peerNotAfter: number;
@@ -122,6 +129,8 @@ interface Connection {
   pending: number;
   // 받기 줄 밖으로 넘긴 정지 기록 물음(검증을 마친 것). 받기 상한과 멈출 때의 기다림에 함께 센다.
   readonly detached: Set<Promise<void>>;
+  // 인사 뒤 실행 세대 조회처럼 받기 줄 밖으로 넘긴 링크 자신의 일. 받기 상한에는 세지 않고 멈출 때만 기다린다.
+  readonly background: Set<Promise<void>>;
   closed: boolean;
 }
 
@@ -257,13 +266,29 @@ export class OliveLink {
       agreed: () => conn.handshake === 'agreed',
       request: (action, body, job, issuedAt) => this.#request(conn, action, body, job, issuedAt),
       answer: (action, body) => { this.#send(conn, action, body); },
-      executionGeneration: () => this.#askGeneration(conn),
+      // 재대조가 본 값도 적는다: 실행 세대 조회에서만 본 더 높은 값을 재시작 뒤에도 비교할 수 있게. 따라잡기는 원장 잠금 안에서 묻기도 하므로
+      // 적기를 기다리지 않는다(멈출 때는 기다린다).
+      executionGeneration: async () => {
+        const generation = await this.#askGeneration(conn);
+        if (generation !== null) {
+          const adopt = this.#adoptExecution(conn, async () => generation).catch(() => {});
+          conn.background.add(adopt);
+          void adopt.finally(() => { conn.background.delete(adopt); });
+        }
+        return generation;
+      },
     };
     const follower = new StopFollower({ db: this.#ports.db, store: this.#ports.store, log: this.#ports.log, now: this.#ports.now, monotonic: this.#ports.monotonic,
       resendMinMs: this.#periods.resendMinMs, resendMaxMs: this.#periods.resendMaxMs, counts: this.#stops,
       lockHoldMs: this.#periods.lockHoldMs, replyMs: this.#periods.stopRecordReplyMs }, channel);
-    const conn: Connection = { id, socket, decoder: new FrameDecoder(), awaiting: new Map(), follower, handshake: 'none',
-      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), closed: false };
+    const inputs = new InputFollower({ db: this.#ports.db, log: this.#ports.log, now: this.#ports.now, resendMinMs: this.#periods.resendMinMs,
+      resendMaxMs: this.#periods.resendMaxMs, forget: this.#ports.forgetRaw }, {
+      closed: () => conn.closed || this.#conn !== conn,
+      agreed: () => conn.handshake === 'agreed',
+      request: (action, body, job, issuedAt) => this.#request(conn, action, body, job, issuedAt),
+    });
+    const conn: Connection = { id, socket, decoder: new FrameDecoder(), awaiting: new Map(), follower, inputs, execution: { known: false }, handshake: 'none',
+      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), background: new Set(), closed: false };
     this.#conn = conn;
     socket.once('secureConnect', () => this.#onSecure(conn));
     socket.on('data', (chunk: Buffer) => this.#onData(conn, chunk));
@@ -319,7 +344,7 @@ export class OliveLink {
       publicKeyFor: sender => sender === PEER ? this.#material.supervisorKey : undefined,
       handshake: conn.handshake,
       intakeOpen: intakeOpen(ledger),
-      generations: generationsOf(ledger),
+      generations: generationsOf(ledger, conn.execution),
       awaiting: requestId => conn.awaiting.get(requestId),
       nonces: this.#nonces,
     });
@@ -343,6 +368,14 @@ export class OliveLink {
       this.#ports.log('olive_link_handshake', { connection: conn.id, result: conn.handshake });
       // 원장을 따라잡는다. 정지 둘은 정책이 어긋난 연결에서도 보낸다.
       conn.follower.kick();
+      // 실행 세대를 묻고 입력 표를 따라잡는다. 둘 다 감독의 답을 기다리므로 받기 줄 밖으로 넘긴다(그 답이 이 줄로 온다).
+      if (conn.handshake === 'agreed') {
+        const sync = this.#adoptExecution(conn, () => this.#askGeneration(conn)).then(() => { conn.inputs.kick(); }, error => {
+          this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
+        });
+        conn.background.add(sync);
+        void sync.finally(() => { conn.background.delete(sync); });
+      }
       return;
     }
     if (v.action === 'job_status') {
@@ -444,6 +477,23 @@ export class OliveLink {
       }
     }
     if (conn.handshake !== 'none') conn.follower.kick();
+    if (conn.handshake === 'agreed') conn.inputs.kick();
+  }
+
+  // 접수대(front-olive-desk.ts)가 보는 면. 새 입력은 지금 연결이 인사를 마쳤고 정책이 같을 때만 배정한다.
+  agreed(): boolean { return this.state() === 'agreed'; }
+  // 새 입력·취소 행이 생겼다. 지금 연결이 agreed면 따라잡기를 깨운다(기다리지 않는다). 아니면 다음 인사 뒤에 실린다.
+  kickInputs(): void {
+    const conn = this.#conn;
+    if (conn && !conn.closed && conn.handshake === 'agreed') conn.inputs.kick();
+  }
+
+  // 감독에게 물은 실행 세대를 아는 값과 합쳐 이 연결의 권위 값으로 둔다. 연결이 그 사이 닫혔으면 적기만 하고 버린다.
+  async #adoptExecution(conn: Connection, ask: () => Promise<number | null>): Promise<void> {
+    const authority = await syncExecutionGeneration({ db: this.#ports.db, log: this.#ports.log, now: this.#ports.now }, ask);
+    if (conn.closed) return;
+    const before = conn.execution;
+    if (authority.known && (!before.known || authority.current > before.current)) conn.execution = authority;
   }
 
   // 연결을 끝내고 상태를 버린다. 멈추는 중이 아니면 간격을 두고 다시 연다(새 연결은 인사부터).
@@ -456,7 +506,7 @@ export class OliveLink {
     conn.socket.destroy();
     // 닫힌 연결에는 새 받기 처리도 새 따라잡기도 붙지 않는다(#onData·#receive·kick이 closed를 본다). 그래서 지금의 줄, 넘긴 물음, 돌고 있는
     // 따라잡기 고리(인사·박자의 kick, 받기 줄 밖에서 작업 표를 쓰고 원장 잠금을 쥔다)가 그 연결에 남은 전부다.
-    const drained = Promise.all([conn.queue, ...conn.detached, conn.follower.settled()]).then(() => {}, () => {});
+    const drained = Promise.all([conn.queue, ...conn.detached, ...conn.background, conn.follower.settled(), conn.inputs.settled()]).then(() => {}, () => {});
     this.#draining.add(drained);
     void drained.finally(() => { this.#draining.delete(drained); });
     this.#ports.log('olive_link_closed', { connection: conn.id, reason, ...(detail ? { detail } : {}) });
@@ -531,9 +581,8 @@ function secureContextOf(material: TlsMaterial): tls.SecureContext | null {
 }
 
 // 원장에서 읽은 정지 세대의 권위 값. 기록이 없으면 0, 정지 준비 중이면 아직 앞 세대다. 읽지 못하면 모름이다.
-// 실행 세대는 받은 적이 없어 모름으로 둔다(지어내지 않는다).
-export function generationsOf(ledger: StopLedgerState): Generations {
-  const execution = { known: false } as const;
+// 실행 세대는 이 연결이 인사 뒤 조회로 정한 값이다(그 전에는 모름. 지어내지 않는다).
+export function generationsOf(ledger: StopLedgerState, execution: GenerationAuthority = { known: false }): Generations {
   if (ledger.state === 'unreadable') return { stop: { known: false }, execution };
   if (ledger.state === 'absent') return { stop: { known: true, current: 0, prepared: null }, execution };
   const current = ledger.phase === 'stop_prepared' ? ledger.generation - 1 : ledger.generation;
