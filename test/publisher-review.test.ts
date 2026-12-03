@@ -121,7 +121,7 @@ before(async () => { database = await localDatabase(); });
 after(async () => { await database.pg.close(); });
 beforeEach(async () => {
   const tables = (await database.pg.query<{ tablename: string }>(
-    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation')")).rows.map(r => r.tablename);
+    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation','front_output_jobs','front_reply_pages')")).rows.map(r => r.tablename);
   await database.pg.exec(`TRUNCATE ${tables.join(',')} RESTART IDENTITY CASCADE`);
   gw = new FakeGateway(); gw.options.identifyIntervalMs = 250; await gw.start();
   rest = new CommandRest(new Trace()); world = new World(); logs = [];

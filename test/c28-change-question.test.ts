@@ -22,7 +22,7 @@ before(async () => { database = await localDatabase(); });
 after(async () => { await database.pg.close(); });
 // 한 시험 안에서 harness를 다시 띄울 때도 부른다. 같은 Discord ID(명령 '100' 등)가 앞 harness의 행과 겹치지 않게 한다.
 async function clean() {
-  const tables = (await database.pg.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation')")).rows.map(row => row.tablename);
+  const tables = (await database.pg.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation','front_output_jobs','front_reply_pages')")).rows.map(row => row.tablename);
   await database.pg.exec(`TRUNCATE ${tables.join(',')} RESTART IDENTITY CASCADE`);
   await database.pg.exec(`INSERT INTO execution_lanes(lane) VALUES ('interactive'), ('task') ON CONFLICT DO NOTHING`);
 }

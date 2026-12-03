@@ -105,7 +105,7 @@ test('이관 033: 032까지 있는 DB에 033만 더하고 세 표는 비어 있�
     for (const file of migrations.filter(n => Number.parseInt(n.slice(0, 3), 10) <= 32)) await pg.exec(await readFile(`migrations/${file}`, 'utf8'));
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
-    assert.deepEqual(await migrate(d), [33]);
+    assert.deepEqual(await migrate(d), [33, 34]);
     for (const table of ['front_input_jobs', 'front_input_cancels', 'front_execution_generation']) {
       assert.equal((await d.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`)).rows[0]!.n, 0, table);
     }
@@ -688,7 +688,7 @@ test('실제 PostgreSQL: 033 이관, 두 연결이 같은 메시지를 동시에
     const a = new Postgres(pool());
     const b = new Postgres(pool());
     const ran = await migrate(a);
-    assert.equal(ran.at(-1), 33);
+    assert.equal(ran.at(-1), 34);
     const version = (await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v;
     assert.match(version, /^18\./);
     const spec = (ref: string) => ({ messageId: '9001', scope: chat, actorId: OWNER, sourceRef: ref, sourceDigest: 'f'.repeat(64), receivedAt: 1000, stopGeneration: 0 });

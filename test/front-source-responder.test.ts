@@ -380,7 +380,7 @@ test('실제 PostgreSQL: 033 행으로 접수 확정이면 조각, 열림이면 
     const pool = () => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; };
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 33);
+    assert.equal((await migrate(a)).at(-1), 34);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const h = await setup({ db: { db: a } });
     const queued = await h.input();

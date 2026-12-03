@@ -61,6 +61,7 @@ export async function localDatabase(path?: string): Promise<{ db: Database; pg: 
   await pg.exec(await readFile('migrations/031_front_stop_ledger.sql', 'utf8'));
   await pg.exec(await readFile('migrations/032_front_link_jobs.sql', 'utf8'));
   await pg.exec(await readFile('migrations/033_front_input_jobs.sql', 'utf8'));
+  await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
   return { db, pg };
 }
 export const thread: Scope = { guild: 'fixture-guild', channel: 'fixture-thread', parent: 'fixture-chat', kind: 'thread' };

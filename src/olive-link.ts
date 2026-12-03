@@ -4,7 +4,9 @@
 // (olive-link-input.ts, 연결마다 하나), 인사가 agreed일 때마다 실행 세대를 묻고 더 높은 값을 033에 적어 이 연결의 검증 권위 값으로 쓰기,
 // 재료 파일 다섯을 주기마다 다시 읽어 바뀌고 한 벌로 맞으면 통째로 바꾼 뒤 새 재료로 다시 붙기(D-231. 맞지 않으면 옛 재료 그대로 + 경보 기록).
 // 감독의 원문 조회(source_fetch)는 받기 줄 밖에서 원문 조회 응답기(front-source-responder.ts)에 넘긴다. 응답기가 없으면 처리기 없는 조회다.
-// 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
+// 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup은 받기 줄 안에서 출력 장부(front-replies.ts)에 적고 읽어 job_status로 답한다.
+// 출력 효과를 검증할 때는 DB에 남은 실행 세대(033·032)를 이 연결의 권위 값에 합친다. 장부가 없으면 출력 효과는 검증만 하고 job_lookup은 unknown이다.
+// 하지 않는 것: 답 글 내용 조회·Discord 발송(받은 답 글은 pending에 머문다), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
 import { readFileSync } from 'node:fs';
@@ -28,6 +30,9 @@ import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
 import type { SourceFetch } from './olive-control-sources.js';
 import type { FrontSourceResponder } from './front-source-responder.js';
+import { OUTPUT_ACTIONS } from './front-replies.js';
+import type { FrontReplies } from './front-replies.js';
+import { knownExecutionGeneration } from './front-input-jobs.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
 import type { Store } from './store.js';
@@ -111,6 +116,8 @@ export interface OliveLinkPorts {
   forgetRaw?: (ref: string) => Promise<unknown>;
   // 원문 조회 응답기. 조립은 접수대가 있을 때만 넘긴다. 없으면 source_fetch는 처리기 없는 조회다(답하지 않는다).
   sources?: Pick<FrontSourceResponder, 'respond' | 'busy' | 'metrics'>;
+  // 감독 출력 효과와 job_lookup의 장부. 조립은 스위치가 켜졌을 때만 넘긴다. 없으면 출력 효과는 검증만 하고 job_lookup은 unknown이다.
+  outputs?: Pick<FrontReplies, 'receive' | 'lookup' | 'metrics'>;
 }
 
 // 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다.
@@ -125,7 +132,8 @@ interface Connection {
   readonly awaiting: Map<string, Waiting>;
   readonly follower: StopFollower;
   readonly inputs: InputFollower;
-  // 이 연결이 받은 감독 효과를 검증할 실행 세대. 인사 뒤 조회(syncExecutionGeneration)가 정한다. 그 전에는 모름이다.
+  // 이 연결이 받은 감독 효과를 검증할 실행 세대. 인사 뒤 조회(syncExecutionGeneration)가 정하고, 출력 효과를 받을 때 DB에 남은 값이 더 크면
+  // 그 값으로 올린다(#refreshExecution). 둘 다 없으면 모름이다.
   execution: GenerationAuthority;
   handshake: HandshakeState;
   verified: boolean;
@@ -239,7 +247,8 @@ export class OliveLink {
       + `homelab_bot_olive_link_material_reloads_total{result="rejected"} ${this.#reloads.rejected}\n`
       + `homelab_bot_olive_link_material_rejecting ${Number(this.#reloads.rejecting)}\n`
       + `homelab_bot_olive_link_material_not_after_seconds ${Math.floor(this.#material.tls.notAfter / 1000)}\n`
-      + (this.#ports.sources?.metrics() ?? '');
+      + (this.#ports.sources?.metrics() ?? '')
+      + (this.#ports.outputs?.metrics() ?? '');
   }
 
   #open(): void {
@@ -349,6 +358,10 @@ export class OliveLink {
     if (conn.closed) return;
     const ledger = await readStopLedger(this.#ports.db);
     if (conn.closed) return;
+    // 출력 효과는 실행 세대가 지금 값과 같아야 받는다. 이 연결이 감독에게 물어 정한 값(인사 뒤 조회)에 DB에 남은 값을 합친다: 인사 직후
+    // 조회 답이 오기 전, 감독이 조회에 답하지 않는 재시작 뒤, 이 연결에서 풀기가 확정돼 값이 오른 뒤에도 아는 값으로 검증한다.
+    if (this.#ports.outputs && OUTPUT_EFFECTS.has(actionOf(envelope.value) ?? '')) await this.#refreshExecution(conn);
+    if (conn.closed) return;
     const outcome = verify(envelope.value, {
       now: this.#ports.now(),
       expectedRecipient: SELF,
@@ -361,9 +374,9 @@ export class OliveLink {
     });
     if (!outcome.ok) {
       this.#counts.rejected++;
-      const action = (envelope.value as { header?: { action?: unknown } } | null)?.header?.action;
+      const action = actionOf(envelope.value);
       this.#ports.log('olive_link_rejected', { connection: conn.id, reason: outcome.reason,
-        ...(typeof action === 'string' && /^[a-z_]{1,40}$/.test(action) ? { action } : {}) });
+        ...(action ? { action } : {}) });
       return;
     }
     await this.#accept(conn, outcome, receivedAt);
@@ -433,12 +446,32 @@ export class OliveLink {
       return;
     }
     if (handled && v.action === 'job_lookup') {
-      // 감독은 자기가 낸 효과만 묻는다. 이 조각의 현관은 감독 출력을 받아 기록한 적이 없으므로 정직한 답은 unknown이다.
-      this.#send(conn, 'job_status', { in_reply_to: v.header.request_id, job_id: body.job_id, action: body.action,
-        request_digest: body.request_digest, status: { state: 'unknown' } });
+      // 감독은 자기가 낸 효과(출력 효과)만 묻는다. 장부의 job_id·action·request_digest가 모두 같을 때만 적힌 상태이고 그 밖은 unknown이다.
+      // 줄 안에서 읽는다: 같은 연결에서 앞서 온 효과의 기록이 이 읽기보다 먼저 끝난다. 장부를 읽지 못하면 답하지 않는다(감독에는 모름).
+      const job = { job_id: body.job_id as string, action: body.action as string, request_digest: body.request_digest as string };
+      let status: Record<string, unknown> = { state: 'unknown' };
+      if (this.#ports.outputs) {
+        try { status = await this.#ports.outputs.lookup(job); } catch (error) {
+          this.#ports.log('olive_link_output_failed', { connection: conn.id, action: 'job_lookup', error: error instanceof Error ? error.name : 'unknown' });
+          return;
+        }
+      }
+      this.#send(conn, 'job_status', { in_reply_to: v.header.request_id, ...job, status });
       return;
     }
-    // 감독 출력 효과(답 글·카드·게시·진행)는 검증만 하고 처리하지 않는다. 답을 잃은 감독은 job_lookup으로 다시 묻는다.
+    if (v.class === 'effect' && v.job && this.#ports.outputs) {
+      // 감독 출력 효과(답 글·카드·게시·진행). 행이 커밋된 뒤에만 답한다: 답 글은 pending, 받자마자 거절한 것과 축소 밖 셋은 확정 결과다.
+      // 줄 안에서 기다린다(DB 쓰기 하나): 같은 연결의 뒤 job_lookup이 이 기록을 본다. 내용 조회·발송은 여기서 하지 않는다.
+      // 쓰지 못하면 답하지 않는다. 감독은 같은 job_id·같은 본문으로 다시 보낸다.
+      let status: Record<string, unknown>;
+      try { status = await this.#ports.outputs.receive(v.job, body); } catch (error) {
+        this.#ports.log('olive_link_output_failed', { connection: conn.id, action: v.action, error: error instanceof Error ? error.name : 'unknown' });
+        return;
+      }
+      this.#send(conn, 'job_status', { in_reply_to: v.header.request_id, ...v.job, status });
+      return;
+    }
+    // 장부가 없으면 감독 출력 효과는 검증만 하고 처리하지 않는다. 답을 잃은 감독은 job_lookup으로 다시 묻는다.
     if (v.class === 'effect') { this.#ports.log('olive_link_effect_ignored', { connection: conn.id, action: v.action }); return; }
     // 검증을 지난 조회인데 처리기가 없다(계약에 새 감독 조회가 더해진 뒤 등). 답하지 않으면 감독에는 모름이고, 연결은 그대로 둔다.
     this.#ports.log('olive_link_unhandled', { action: v.action });
@@ -520,6 +553,18 @@ export class OliveLink {
     if (conn.closed) return;
     const before = conn.execution;
     if (authority.known && (!before.known || authority.current > before.current)) conn.execution = authority;
+  }
+
+  // DB에 남은 실행 세대(033의 본 값과 032의 풀기 확정 값 중 큰 값)를 이 연결의 권위 값에 합친다. 더 클 때만 올리고 낮추지 않는다.
+  // 읽지 못하면 이 연결이 이미 정한 값을 그대로 둔다(모르면 모름. 지어내지 않는다).
+  async #refreshExecution(conn: Connection): Promise<void> {
+    let known: GenerationAuthority;
+    try { known = await knownExecutionGeneration(this.#ports.db); } catch {
+      this.#ports.log('olive_link_execution_unreadable', { connection: conn.id });
+      return;
+    }
+    const before = conn.execution;
+    if (known.known && (!before.known || known.current > before.current)) conn.execution = known;
   }
 
   // 연결을 끝내고 상태를 버린다. 멈추는 중이 아니면 간격을 두고 다시 연다(새 연결은 인사부터).
@@ -606,8 +651,16 @@ function secureContextOf(material: TlsMaterial): tls.SecureContext | null {
   }
 }
 
+// 받기 전 실행 세대를 합칠 동작(감독 출력 효과 넷, 모두 실행 세대 current).
+const OUTPUT_EFFECTS: ReadonlySet<string> = new Set(OUTPUT_ACTIONS);
+// 검증 전 봉투의 동작 이름. 기록·분기에만 쓰고 꼴이 이상하면 null이다.
+function actionOf(value: unknown): string | null {
+  const action = (value as { header?: { action?: unknown } } | null)?.header?.action;
+  return typeof action === 'string' && /^[a-z_]{1,40}$/.test(action) ? action : null;
+}
+
 // 원장에서 읽은 정지 세대의 권위 값. 기록이 없으면 0, 정지 준비 중이면 아직 앞 세대다. 읽지 못하면 모름이다.
-// 실행 세대는 이 연결이 인사 뒤 조회로 정한 값이다(그 전에는 모름. 지어내지 않는다).
+// 실행 세대는 이 연결의 권위 값이다(인사 뒤 조회로 정하고 출력 효과를 받을 때 DB에 남은 값으로 올린다. 모르면 모름. 지어내지 않는다).
 export function generationsOf(ledger: StopLedgerState, execution: GenerationAuthority = { known: false }): Generations {
   if (ledger.state === 'unreadable') return { stop: { known: false }, execution };
   if (ledger.state === 'absent') return { stop: { known: true, current: 0, prepared: null }, execution };

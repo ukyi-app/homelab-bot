@@ -1,0 +1,138 @@
+// 감독의 출력 효과(답 글·확인 카드·게시·진행)를 받아 적고 감독의 job_lookup에 답하는 현관 장부(migrations/034_front_output_jobs.sql).
+// 링크(olive-link.ts)가 검증을 지난 효과와 job_lookup을 받기 줄 안에서 부른다: 같은 연결에서 뒤에 온 job_lookup이 앞 효과의 기록 뒤에 읽힌다.
+// 받기는 행을 적고 적힌 상태를 돌려줄 뿐이다. 감독에 내용을 묻거나(candidate_fetch) Discord에 보내지 않는다. 그래서 받은 답 글은 보내는
+// 쪽이 생길 때까지 open(감독에는 pending)에 머문다.
+// 글·조각·입력 원문은 다루지 않는다(D-236): 표에는 digest·ID·상태만 있고, 이 모듈은 outbox·enqueue·게시자를 쓰지 않는다.
+import type { Database } from './database.js';
+import { inputById, inputWithdrawn } from './front-input-jobs.js';
+import type { Log } from './log.js';
+import type { JobStatus } from './olive-control-common.js';
+import type { Job } from './olive-control.js';
+
+type Db = Pick<Database, 'query' | 'transaction'>;
+
+export const OUTPUT_ACTIONS = ['reply_candidate', 'approval_card_request', 'publication_candidate', 'progress_update'] as const;
+export type OutputAction = typeof OUTPUT_ACTIONS[number];
+// 034의 page_count·page_index CHECK와 같은 값(시험이 대조한다). 넘는 답 글은 쪽 행을 쓰기 전에 refused로 확정한다.
+export const MAX_REPLY_PAGES = 32;
+// 한 번에 열려 있을 수 있는 답 글 수. 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
+// 열린 행이 기한 안의 새 답 글을 밀어내지 않게 둔다. 감독은 입력 하나에 답 글을 몇 개만 내므로 넉넉한 값이다.
+export const MAX_OPEN_REPLIES = 64;
+
+// 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
+const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'purpose_start', 'open_limit', 'out_of_scope'] as const;
+type Refusal = typeof REFUSALS[number];
+type Plan = { state: 'open'; deadline: number } | { state: 'confirmed'; outcome: 'refused' | 'not_posted'; refusal: Refusal; deadline: number | null };
+// 받은 효과 하나의 결과. 지표·기록의 라벨로만 쓴다.
+const RECEIVED = ['open', 'refused', 'not_posted', 'repeat', 'conflict'] as const;
+type Received = typeof RECEIVED[number];
+
+interface OutputRow { jobId: string; action: OutputAction; requestDigest: string; state: 'open' | 'confirmed'; outcome: string | null }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DIGEST = /^[0-9a-f]{64}$/;
+const OUTCOMES: Readonly<Record<OutputAction, readonly string[]>> = {
+  reply_candidate: ['posted', 'refused'], approval_card_request: ['refused'], publication_candidate: ['not_posted'], progress_update: ['refused'],
+};
+const isOutputAction = (value: unknown): value is OutputAction => typeof value === 'string' && (OUTPUT_ACTIONS as readonly string[]).includes(value);
+
+// 꼴이 틀린 행은 읽지 못한 것으로 본다(던진다). 모르는 행으로 답을 지어내지 않는다.
+function rowOf(row: Record<string, unknown>): OutputRow {
+  const { job_id: jobId, action, request_digest: requestDigest, state, outcome } = row;
+  if (typeof jobId !== 'string' || !UUID.test(jobId) || !isOutputAction(action) || typeof requestDigest !== 'string' || !DIGEST.test(requestDigest)
+    || (state !== 'open' && state !== 'confirmed') || (state === 'open') !== (outcome === null)
+    || (outcome !== null && (typeof outcome !== 'string' || !OUTCOMES[action].includes(outcome)))) throw new Error('output_row_malformed');
+  return { jobId, action, requestDigest, state, outcome: outcome as string | null };
+}
+async function readRow(db: Pick<Database, 'query'>, jobId: string): Promise<OutputRow | undefined> {
+  const rows = (await db.query<Record<string, unknown>>('SELECT job_id, action, request_digest, state, outcome FROM front_output_jobs WHERE job_id = $1', [jobId])).rows;
+  return rows.length ? rowOf(rows[0]!) : undefined;
+}
+const statusOf = (row: OutputRow): JobStatus =>
+  row.state === 'open' ? { state: 'pending' } : { state: 'confirmed', result: { outcome: row.outcome } };
+const sameJob = (row: OutputRow, job: Job): boolean => row.action === job.action && row.requestDigest === job.request_digest;
+const UNKNOWN: JobStatus = { state: 'unknown' };
+
+export interface FrontRepliesPorts { db: Db; now: () => number; log: Log }
+
+export class FrontReplies {
+  readonly #counts = new Map<string, number>();
+  readonly #lookups = { found: 0, unknown: 0 };
+
+  constructor(private readonly ports: FrontRepliesPorts) {}
+
+  // 검증을 지난 출력 효과 하나를 적고 그 작업의 상태를 돌려준다. 행이 커밋된 뒤에만 돌아온다. 읽기·쓰기 실패는 던진다(링크는 답하지 않고,
+  // 감독은 같은 job_id로 다시 보낸다).
+  async receive(job: Job, body: Readonly<Record<string, unknown>>): Promise<JobStatus> {
+    if (!isOutputAction(job.action)) throw new Error('output_action');
+    const action = job.action;
+    const { status, result, refusal } = await this.ports.db.transaction(async tx => {
+      const existing = await readRow(tx, job.job_id);
+      // 같은 작업의 재전달이면 적힌 상태 그대로, 같은 job_id의 다른 본문이면 적용하지 않고 모름이다.
+      if (existing) return sameJob(existing, job) ? { status: statusOf(existing), result: 'repeat' as const } : { status: UNKNOWN, result: 'conflict' as const };
+      const now = this.ports.now();
+      const plan: Plan = action === 'reply_candidate' ? await this.#replyPlan(tx, body, now) : { state: 'confirmed',
+        outcome: action === 'publication_candidate' ? 'not_posted' : 'refused', refusal: 'out_of_scope', deadline: null };
+      const reply = action === 'reply_candidate';
+      const inserted = (await tx.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,'
+        + 'execution_generation,received_at,deadline_at,next_attempt_at,state,outcome,refusal,settled_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)'
+        + ' ON CONFLICT (job_id) DO NOTHING RETURNING job_id',
+      [job.job_id, action, job.request_digest, reply ? body.input_job_id : null, reply ? body.candidate_digest : null, reply ? body.purpose : null,
+        body.stop_generation, body.execution_generation, now, plan.deadline, reply ? now : null, plan.state,
+        plan.state === 'confirmed' ? plan.outcome : null, plan.state === 'confirmed' ? plan.refusal : null, plan.state === 'confirmed' ? now : null])).rows;
+      if (inserted.length === 0) {
+        // 다른 세션이 같은 job_id를 먼저 적었다. 그 행으로 같은 판정을 한다.
+        const raced = await readRow(tx, job.job_id);
+        if (!raced) throw new Error('output_row_missing');
+        return sameJob(raced, job) ? { status: statusOf(raced), result: 'repeat' as const } : { status: UNKNOWN, result: 'conflict' as const };
+      }
+      const row: OutputRow = { jobId: job.job_id, action, requestDigest: job.request_digest, state: plan.state,
+        outcome: plan.state === 'confirmed' ? plan.outcome : null };
+      return { status: statusOf(row), result: (plan.state === 'open' ? 'open' : plan.outcome) as Received,
+        refusal: plan.state === 'confirmed' ? plan.refusal : undefined };
+    });
+    const key = `${action}|${result}`;
+    this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
+    this.ports.log('olive_link_output_recorded', { action, result, ...(refusal ? { reason: refusal } : {}) });
+    return status;
+  }
+
+  // 감독의 job_lookup. job_id·action·request_digest가 모두 적힌 것과 같을 때만 적힌 상태이고, 하나라도 다르거나 행이 없으면 unknown이다.
+  // 읽기 실패는 던진다(링크는 답하지 않는다: 모르는 것을 unknown으로 지어내지 않는다).
+  async lookup(job: Job): Promise<JobStatus> {
+    const row = await readRow(this.ports.db, job.job_id);
+    const status = row && sameJob(row, job) ? statusOf(row) : UNKNOWN;
+    if (status.state === 'unknown') this.#lookups.unknown++;
+    else this.#lookups.found++;
+    return status;
+  }
+
+  metrics(): string {
+    const lines = OUTPUT_ACTIONS.flatMap(action => RECEIVED.map(result =>
+      `homelab_bot_olive_link_output_total{action="${action}",result="${result}"} ${this.#counts.get(`${action}|${result}`) ?? 0}\n`));
+    return lines.join('')
+      + `homelab_bot_olive_link_output_lookup_total{result="found"} ${this.#lookups.found}\n`
+      + `homelab_bot_olive_link_output_lookup_total{result="unknown"} ${this.#lookups.unknown}\n`;
+  }
+
+  // 답 글을 열어 둘지, 받자마자 거절로 확정할지. 033의 그 입력을 같은 트랜잭션에서 읽는다(정지 원장 잠금은 잡지 않는다).
+  // 감독 접수 확정을 아직 모르는 입력(033 open)은 거절하지 않는다: 연결이 끊긴 사이 접수 답을 놓쳐 입력 따라잡기의 job_lookup보다 후보가
+  // 먼저 올 수 있다. 그런 후보는 열어 두고, 보내는 쪽이 기한까지 미룬다.
+  async #replyPlan(tx: Pick<Database, 'query'>, body: Readonly<Record<string, unknown>>, now: number): Promise<Plan> {
+    const refuse = (refusal: Refusal, deadline: number | null): Plan => ({ state: 'confirmed', outcome: 'refused', refusal, deadline });
+    const input = await inputById(tx, String(body.input_job_id));
+    if (input === null) throw new Error('input_row_malformed');
+    if (input === undefined) return refuse('unknown_input', null);
+    const deadline = input.expiresAt;
+    if (input.state === 'confirmed' && input.outcome !== 'queued') return refuse('input_refused', deadline);
+    if (await inputWithdrawn(tx, input.jobId)) return refuse('input_withdrawn', deadline);
+    // 만료 정각부터 지난 것이다(원문 보관소의 가림과 같다).
+    if (now >= deadline) return refuse('input_expired', deadline);
+    // start는 진행 표시가 고칠 첫 줄이라 진행 표시가 없는 지금은 보내지 않는다.
+    if (body.purpose !== 'answer') return refuse('purpose_start', deadline);
+    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open'")).rows[0]?.n;
+    if (typeof open !== 'number') throw new Error('output_count_malformed');
+    if (open >= MAX_OPEN_REPLIES) return refuse('open_limit', deadline);
+    return { state: 'open', deadline };
+  }
+}
