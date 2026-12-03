@@ -121,8 +121,11 @@ export type FrontRawStage = 'config' | 'input' | 'lock' | 'clock' | 'verify' | '
 export type FrontRawReason = 'invalid_path' | 'missing' | 'symlink' | 'not_directory' | 'not_regular_file' | 'owner_mismatch'
   | 'permissions_too_open' | 'permissions_mismatch' | 'marker_invalid' | 'marker_role' | 'same_device' | 'replaced' | 'invalid_ref'
   | 'invalid_time' | 'too_large' | 'empty' | 'expired' | 'expired_during_write' | 'corrupt' | 'clock_unknown' | 'clock_regressed'
-  | 'exists' | 'no_space' | 'io' | 'in_use' | 'closed';
-// 메시지·필드에는 원문·digest·참조를 넣지 않는다. code는 errno 이름뿐이다.
+  | 'exists' | 'no_space' | 'io' | 'in_use' | 'unlocked' | 'closed';
+// 메시지·필드에는 원문·digest·참조를 넣지 않는다. code는 errno 이름이거나, 잠금 도구를 돌리지 못했을 때의 고정 이름
+// (flock_spawn 실행 못 함, flock_failed 이상 종료, flock_timeout 시한)이다. 경로·메시지는 싣지 않는다.
+// unlocked: 잠금 핸들을 열지 못해(없음·심링크·권한) 잠금을 건너뛴 폴더를 verify가 연 경우다. code는 그때 열기의 errno 이름이다.
+// 잠근 뒤 폴더가 바뀐 replaced와 가르는 이유: 기동 직후 늦게 생긴 폴더를 바꿔치기로 읽지 않게.
 // discarded: 실패한 올리기에서 이번에 만든 파일을 두 폴더에서 모두 지우고 디렉터리 fsync까지 끝냈는지(올리기 실패에만 있다).
 export class FrontRawError extends Error {
   discarded?: boolean;
@@ -197,7 +200,10 @@ export interface FrontRawStoreOptions {
   io?: FrontRawIo;
   // 두 폴더가 같은 디스크인지. 기본은 같은 st_dev면 같다고 본다. 시험만 바꾼다(임시 폴더는 한 파일 시스템에 있다).
   sameDevice?: (primary: BigIntStats, copy: BigIntStats) => boolean;
+  // 잠금 도구 경로와 시한. 시험만 바꾼다(도구 실행 실패를 일으키려고).
+  flock?: FrontRawFlock;
 }
+export interface FrontRawFlock { path: string; timeoutMs: number }
 export interface FrontRawStored { ref: string; digest: string; expiresAt: number }
 export interface FrontRawRecord { bytes: Buffer; digest: string; receivedAt: number; expiresAt: number }
 // purged: 이번에 지우고 디렉터리 fsync까지 확인한 파일 수. overdue: 지울 때가 됐는데 지우지 못했거나 지운 것의 fsync를 확인하지 못한 수
@@ -241,22 +247,27 @@ const FLOCK = '/usr/bin/flock';
 const FLOCK_BUSY = 75;
 // 폴더 잠금 핸들을 열지 못했을 때 잠금 실패로 보지 않는 errno. verify가 같은 경로를 열어 없음·심링크·권한으로 알린다.
 const VERIFY_EXPLAINS = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES']);
-// -n이 있어 기다리지 않지만, 자식이 멈추면 연산 줄 전체가 멈추므로 시한을 둔다. 시한에 걸리면 잠금 실패(io)로 본다.
-const FLOCK_TIMEOUT_MS = 10_000;
-// 잡았으면 true, 다른 열린 파일 설명이 쥐고 있으면 false.
-function flockNow(fd: number): Promise<boolean> {
+// -n이 있어 기다리지 않지만, 자식이 멈추면 연산 줄 전체가 멈추므로 시한을 둔다. 시한에 걸리면 잠금 실패(io, flock_timeout)로 본다.
+const DEFAULT_FLOCK: FrontRawFlock = { path: FLOCK, timeoutMs: 10_000 };
+// 잡았으면 true, 다른 열린 파일 설명이 쥐고 있으면 false. 도구를 돌리지 못하면 그 폴더의 io(lock)로 실패하고 code에 고정 이름을 싣는다:
+// spawn 오류의 errno(ENOENT 등)를 그대로 실으면 폴더를 열지 못한 것과 구별되지 않는다.
+function flockNow(fd: number, role: FrontRawDir, flock: FrontRawFlock): Promise<boolean> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const settle = (run: () => void) => { if (!settled) { settled = true; run(); } };
-    const child = spawn(FLOCK, ['-n', '-E', String(FLOCK_BUSY), '3'], {
-      stdio: ['ignore', 'ignore', 'ignore', fd], env: {}, timeout: FLOCK_TIMEOUT_MS, killSignal: 'SIGKILL',
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (run: () => void) => { if (!settled) { settled = true; clearTimeout(timer); run(); } };
+    const fail = (code: 'flock_spawn' | 'flock_failed' | 'flock_timeout') => settle(() => reject(new FrontRawError('io', 'lock', role, code)));
+    const child = spawn(flock.path, ['-n', '-E', String(FLOCK_BUSY), '3'], { stdio: ['ignore', 'ignore', 'ignore', fd], env: {} });
+    // 시한에 죽인 자식은 신호로 끝나 이상 종료와 모양이 같으므로 표시로 가른다.
+    timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, flock.timeoutMs);
+    child.once('error', () => fail(timedOut ? 'flock_timeout' : 'flock_spawn'));
+    child.once('exit', code => {
+      if (timedOut) fail('flock_timeout');
+      else if (code === 0) settle(() => resolve(true));
+      else if (code === FLOCK_BUSY) settle(() => resolve(false));
+      else fail('flock_failed');
     });
-    child.once('error', error => settle(() => reject(error)));
-    child.once('exit', code => settle(() => {
-      if (code === 0) resolve(true);
-      else if (code === FLOCK_BUSY) resolve(false);
-      else reject(new Error('flock_failed'));
-    }));
   });
 }
 // run이 끝나면 핸들을 닫는다. run이 실패하면 그 오류를, 닫기만 실패하면 닫기 오류를 던진다(닫기 오류를 삼키지 않는다).
@@ -291,6 +302,9 @@ export class FrontRawStore {
   private readonly durable: Partial<Record<FrontRawDir, { dir: string; ino: bigint; value: number }>> = {};
   // 폴더마다 close()까지 쥐는 잠금 핸들과 잡을 때의 (dev, ino). 연산마다 verify가 연 디렉터리와 견준다.
   private readonly locks: Partial<Record<FrontRawDir, { handle: FileHandle; stat: BigIntStats }>> = {};
+  // 이번 잠금 시도에서 핸들을 열지 못해 건너뛴 폴더와 그 errno 이름. verify가 unlocked로 닫을 때 싣는다.
+  private readonly skipped: Partial<Record<FrontRawDir, string>> = {};
+  private readonly flock: FrontRawFlock;
   // unlink는 됐지만 디렉터리 fsync를 아직 확인하지 못한 수. 키는 그 디렉터리의 (dev, ino)라, 다른 디렉터리의 fsync로는 확정하지 않는다.
   private readonly unsynced = new Map<string, number>();
   // 연산을 한 줄로 세운다. 겹친 연산이 서로의 하한·정리 판정·쓰는 중인 임시 파일을 덮지 않게.
@@ -315,6 +329,7 @@ export class FrontRawStore {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? jsonLog;
     this.sameDevice = options.sameDevice ?? sameDev;
+    this.flock = options.flock ?? DEFAULT_FLOCK;
   }
 
   // 잡은 폴더를 놓는다. 줄에 선 연산이 끝난 뒤에 놓고, 그 뒤의 연산은 closed로 실패한다. 같은 폴더를 새 보관소로 열려면 먼저 닫는다.
@@ -630,14 +645,19 @@ export class FrontRawStore {
   }
   // 아직 쥐지 않은 폴더 잠금을 주 → 사본 순서로 잡는다. 하나라도 다른 열린 파일 설명이 쥐고 있으면(다른 프로세스, 같은 프로세스의
   // 다른 모듈 인스턴스) 이미 잡은 잠금도 놓고 in_use로 실패한다. 기다리지 않으니 두 프로세스가 서로 반쪽씩 쥔 채 멈추지 않는다.
-  // 폴더가 없거나 디렉터리가 아니거나 권한이 없어 열지 못한 폴더는 건너뛴다: 곧 verify가 같은 경로를 열어 그 사유를 알리고,
-  // 다음 연산이 다시 잡는다. 그 밖의 열기 오류는 잠금 실패다.
+  // 폴더가 없거나 디렉터리가 아니거나 권한이 없어 열지 못한 폴더는 건너뛴다: 곧 verify가 같은 경로를 열어 그 사유를 알리고
+  // (그새 열리면 unlocked로 닫는다), 다음 연산이 다시 잡는다. 그 밖의 열기 오류는 잠금 실패다.
   private async lockPair(): Promise<void> {
     for (const role of ROLES) {
       if (this.locks[role]) continue;
+      delete this.skipped[role];
       let handle: FileHandle;
       try { handle = await this.io.open(this.paths[role], constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); } catch (error) {
-        if (VERIFY_EXPLAINS.has(errnoCode(error) ?? '')) continue;
+        const code = errnoCode(error);
+        if (code && VERIFY_EXPLAINS.has(code)) {
+          this.skipped[role] = code;
+          continue;
+        }
         await this.unlock();
         throw this.ioError(error, 'lock', role);
       }
@@ -651,7 +671,7 @@ export class FrontRawStore {
           this.locks[role] = { handle: alias.handle, stat };
           continue;
         }
-        if (!(await flockNow(handle.fd))) throw new FrontRawError('in_use', 'lock', role);
+        if (!(await flockNow(handle.fd, role, this.flock))) throw new FrontRawError('in_use', 'lock', role);
         this.locks[role] = { handle, stat };
       } catch (error) {
         await handle.close().catch(() => {});
@@ -923,10 +943,12 @@ export class FrontRawStore {
         throw this.asError(error, 'verify', role);
       }
       const stat = this.check(await handle.stat({ bigint: true }), 'directory', role);
-      // 잠근 디렉터리가 지금 연 그 디렉터리여야 한다. 다르면(잠근 뒤 폴더 바꿔치기·마운트 교체) 이 연산은 닫고, 옛 실체의 잠금은
-      // 놓아 다음 연산이 지금 폴더를 다시 잠그게 한다.
+      // 잠근 디렉터리가 지금 연 그 디렉터리여야 한다. 잠금이 없으면(잠금 시도 때 열지 못한 폴더가 지금 열림) unlocked로 닫는다:
+      // 잠그지 않은 폴더로 계속하면 다른 프로세스와 같은 쌍을 함께 연다. 다르면(잠근 뒤 폴더 바꿔치기·마운트 교체) 이 연산은 닫고,
+      // 옛 실체의 잠금은 놓아 다음 연산이 지금 폴더를 다시 잠그게 한다.
       const lock = this.locks[role];
-      if (!lock || !sameNode(lock.stat, stat)) {
+      if (!lock) throw new FrontRawError('unlocked', 'lock', role, this.skipped[role]);
+      if (!sameNode(lock.stat, stat)) {
         await this.unlock(role);
         throw new FrontRawError('replaced', 'lock', role);
       }
