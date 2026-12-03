@@ -95,7 +95,7 @@ before(async () => { database = await localDatabase(); });
 after(async () => { await database.pg.close(); });
 beforeEach(async () => {
   const tables = (await database.pg.query<{ tablename: string }>(
-    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation','execution_lanes')")).rows.map(r => r.tablename);
+    "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ('schema_migrations','front_stop_ledger','front_link_jobs','front_input_jobs','front_input_cancels','front_execution_generation','front_output_jobs','front_reply_pages','execution_lanes')")).rows.map(r => r.tablename);
   await database.pg.exec(`TRUNCATE ${tables.join(',')} RESTART IDENTITY CASCADE`);
   await database.pg.exec(`UPDATE execution_lanes SET closed_reason=NULL,closed_at=NULL`);
   gw = new FakeGateway(); gw.options.identifyIntervalMs = 250; await gw.start();

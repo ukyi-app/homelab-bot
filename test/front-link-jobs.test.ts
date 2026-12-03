@@ -24,7 +24,7 @@ test('migration 032 빈 DB: migrate()가 032까지 적용하고 작업 표는 �
   try {
     const db = migrationDatabase(pg);
     const ran = await migrate(db);
-    assert.deepEqual(ran.slice(-3), [31, 32, 33]);
+    assert.deepEqual(ran.slice(-4), [31, 32, 33, 34]);
     assert.equal(MIGRATIONS[MIGRATIONS.indexOf('032_front_link_jobs.sql') + 1], '033_front_input_jobs.sql');
     assert.equal((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM front_link_jobs', [])).rows[0]!.n, 0);
     assert.deepEqual(await migrate(db), []);
@@ -47,10 +47,10 @@ test('migration 032 031까지 있는 DB: 032만 더하고 표 하나만 늘며 �
       (await db.query("SELECT tgname FROM pg_trigger WHERE tgrelid='front_stop_ledger'::regclass AND NOT tgisinternal ORDER BY tgname", [])).rows];
     const before = await snapshot();
     const tables = await tableCount(db);
-    assert.deepEqual(await migrate(db), [32, 33]);
+    assert.deepEqual(await migrate(db), [32, 33, 34]);
     assert.deepEqual(await snapshot(), before);
-    // 032의 작업 표 하나와 033의 표 셋.
-    assert.equal(await tableCount(db), tables + 4);
+    // 032의 작업 표 하나, 033의 표 셋, 034의 표 둘.
+    assert.equal(await tableCount(db), tables + 6);
     assert.deepEqual(await readStopLedger(db), { state: 'recorded', generation: 1, phase: 'stopped' });
     // 외래 키가 없다.
     assert.equal((await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid='front_link_jobs'::regclass AND contype='f'", [])).rows[0]!.n, 0);
