@@ -124,7 +124,7 @@ export type FrontRawReason = 'invalid_path' | 'missing' | 'symlink' | 'not_direc
   | 'exists' | 'no_space' | 'io' | 'in_use' | 'unlocked' | 'closed';
 // 메시지·필드에는 원문·digest·참조를 넣지 않는다. code는 errno 이름이거나, 잠금 도구를 돌리지 못했을 때의 고정 이름
 // (flock_spawn 실행 못 함, flock_failed 이상 종료, flock_timeout 시한)이다. 경로·메시지는 싣지 않는다.
-// unlocked: 잠금 핸들을 열지 못해(없음·심링크·권한) 잠금을 건너뛴 폴더를 verify가 연 경우다. code는 그때 열기의 errno 이름이다.
+// unlocked: 잠금 핸들을 열지 못해(없음·디렉터리 아님·심링크·권한) 잠금을 건너뛴 폴더를 verify가 연 경우다. code는 그때 열기의 errno 이름이다.
 // 잠근 뒤 폴더가 바뀐 replaced와 가르는 이유: 기동 직후 늦게 생긴 폴더를 바꿔치기로 읽지 않게.
 // discarded: 실패한 올리기에서 이번에 만든 파일을 두 폴더에서 모두 지우고 디렉터리 fsync까지 끝냈는지(올리기 실패에만 있다).
 export class FrontRawError extends Error {

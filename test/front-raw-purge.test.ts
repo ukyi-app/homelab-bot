@@ -267,6 +267,26 @@ test('잠금 도구 실패: 없는 도구는 flock_spawn, 이상 종료는 flock
   });
 });
 
+// 성공한 잠금이 시한 타이머를 남기면 정리 진입점이 일을 마치고도 시한(10초)만큼 늦게 끝난다. 걸린 시간 대신 살아 있는 타이머 수를 봐
+// 부하에 흔들리지 않게 한다. 이 구간에서는 시한을 두는 `within`을 쓰지 않는다(그 타이머가 수에 섞인다).
+test('잠금 시한 타이머: 잠금을 잡고 끝난 연산은 시한 타이머를 남기지 않는다', { timeout: 60_000 }, async () => {
+  await withDirs(async dirs => {
+    const ref = await seed(dirs, Date.now());
+    const timers = () => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length;
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    try {
+      const before = timers();
+      assert.deepEqual((await raw.read(ref))?.bytes, Buffer.from(BYTES));
+      await raw.purgeExpired();
+      // 앞 시험의 타이머가 이 사이에 끝날 수 있어 같음이 아니라 늘지 않음을 본다.
+      const after = timers();
+      assert.ok(after <= before, `Timeout ${before} → ${after}`);
+    } finally {
+      await raw.close();
+    }
+  });
+});
+
 const jobs = (logs: { event: string; detail?: Record<string, unknown> }[]) => logs.filter(entry => entry.event === FRONT_RAW_PURGE_EVENT).map(entry => entry.detail);
 const env = (dirs: Dirs, extra: Record<string, string> = {}) => ({ FRONT_RAW_DIR: dirs.dir, FRONT_RAW_COPY_DIR: dirs.copyDir, ...extra });
 const SWITCHES: Record<string, string>[] = [{}, { OLIVE_LINK: 'off' }, { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm' }, { OLIVE_LINK: 'on' }];
