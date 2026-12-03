@@ -646,7 +646,7 @@ test('확정 결과의 꼴: 갈래가 하나인 정지 결과도 모르는 칸�
 
 // ---- 동작 표 ----
 
-test('동작 표: 스물여섯의 분류·방향·접수·정책·세대가 v2 문서의 전체 동작 표와 같다', () => {
+test('동작 표: 스물여덟의 분류·방향·접수·정책·세대가 v2 문서의 전체 동작 표와 같다', () => {
   const NA = 'not_applicable';
   const FD = 'front-door';
   const SV = 'supervisor';
@@ -678,8 +678,10 @@ test('동작 표: 스물여섯의 분류·방향·접수·정책·세대가 v2 �
     ['candidate_chunk', 'query', [SV], true, false, null, null, true],
     ['observation_lookup', 'query', [SV], true, false, null, null, false],
     ['observation_reply', 'query', [FD], true, false, null, null, true],
+    ['source_fetch', 'query', [SV], true, false, null, null, false],
+    ['source_chunk', 'query', [FD], true, false, null, null, true],
   ];
-  assert.equal(ACTIONS.size, 26);
+  assert.equal(ACTIONS.size, 28);
   assert.deepEqual([...ACTIONS.keys()], rows.map((row) => row[0]));
   for (const [name, kind, from, closed, policy, stop, execution, matched] of rows) {
     const spec = ACTIONS.get(name)!;
@@ -699,6 +701,8 @@ test('동작 표: 스물여섯의 분류·방향·접수·정책·세대가 v2 �
   assert.deepEqual(ACTIONS.get('stop_record')!.answers, ['stop_record_lookup']);
   assert.deepEqual(ACTIONS.get('observation_reply')!.answers, ['observation_lookup']);
   assert.equal(ACTIONS.get('observation_lookup')!.bundle, 'observation');
+  assert.deepEqual(ACTIONS.get('source_chunk')!.answers, ['source_fetch']);
+  assert.deepEqual([ACTIONS.get('source_fetch')!.bundle, ACTIONS.get('source_chunk')!.bundle], ['source', 'source']);
   assert.equal(ACTIONS.get('job_status')!.answers!.length, 15);
 });
 
@@ -795,7 +799,7 @@ test('정적: src/olive-control*.ts는 node:crypto와 서로만 읽고 환경·�
   assert.deepEqual(files, ['olive-control-candidates.ts', 'olive-control-canonical.ts', 'olive-control-common.ts',
     'olive-control-envelope.ts', 'olive-control-forbidden.ts', 'olive-control-generations.ts', 'olive-control-inputs.ts',
     'olive-control-limits.ts', 'olive-control-nonces.ts', 'olive-control-observations.ts', 'olive-control-outputs.ts',
-    'olive-control-schema.ts', 'olive-control-stop.ts', 'olive-control-table.ts', 'olive-control.ts']);
+    'olive-control-schema.ts', 'olive-control-sources.ts', 'olive-control-stop.ts', 'olive-control-table.ts', 'olive-control.ts']);
   // 분석기가 아무것도 뽑지 못하면 검사가 헛돈다: import가 없는 파일을 정확히 단언한다.
   const withoutImports: string[] = [];
   for (const name of files) {
