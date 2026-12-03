@@ -202,6 +202,16 @@ function pemCertificates(text: string): string[] | undefined {
   return rest.trim() === '' ? blocks : undefined;
 }
 
+// cert 원문은 판정한 블록이 아니라 원문 그대로 TLS 문맥에 간다(olive-link.ts). OpenSSL은 줄 처음의 시작 표지만 블록으로 보고 다른 줄은
+// 건너뛰며, Node는 leaf 뒤에서 시작 표지를 더 찾지 못하면 체인이 끝난 것으로 보고 예외 없이 문맥을 만든다. 그래서 시작 표지를 들여쓴
+// 후속 블록은 pemCertificates가 블록으로 읽어도 문맥에서는 빠진다. 끝 표지와 같은 줄에 이어 붙은 블록은 OpenSSL이 bad end line으로
+// 거절하지만 같은 규칙으로 판정에서 먼저 거절한다. 표지마다 홀로 한 줄을 차지해야 받는다.
+// 신뢰 묶음은 판정한 인증서를 다시 PEM으로 넘기고, 키는 판정(createPrivateKey)과 문맥이 같은 OpenSSL 읽기를 쓰므로 이 검사가 필요 없다.
+function markersOnOwnLines(text: string): boolean {
+  return text.split('\n').map(line => line.endsWith('\r') ? line.slice(0, -1) : line).every(line =>
+    line === '-----BEGIN CERTIFICATE-----' || line === '-----END CERTIFICATE-----' || (!line.includes('-----BEGIN') && !line.includes('-----END')));
+}
+
 // leaf가 신뢰 묶음의 발급 기관 하나에게 직접 서명받았는가. 차트의 발급 기관은 leaf에 바로 서명한다(중간 기관 없음).
 export function issuedByTrust(leafDer: Uint8Array, trust: readonly X509Certificate[]): boolean {
   let leaf: X509Certificate;
@@ -288,7 +298,7 @@ export function prepareFrontDoorMaterial(raw: RawTlsMaterial, frontDoorNamespace
   }
   // 인증서 파일에 leaf 뒤로 발급 기관이 이어 붙어 올 수 있다. 판정은 첫 블록(leaf)으로 한다.
   const certBlocks = pemCertificates(raw.certificatePem);
-  if (!certBlocks || certBlocks.length === 0) return fail('certificate_unreadable');
+  if (!certBlocks || certBlocks.length === 0 || !markersOnOwnLines(raw.certificatePem)) return fail('certificate_unreadable');
   let leaf: X509Certificate;
   try {
     leaf = new X509Certificate(certBlocks[0]!);
