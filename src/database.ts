@@ -7,12 +7,18 @@ export interface QueryResult<T> { rows: T[] }
 // commitIf: COMMIT을 내기 바로 앞, 마지막 DB 왕복이 끝난 뒤의 동기 구간에서 부른다. 거짓이면 COMMIT 대신 되돌리고 CommitWithdrawn을
 // 던진다. 트랜잭션 안의 마지막 확인과 COMMIT 사이에도 기한 설정(SET LOCAL)의 응답을 기다리므로, 그 사이 사라질 수 있는 근거는 여기서 본다.
 export interface TransactionDeadline { expiresAt: number; now: () => number; discard?: boolean; commitIf?: () => boolean }
+// 기한 때문에 끝난 실패: 기한이 지나 질의를 멈췄거나, 버림 타이머가 연결을 버려 기다리던 질의가 실패했다. 부른 쪽은 이것으로 기한 만료와
+// 진짜 DB 실패를 가른다. 버린 연결에서 나는 오류(소켓 끊김 등)는 겉으로 보통 DB 오류와 같아 이 표시 없이는 가를 수 없다.
+// 메시지는 기한 확인을 메시지로 보는 쪽(inbox_deadline)과 같게 둔다.
+export class DeadlineExceeded extends Error {
+  constructor() { super('inbox_deadline'); }
+}
 export class CommitWithdrawn extends Error {
   constructor() { super('commit_withdrawn'); }
 }
 export function remaining(deadline: TransactionDeadline): number {
   const ms = Math.floor(deadline.expiresAt - deadline.now());
-  if (ms <= 0) throw new Error('inbox_deadline');
+  if (ms <= 0) throw new DeadlineExceeded();
   return ms;
 }
 export interface Database {
@@ -31,7 +37,7 @@ export class Postgres implements Database {
     const discardIn = deadline?.discard ? Math.floor(deadline.expiresAt - deadline.now()) : null;
     if (discardIn !== null && discardIn <= 0) {
       client.release();
-      throw new Error('inbox_deadline');
+      throw new DeadlineExceeded();
     }
     // transaction_timeout은 세션을 끊는다(FATAL). 대여 중인 클라이언트의 error를 듣는 쪽이 없으면 uncaught로 프로세스가 죽는다.
     // 끊긴 클라이언트는 release 때 풀이 버리므로 여기서는 받아 두기만 한다.
@@ -73,8 +79,10 @@ export class Postgres implements Database {
       await client.query('COMMIT');
       return value;
     } catch (error) {
+      // 버렸는지는 ROLLBACK을 기다리기 전에 본다: 기한 전의 진짜 실패 뒤 ROLLBACK을 기다리는 사이 버림 타이머가 끝나도 그 실패는 그대로 던진다.
+      const lost = discarded;
       await client.query('ROLLBACK').catch(() => {});
-      throw error;
+      throw lost ? new DeadlineExceeded() : error;
     } finally {
       clearTimeout(discardTimer);
       client.removeListener('error', sessionLost);
