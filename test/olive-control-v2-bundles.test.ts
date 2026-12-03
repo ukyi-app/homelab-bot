@@ -10,7 +10,7 @@ import type {
   CandidateChunkReply, CandidateFetchOutcome, Envelope, GenerationAuthority, Party, VerifyContext, VerifyOutcome,
 } from '../src/olive-control.js';
 
-// 입력·이벤트, 출력, 후보 내용 묶음의 표본 밖 경계. 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
+// 입력·이벤트, 출력, 후보 내용 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
 const KEYS: Record<Party, { publicKey: KeyObject; privateKey: KeyObject }> = {
   'front-door': generateKeyPairSync('ed25519'),
   supervisor: generateKeyPairSync('ed25519'),
@@ -82,7 +82,7 @@ const OUTPUTS: [string, Record<string, unknown>][] = [
 
 // ---- 동작마다 통과하는 본문과 방향 ----
 
-test('묶음 동작 열넷: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
+test('묶음 동작 열여섯: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
   const lookups = (action: string, body: Record<string, unknown>) => () => ({ action, job: null, body });
   const cases: [Party, string, unknown, Partial<VerifyContext>][] = [
     ['front-door', 'input_submit', SUBMIT, {}],
@@ -104,8 +104,12 @@ test('묶음 동작 열넷: 바른 쪽이 서명하면 통과해 nonce를 한 �
     ['supervisor', 'candidate_chunk', {
       in_reply_to: uuidOf(31), candidate_digest: SHA, offset: 0, piece: { state: 'unavailable' },
     }, { awaiting: lookups('candidate_fetch', { candidate_digest: SHA, offset: 0 }) }],
+    ['supervisor', 'observation_lookup', { view: 'alerts', input_job_id: uuidOf(10), target: null }, {}],
+    ['front-door', 'observation_reply', {
+      in_reply_to: uuidOf(32), view: 'alerts', target: null, observation: { state: 'refused' },
+    }, { awaiting: lookups('observation_lookup', { view: 'alerts', input_job_id: uuidOf(10), target: null }) }],
   ];
-  assert.equal(cases.length, 14);
+  assert.equal(cases.length, 16);
   const covered = new Set(cases.map(([, action]) => action));
   for (const [name, spec] of ACTIONS) if (spec.bundle !== 'common' && spec.bundle !== 'stop') assert.ok(covered.has(name), name);
   for (const [sender, action, body, over] of cases) {
@@ -208,6 +212,12 @@ test('출력 본문의 경계: 목적·종류·단계와 멈춤 이유, null을 
       'ok', kind);
   }
   assert.equal(judge('supervisor', 'publication_candidate', { ...PUBLICATION, kind: 'issue' }), 'seal:body_malformed');
+  // 원 요청 없는 게시는 리뷰 밖의 두 종류만 받는다.
+  for (const kind of ['pull_request', 'knowledge_pull_request']) {
+    assert.equal(judge('supervisor', 'publication_candidate', { ...PUBLICATION, kind, input_job_id: null }), 'ok', kind);
+  }
+  assert.equal(judge('supervisor', 'publication_candidate', { ...PUBLICATION, kind: 'pull_request_review', input_job_id: null }),
+    'seal:body_malformed');
   const { run_id: _run, ...withoutRun } = PUBLICATION;
   assert.equal(judge('supervisor', 'publication_candidate', withoutRun), 'seal:body_malformed');
   for (const stage of ['cause', 'patch', 'verify', 'pull_request', 'done']) {
