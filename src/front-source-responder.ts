@@ -1,0 +1,162 @@
+// 감독의 입력 원문 조회(source_fetch)에 답하는 현관 처리기. 링크(olive-link.ts)가 받기 줄 밖에서 부르고, 링크가 꺼졌으면 만들지 않는다.
+// 계약의 확인 순서를 따른다: 이 현관이 낸 입력 행(033) 한 건 → 감독 접수 확정 → 취소 → 권한·대화 소유자 → 정지 → 만료 → 보관소 읽기
+// → 조각 → 읽은 뒤 다시 확인 → 보내기.
+// 답은 조각 아니면 같은 { state: 'unavailable' } 하나다. 미발행·접수 거절·취소·다른 대화·다른 참조·삭제·잊음·만료·정지를 선로에서 가르지 않는다
+// (가르면 다른 대화의 입력이 있었는지가 샌다). 근거(입력 행·정책·원장·보관소)를 읽지 못했거나 손상이 의심되면 답하지 않는다(감독에는 모름).
+// 원문 바이트·base64는 기록·지표·예외에 싣지 않는다. 기록에는 고정 사유 코드만 남긴다.
+import { Denied } from './contracts.js';
+import type { Scope } from './contracts.js';
+import type { Database } from './database.js';
+import { inputById, inputScope, inputWithdrawn } from './front-input-jobs.js';
+import type { InputJob } from './front-input-jobs.js';
+import type { Log } from './log.js';
+import { SOURCE_CHUNK_MAX_BYTES } from './olive-control-limits.js';
+import type { SourceFetch } from './olive-control-sources.js';
+import type { PolicyGate } from './policy.js';
+import { intakeOpen, readStopLedger } from './stop-ledger.js';
+
+// 보관소에서 응답기가 쓰는 면. 접수대가 조립한 보관소 하나를 쓴다(한 프로세스 한 인스턴스 전제). 보관소 모듈을 가져오지 않고 필요한 칸만
+// 꼴로 적는다: 보관소를 여는 운영 소스는 기동 설정과 접수대뿐이라는 정적 근거를 그대로 둔다.
+export interface SourceRecord { bytes: Buffer; digest: string; expiresAt: number }
+export interface SourceReader { read(ref: string, at?: number): Promise<SourceRecord | null> }
+export interface SourceResponderPorts {
+  db: Pick<Database, 'query'>;
+  // 지금 말 입구와 같은 권한 판정(관리자·서버·허용 채널·철회 목록). 거부는 Denied, 정책을 읽지 못하면 다른 예외다.
+  gate: Pick<PolicyGate, 'authorize'>;
+  // 대화 소유자 확인(스레드·DM). 말 입구와 같은 표를 읽는다.
+  conversation: (scope: Scope) => Promise<{ owner_id: string } | undefined>;
+  // 준비된 보관소. 접수대에 보관소가 없거나 준비되지 않았으면 null이다(답하지 않는다).
+  raw: () => SourceReader | null;
+  now: () => number;
+  log: Log;
+}
+// 링크가 넘기는 연결 하나의 면. closed는 그 연결이 닫혔거나 다른 연결로 바뀌었는가.
+export interface SourceChannel {
+  closed(): boolean;
+  agreed(): boolean;
+  // 답 본문 하나를 서명해 싣는다. 실었으면 true.
+  reply(body: Record<string, unknown>): boolean;
+}
+
+// 같은 unavailable 뒤의 사유. 기록·지표의 라벨로만 쓴다.
+const UNAVAILABLE = ['unknown_input', 'source_mismatch', 'not_queued', 'withdrawn', 'denied', 'conversation', 'stopped', 'expired', 'missing', 'offset'] as const;
+// 답하지 않은 사유. busy는 링크가 연결당 동시 처리 상한에서 센다.
+const UNANSWERED = ['busy', 'input_unreadable', 'acceptance_unknown', 'policy_unreadable', 'ledger_unreadable', 'not_ready', 'store_error',
+  'digest_mismatch', 'closed', 'failed'] as const;
+type UnavailableCode = typeof UNAVAILABLE[number];
+export type UnansweredCode = typeof UNANSWERED[number];
+type Verdict = { kind: 'unavailable'; code: UnavailableCode } | { kind: 'unanswered'; code: UnansweredCode };
+const unavailable = (code: UnavailableCode): Verdict => ({ kind: 'unavailable', code });
+const unanswered = (code: UnansweredCode): Verdict => ({ kind: 'unanswered', code });
+
+export class FrontSourceResponder {
+  readonly #counts = { chunk: 0, unavailable: 0, unanswered: new Map<UnansweredCode, number>(UNANSWERED.map(code => [code, 0])) };
+
+  constructor(private readonly ports: SourceResponderPorts) {}
+
+  // 물음 하나에 답하거나 답하지 않는다. 던지지 않는다.
+  async respond(fetch: SourceFetch, inReplyTo: string, channel: SourceChannel): Promise<void> {
+    let record: SourceRecord | null = null;
+    try {
+      const outcome = await this.#decide(fetch, channel, read => { record = read; });
+      if ('piece' in outcome) {
+        if (!channel.reply({ ...echo(fetch, inReplyTo), piece: outcome.piece })) { this.#unanswered('closed'); return; }
+        this.#counts.chunk++;
+        this.ports.log('olive_link_source_answered', { result: 'chunk' });
+        return;
+      }
+      if (outcome.kind === 'unanswered') { this.#unanswered(outcome.code); return; }
+      if (!channel.reply({ ...echo(fetch, inReplyTo), piece: { state: 'unavailable' } })) { this.#unanswered('closed'); return; }
+      this.#counts.unavailable++;
+      this.ports.log('olive_link_source_answered', { result: 'unavailable', reason: outcome.code });
+    } catch (error) {
+      // 예외 메시지는 싣지 않는다(입력 조각이 실릴 수 있는 오류가 있다). 이름만 남긴다.
+      this.#unanswered('failed', error instanceof Error ? error.name : 'unknown');
+    } finally {
+      // 원문 바이트를 지운다. 조각은 이 버퍼의 일부라 함께 지워진다(base64 글은 덮어쓸 수 없어 GC를 기다린다).
+      (record as SourceRecord | null)?.bytes.fill(0);
+    }
+  }
+
+  // 링크가 연결당 동시 처리 상한을 넘은 물음을 답하지 않고 버렸다.
+  busy(): void { this.#unanswered('busy'); }
+
+  metrics(): string {
+    return `homelab_bot_olive_link_source_fetch_total{result="chunk"} ${this.#counts.chunk}\n`
+      + `homelab_bot_olive_link_source_fetch_total{result="unavailable"} ${this.#counts.unavailable}\n`
+      + `homelab_bot_olive_link_source_fetch_total{result="unanswered"} ${[...this.#counts.unanswered.values()].reduce((a, b) => a + b, 0)}\n`
+      + [...this.#counts.unanswered].map(([code, n]) => `homelab_bot_olive_link_source_unanswered_total{reason="${code}"} ${n}\n`).join('');
+  }
+
+  async #decide(fetch: SourceFetch, channel: SourceChannel, hold: (record: SourceRecord) => void)
+    : Promise<Verdict | { piece: { state: 'chunk'; total: number; chunk_b64url: string } }> {
+    // 발행 기록 한 건. 요청이 준 참조로 보관소부터 열지 않는다.
+    let job: InputJob | null | undefined;
+    try { job = await inputById(this.ports.db, fetch.input_job_id); } catch { return unanswered('input_unreadable'); }
+    if (job === null) return unanswered('input_unreadable');
+    if (job === undefined) return unavailable('unknown_input');
+    if (job.sourceRef !== fetch.source_ref || job.sourceDigest !== fetch.source_digest) return unavailable('source_mismatch');
+    // 감독의 접수 확정. 모르면(open) 답하지 않는다: 확정은 입력 따라잡기(olive-link-input.ts)가 job_lookup으로 한다.
+    if (job.state === 'open') return unanswered('acceptance_unknown');
+    if (job.outcome !== 'queued') return unavailable('not_queued');
+    const before = await this.#standing(job, job.expiresAt);
+    if (before) return before;
+    const raw = this.ports.raw();
+    if (!raw) return unanswered('not_ready');
+    let record: SourceRecord | null;
+    try { record = await raw.read(job.sourceRef, this.ports.now()); } catch { return unanswered('store_error'); }
+    // 없음·만료·잊어서 지움은 모두 null이다.
+    if (!record) return unavailable('missing');
+    hold(record);
+    // 보관소는 머리와 원문을 대조하지만, 그 digest가 발행 기록과 다르면 바뀐 파일이다. 손상 의심이라 답하지 않고 경보만 남긴다(내용 없음).
+    if (record.digest !== job.sourceDigest) {
+      this.ports.log('olive_link_source_alert', { reason: 'digest_mismatch' });
+      return unanswered('digest_mismatch');
+    }
+    const total = record.bytes.length;
+    if (fetch.offset >= total) return unavailable('offset');
+    // 끝이 아닌 조각은 늘 SOURCE_CHUNK_MAX_BYTES를 채운다(감독 검증기가 덜 찬 중간 조각을 거절한다).
+    const chunk = record.bytes.subarray(fetch.offset, Math.min(fetch.offset + SOURCE_CHUNK_MAX_BYTES, total));
+    const expiresAt = Math.min(job.expiresAt, record.expiresAt);
+    // 읽은 뒤에 다시 본다: 읽는 사이 취소·자격 상실·정지·만료가 확정됐으면 이 조각은 내지 않는다.
+    const after = await this.#standing(job, expiresAt);
+    if (after) return after;
+    // 마지막 await 뒤다. 여기부터 보내기까지 동기라 연결·시각 판단과 송신 사이에 다른 처리가 끼지 않는다.
+    if (channel.closed() || !channel.agreed()) return unanswered('closed');
+    if (this.ports.now() >= expiresAt) return unavailable('expired');
+    return { piece: { state: 'chunk', total, chunk_b64url: chunk.toString('base64url') } };
+  }
+
+  // 입력 행 밖의 근거: 취소, 권한·대화 소유자, 정지 원장, 만료. 모두 지금 다시 읽는다. 열려 있으면 null.
+  async #standing(job: InputJob, expiresAt: number): Promise<Verdict | null> {
+    let withdrawn: boolean;
+    try { withdrawn = await inputWithdrawn(this.ports.db, job.jobId); } catch { return unanswered('input_unreadable'); }
+    // 관리자가 거둔 부탁의 원문은 내주지 않는다(취소가 열렸든 확정됐든).
+    if (withdrawn) return unavailable('withdrawn');
+    const scope = inputScope(job);
+    try { await this.ports.gate.authorize(job.actorId, scope); }
+    catch (error) { return error instanceof Denied ? unavailable('denied') : unanswered('policy_unreadable'); }
+    if (scope.kind !== 'channel') {
+      let owner: string | undefined;
+      try { owner = (await this.ports.conversation(scope))?.owner_id; } catch { return unanswered('policy_unreadable'); }
+      // 말 입구와 같은 규칙: 다른 사람이 맡은 대화면 거부다. 대화 행이 없으면 입구도 받았다.
+      if (owner !== undefined && owner !== job.actorId) return unavailable('conversation');
+    }
+    // 봉투는 닫힌 접수에서도 받으므로 정지 중 가림은 이 처리기의 몫이다.
+    const ledger = await readStopLedger(this.ports.db);
+    if (ledger.state === 'unreadable') return unanswered('ledger_unreadable');
+    if (!intakeOpen(ledger)) return unavailable('stopped');
+    // 만료 정각부터 지난 것이다.
+    if (this.ports.now() >= expiresAt) return unavailable('expired');
+    return null;
+  }
+
+  #unanswered(code: UnansweredCode, error?: string): void {
+    this.#counts.unanswered.set(code, (this.#counts.unanswered.get(code) ?? 0) + 1);
+    this.ports.log('olive_link_source_unanswered', { reason: code, ...(error ? { error } : {}) });
+  }
+}
+
+// 답은 물은 네 칸을 그대로 되풀이한다(감독은 하나라도 다르면 reply_mismatch로 버린다).
+const echo = (fetch: SourceFetch, inReplyTo: string) => ({ in_reply_to: inReplyTo, input_job_id: fetch.input_job_id, source_ref: fetch.source_ref,
+  source_digest: fetch.source_digest, offset: fetch.offset });

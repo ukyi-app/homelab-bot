@@ -3,6 +3,7 @@
 // 정지 원장을 따라 감독에 정지·풀기 효과 보내기(olive-link-stop.ts, 연결마다 하나), 입력 표(033)를 따라 감독에 입력·취소 효과 보내기
 // (olive-link-input.ts, 연결마다 하나), 인사가 agreed일 때마다 실행 세대를 묻고 더 높은 값을 033에 적어 이 연결의 검증 권위 값으로 쓰기,
 // 재료 파일 다섯을 주기마다 다시 읽어 바뀌고 한 벌로 맞으면 통째로 바꾼 뒤 새 재료로 다시 붙기(D-231. 맞지 않으면 옛 재료 그대로 + 경보 기록).
+// 감독의 원문 조회(source_fetch)는 받기 줄 밖에서 원문 조회 응답기(front-source-responder.ts)에 넘긴다. 응답기가 없으면 처리기 없는 조회다.
 // 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
@@ -25,6 +26,8 @@ import { InputFollower, syncExecutionGeneration } from './olive-link-input.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
 import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
+import type { SourceFetch } from './olive-control-sources.js';
+import type { FrontSourceResponder } from './front-source-responder.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
 import type { Store } from './store.js';
@@ -61,11 +64,14 @@ export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' 
 export type LinkPeriods = typeof LINK_PERIODS;
 
 // 넘으면 연결을 닫는 상한. 상대는 상호 TLS로 인증된 감독뿐이지만, 읽지 않거나 쏟아 붓는 감독에 메모리가 끝없이 늘지 않게 한다.
-export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferBytes: number } = Object.freeze({
+export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferBytes: number; readonly sourceFetches: number } = Object.freeze({
   // 처리 전 받은 봉투 수. 감독은 답을 기다리는 조회를 몇 개만 겹쳐 보내므로 64면 넉넉하고, 틀 상한 64KiB로 쳐도 4MiB에서 멈춘다.
   receiveQueue: 64,
   // 상대가 읽지 않아 쌓인 쓰기 바이트. 답 하나는 틀 상한 64KiB 안이므로 1MiB는 답 열여섯 개 넘게 읽지 않았다는 뜻이다.
   writeBufferBytes: 1_048_576,
+  // 연결 하나에서 동시에 처리하는 원문 조회 수. 넘는 물음은 답하지 않는다(감독에는 시간 초과 = 모름). 감독은 원문 하나에 조각 둘을
+  // 차례로 묻고 배정 한 번에 입력 하나를 고르므로 4면 넉넉하다. 처리 하나가 원문 하나(64KiB 이하)를 메모리에 잡으므로 256KiB에서 멈춘다.
+  sourceFetches: 4,
 });
 
 export interface LinkTimers {
@@ -103,6 +109,8 @@ export interface OliveLinkPorts {
   readFile?: (path: string) => string;
   // 감독이 큐에 넣지 않은 입력의 원문을 잊는 자리(접수대). 없으면 원문은 자기 만료에 정리된다.
   forgetRaw?: (ref: string) => Promise<unknown>;
+  // 원문 조회 응답기. 조립은 접수대가 있을 때만 넘긴다. 없으면 source_fetch는 처리기 없는 조회다(답하지 않는다).
+  sources?: Pick<FrontSourceResponder, 'respond' | 'busy' | 'metrics'>;
 }
 
 // 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다.
@@ -127,8 +135,10 @@ interface Connection {
   queue: Promise<void>;
   // queue에 올렸지만 아직 처리를 마치지 않은 봉투 수.
   pending: number;
-  // 받기 줄 밖으로 넘긴 정지 기록 물음(검증을 마친 것). 받기 상한과 멈출 때의 기다림에 함께 센다.
+  // 받기 줄 밖으로 넘긴 정지 기록 물음과 원문 조회(검증을 마친 것). 받기 상한과 멈출 때의 기다림에 함께 센다.
   readonly detached: Set<Promise<void>>;
+  // detached 가운데 원문 조회의 수(LINK_LIMITS.sourceFetches와 비교).
+  sources: number;
   // 인사 뒤 실행 세대 조회처럼 받기 줄 밖으로 넘긴 링크 자신의 일. 받기 상한에는 세지 않고 멈출 때만 기다린다.
   readonly background: Set<Promise<void>>;
   closed: boolean;
@@ -228,7 +238,8 @@ export class OliveLink {
       + `homelab_bot_olive_link_material_reloads_total{result="replaced"} ${this.#reloads.replaced}\n`
       + `homelab_bot_olive_link_material_reloads_total{result="rejected"} ${this.#reloads.rejected}\n`
       + `homelab_bot_olive_link_material_rejecting ${Number(this.#reloads.rejecting)}\n`
-      + `homelab_bot_olive_link_material_not_after_seconds ${Math.floor(this.#material.tls.notAfter / 1000)}\n`;
+      + `homelab_bot_olive_link_material_not_after_seconds ${Math.floor(this.#material.tls.notAfter / 1000)}\n`
+      + (this.#ports.sources?.metrics() ?? '');
   }
 
   #open(): void {
@@ -288,7 +299,7 @@ export class OliveLink {
       request: (action, body, job, issuedAt) => this.#request(conn, action, body, job, issuedAt),
     });
     const conn: Connection = { id, socket, decoder: new FrameDecoder(), awaiting: new Map(), follower, inputs, execution: { known: false }, handshake: 'none',
-      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), background: new Set(), closed: false };
+      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), sources: 0, background: new Set(), closed: false };
     this.#conn = conn;
     socket.once('secureConnect', () => this.#onSecure(conn));
     socket.on('data', (chunk: Buffer) => this.#onData(conn, chunk));
@@ -404,6 +415,21 @@ export class OliveLink {
       });
       conn.detached.add(lookup);
       void lookup.finally(() => { conn.detached.delete(lookup); });
+      return;
+    }
+    if (handled && v.action === 'source_fetch' && this.#ports.sources) {
+      // 원문 조회는 DB·보관소 읽기(fsync 포함)를 기다리므로 받기 줄 밖으로 넘긴다. 같은 연결의 정지 기록 물음·job_status가 그 뒤에 막히지 않는다.
+      // 넘긴 처리는 받기 상한과 멈출 때의 기다림에 센다. 연결당 동시 처리 상한을 넘으면 답하지 않는다(감독에는 모름, 다시 묻는다).
+      const sources = this.#ports.sources;
+      if (conn.sources >= LINK_LIMITS.sourceFetches) { sources.busy(); return; }
+      conn.sources++;
+      const answer = sources.respond(body as unknown as SourceFetch, v.header.request_id, {
+        closed: () => conn.closed || this.#conn !== conn,
+        agreed: () => conn.handshake === 'agreed',
+        reply: reply => this.#send(conn, 'source_chunk', reply) !== null,
+      });
+      conn.detached.add(answer);
+      void answer.finally(() => { conn.detached.delete(answer); conn.sources--; });
       return;
     }
     if (handled && v.action === 'job_lookup') {
