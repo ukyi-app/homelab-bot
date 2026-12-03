@@ -13,6 +13,7 @@
 // 답이 모두 그 뒤에 막힌다.
 // 잠금 보유 총시한: 원장 표 잠금을 쥐는 트랜잭션마다 LINK_LOCK_HOLD_MS다(#bounded). 서버 시한과 연결 버림으로 잠금을 놓고, 기한 뒤에 돌아온
 // 읽기는 아무것도 싣지 않는다.
+import { DeadlineExceeded } from './database.js';
 import type { Database, TransactionDeadline } from './database.js';
 import { findJob, insertLinkJob, LINK_ENVELOPE_TTL_MS, lastReleaseAttempt, readLinkJobs, releaseAttemptToOpen, stepBody } from './front-link-jobs.js';
 import type { LinkJob, LinkStep } from './front-link-jobs.js';
@@ -376,7 +377,12 @@ export class StopFollower {
     // 기한 뒤에 끝난 트랜잭션의 실패를 받을 곳이 없다.
     running.catch(() => {});
     try {
-      const result = await Promise.race([running, late]);
+      // 버림 타이머(Postgres.transaction)와 질의마다의 기한 확인도 같은 기한을 따로 잰다. 그쪽이 먼저 끝나면 트랜잭션이 기한 오류로
+      // 이 타이머보다 먼저 실패한다. 그 실패도 총시한 만료로 센다: 어느 타이머가 이겼느냐에 따라 기록이 lock_failed로 갈리지 않게.
+      const result = await Promise.race([running, late]).catch((error: unknown): typeof EXPIRED => {
+        if (error instanceof DeadlineExceeded) return EXPIRED;
+        throw error;
+      });
       if (result === EXPIRED) this.#deps.log('olive_link_ledger_lock_expired', { connection: this.#channel.id, hold_ms: holdMs });
       return result;
     } finally { clearTimeout(timer); }

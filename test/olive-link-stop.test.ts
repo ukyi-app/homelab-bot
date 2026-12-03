@@ -2557,53 +2557,89 @@ test('대여 직후 시한: 풀에서 빌리는 사이 버림 기한이 다 갔�
   assert.deepEqual([sent, released], [[], [undefined]]);
 });
 
-onBoth('대여 직후 시한: BEGIN의 응답이 봇에 오지 않아도 총시한에 그 DB 연결을 버려, 한 칸짜리 풀의 다음 대여가 성공한다', async b => {
-  const name = (await b.control!.query<{ n: string }>('SELECT current_database() AS n')).rows[0]!.n;
-  const pool = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, application_name: 'f9-begin', max: 1, connectionTimeoutMillis: 400 });
-  pool.on('error', () => {});
-  const reached = newGate();
-  type Paused = { pause(): void; resume(): void };
-  let stream: Paused | undefined;
-  const db = new Postgres({
-    query: (sql: string, params?: unknown[]) => pool.query(sql, params),
-    connect: async () => {
-      const client = await pool.connect();
-      return { on: (...args: Parameters<typeof client.on>) => client.on(...args), removeListener: (...args: Parameters<typeof client.removeListener>) => client.removeListener(...args),
-        release: (error?: Error) => client.release(error),
-        query: (sql: string, params?: unknown[]) => {
-          if (sql === 'BEGIN' && !stream) {
-            // 서버는 BEGIN에 답했지만 봇이 그 응답을 읽지 못한다(드라이버 소켓의 읽기만 멈춤).
-            stream = (client as unknown as { connection: { stream: Paused } }).connection.stream;
-            stream.pause();
-            const value = client.query(sql, params);
-            reached.open();
-            return value;
-          }
-          return client.query(sql, params);
-        } };
-    },
-  } as unknown as pg.Pool);
+// 같은 기한을 두 타이머가 따로 잰다: 총시한(StopFollower)과 DB 연결 버림(Postgres.transaction). 어느 쪽이 먼저 끝나도 기록은 lock_expired
+// 하나다. 순서는 대여 직후 단조 시계를 옮겨 정한다: 앞으로 옮기면 버림 기한이 그만큼 일찍, 뒤로 옮기면 늦게 온다(총시한 타이머는 실제 시간).
+for (const [order, shift] of [['버림이 먼저', 400], ['총시한이 먼저', -400]] as const) {
+  onBoth(`대여 직후 시한(${order}): BEGIN의 응답이 봇에 오지 않아도 총시한에 그 DB 연결을 버려, 한 칸짜리 풀의 다음 대여가 성공하고 기록은 lock_expired 하나다`, async b => {
+    const name = (await b.control!.query<{ n: string }>('SELECT current_database() AS n')).rows[0]!.n;
+    const pool = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, application_name: 'f9-begin', max: 1, connectionTimeoutMillis: 400 });
+    pool.on('error', () => {});
+    const reached = newGate(), dropped = newGate();
+    type Paused = { pause(): void; resume(): void };
+    let stream: Paused | undefined;
+    let skew = 0, started = 0, droppedAt = -1;
+    const db = new Postgres({
+      query: (sql: string, params?: unknown[]) => pool.query(sql, params),
+      connect: async () => {
+        const client = await pool.connect();
+        if (skew === 0) skew = shift;
+        return { on: (...args: Parameters<typeof client.on>) => client.on(...args), removeListener: (...args: Parameters<typeof client.removeListener>) => client.removeListener(...args),
+          release: (error?: Error) => {
+            if (error) { droppedAt = Math.round(performance.now() - started); dropped.open(); }
+            client.release(error);
+          },
+          query: (sql: string, params?: unknown[]) => {
+            if (sql === 'BEGIN' && !stream) {
+              // 서버는 BEGIN에 답했지만 봇이 그 응답을 읽지 못한다(드라이버 소켓의 읽기만 멈춤).
+              stream = (client as unknown as { connection: { stream: Paused } }).connection.stream;
+              stream.pause();
+              const value = client.query(sql, params);
+              reached.open();
+              return value;
+            }
+            return client.query(sql, params);
+          } };
+      },
+    } as unknown as pg.Pool);
+    const side = scriptedChannel(1, { commit: 'unknown', execution: 1 });
+    const logs: Logged[] = [];
+    const HOLD_MS = 800;
+    const f = peer(b, db, side.channel, logs, { lockHoldMs: HOLD_MS, monotonic: () => performance.now() + skew });
+    try {
+      started = performance.now();
+      const pending = f.stopRecordLookup(ASK_1);
+      await bounded(reached.promise, 2000, 'BEGIN 제출');
+      await bounded(pending, HOLD_MS + 1200, '총시한에 돌아옴');
+      const returned = Math.round(performance.now() - started);
+      await bounded(dropped.promise, HOLD_MS + 1200, 'DB 연결 버림');
+      const probe = await pool.query('SELECT 1').then(() => 'ok', (error: Error) => error.message);
+      console.log('EARLY-BEGIN', order, JSON.stringify({ returned, droppedAt, probe, total: pool.totalCount }));
+      // 순서가 실제로 강제됐는지 본다. 버림이 먼저면 총시한 전에 버려 그 실패로 돌아오고, 총시한이 먼저면 버리기 전에 돌아온다.
+      if (shift > 0) assert.ok(droppedAt < HOLD_MS - 200 && returned < HOLD_MS - 100, JSON.stringify({ returned, droppedAt }));
+      else assert.ok(returned >= HOLD_MS - 50 && returned < droppedAt, JSON.stringify({ returned, droppedAt }));
+      assert.equal(probe, 'ok');
+      assert.deepEqual(side.answers, []);
+      assert.deepEqual(logs.filter(l => l.event.startsWith('olive_link_ledger_lock_')).map(l => l.event), ['olive_link_ledger_lock_expired']);
+      assert.deepEqual(logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason), ['ledger_unreadable']);
+    } finally {
+      stream?.resume();
+      side.close();
+      await bounded(pool.end(), 3000, 'pool end').catch(() => {});
+    }
+  }, true);
+}
+
+onBoth('기한 전 DB 실패: 원장 잠금 트랜잭션이 총시한 전에 DB 오류로 끝나면 lock_failed 하나만 남고 lock_expired는 남지 않는다', async b => {
+  const db = b.hooked(async (sql, _params, run, inTx) => {
+    if (inTx && sql.startsWith('LOCK TABLE front_stop_ledger')) throw new Error('connection_reset');
+    return run();
+  }, 'f9-db-failure');
   const side = scriptedChannel(1, { commit: 'unknown', execution: 1 });
   const logs: Logged[] = [];
   const HOLD_MS = 800;
   const f = peer(b, db, side.channel, logs, { lockHoldMs: HOLD_MS });
   try {
     const started = performance.now();
-    const pending = f.stopRecordLookup(ASK_1);
-    await bounded(reached.promise, 2000, 'BEGIN 제출');
-    await bounded(pending, HOLD_MS + 1200, '총시한에 돌아옴');
+    await bounded(f.stopRecordLookup(ASK_1), HOLD_MS + 1200, '실패로 돌아옴');
     const returned = Math.round(performance.now() - started);
-    const probe = await pool.query('SELECT 1').then(() => 'ok', (error: Error) => error.message);
-    console.log('EARLY-BEGIN', JSON.stringify({ returned, probe, total: pool.totalCount }));
-    assert.equal(probe, 'ok');
+    // 기한 전에 돌아왔다: 총시한과 경쟁하지 않는 실패다.
+    assert.ok(returned < HOLD_MS - 200, String(returned));
     assert.deepEqual(side.answers, []);
-    assert.ok(logs.some(l => l.event === 'olive_link_ledger_lock_expired'));
-  } finally {
-    stream?.resume();
-    side.close();
-    await bounded(pool.end(), 3000, 'pool end').catch(() => {});
-  }
-}, true);
+    assert.deepEqual(logs.filter(l => l.event.startsWith('olive_link_ledger_lock_')).map(l => [l.event, l.fields.error]),
+      [['olive_link_ledger_lock_failed', 'Error']]);
+    assert.deepEqual(logs.filter(l => l.event === 'olive_link_stop_record_withheld').map(l => l.fields.reason), ['ledger_unreadable']);
+  } finally { side.close(); }
+});
 
 onBoth('받은 시각 기한: 한꺼번에 받은 정지 기록 물음은 받기 줄과 검증에서 기다린 시간도 답 기한에 들어가, 받은 때부터 기한이 지난 물음에는 답하지 않는다', async b => {
   // 기한은 시험이 움직이는 단조 시계로 잰다. 검증 문맥의 원장 읽기(트랜잭션 밖) 하나가 끝날 때마다 300ms가 흐른 것으로 치고, 실제 스케줄링
