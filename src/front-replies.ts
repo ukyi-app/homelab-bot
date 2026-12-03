@@ -15,8 +15,9 @@ export const OUTPUT_ACTIONS = ['reply_candidate', 'approval_card_request', 'publ
 export type OutputAction = typeof OUTPUT_ACTIONS[number];
 // 034의 page_count·page_index CHECK와 같은 값(시험이 대조한다). 넘는 답 글은 쪽 행을 쓰기 전에 refused로 확정한다.
 export const MAX_REPLY_PAGES = 32;
-// 한 번에 열려 있을 수 있는 답 글 수. 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
-// 열린 행이 기한 안의 새 답 글을 밀어내지 않게 둔다. 감독은 입력 하나에 답 글을 몇 개만 내므로 넉넉한 값이다.
+// 한 번에 열려 있을 수 있는 기한 안의 답 글 수. 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
+// 열린 행이 기한 안의 새 답 글을 밀어내지 않게 둔다. 기한이 지난 열린 행은 보낼 수 없어 세지 않는다(정리되기 전까지 자리를 차지하지 않게).
+// 감독은 입력 하나에 답 글을 몇 개만 내므로 넉넉한 값이다.
 export const MAX_OPEN_REPLIES = 64;
 
 // 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
@@ -130,7 +131,7 @@ export class FrontReplies {
     if (now >= deadline) return refuse('input_expired', deadline);
     // start는 진행 표시가 고칠 첫 줄이라 진행 표시가 없는 지금은 보내지 않는다.
     if (body.purpose !== 'answer') return refuse('purpose_start', deadline);
-    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open'")).rows[0]?.n;
+    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open' AND deadline_at > $1", [now])).rows[0]?.n;
     if (typeof open !== 'number') throw new Error('output_count_malformed');
     if (open >= MAX_OPEN_REPLIES) return refuse('open_limit', deadline);
     return { state: 'open', deadline };

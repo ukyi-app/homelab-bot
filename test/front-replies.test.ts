@@ -139,6 +139,52 @@ const insertPage = (d: Database, jobId: string, index: number, values: Body = {}
   const keys = Object.keys(base);
   return d.query(`INSERT INTO front_reply_pages(${keys.join(',')}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(',')})`, keys.map(k => base[k]));
 };
+// 열린 행에는 거절 낱말이 없다: 그대로 두면 열린 행이 posted로 확정되지 못하고 막힌다.
+async function openRefusalRejected(d: Database): Promise<void> {
+  await assert.rejects(insertJob(d, { refusal: 'open_limit' }), /check/i);
+  const open = await insertJob(d, {});
+  await assert.rejects(d.query("UPDATE front_output_jobs SET refusal = 'open_limit' WHERE job_id = $1", [open]), /check/i);
+  await d.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'posted', settled_at = $2 WHERE job_id = $1", [open, NOW]);
+}
+// 쪽 행 상태 기계: 첫 상태(pending, 발송 기록·lease 없음)로만 생기고, 결과 모름은 sent·blocked로만 끝나며, 발송을 시작한 쪽은 pending으로 돌아가지 않는다.
+async function pageMachine(d: Database): Promise<void> {
+  const job = await insertJob(d, { page_count: 5 });
+  for (const [name, values] of [['sent', { state: 'sent', dispatch_started: true, sent_digest: '1'.repeat(64), external_id: '123' }], ['sending', { state: 'sending' }],
+    ['unknown', { state: 'unknown', dispatch_started: true }], ['dispatch_started', { dispatch_started: true }], ['sent_digest', { sent_digest: '1'.repeat(64) }],
+    ['external_id', { external_id: '123' }], ['lease', { lease_token: 'tok', lease_until: NOW + 30_000 }]] as const) {
+    await assert.rejects(insertPage(d, job, 0, values), /front_reply_pages_initial/, name);
+  }
+  for (let i = 0; i < 5; i++) await insertPage(d, job, i);
+  const page = (i: number, set: string, params: unknown[] = []) => d.query(`UPDATE front_reply_pages SET ${set} WHERE job_id = $1 AND page_index = ${i}`, [job, ...params]);
+  const lease = (i: number, started: boolean) => page(i, "state = 'sending', lease_token = 'tok', lease_until = $2, dispatch_started = $3, sent_digest = $4",
+    [NOW + 30_000, started, started ? String(i).repeat(64) : null]);
+  const expire = (i: number, state: string) => page(i, 'state = $2, lease_token = NULL, lease_until = NULL', [state]);
+  // 0: pending → sending → sent.
+  await lease(0, true);
+  await page(0, "state = 'sent', external_id = '111', lease_token = NULL, lease_until = NULL");
+  // 1: 보낸 뒤 결과 모름 → 대조 칸만 고치며 머묾 → 다시 보내는 쪽으로는 못 감 → 표식으로 찾아 sent.
+  await lease(1, true);
+  await expire(1, 'unknown');
+  await page(1, "reconcile_after = $2, pause_reason = 'marker_not_found', pause_count = 1", [NOW + 1_000]);
+  for (const state of ['pending', 'sending']) await assert.rejects(page(1, 'state = $2', [state]), /front_reply_pages_unknown/, state);
+  await page(1, "state = 'sent', external_id = '222'");
+  // 2: 결과 모름 → 기한까지 못 찾아 blocked.
+  await lease(2, true);
+  await expire(2, 'unknown');
+  await page(2, "state = 'blocked'");
+  // 3: 발송을 시작하지 않은 lease가 지나면 pending으로 돌아가 다시 잡는다. 발송을 시작한 뒤에는 pending으로 못 가고 unknown이다.
+  await lease(3, false);
+  await expire(3, 'pending');
+  await lease(3, true);
+  await assert.rejects(expire(3, 'pending'), /front_reply_pages_redispatch/);
+  await expire(3, 'unknown');
+  // 4: 발송을 시작하지 않은 채 unknown이 된 쪽도 pending으로 돌아가지 않는다(결과 모름 규칙만으로 막힘).
+  await lease(4, false);
+  await expire(4, 'unknown');
+  await assert.rejects(page(4, "state = 'pending'"), /front_reply_pages_unknown/);
+  assert.deepEqual((await d.query<{ state: string }>('SELECT state FROM front_reply_pages WHERE job_id = $1 ORDER BY page_index', [job])).rows.map(r => r.state),
+    ['sent', 'sent', 'blocked', 'unknown', 'unknown']);
+}
 
 test('이관 034 작업 행 제약: 지우기·비우기 거절, 식별 칸 고정, 확정 한 번, page_count 한 번, attempts 1씩, next_attempt_at 커지기만, 확정 뒤 재시도 칸도 고정', async () => {
   const { db: d } = await db();
@@ -195,6 +241,7 @@ test('이관 034 작업 행 CHECK: 동작별 결과, 답 글만의 칸, refusal�
     refusal: 'out_of_scope' })), /check/i);
   await insertJob(d, confirmed('publication_candidate', 'not_posted', { refusal: 'out_of_scope' }));
   await assert.rejects(insertJob(d, { refusal: 'Out Of Scope' }), /check/i);
+  await openRefusalRejected(d);
   await assert.rejects(insertJob(d, { page_count: 33 }), /check/i);
   await assert.rejects(insertJob(d, { page_count: 0 }), /check/i);
   await insertJob(d, { page_count: MAX_REPLY_PAGES });
@@ -233,6 +280,11 @@ test('이관 034 쪽 행 제약: 쪽 수를 적은 열린 답 글에만·그 안
   await assert.rejects(d.query('DELETE FROM front_reply_pages'), /front_reply_pages_append_only|front_reply_pages_settled/);
   await assert.rejects(d.query('TRUNCATE front_reply_pages'), /front_output_jobs_append_only/);
   assert.equal(MAX_REPLY_PAGES, 32);
+});
+
+test('이관 034 쪽 행 상태 기계: 첫 상태로만 생기고, 결과 모름은 sent·blocked로만, 발송을 시작한 쪽은 pending으로 못 간다', async () => {
+  const { db: d } = await db();
+  await pageMachine(d);
 });
 
 // ---- 받기·조회(장부)
@@ -305,6 +357,21 @@ test('받기: 바로 거절(모르는 입력·접수 거절·lapsed·취소·만
   assert.equal((await row(d, over.job.job_id))!.refusal, 'open_limit');
   // 기록에는 고정 낱말만 남는다.
   assert.ok(logs.every(l => l.event === 'olive_link_output_recorded' && Object.keys(l.fields).every(k => ['action', 'result', 'reason'].includes(k))));
+});
+
+test('받기: 열린 답 글 상한은 기한 안의 열린 행만 센다(기한 지난 열린 행이 상한만큼 있어도 새 답 글은 pending, 기한 안이 상한이면 open_limit)', async () => {
+  const { db: d } = await db();
+  const now = NOW + 1_000;
+  const { replies: r } = replies(d, () => now);
+  const queued = await input(d);
+  // 기한 정각도 지난 것이다.
+  for (let i = 0; i < MAX_OPEN_REPLIES; i++) await insertJob(d, { deadline_at: i === 0 ? now : NOW });
+  const fresh = reply(queued.jobId);
+  assert.deepEqual(await r.receive(fresh.job, fresh.body), { state: 'pending' });
+  for (let i = 1; i < MAX_OPEN_REPLIES; i++) await insertJob(d, { deadline_at: now + 1 });
+  const over = reply(queued.jobId);
+  assert.deepEqual(await r.receive(over.job, over.body), { state: 'confirmed', result: { outcome: 'refused' } });
+  assert.equal((await row(d, over.job.job_id))!.refusal, 'open_limit');
 });
 
 test('job_lookup: job_id·action·request_digest가 모두 같을 때만 적힌 상태, 하나라도 다르거나 행이 없으면 unknown', async () => {
@@ -619,15 +686,25 @@ test('정적: 출력 장부를 가져오는 비시험 모듈은 main.ts·olive-l
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다.
 const PG_SOCKET = process.env.HOMELAB_TEST_PG_SOCKET;
-test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 받아도 한 행·같은 답, 다른 본문은 unknown, 트리거의 거절', { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+const realPg = { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' };
+// 시험마다 새 데이터베이스를 만들어 넘기고 끝나면 지운다.
+async function withRealPg(run: (pool: () => import('pg').Pool) => Promise<void>): Promise<void> {
   const pg = (await import('pg')).default;
-  const { Postgres } = await import('../src/database.js');
   const admin = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: 'postgres', max: 1 });
   const name = `f10b2a_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
-  const pools: InstanceType<typeof pg.Pool>[] = [];
+  const pools: import('pg').Pool[] = [];
   try {
     await admin.query(`CREATE DATABASE ${name}`);
-    const pool = () => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; };
+    await run(() => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; });
+  } finally {
+    await Promise.all(pools.map(p => p.end().catch(() => {})));
+    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+}
+test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 받아도 한 행·같은 답, 다른 본문은 unknown, 트리거의 거절', realPg, async () => {
+  const { Postgres } = await import('../src/database.js');
+  await withRealPg(async pool => {
     const a = new Postgres(pool());
     const b = new Postgres(pool());
     assert.equal((await migrate(a)).at(-1), 34);
@@ -647,9 +724,40 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
     await assert.rejects(a.query('TRUNCATE front_output_jobs CASCADE'), /front_output_jobs_append_only/);
     await assert.rejects(a.query("UPDATE front_output_jobs SET request_digest = repeat('0',64)"), /front_output_jobs_fixed/);
     await assert.rejects(a.query('UPDATE front_output_jobs SET page_count = 33'), /check/i);
-  } finally {
-    await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
-    await admin.end();
-  }
+  });
+});
+
+test('실제 PostgreSQL: 034 쪽 행 상태 기계·열린 행의 refusal 거절, 쪽 쓰기와 부모 확정은 엇갈리지 않는다(FOR SHARE)', realPg, async () => {
+  const { Postgres } = await import('../src/database.js');
+  await withRealPg(async pool => {
+    const a = new Postgres(pool());
+    assert.equal((await migrate(a)).at(-1), 34);
+    await openRefusalRejected(a);
+    await pageMachine(a);
+    const job = await insertJob(a, { page_count: 1 });
+    const insertSql = "INSERT INTO front_reply_pages(job_id,page_index,delivery_key,page_digest,state,available_at,created_at) VALUES ($1,0,$2,repeat('f',64),'pending',$3,$3)";
+    const confirmSql = "UPDATE front_output_jobs SET state = 'confirmed', outcome = 'refused', refusal = 'front_reply_unresolved', settled_at = $2 WHERE job_id = $1";
+    const raw = pool();
+    const writer = await raw.connect();
+    const confirmer = await raw.connect();
+    try {
+      // 쪽을 쓰는 트랜잭션이 열려 있는 동안 부모 확정은 기다린다(외래 키 잠금만으로는 기다리지 않는다).
+      await writer.query('BEGIN');
+      await writer.query(insertSql, [job, `olive-reply:${job}:0`, NOW]);
+      await confirmer.query("SET lock_timeout = '300ms'");
+      await assert.rejects(confirmer.query(confirmSql, [job, NOW]), /lock timeout/);
+      await writer.query('ROLLBACK');
+      // 확정이 먼저 열려 있으면 쪽 쓰기는 그 커밋을 기다린 뒤 확정된 부모를 보고 거절된다.
+      await confirmer.query('BEGIN');
+      await confirmer.query(confirmSql, [job, NOW]);
+      const inserting = writer.query(insertSql, [job, `olive-reply:${job}:0`, NOW]).then(() => 'inserted', (e: Error) => e.message);
+      await settle(200);
+      await confirmer.query('COMMIT');
+      assert.match(await inserting, /front_reply_pages_parent/);
+      assert.equal((await a.query<{ n: number }>('SELECT count(*)::int AS n FROM front_reply_pages WHERE job_id = $1', [job])).rows[0]!.n, 0);
+    } finally {
+      writer.release();
+      confirmer.release();
+    }
+  });
 });

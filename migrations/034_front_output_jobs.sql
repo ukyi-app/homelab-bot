@@ -51,13 +51,14 @@ CREATE TABLE IF NOT EXISTS front_output_jobs (
   CHECK (action = 'reply_candidate' OR (deadline_at IS NULL AND page_count IS NULL)),
   -- 열린 답 글은 기한을 안다(033에서 읽은 입력의 만료).
   CHECK (state = 'confirmed' OR deadline_at IS NOT NULL),
-  CHECK (refusal IS NULL OR outcome IN ('refused','not_posted'))
+  -- 거절 낱말은 refused·not_posted로 확정한 행에만 있다. 열린 행은 outcome이 NULL이라 outcome 조건만으로는 CHECK가 NULL로 통과시킨다.
+  CHECK (refusal IS NULL OR (state = 'confirmed' AND outcome IN ('refused','not_posted')))
 );
 CREATE INDEX IF NOT EXISTS front_output_jobs_open ON front_output_jobs (next_attempt_at) WHERE state = 'open';
 
 -- 답 글의 Discord 쪽 하나가 한 행이다. delivery_key가 발송 키다(Discord nonce·본문 꼬리 표식의 원천, 지금 outbox와 같은 식).
 -- 같은 쪽을 두 번 보내지 않는 근거: lease 하나, 발송 시작(dispatch_started)·보낸 바이트 digest(sent_digest) 한 번, 결과 모름은 다시 보내지 않고
--- 표식 검색으로만 확정한다. 쪽 글자는 두지 않는다(쪽 지문 page_digest만).
+-- 표식 검색으로만 확정한다(트리거가 받친다). 쪽 글자는 두지 않는다(쪽 지문 page_digest만).
 CREATE TABLE IF NOT EXISTS front_reply_pages (
   job_id text NOT NULL REFERENCES front_output_jobs (job_id),
   page_index integer NOT NULL CHECK (page_index >= 0 AND page_index < 32),
@@ -114,17 +115,24 @@ END $$;
 DROP TRIGGER IF EXISTS front_output_jobs_guard ON front_output_jobs;
 CREATE TRIGGER front_output_jobs_guard BEFORE UPDATE OR DELETE ON front_output_jobs FOR EACH ROW EXECUTE FUNCTION front_output_jobs_guard();
 
--- 쪽 행은 쪽 수를 적은 열린 답 글에만, 그 쪽 수 안의 번호로만 생긴다.
+-- 쪽 행은 쪽 수를 적은 열린 답 글에만, 그 쪽 수 안의 번호로만, 아직 보낸 적 없는 첫 상태(pending, 발송 기록·lease 없음)로만 생긴다.
 -- 바뀔 수 있는 것은 발송 상태 칸이다. sent·blocked는 끝 상태이고, 발송 시작·보낸 바이트 digest·Discord 메시지 ID는 한 번 적으면 그대로다.
+-- 결과 모름(unknown)은 표식 대조로 sent, 못 찾으면 blocked로만 끝나고, 발송을 시작한 쪽은 pending(다시 보냄)으로 돌아가지 않는다.
 CREATE OR REPLACE FUNCTION front_reply_pages_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   parent record;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    SELECT action, state, page_count INTO parent FROM front_output_jobs WHERE job_id = NEW.job_id;
+    -- FOR SHARE: 외래 키 검사의 잠금은 부모의 키 아닌 칸 UPDATE를 막지 않는다. 이 잠금이 없으면 부모 확정과 엇갈려
+    -- 확정된 답 글 아래에 쪽이 생길 수 있다. 확정이 먼저면 이 읽기가 커밋을 기다린 뒤 확정된 부모를 본다.
+    SELECT action, state, page_count INTO parent FROM front_output_jobs WHERE job_id = NEW.job_id FOR SHARE;
     IF parent.action IS DISTINCT FROM 'reply_candidate' OR parent.state IS DISTINCT FROM 'open' OR parent.page_count IS NULL
       OR NEW.page_index >= parent.page_count THEN
       RAISE EXCEPTION 'front_reply_pages_parent' USING ERRCODE = 'OJ001';
+    END IF;
+    IF NEW.state IS DISTINCT FROM 'pending' OR NEW.dispatch_started OR NEW.sent_digest IS NOT NULL OR NEW.external_id IS NOT NULL
+      OR NEW.lease_token IS NOT NULL OR NEW.lease_until IS NOT NULL THEN
+      RAISE EXCEPTION 'front_reply_pages_initial' USING ERRCODE = 'OJ001';
     END IF;
     RETURN NEW;
   END IF;
@@ -142,6 +150,14 @@ BEGIN
     OR (OLD.sent_digest IS NOT NULL AND NEW.sent_digest IS DISTINCT FROM OLD.sent_digest)
     OR (OLD.external_id IS NOT NULL AND NEW.external_id IS DISTINCT FROM OLD.external_id) THEN
     RAISE EXCEPTION 'front_reply_pages_dispatch' USING ERRCODE = 'OJ001';
+  END IF;
+  -- unknown에 머물며 대조 칸(reconcile_after·pause_*·external_id)을 고치는 것은 된다.
+  IF OLD.state = 'unknown' AND NEW.state NOT IN ('unknown','sent','blocked') THEN
+    RAISE EXCEPTION 'front_reply_pages_unknown' USING ERRCODE = 'OJ001';
+  END IF;
+  -- 발송을 시작한 쪽은 Discord에 닿았을 수 있다. lease가 지나면 pending이 아니라 unknown이다.
+  IF OLD.dispatch_started AND NEW.state = 'pending' THEN
+    RAISE EXCEPTION 'front_reply_pages_redispatch' USING ERRCODE = 'OJ001';
   END IF;
   RETURN NEW;
 END $$;
