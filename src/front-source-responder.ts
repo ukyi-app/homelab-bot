@@ -18,7 +18,10 @@ import { intakeOpen, readStopLedger } from './stop-ledger.js';
 // 보관소에서 응답기가 쓰는 면. 접수대가 조립한 보관소 하나를 쓴다(한 프로세스 한 인스턴스 전제). 보관소 모듈을 가져오지 않고 필요한 칸만
 // 꼴로 적는다: 보관소를 여는 운영 소스는 기동 설정과 접수대뿐이라는 정적 근거를 그대로 둔다.
 export interface SourceRecord { bytes: Buffer; digest: string; expiresAt: number }
-export interface SourceReader { read(ref: string, at?: number): Promise<SourceRecord | null> }
+// 시각을 넘기지 않는다: 보관소는 연산을 한 줄로 돌리고, 넘긴 시각이 그 줄의 앞 연산이 본 시각보다 이르면 clock_regressed로 닫는다.
+// 부르기 전에 잡은 시각은 줄에서 기다린 만큼 늘 이르므로, 겹친 조회·put·정리 뒤의 읽기가 실패한다. 만료는 보관소가 자기 시계로 가리고,
+// 응답기는 읽은 뒤 자기 now()로 다시 본다.
+export interface SourceReader { read(ref: string): Promise<SourceRecord | null> }
 export interface SourceResponderPorts {
   db: Pick<Database, 'query'>;
   // 지금 말 입구와 같은 권한 판정(관리자·서버·허용 채널·철회 목록). 거부는 Denied, 정책을 읽지 못하면 다른 예외다.
@@ -73,7 +76,8 @@ export class FrontSourceResponder {
       // 예외 메시지는 싣지 않는다(입력 조각이 실릴 수 있는 오류가 있다). 이름만 남긴다.
       this.#unanswered('failed', error instanceof Error ? error.name : 'unknown');
     } finally {
-      // 원문 바이트를 지운다. 조각은 이 버퍼의 일부라 함께 지워진다(base64 글은 덮어쓸 수 없어 GC를 기다린다).
+      // 보관소가 건넨 원문 사본만 지운다(조각은 이 버퍼의 일부라 함께 지워진다). 보관소가 파일을 읽은 내부 버퍼, base64 글, 봉투 JSON 글은
+      // 이 처리기가 덮어쓸 수 없어 GC를 기다린다.
       (record as SourceRecord | null)?.bytes.fill(0);
     }
   }
@@ -104,7 +108,7 @@ export class FrontSourceResponder {
     const raw = this.ports.raw();
     if (!raw) return unanswered('not_ready');
     let record: SourceRecord | null;
-    try { record = await raw.read(job.sourceRef, this.ports.now()); } catch { return unanswered('store_error'); }
+    try { record = await raw.read(job.sourceRef); } catch { return unanswered('store_error'); }
     // 없음·만료·잊어서 지움은 모두 null이다.
     if (!record) return unavailable('missing');
     hold(record);

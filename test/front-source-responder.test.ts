@@ -2,6 +2,9 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import type { Scope } from '../src/contracts.js';
@@ -9,7 +12,8 @@ import type { Database } from '../src/database.js';
 import { migrate } from '../src/database.js';
 import { inputByMessage, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
-import { FRONT_RAW_RETENTION_MS, FrontRawError } from '../src/front-raw-store.js';
+import { FRONT_RAW_MARKER_FILE, FRONT_RAW_MARKER_FORMAT, FRONT_RAW_MARKER_VERSION, FRONT_RAW_RETENTION_MS, FrontRawError, FrontRawStore }
+  from '../src/front-raw-store.js';
 import type { FrontRawRecord } from '../src/front-raw-store.js';
 import { FrontSourceResponder } from '../src/front-source-responder.js';
 import type { SourceChannel, SourceReader } from '../src/front-source-responder.js';
@@ -29,7 +33,11 @@ const VECTOR = JSON.parse(readFileSync(new URL('../../test/fixtures/olive-contro
 const VECTOR_BYTES = Buffer.from(VECTOR.bytes_b64url, 'base64url');
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const opened: { pg: PGlite }[] = [];
-after(async () => { for (const d of opened) await d.pg.close(); });
+const realStores: { store: FrontRawStore; root: string }[] = [];
+after(async () => {
+  for (const d of opened) await d.pg.close();
+  for (const r of realStores) { await r.store.close().catch(() => {}); await rm(r.root, { recursive: true, force: true }); }
+});
 
 type Body = Record<string, unknown> & { piece: { state: string; total?: number; chunk_b64url?: string } };
 // 보관소 흉내. 읽을 때마다 새 버퍼를 준다(응답기는 보낸 뒤 받은 버퍼를 지운다). 만료 정각부터 null(실제 보관소와 같은 가림).
@@ -37,11 +45,11 @@ function fakeRaw(now: () => number) {
   const state = { files: new Map<string, FrontRawRecord>(), ready: true, fail: null as Error | null, onRead: null as (() => Promise<void>) | null,
     reads: 0, handed: [] as Buffer[] };
   const reader: SourceReader = {
-    read: async (ref, at) => {
+    read: async ref => {
       state.reads++;
       if (state.fail) throw state.fail;
       const record = state.files.get(ref);
-      const result = record && (at ?? now()) < record.expiresAt ? { ...record, bytes: Buffer.from(record.bytes) } : null;
+      const result = record && now() < record.expiresAt ? { ...record, bytes: Buffer.from(record.bytes) } : null;
       await state.onRead?.();
       if (result) state.handed.push(result.bytes);
       return result;
@@ -50,26 +58,50 @@ function fakeRaw(now: () => number) {
   return { state, reader };
 }
 
-async function setup(options: { db?: { db: Database; pg?: PGlite } } = {}) {
+// 실제 보관소(임시 두 폴더). 시계는 표본마다 픽스처 시계를 1ms 밀어, 보관소가 본 시각이 그 전에 응답기가 본 시각보다 늘 늦다(운영의 실제 시계와 같은 순서).
+// 임시 폴더 둘은 한 파일 시스템이라 같은 inode일 때만 같은 장치로 본다.
+async function realStore(f: { now: () => number; advance: (ms: number) => void }) {
+  const root = await mkdtemp(join(tmpdir(), 'front-source-'));
+  const dirs = { primary: join(root, 'primary'), copy: join(root, 'copy') };
+  for (const [role, path] of Object.entries(dirs)) {
+    await mkdir(path);
+    await chmod(path, 0o700);
+    await writeFile(join(path, FRONT_RAW_MARKER_FILE), `${JSON.stringify({ format: FRONT_RAW_MARKER_FORMAT, version: FRONT_RAW_MARKER_VERSION, role,
+      generation: randomUUID(), initializedAt: '2026-12-01T00:00:00Z' })}\n`);
+    await chmod(join(path, FRONT_RAW_MARKER_FILE), 0o600);
+  }
+  const logs: { event: string }[] = [];
+  const store = new FrontRawStore({ dir: dirs.primary, copyDir: dirs.copy, now: () => { f.advance(1); return f.now(); },
+    sameDevice: (a, b) => a.dev === b.dev && a.ino === b.ino, log: event => { logs.push({ event }); } });
+  realStores.push({ store, root });
+  // 응답기가 넘긴 인자를 그대로 보관소에 넘긴다. beforeRead는 그 앞에 끼울 일(다른 연산을 줄에 세우기, 겹침 맞추기)이다.
+  const hooks = { beforeRead: null as (() => Promise<void>) | null };
+  const reader: SourceReader = { read: async (...args) => { await hooks.beforeRead?.(); return store.read(...args); } };
+  return { store, logs, hooks, reader };
+}
+
+async function setup(options: { db?: { db: Database; pg?: PGlite }; real?: boolean } = {}) {
   const d = options.db ?? await localDatabase();
   if (!options.db) opened.push(d as { pg: PGlite });
   const f = await fixture(d.db);
   const raw = fakeRaw(f.now);
+  const real = options.real ? await realStore(f) : null;
   const owners = new Map<string, string>();
   const logs: { event: string; fields: Record<string, unknown> }[] = [];
   const responder = new FrontSourceResponder({ db: d.db, gate: f.gate, conversation: async scope => {
     const owner = owners.get(scope.channel);
     return owner === undefined ? undefined : { owner_id: owner };
-  }, raw: () => raw.state.ready ? raw.reader : null, now: f.now, log: (event, fields = {}) => { logs.push({ event, fields }); } });
+  }, raw: () => real ? real.reader : raw.state.ready ? raw.reader : null, now: f.now, log: (event, fields = {}) => { logs.push({ event, fields }); } });
   const link = { open: true, agreed: true, sent: [] as Body[] };
   const channel: SourceChannel = { closed: () => !link.open, agreed: () => link.agreed,
     reply: body => { if (!link.open) return false; link.sent.push(body as Body); return true; } };
   let messages = 8000;
   // 원문 하나를 보관소에 넣고 그 입력 행을 배정한다. outcome이 있으면 감독 접수 확정까지 적는다.
   const input = async (bytes: Buffer = VECTOR_BYTES, spec: { scope?: Scope; outcome?: InputOutcome | null; actorId?: string } = {}): Promise<InputJob> => {
-    const ref = `front-raw/${randomUUID()}`;
     const receivedAt = f.now();
-    raw.state.files.set(ref, { bytes: Buffer.from(bytes), digest: sha(bytes), receivedAt, expiresAt: receivedAt + FRONT_RAW_RETENTION_MS });
+    let ref = `front-raw/${randomUUID()}`;
+    if (real) ref = (await real.store.put(bytes, receivedAt)).ref;
+    else raw.state.files.set(ref, { bytes: Buffer.from(bytes), digest: sha(bytes), receivedAt, expiresAt: receivedAt + FRONT_RAW_RETENTION_MS });
     const messageId = String(messages++);
     await insertInput(d.db, { messageId, scope: spec.scope ?? chat, actorId: spec.actorId ?? OWNER, sourceRef: ref, sourceDigest: sha(bytes), receivedAt,
       stopGeneration: 0 }, receivedAt);
@@ -88,7 +120,7 @@ async function setup(options: { db?: { db: Database; pg?: PGlite } } = {}) {
   };
   const stop = (phase: string, generation = 1) =>
     d.db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,$3,$4)', [generation, phase, 'cli', f.now()]);
-  return { d, f, raw, owners, logs, responder, link, channel, input, fetchOf, ask, stop };
+  return { d, f, raw, real, owners, logs, responder, link, channel, input, fetchOf, ask, stop };
 }
 const unanswered = (h: { logs: { event: string; fields: Record<string, unknown> }[] }) =>
   h.logs.filter(l => l.event === 'olive_link_source_unanswered').map(l => l.fields.reason);
@@ -241,20 +273,22 @@ test('무응답: 접수 확정 모름(open)·입력 표·정책·원장을 못 �
   assert.match(h.responder.metrics(), /homelab_bot_olive_link_source_fetch_total\{result="chunk"\} 0\n/);
 });
 
-test('읽는 사이: 만료 정각·취소·정지·철회·연결 교체가 오면 조각 0이다(확인된 것은 unavailable, 연결이 닫혔으면 답 없음)', async () => {
-  const cases: [string, (h: Awaited<ReturnType<typeof setup>>, job: InputJob) => Promise<void>, { state: string } | null][] = [
+test('읽는 사이: 만료 정각·취소·정지·철회·대화 소유자 바뀜·연결 교체가 오면 조각 0이다(확인된 것은 unavailable, 연결이 닫혔으면 답 없음)', async () => {
+  const cases: [string, (h: Awaited<ReturnType<typeof setup>>, job: InputJob) => Promise<void>, { state: string } | null, Scope?][] = [
     ['만료', async (h, job) => { h.f.advance(job.expiresAt - h.f.now()); }, { state: 'unavailable' }],
     ['취소', async (h, job) => { await insertCancel(h.d.db, { inputJobId: job.jobId, messageId: '8950' }, h.f.now()); }, { state: 'unavailable' }],
     ['정지', async h => { await h.stop('stop_prepared'); }, { state: 'unavailable' }],
     ['철회', async h => {
       await h.d.db.query('INSERT INTO denied_actors(actor_id,created_at,policy_revision,denial_id) VALUES ($1,$2,$3,$4)', [OWNER, h.f.now(), 'fixture-v1', randomUUID()]);
     }, { state: 'unavailable' }],
+    // 스레드 입력: 읽기 전에는 맡은 사람이 없다가 읽는 사이 다른 관리자가 맡는다.
+    ['대화 소유자', async h => { h.owners.set(thread.channel, 'someone-else'); }, { state: 'unavailable' }, thread],
     ['연결 교체', async h => { h.link.open = false; }, null],
     ['인사 어긋남', async h => { h.link.agreed = false; }, null],
   ];
-  for (const [name, during, expected] of cases) {
+  for (const [name, during, expected, scope] of cases) {
     const h = await setup();
-    const job = await h.input();
+    const job = await h.input(VECTOR_BYTES, scope ? { scope } : {});
     // 읽기 전 확인은 모두 지난다(바로 앞 물음은 조각).
     assert.equal((await h.ask(h.fetchOf(job)))!.piece.state, 'chunk', name);
     h.raw.state.onRead = () => during(h, job);
@@ -266,6 +300,42 @@ test('읽는 사이: 만료 정각·취소·정지·철회·연결 교체가 오
     // 읽은 바이트는 답하지 않아도 지운다.
     assert.ok(h.raw.state.handed.at(-1)!.every(byte => byte === 0), name);
   }
+});
+
+test('송신 직전: 읽은 뒤 재확인을 지난 다음 연결을 보는 사이 만료 정각이 되면 unavailable이다(마지막 시각 판단은 보내기 바로 앞)', async () => {
+  const h = await setup();
+  const job = await h.input();
+  // 응답기가 연결을 보는 때는 마지막 await 뒤, 보내기 바로 앞이다. 그때 시계를 만료 정각으로 민다.
+  const channel: SourceChannel = { ...h.channel, closed: () => { h.f.advance(job.expiresAt - h.f.now()); return h.channel.closed(); } };
+  await h.responder.respond(h.fetchOf(job), randomUUID(), channel);
+  assert.deepEqual(h.link.sent.map(body => body.piece), [{ state: 'unavailable' }]);
+  assert.ok(h.raw.state.handed.at(-1)!.every(byte => byte === 0));
+});
+
+test('실제 보관소(임시 두 폴더): 두 조회가 함께 읽어도, 조회와 말 입구의 put이 겹쳐도 모두 조각이고 보관소 읽기 실패 기록이 0이다', async () => {
+  const h = await setup({ real: true });
+  const real = h.real!;
+  const a = await h.input();
+  const b = await h.input();
+  // 두 조회가 모두 읽기를 부른 뒤에야 보관소에 넘긴다: 둘 다 시계를 본 다음 보관소 줄에서 앞뒤로 선다.
+  let arrived = 0;
+  let both!: () => void;
+  const met = new Promise<void>(resolve => { both = resolve; });
+  real.hooks.beforeRead = async () => { if (++arrived === 2) both(); await met; };
+  const asks = [[a, randomUUID()], [b, randomUUID()]] as const;
+  await Promise.all(asks.map(([job, id]) => h.responder.respond(h.fetchOf(job), id, h.channel)));
+  assert.equal(arrived, 2);
+  for (const [job, id] of asks) {
+    assert.deepEqual(h.link.sent.filter(body => body.in_reply_to === id).map(body => body.piece),
+      [{ state: 'chunk', total: 53, chunk_b64url: VECTOR.bytes_b64url }], job.jobId);
+  }
+  // 응답기가 시계를 본 뒤, 보관소에 넘기기 직전에 새 입력의 put이 줄에 먼저 선다.
+  let put: Promise<{ ref: string }> | undefined;
+  real.hooks.beforeRead = async () => { put = real.store.put(Buffer.from('겹친 새 입력'), h.f.now()); };
+  assert.deepEqual(piecesOf(await h.ask(h.fetchOf(a))), { state: 'chunk', total: 53, chunk_b64url: VECTOR.bytes_b64url });
+  assert.match((await put!).ref, /^front-raw\//);
+  assert.deepEqual(real.logs.filter(l => l.event === 'front_raw_read_failed'), []);
+  assert.deepEqual(unanswered(h), []);
 });
 
 test('기록·지표: 조각을 내고 줄 수 없음·무응답을 거쳐도 기록·지표·예외에 원문 글자·base64가 0이고, 라벨은 고정 코드뿐이다', async () => {

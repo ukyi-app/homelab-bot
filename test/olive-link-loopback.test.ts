@@ -416,7 +416,7 @@ test('관측 조회: 검증을 지난 observation_lookup에는 처리기가 없�
   assert.equal(h.fake.sides.length, 1);
 });
 
-// 원문 응답기는 접수대가 있을 때만 조립이 넘긴다(main.ts). 넘기지 않은 링크는 F10b 전과 같다: 검증만 하고 답하지도 묻지도 않는다.
+// 원문 응답기는 접수대가 있을 때만 조립이 넘긴다(main.ts). 응답기를 넘기지 않은 링크는 검증만 하고 답하지도 묻지도 않는다.
 test('원문 조회(응답기 없음): 검증을 지난 source_fetch에는 처리기가 없어 답 0건, olive_link_unhandled 1건, 연결은 그대로다', async () => {
   const h = await harness();
   const side = await agreedSide(h);
@@ -451,7 +451,8 @@ test('정적: 링크 모듈(src/olive-link*.ts)에서 원문 조회 두 동작 �
 // O08 F10b-1: 원문 조회 응답기를 넘긴 링크. 실제 TLS 위에서 B-F05 벡터 조각, 느린 보관소 읽기 동안의 정지 기록 답, 연결당 동시 처리 상한.
 const SOURCE_VECTOR = JSON.parse(readFileSync(new URL('../../test/fixtures/olive-control-v2/content/b-f05-input-v1.json', import.meta.url), 'utf8')) as
   { bytes_b64url: string; sha256: string };
-async function sourceHarness() {
+// blockLink: 링크 쪽 DB 질의를 linkDb.blocked인 동안 붙든다(받기 줄을 채우는 시험). 응답기는 막지 않은 DB를 그대로 쓴다.
+async function sourceHarness(options: { blockLink?: boolean } = {}) {
   const local = await localDatabase();
   running.push(async () => { await local.pg.close(); });
   const bytes = Buffer.from(SOURCE_VECTOR.bytes_b64url, 'base64url');
@@ -472,9 +473,15 @@ async function sourceHarness() {
   const gate = PolicyGate.fixed({ revision: 'fixture-v1', confirmedAt: 0, owner: 'fixture-owner', guild: 'fixture-guild', conversationChannel: 'fixture-chat',
     notificationChannel: 'fixture-notifications', dmEnabled: null, services: ['fixture-service'] }, local.db);
   const sources = new FrontSourceResponder({ db: local.db, gate, conversation: scope => store.conversation(scope), raw: () => reader, now: Date.now, log: () => {} });
-  const h = await harness({ db: local.db, store, sources });
+  const linkDb = { blocked: false, release: () => {} };
+  const unblocked = new Promise<void>(resolve => { linkDb.release = resolve; });
+  const blockable: Pick<Database, 'query'> = { query: (async (sql: string, params?: unknown[]) => {
+    if (linkDb.blocked) await unblocked;
+    return local.db.query(sql, params);
+  }) as Database['query'] };
+  const h = await harness(options.blockLink ? { db: blockable, store: queryStore(blockable), sources } : { db: local.db, store, sources });
   const fetch = { input_job_id: job.jobId, source_ref: ref, source_digest: job.sourceDigest, offset: 0 };
-  return { h, raw, fetch, bytes };
+  return { h, raw, fetch, bytes, linkDb };
 }
 
 test('원문 조회(F10b-1): 접수 확정된 입력에 B-F05 벡터 조각을 감독 검증기가 받는 봉투로 답한다(실제 TLS)', async () => {
@@ -524,6 +531,44 @@ test('원문 조회(F10b-1): 연결당 동시 처리는 LINK_LIMITS.sourceFetche
   raw.hold = false;
   side.send('source_fetch', fetch);
   await waitFor(() => side.actions().filter(a => a === 'source_chunk').length === LINK_LIMITS.sourceFetches + 1);
+});
+
+test('원문 조회(F10b-1): 넘긴 조회는 받기 상한에 센다. 읽기가 붙들린 조회 4개 + 처리 전 봉투 60개면 그대로, 하나 더 오면 receive_overflow', async () => {
+  const { h, raw, fetch, linkDb } = await sourceHarness({ blockLink: true });
+  try {
+    const side = await agreedSide(h);
+    raw.hold = true;
+    for (let i = 0; i < LINK_LIMITS.sourceFetches; i++) side.send('source_fetch', fetch);
+    await waitFor(() => raw.reads === LINK_LIMITS.sourceFetches);
+    // 링크 쪽 DB를 막아 정지 기록 물음이 끝나지 않고 받기 상한에 남게 한다.
+    linkDb.blocked = true;
+    for (let i = 0; i < LINK_LIMITS.receiveQueue - LINK_LIMITS.sourceFetches; i++) side.send('stop_record_lookup', {});
+    await settle(300);
+    assert.equal(closedWith(h.logs), undefined);
+    side.send('stop_record_lookup', {});
+    await waitFor(() => closedWith(h.logs) !== undefined);
+    assert.deepEqual(closedWith(h.logs), { connection: 1, reason: 'receive_overflow' });
+  } finally {
+    linkDb.release();
+    raw.release();
+  }
+});
+
+test('원문 조회(F10b-1): link.stop()은 보관소 읽기가 붙들린 조회가 끝날 때까지 기한 안에서 기다린다', async () => {
+  const { h, raw, fetch } = await sourceHarness();
+  const side = await agreedSide(h);
+  raw.hold = true;
+  side.send('source_fetch', fetch);
+  await waitFor(() => raw.reads === 1);
+  let stopped = false;
+  const stopping = h.link.stop(5_000).then(() => { stopped = true; });
+  await settle(300);
+  assert.equal(stopped, false);
+  raw.release();
+  // 풀린 조회는 닫힌 연결이라 답하지 않고 끝나며, stop은 기한(5초)보다 먼저 돌아온다.
+  await waitFor(() => stopped, 2_000);
+  await stopping;
+  assert.equal(side.actions().includes('source_chunk'), false);
 });
 
 test('받기 줄 상한: 처리 전 봉투가 LINK_LIMITS.receiveQueue개면 그대로, 하나 더 오면 receive_overflow로 닫는다', async () => {
