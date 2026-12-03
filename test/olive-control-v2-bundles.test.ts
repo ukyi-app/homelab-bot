@@ -4,13 +4,13 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import {
   ACTIONS, adoptExecutionGeneration, assembleCandidate, CANDIDATE_CHUNK_MAX_BYTES, CANDIDATE_MAX_BYTES, CANDIDATE_MAX_CHUNKS,
-  candidateDigestOf, MAX_MESSAGE_BYTES, seal, SealError, verify,
+  candidateDigestOf, MAX_MESSAGE_BYTES, seal, SealError, SOURCE_CHUNK_MAX_BYTES, SOURCE_MAX_BYTES, SOURCE_MAX_CHUNKS, verify,
 } from '../src/olive-control.js';
 import type {
   CandidateChunkReply, CandidateFetchOutcome, Envelope, GenerationAuthority, Party, VerifyContext, VerifyOutcome,
 } from '../src/olive-control.js';
 
-// 입력·이벤트, 출력, 후보 내용 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
+// 입력·이벤트, 출력, 후보 내용, 입력 원문 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
 const KEYS: Record<Party, { publicKey: KeyObject; privateKey: KeyObject }> = {
   'front-door': generateKeyPairSync('ed25519'),
   supervisor: generateKeyPairSync('ed25519'),
@@ -76,13 +76,14 @@ const PUBLICATION = {
   job_id: uuidOf(22), kind: 'pull_request', candidate_digest: SHA, run_id: null, input_job_id: null, ...OUT_GENS,
 };
 const PROGRESS = { job_id: uuidOf(23), input_job_id: uuidOf(10), stage: 'patch', seq: 0, ...OUT_GENS };
+const SOURCE_FETCH = { input_job_id: uuidOf(10), source_ref: REF, source_digest: SHA, offset: 0 };
 const OUTPUTS: [string, Record<string, unknown>][] = [
   ['reply_candidate', REPLY], ['approval_card_request', CARD], ['publication_candidate', PUBLICATION], ['progress_update', PROGRESS],
 ];
 
 // ---- 동작마다 통과하는 본문과 방향 ----
 
-test('묶음 동작 열여섯: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
+test('묶음 동작 열여덟: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
   const lookups = (action: string, body: Record<string, unknown>) => () => ({ action, job: null, body });
   const cases: [Party, string, unknown, Partial<VerifyContext>][] = [
     ['front-door', 'input_submit', SUBMIT, {}],
@@ -108,8 +109,12 @@ test('묶음 동작 열여섯: 바른 쪽이 서명하면 통과해 nonce를 한
     ['front-door', 'observation_reply', {
       in_reply_to: uuidOf(32), view: 'alerts', target: null, observation: { state: 'refused' },
     }, { awaiting: lookups('observation_lookup', { view: 'alerts', input_job_id: uuidOf(10), target: null }) }],
+    ['supervisor', 'source_fetch', SOURCE_FETCH, {}],
+    ['front-door', 'source_chunk', {
+      in_reply_to: uuidOf(33), ...SOURCE_FETCH, piece: { state: 'chunk', total: 1, chunk_b64url: 'YQ' },
+    }, { awaiting: lookups('source_fetch', SOURCE_FETCH) }],
   ];
-  assert.equal(cases.length, 16);
+  assert.equal(cases.length, 18);
   const covered = new Set(cases.map(([, action]) => action));
   for (const [name, spec] of ACTIONS) if (spec.bundle !== 'common' && spec.bundle !== 'stop') assert.ok(covered.has(name), name);
   for (const [sender, action, body, over] of cases) {
@@ -464,6 +469,130 @@ test('출력 → 내용 묻기 → 조각 답 → 조립: 답 글 후보의 dige
   const assembled = assembleCandidate(digest, outcomes);
   assert.equal(kindOf(assembled), 'complete');
   if (assembled.kind === 'complete') assert.equal(Buffer.from(assembled.bytes).toString('utf8'), text.toString('utf8'));
+});
+
+// ---- 입력 원문: 묻기와 조각 ----
+
+const SOURCE_CHUNK = SOURCE_CHUNK_MAX_BYTES;
+const sourceFetch = (over: Record<string, unknown> = {}) => ({ ...SOURCE_FETCH, ...over });
+// 원문 조각 답의 판정. 기다리는 요청은 기본으로 같은 위치의 source_fetch이고, 그 본문을 보관한다.
+function sourceJudge(offset: number, piece: unknown, asked: unknown = sourceFetch({ offset }), action = 'source_fetch',
+  over: Partial<VerifyContext> = {}): string {
+  return judge('front-door', 'source_chunk', { in_reply_to: uuidOf(70), ...sourceFetch({ offset }), piece }, {
+    awaiting: () => (asked === NO_BODY ? { action, job: null } : { action, job: null, body: asked }),
+    ...over,
+  });
+}
+const sourceBytes = (size: number): Uint8Array => content(size);
+const sourcePiece = (offset: number, total: number, length: number) => ({
+  state: 'chunk', total, chunk_b64url: b64(sourceBytes(total).subarray(offset, offset + length)),
+});
+
+test('원문 상한: 전체 64KiB, 조각 32KiB, 서로 다른 위치 둘이고 후보 내용의 1MiB와 따로다', () => {
+  assert.deepEqual([SOURCE_MAX_BYTES, SOURCE_CHUNK_MAX_BYTES, SOURCE_MAX_CHUNKS], [65_536, 32_768, 2]);
+  assert.notEqual(SOURCE_MAX_BYTES, CANDIDATE_MAX_BYTES);
+});
+
+test('원문 묻기: 감독만 묻고, 위치는 0 이상 65,535 이하, 참조·지문·입력 번호의 꼴과 닫힌 칸', () => {
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ offset: SOURCE_MAX_BYTES - 1 })), 'ok');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ offset: SOURCE_MAX_BYTES })), 'seal:body_malformed');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ offset: -1 })), 'seal:body_malformed');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ offset: 1.5 })), 'seal:body_malformed');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ source_ref: 'originals/not-a-uuid' })), 'seal:body_malformed');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ source_ref: '원문 글' })), 'seal:body_malformed');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ source_digest: SHA.toUpperCase() })), 'seal:body_malformed');
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ input_job_id: null })), 'seal:body_malformed');
+  const { source_digest: _digest, ...withoutDigest } = SOURCE_FETCH;
+  assert.equal(judge('supervisor', 'source_fetch', withoutDigest), 'seal:body_malformed');
+  // 대화 ID·새 만료·원문 칸·세대 칸은 닫힌 객체의 모르는 칸이다.
+  for (const extra of ['conversation_id', 'expires_at', 'chunk_b64url', 'stop_generation', 'execution_generation']) {
+    assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ [extra]: 1 })), 'seal:unknown_field', extra);
+  }
+  // 현관은 묻지 않는다. 감독은 답하지 않는다.
+  assert.equal(sealFault(() => sealed('front-door', 'source_fetch', SOURCE_FETCH)), 'wrong_direction');
+  assert.equal(sealFault(() => sealed('supervisor', 'source_chunk', {
+    in_reply_to: uuidOf(71), ...SOURCE_FETCH, piece: { state: 'unavailable' },
+  })), 'wrong_direction');
+});
+
+test('원문 묻기·답: 접수가 닫혀도·세대를 몰라도 받고, 인사 전은 handshake_required, 정책이 어긋난 연결은 policy_mismatch다', () => {
+  const blind = { stop: { known: false }, execution: { known: false } } as const;
+  const reply = { in_reply_to: uuidOf(72), ...SOURCE_FETCH, piece: { state: 'unavailable' } };
+  const awaited = { awaiting: () => ({ action: 'source_fetch', job: null, body: SOURCE_FETCH }) };
+  assert.equal(judge('supervisor', 'source_fetch', SOURCE_FETCH, { intakeOpen: false, generations: blind }), 'ok');
+  assert.equal(judge('front-door', 'source_chunk', reply, { ...awaited, intakeOpen: false, generations: blind }), 'ok');
+  for (const [handshake, reason] of [['none', 'handshake_required'], ['policy_mismatch', 'policy_mismatch']] as const) {
+    assert.equal(judge('supervisor', 'source_fetch', SOURCE_FETCH, { handshake }), reason, handshake);
+    assert.equal(judge('front-door', 'source_chunk', reply, { ...awaited, handshake }), reason, handshake);
+  }
+  const outcome = verify(sealed('supervisor', 'source_fetch', SOURCE_FETCH), context('front-door'));
+  assert.ok(outcome.ok && outcome.job === null && outcome.class === 'query');
+});
+
+test('원문 조각: total 1..65,536, 길이 1..32,768, offset+길이 ≤ total, 끝이 아닌 조각은 꽉 차고 last 칸은 없다', () => {
+  const max = SOURCE_MAX_BYTES;
+  // 상한 원문: 꽉 찬 첫 조각, 마지막 조각, 마지막 바이트 하나.
+  assert.equal(sourceJudge(0, sourcePiece(0, max, SOURCE_CHUNK)), 'ok');
+  assert.equal(sourceJudge(SOURCE_CHUNK, sourcePiece(SOURCE_CHUNK, max, SOURCE_CHUNK)), 'ok');
+  assert.equal(sourceJudge(max - 1, sourcePiece(max - 1, max, 1)), 'ok');
+  assert.equal(sourceJudge(0, sourcePiece(0, 53, 53)), 'ok');
+  assert.equal(sourceJudge(0, { state: 'chunk', total: max + 1, chunk_b64url: b64(sourceBytes(SOURCE_CHUNK)) }), 'seal:body_malformed');
+  assert.equal(sourceJudge(0, { state: 'chunk', total: 0, chunk_b64url: 'YQ' }), 'seal:body_malformed');
+  // 조각 하나가 32KiB를 넘으면 total 안이어도 받지 않는다.
+  assert.equal(sourceJudge(0, { state: 'chunk', total: max, chunk_b64url: b64(sourceBytes(SOURCE_CHUNK + 1)) }), 'seal:body_malformed');
+  // 자기 total을 넘는 조각.
+  assert.equal(sourceJudge(52, sourcePiece(0, 53, 2)), 'seal:body_malformed');
+  // 덜 찬 조각이 끝이 아니라고 하면 다음 위치를 정할 수 없다.
+  assert.equal(sourceJudge(0, sourcePiece(0, max, SOURCE_CHUNK - 1)), 'seal:body_malformed');
+  assert.equal(sourceJudge(0, sourcePiece(0, 54, 53)), 'seal:body_malformed');
+  assert.equal(sourceJudge(0, { ...sourcePiece(0, 53, 53), last: true }), 'seal:unknown_field');
+  for (const text of ['YR', 'Y', '', 'YQ==', 'YQ=', '+/8', 'YQ ']) {
+    assert.equal(sourceJudge(0, { state: 'chunk', total: 44, chunk_b64url: text }), 'seal:body_malformed', JSON.stringify(text));
+  }
+  assert.equal(sourceJudge(0, { state: 'unavailable', reason: 'expired' }), 'seal:unknown_field');
+  assert.equal(sourceJudge(0, { state: 'unavailable', chunk_b64url: 'YQ' }), 'seal:unknown_field');
+  assert.equal(sourceJudge(0, { state: 'unknown' }), 'seal:body_malformed');
+  assert.equal(sourceJudge(0, { state: 'chunk', total: 1 }), 'seal:body_malformed');
+  assert.equal(sourceJudge(0, null), 'seal:body_malformed');
+  // 원문 칸은 piece 안에만 있다. 답의 맨 위나 세대 칸은 모르는 칸이다.
+  for (const extra of ['chunk_b64url', 'last', 'stop_generation', 'execution_generation']) {
+    assert.equal(judge('front-door', 'source_chunk', {
+      in_reply_to: uuidOf(73), ...SOURCE_FETCH, piece: { state: 'unavailable' }, [extra]: 1,
+    }, { awaiting: () => ({ action: 'source_fetch', job: null, body: SOURCE_FETCH }) }), 'seal:unknown_field', extra);
+  }
+  // 끝이 아닌 조각이 꽉 차므로 상한 원문의 두 번째 조각이 끝이다. 세 번째 위치(65,536)는 묻기부터 범위 밖이다.
+  assert.equal(SOURCE_CHUNK * SOURCE_MAX_CHUNKS, max);
+  assert.equal(judge('supervisor', 'source_fetch', sourceFetch({ offset: SOURCE_CHUNK * SOURCE_MAX_CHUNKS })), 'seal:body_malformed');
+});
+
+test('원문 조각 답은 물은 네 칸을 모두 되풀이하고, 본문을 보관한 기다리는 source_fetch에만 맞는다(unavailable도 같다)', () => {
+  const unavailable = { state: 'unavailable' };
+  assert.equal(sourceJudge(0, unavailable), 'ok');
+  for (const [field, value] of [['input_job_id', uuidOf(11)], ['source_ref', 'originals/' + uuidOf(2)], ['source_digest', 'b'.repeat(64)],
+    ['offset', SOURCE_CHUNK]] as const) {
+    assert.equal(sourceJudge(0, unavailable, sourceFetch({ [field]: value })), 'reply_mismatch', field);
+    assert.equal(sourceJudge(0, sourcePiece(0, 53, 53), sourceFetch({ [field]: value })), 'reply_mismatch', field);
+  }
+  assert.equal(sourceJudge(0, unavailable, NO_BODY), 'reply_mismatch');
+  assert.equal(sourceJudge(0, unavailable, null), 'reply_mismatch');
+  assert.equal(sourceJudge(0, unavailable, sourceFetch({ offset: '0' })), 'reply_mismatch');
+  // 후보 내용 묻기나 다른 조회를 기다리는 요청에는 맞지 않는다. 기다리지 않은 답도 같다.
+  assert.equal(sourceJudge(0, unavailable, { candidate_digest: SHA, offset: 0 }, 'candidate_fetch'), 'reply_mismatch');
+  assert.equal(sourceJudge(0, unavailable, sourceFetch(), 'observation_lookup'), 'reply_mismatch');
+  assert.equal(sourceJudge(0, unavailable, sourceFetch(), 'source_fetch', { awaiting: () => undefined }), 'reply_mismatch');
+  // 후보 조각 답은 기다리는 source_fetch를 가리킬 수 없다.
+  assert.equal(judge('supervisor', 'candidate_chunk', {
+    in_reply_to: uuidOf(74), candidate_digest: SHA, offset: 0, piece: { state: 'unavailable' },
+  }, { awaiting: () => ({ action: 'source_fetch', job: null, body: SOURCE_FETCH }) }), 'reply_mismatch');
+});
+
+test('가장 큰 원문 조각의 봉투도 바이트 틀(64KiB) 안에 든다', () => {
+  const env = sealed('front-door', 'source_chunk', {
+    in_reply_to: uuidOf(75), ...SOURCE_FETCH, offset: SOURCE_MAX_BYTES - SOURCE_CHUNK,
+    piece: { state: 'chunk', total: SOURCE_MAX_BYTES, chunk_b64url: b64(new Uint8Array(SOURCE_CHUNK).fill(255)) },
+  });
+  const size = Buffer.byteLength(JSON.stringify(env), 'utf8');
+  assert.ok(size <= MAX_MESSAGE_BYTES, String(size));
 });
 
 // ---- 실행 세대 받기 ----

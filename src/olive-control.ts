@@ -1,4 +1,4 @@
-// olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음, 관측 묶음.
+// olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음, 관측 묶음, 입력 원문 묶음.
 // 연결·저장소·Discord 없이 바이트와 값만 다룬다.
 export { CanonicalError, canonicalJson, digestOf, MAX_DEPTH } from './olive-control-canonical.js';
 export type { CanonicalFault } from './olive-control-canonical.js';
@@ -24,7 +24,7 @@ export type {
 export {
   CANDIDATE_CHUNK_MAX_BYTES, CANDIDATE_MAX_BYTES, CANDIDATE_MAX_CHUNKS, CLOCK_SKEW_MS, CONTRACT, MAX_MESSAGE_BYTES, MESSAGE_TTL_MAX_MS,
   MESSAGE_TTL_MS, NONCE_RETENTION_MS, OBSERVATION_ALERT_SERVICES_MAX, OBSERVATION_ALERTS_MAX, OBSERVATION_INPUTS_MAX,
-  OBSERVATION_SERVICE_NAME_MAX, OBSERVATION_STATUSES_MAX,
+  OBSERVATION_SERVICE_NAME_MAX, OBSERVATION_STATUSES_MAX, SOURCE_CHUNK_MAX_BYTES, SOURCE_MAX_BYTES, SOURCE_MAX_CHUNKS,
 } from './olive-control-limits.js';
 export {
   OBSERVATION_VIEWS, OBSERVED_ALERT_STATUSES, OBSERVED_INTAKES, OBSERVED_PUBLICATION_STATES, OBSERVED_STATUSES, SERVICE_NAME,
@@ -38,6 +38,7 @@ export type {
 } from './olive-control-outputs.js';
 export { NO_ANSWER_CAUSES, SOURCE_REF } from './olive-control-schema.js';
 export type { NoAnswerCause } from './olive-control-schema.js';
+export type { SourceChunkReply, SourceFetch, SourcePiece } from './olive-control-sources.js';
 export { stopRecordReply } from './olive-control-stop.js';
 export type { ReleaseCommitResult, ReleasePrepareResult, StopLedgerRead, StopRecord, StopRecordBody } from './olive-control-stop.js';
 export { ACTIONS, EFFECTS_DURING_POLICY_MISMATCH, EFFECTS_WITHOUT_GENERATIONS, PARTIES } from './olive-control-table.js';

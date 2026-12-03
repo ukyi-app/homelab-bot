@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPublicKey, generateKeyPairSync, X509Certificate } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import * as tls from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -403,6 +403,36 @@ test('관측 조회: 검증을 지난 observation_lookup에는 처리기가 없�
   assert.equal(closedWith(h.logs), undefined);
   assert.equal(h.link.state(), 'agreed');
   assert.equal(h.fake.sides.length, 1);
+});
+
+// 원문 응답기는 아직 열지 않는다: 원문을 내주려면 발행 기록·대화·권한·만료·잊음·정지의 대조가 먼저 있어야 하고, 그 처리기는 이 링크 밖이다.
+// 검증기는 두 동작을 받아도 되는 메시지로 가르지만 링크는 답하지도 묻지도 않는다.
+test('원문 조회: 검증을 지난 source_fetch에는 처리기가 없어 답 0건, olive_link_unhandled 1건, 연결은 그대로다', async () => {
+  const h = await harness();
+  const side = await agreedSide(h);
+  side.send('source_fetch', {
+    input_job_id: '00000000-0000-4000-8000-0000000000ce', source_ref: 'originals/00000000-0000-4000-8000-0000000000cf',
+    source_digest: 'd'.repeat(64), offset: 0,
+  });
+  // 받은 차례대로 처리하므로 뒤 조회의 답이 오면 앞 조회의 처리는 끝났다.
+  side.send('stop_record_lookup', {});
+  await waitFor(() => side.actions().includes('stop_record'));
+  assert.deepEqual(side.actions(), ['handshake', 'stop_record']);
+  assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_unhandled').map(l => l.fields), [{ action: 'source_fetch' }]);
+  assert.equal(h.logs.filter(l => l.event === 'olive_link_effect_ignored' || l.event === 'olive_link_rejected').length, 0);
+  assert.equal(closedWith(h.logs), undefined);
+  assert.equal(h.link.state(), 'agreed');
+  assert.equal(h.fake.sides.length, 1);
+});
+
+test('정적: 링크 모듈(src/olive-link*.ts)에 원문 조회 두 동작을 답하거나 묻는 코드가 0줄이다', () => {
+  const src = fileURLToPath(new URL('../../src/', import.meta.url));
+  const modules = readdirSync(src).filter(name => /^olive-link.*\.ts$/.test(name)).sort();
+  assert.deepEqual(modules, ['olive-link-config.ts', 'olive-link-stop.ts', 'olive-link.ts']);
+  for (const name of modules) {
+    const lines = readFileSync(src + name, 'utf8').split('\n').filter(line => /source_(?:fetch|chunk)|sourceFetch|sourceChunk/i.test(line));
+    assert.deepEqual(lines, [], name);
+  }
 });
 
 test('받기 줄 상한: 처리 전 봉투가 LINK_LIMITS.receiveQueue개면 그대로, 하나 더 오면 receive_overflow로 닫는다', async () => {
