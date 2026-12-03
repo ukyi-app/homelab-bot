@@ -191,12 +191,13 @@ async function folder(path: string): Promise<Record<string, string>> {
 }
 
 // 잠금을 건너뛴 폴더는 verify가 잠금 없음으로 닫아야 한다. 이 대조가 빠지면 두 프로세스가 서로 다른 폴더만 잠근 채 같은 쌍을 함께 연다.
-test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열면 읽기·정리·쓰기·잊기가 그 폴더를 바꾸지 않고 replaced(lock)로 닫으며, 다음 연산이 잠그고 성공한다', { timeout: 60_000 }, async () => {
+// 사유는 폴더 바뀜(replaced)과 가른 unlocked이고, code는 잠금 핸들을 열지 못한 errno 이름이다.
+test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열면 읽기·정리·쓰기·잊기가 그 폴더를 바꾸지 않고 unlocked(lock, 그 errno)로 닫으며, 다음 연산이 잠그고 성공한다', { timeout: 60_000 }, async () => {
   for (const role of ['primary', 'copy'] as const) {
     await withDirs(async dirs => {
       const target = role === 'primary' ? dirs.dir : dirs.copyDir;
       const ref = await seed(dirs, Date.now());
-      const skipped = { reason: 'replaced', stage: 'lock', dir: role };
+      const skipped = { reason: 'unlocked', stage: 'lock', dir: role, code: 'ENOENT' };
       const ops: [string, (raw: FrontRawStore, logs: unknown[]) => Promise<void>, (raw: FrontRawStore) => Promise<void>][] = [
         ['read', raw => rejects(raw.read(ref), skipped), async raw => {
           assert.deepEqual((await raw.read(ref))?.bytes, Buffer.from(BYTES));
@@ -204,7 +205,7 @@ test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열�
         // 정리는 verify 실패를 결과(미완료)와 기록으로 알린다.
         ['purgeExpired', async (raw, logs) => {
           assert.equal((await raw.purgeExpired()).complete, false);
-          assert.deepEqual(logs, [{ event: 'front_raw_purge_failed', ...skipped, code: null }]);
+          assert.deepEqual(logs, [{ event: 'front_raw_purge_failed', ...skipped }]);
         }, async raw => { assert.equal((await raw.purgeExpired()).complete, true); }],
         ['put', raw => rejects(raw.put(BYTES, Date.now()), skipped), async raw => {
           assert.match((await raw.put(BYTES, Date.now())).ref, /^front-raw\//);
@@ -231,6 +232,59 @@ test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열�
       }
     });
   }
+});
+
+// 잠금 도구를 돌리지 못하면 그 폴더의 io(lock)이고 code는 고정 이름이다(spawn의 ENOENT가 폴더 없음으로 읽히지 않게).
+// 연산은 폴더를 바꾸지 않고 어느 폴더 잠금도 남기지 않으며, 같은 보관소의 다음 연산도 같은 이름으로 닫는다.
+test('잠금 도구 실패: 없는 도구는 flock_spawn, 이상 종료는 flock_failed, 시한은 flock_timeout으로 닫고 잠금을 남기지 않는다', { timeout: 60_000 }, async () => {
+  await withDirs(async dirs => {
+    const ref = await seed(dirs, Date.now());
+    const failing = join(dirs.root, 'flock-exit');
+    const stuck = join(dirs.root, 'flock-stuck');
+    await writeFile(failing, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    await writeFile(stuck, '#!/bin/sh\nexec sleep 30\n', { mode: 0o700 });
+    const cases = [
+      { code: 'flock_spawn', flock: { path: join(dirs.root, 'no-flock'), timeoutMs: 10_000 } },
+      { code: 'flock_failed', flock: { path: failing, timeoutMs: 10_000 } },
+      { code: 'flock_timeout', flock: { path: stuck, timeoutMs: 200 } },
+    ];
+    for (const { code, flock } of cases) {
+      const logs: unknown[] = [];
+      const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, flock,
+        log: (event, detail) => { logs.push({ event, ...detail }); } });
+      try {
+        const before = await snapshot(dirs);
+        const failed = { reason: 'io', stage: 'lock', dir: 'primary', code };
+        await within(rejects(raw.read(ref), failed));
+        await within(rejects(raw.purgeExpired(), failed));
+        assert.deepEqual(await snapshot(dirs), before, code);
+        assert.deepEqual([probeLock(dirs.dir), probeLock(dirs.copyDir)], [0, 0], code);
+      } finally {
+        // 본 시각을 하한에 남기려면 다시 잠가야 해서 닫기도 같은 이름으로 실패할 수 있다. 여기서는 잠금이 남지 않는 것만 본다.
+        await raw.close().catch(() => {});
+      }
+    }
+  });
+});
+
+// 성공한 잠금이 시한 타이머를 남기면 정리 진입점이 일을 마치고도 시한(10초)만큼 늦게 끝난다. 걸린 시간 대신 살아 있는 타이머 수를 봐
+// 부하에 흔들리지 않게 한다. 이 구간에서는 시한을 두는 `within`을 쓰지 않는다(그 타이머가 수에 섞인다).
+test('잠금 시한 타이머: 잠금을 잡고 끝난 연산은 시한 타이머를 남기지 않는다', { timeout: 60_000 }, async () => {
+  await withDirs(async dirs => {
+    const ref = await seed(dirs, Date.now());
+    const timers = () => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length;
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    try {
+      const before = timers();
+      assert.deepEqual((await raw.read(ref))?.bytes, Buffer.from(BYTES));
+      await raw.purgeExpired();
+      // 앞 시험의 타이머가 이 사이에 끝날 수 있어 같음이 아니라 늘지 않음을 본다.
+      const after = timers();
+      assert.ok(after <= before, `Timeout ${before} → ${after}`);
+    } finally {
+      await raw.close();
+    }
+  });
 });
 
 const jobs = (logs: { event: string; detail?: Record<string, unknown> }[]) => logs.filter(entry => entry.event === FRONT_RAW_PURGE_EVENT).map(entry => entry.detail);
