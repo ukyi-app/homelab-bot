@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { constants, readdirSync, readFileSync } from 'node:fs';
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { frontRawBytes } from '../src/front-raw-bytes.js';
 import { frontRawPurgeConfig } from '../src/front-raw-config.js';
 import { FRONT_RAW_PURGE_EVENT, runFrontRawPurge } from '../src/front-raw-purge.js';
 import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FrontRawError, FrontRawStore, frontRawExpiresAt } from '../src/front-raw-store.js';
-import type { FrontRawDir } from '../src/front-raw-store.js';
+import type { FrontRawDir, FrontRawIo } from '../src/front-raw-store.js';
 
 // 봇 밖 원문 정리 작업과 그것을 봇과 가르는 폴더 잠금. 잠금은 프로세스 사이의 일이라 실제 자식 프로세스로 본다.
 const CHILD = fileURLToPath(new URL('./front-raw-lock-child.js', import.meta.url));
@@ -166,6 +166,71 @@ test('폴더 교체: 잠근 뒤 폴더가 바뀌면 그 연산은 replaced(lock)
       await raw.close();
     }
   });
+});
+
+// 이 경로의 첫 디렉터리 열기만 ENOENT로 실패하는 I/O. 연산은 verify보다 먼저 잠금 핸들을 같은 경로·같은 플래그로 열므로,
+// 그 폴더 잠금만 건너뛰고 바로 뒤 verify는 폴더를 연다(잠금 시도와 verify 사이에 폴더가 나타난 꼴).
+function skipFirstLock(target: string): FrontRawIo {
+  let armed = true;
+  return {
+    open: async (path, flags, mode) => {
+      if (armed && path === target && (flags & constants.O_DIRECTORY) !== 0) {
+        armed = false;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return open(path, flags, mode);
+    },
+    link: (from, to) => link(from, to), rename: (from, to) => rename(from, to), unlink: path => unlink(path),
+    readdir: path => readdir(path), lstat: path => lstat(path, { bigint: true }), uid: () => process.getuid!(),
+  };
+}
+async function folder(path: string): Promise<Record<string, string>> {
+  const all: Record<string, string> = {};
+  for (const name of (await readdir(path)).sort()) all[name] = (await readFile(join(path, name))).toString('base64');
+  return all;
+}
+
+// 잠금을 건너뛴 폴더는 verify가 잠금 없음으로 닫아야 한다. 이 대조가 빠지면 두 프로세스가 서로 다른 폴더만 잠근 채 같은 쌍을 함께 연다.
+test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열면 읽기·정리·쓰기·잊기가 그 폴더를 바꾸지 않고 replaced(lock)로 닫으며, 다음 연산이 잠그고 성공한다', { timeout: 60_000 }, async () => {
+  for (const role of ['primary', 'copy'] as const) {
+    await withDirs(async dirs => {
+      const target = role === 'primary' ? dirs.dir : dirs.copyDir;
+      const ref = await seed(dirs, Date.now());
+      const skipped = { reason: 'replaced', stage: 'lock', dir: role };
+      const ops: [string, (raw: FrontRawStore, logs: unknown[]) => Promise<void>, (raw: FrontRawStore) => Promise<void>][] = [
+        ['read', raw => rejects(raw.read(ref), skipped), async raw => {
+          assert.deepEqual((await raw.read(ref))?.bytes, Buffer.from(BYTES));
+        }],
+        // 정리는 verify 실패를 결과(미완료)와 기록으로 알린다.
+        ['purgeExpired', async (raw, logs) => {
+          assert.equal((await raw.purgeExpired()).complete, false);
+          assert.deepEqual(logs, [{ event: 'front_raw_purge_failed', ...skipped, code: null }]);
+        }, async raw => { assert.equal((await raw.purgeExpired()).complete, true); }],
+        ['put', raw => rejects(raw.put(BYTES, Date.now()), skipped), async raw => {
+          assert.match((await raw.put(BYTES, Date.now())).ref, /^front-raw\//);
+        }],
+        ['forget', raw => rejects(raw.forget(ref), skipped), async raw => {
+          assert.equal(await raw.forget(ref), true);
+          assert.equal(await raw.read(ref), null);
+        }],
+      ];
+      for (const [name, skip, next] of ops) {
+        const logs: unknown[] = [];
+        const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, io: skipFirstLock(target),
+          log: (event, detail) => { logs.push({ event, ...detail }); } });
+        try {
+          const before = await folder(target);
+          await within(skip(raw, logs));
+          assert.deepEqual(await folder(target), before, `${role} ${name}`);
+          assert.equal(probeLock(target), 0, `${role} ${name}`);
+          await within(next(raw));
+          assert.deepEqual([probeLock(dirs.dir), probeLock(dirs.copyDir)], [75, 75], `${role} ${name}`);
+        } finally {
+          await raw.close();
+        }
+      }
+    });
+  }
 });
 
 const jobs = (logs: { event: string; detail?: Record<string, unknown> }[]) => logs.filter(entry => entry.event === FRONT_RAW_PURGE_EVENT).map(entry => entry.detail);
