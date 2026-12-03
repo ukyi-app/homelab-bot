@@ -31,6 +31,7 @@ import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReplies } from './front-replies.js';
+import { FrontReplySender } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
 import type { DiscordApi } from './discord-protocol.js';
@@ -727,7 +728,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   });
   gateway.start();
   if (oliveLink) {
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? ''));
+    // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
+    // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
+    loop('front_reply_send', () => replies.step(), false);
+    loop('front_reply_sweep', () => replies.sweep(), false);
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics());
     oliveLink.start();
     desk?.start();
   }

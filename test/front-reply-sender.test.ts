@@ -1,0 +1,925 @@
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import * as tls from 'node:tls';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import type { PGlite } from '@electric-sql/pglite';
+import { Denied, DiscordRejected, RateLimited } from '../src/contracts.js';
+import type { Database } from '../src/database.js';
+import { hasMarker } from '../src/discord.js';
+import type { DiscordMessageBody } from '../src/discord.js';
+import { messagePages } from '../src/format.js';
+import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
+import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
+import { FrontReplies, MAX_REPLY_PAGES } from '../src/front-replies.js';
+import { parseReplyContent, REPLY_MAX_BYTES } from '../src/front-reply-content.js';
+import { FrontReplySender, replyMarker } from '../src/front-reply-sender.js';
+import type { ReplyChannel, ReplySenderPeriods } from '../src/front-reply-sender.js';
+import { digestOf } from '../src/olive-control-canonical.js';
+import type { CandidateFetchOutcome } from '../src/olive-control-candidates.js';
+import type { GenerationAuthority } from '../src/olive-control-generations.js';
+import { CANDIDATE_CHUNK_MAX_BYTES } from '../src/olive-control-limits.js';
+import { freshIds, seal } from '../src/olive-control.js';
+import { encodeFrame, FrameDecoder } from '../src/olive-framing.js';
+import { OliveLink } from '../src/olive-link.js';
+import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
+import type { OliveLinkSettings } from '../src/olive-link-config.js';
+import { openOutbound } from '../src/outbound.js';
+import type { OutboundBytes } from '../src/outbound.js';
+import type { Policy } from '../src/policy.js';
+import { prepareStop } from '../src/stop-ledger.js';
+import { Store } from '../src/store.js';
+import { localDatabase } from './helpers.js';
+import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
+
+// O08 F10b-2b 감독 답 글 발송: B-F04 엄격 해석, 다시 받기(candidate_fetch)·조립, 사전 관문·마지막 관문(admit), 쪽 나누기·쪽 수 상한·쪽 지문,
+// 결과 모름 대조와 정리 박자, 429 되돌림, 물러남·조회 예산·Discord 일시정지, D-236(글자가 DB·매개변수·기록에 0), 링크 루프백, 정적 간선.
+
+const OWNER = 'fixture-owner';
+const NOW = 1_800_000_000_000;
+const opened: { pg: PGlite }[] = [];
+const running: (() => Promise<void>)[] = [];
+after(async () => {
+  for (const stop of running) await stop();
+  for (const d of opened) await d.pg.close();
+});
+const settle = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(cond: () => boolean | Promise<boolean>, ms = 4000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!await cond()) {
+    if (Date.now() > until) throw new Error('waitFor timed out');
+    await settle(5);
+  }
+}
+const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+const b04 = (text: string) => Buffer.from(JSON.stringify({ v: 1, text }), 'utf8');
+// 공용 벡터 B-F04(37바이트).
+const VECTOR = Buffer.from('{"v":1,"text":"시험 답입니다."}', 'utf8');
+const VECTOR_TEXT = '시험 답입니다.';
+
+// ---- B-F04 해석기
+
+test('B-F04 해석: 공용 벡터는 통과하고, 빈 글·중복 키·비정규 이스케이프·공백·키 순서·짝 없는 서로게이트·깨진 UTF-8·BOM·상한 초과는 고정 코드로 거절한다', () => {
+  assert.equal(VECTOR.length, 37);
+  assert.equal(sha256(VECTOR), '1a5130123f736fbf77379b0c3599508b10336200b22e75ba9c0cada5cb7e8319');
+  assert.deepEqual(parseReplyContent(VECTOR), { ok: true, text: VECTOR_TEXT });
+  assert.deepEqual(parseReplyContent(b04('줄\n"따옴"\t\u0001/\u2028')), { ok: true, text: '줄\n"따옴"\t\u0001/\u2028' });
+  const cases: [string, Buffer, string][] = [
+    ['empty', Buffer.from('{"v":1,"text":""}'), 'empty'],
+    ['duplicate', Buffer.from('{"v":1,"text":"a","text":"b"}'), 'noncanonical'],
+    ['duplicate v', Buffer.from('{"v":1,"text":"a","v":1}'), 'noncanonical'],
+    ['escape A', Buffer.from('{"v":1,"text":"\\u0041"}'), 'noncanonical'],
+    ['escape slash', Buffer.from('{"v":1,"text":"a\\/b"}'), 'noncanonical'],
+    ['upper hex', Buffer.from('{"v":1,"text":"\\u001F"}'), 'noncanonical'],
+    ['short form as u', Buffer.from('{"v":1,"text":"\\u000a"}'), 'noncanonical'],
+    ['space', Buffer.from('{"v":1, "text":"a"}'), 'noncanonical'],
+    ['newline at end', Buffer.from('{"v":1,"text":"a"}\n'), 'noncanonical'],
+    ['key order', Buffer.from('{"text":"a","v":1}'), 'shape'],
+    ['extra key', Buffer.from('{"v":1,"text":"a","to":"x"}'), 'shape'],
+    ['version', Buffer.from('{"v":2,"text":"a"}'), 'shape'],
+    ['version string', Buffer.from('{"v":"1","text":"a"}'), 'shape'],
+    ['version float', Buffer.from('{"v":1.0,"text":"a"}'), 'noncanonical'],
+    ['text type', Buffer.from('{"v":1,"text":["a"]}'), 'shape'],
+    ['array', Buffer.from('[1]'), 'shape'],
+    ['lone surrogate', Buffer.from('{"v":1,"text":"\\ud800"}'), 'surrogate'],
+    ['lone low surrogate', Buffer.from('{"v":1,"text":"a\\udc00"}'), 'surrogate'],
+    ['broken utf8', Buffer.concat([Buffer.from('{"v":1,"text":"'), Buffer.from([0xed, 0xa0, 0x80]), Buffer.from('"}')]), 'utf8'],
+    ['truncated utf8', Buffer.concat([Buffer.from('{"v":1,"text":"'), Buffer.from([0xea, 0xb0]), Buffer.from('"}')]), 'utf8'],
+    ['bom', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), VECTOR]), 'json'],
+    ['too large', b04('a'.repeat(REPLY_MAX_BYTES)), 'too_large'],
+  ];
+  for (const [name, bytes, fault] of cases) assert.deepEqual(parseReplyContent(bytes), { ok: false, fault }, name);
+  // 상한 정확히는 받는다.
+  const exact = b04('a'.repeat(REPLY_MAX_BYTES - 17));
+  assert.equal(exact.length, REPLY_MAX_BYTES);
+  assert.equal(parseReplyContent(exact).ok, true);
+});
+
+test('B-F04 해석: 깨진 JSON의 결과에 입력 조각이 실리지 않는다(JSON.parse 오류 문구는 입력을 담는다)', () => {
+  const secret = '비밀조각-7731';
+  const bytes = Buffer.from(`{"v":1,"text":${secret}}`, 'utf8');
+  let message = '';
+  try { JSON.parse(bytes.toString('utf8')); } catch (error) { message = (error as Error).message; }
+  assert.match(message, /비밀조각/, 'Node의 오류 문구가 입력을 담는다는 전제');
+  const result = parseReplyContent(bytes);
+  assert.deepEqual(result, { ok: false, fault: 'json' });
+  assert.doesNotMatch(JSON.stringify(result), /비밀|7731/);
+});
+
+// ---- 대역: 감독 연결, Discord, 정책
+
+type Chunked = { answered: true; reply: { in_reply_to: string; candidate_digest: string; offset: number; piece: Record<string, unknown> } };
+class FakeLink {
+  conn: { id: number; alive: boolean } | null = { id: 1, alive: true };
+  readonly contents = new Map<string, Buffer>();
+  readonly fetches: { digest: string; offset: number; at: number }[] = [];
+  mode: 'answer' | 'silent' | 'unavailable' = 'answer';
+  chunk = CANDIDATE_CHUNK_MAX_BYTES;
+  total: number | undefined;
+  execution: GenerationAuthority = { known: false };
+  // 답을 정한 뒤 돌려주기 전에 부른다(조회와 발송 사이 주입).
+  afterFetch: (() => void | Promise<void>) | undefined;
+  constructor(private readonly clock: () => number) {}
+  reconnect(): void { this.conn = { id: (this.conn?.id ?? 0) + 1, alive: true }; }
+  replyChannel(): ReplyChannel | null {
+    const c = this.conn;
+    if (!c || !c.alive) return null;
+    const open = () => this.conn === c && c.alive;
+    return {
+      id: c.id, open, execution: () => this.execution,
+      fetch: async (digest: string, offset: number): Promise<CandidateFetchOutcome> => {
+        this.fetches.push({ digest, offset, at: this.clock() });
+        if (!open()) return { answered: false, cause: 'disconnected' };
+        let outcome: CandidateFetchOutcome;
+        const bytes = this.contents.get(digest);
+        if (this.mode === 'silent') outcome = { answered: false, cause: 'timeout' };
+        else if (this.mode === 'unavailable' || !bytes) {
+          outcome = { answered: true, reply: { in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'unavailable' } } };
+        } else {
+          const piece = bytes.subarray(offset, offset + this.chunk);
+          outcome = { answered: true, reply: { in_reply_to: randomUUID(), candidate_digest: digest, offset,
+            piece: { state: 'chunk', total: this.total ?? bytes.length, chunk_b64url: piece.toString('base64url') } } } as Chunked as CandidateFetchOutcome;
+        }
+        await this.afterFetch?.();
+        return outcome;
+      },
+    };
+  }
+}
+type SentMessage = { id: string; channel: string; body: DiscordMessageBody; bytes: string };
+class FakeDiscord {
+  readonly messages: SentMessage[] = [];
+  readonly searches: string[] = [];
+  // 다음 전송의 실패: 응답만 잃음(메시지는 생김), 닿은 뒤 실패(메시지 없음), 429, 거절.
+  next: 'lose' | 'fail' | 'rate' | 'reject' | undefined;
+  beforeWire: (() => void) | undefined;
+  #ids = 0n;
+  async wire(method: 'POST' | 'PATCH', path: string, body: OutboundBytes): Promise<unknown> {
+    const bytes = openOutbound(body, method, path);
+    if (bytes === undefined) throw new Denied();
+    this.beforeWire?.();
+    const next = this.next;
+    this.next = undefined;
+    if (next === 'rate') throw new RateLimited(2_000, false, 'fixture');
+    if (next === 'reject') throw new DiscordRejected(403);
+    if (next === 'fail') throw new Error('socket hang up');
+    const parts = path.split('/').map(decodeURIComponent);
+    assert.equal(method, 'POST');
+    assert.equal(parts[3], 'messages');
+    const record = { id: String(900_000_000_000_000_000n + this.#ids++), channel: parts[2]!, body: JSON.parse(bytes) as DiscordMessageBody, bytes };
+    this.messages.push(record);
+    if (next === 'lose') throw new Error('response_lost');
+    return { id: record.id };
+  }
+  async findDelivery(channel: string, marker: string, kind: 'message' | 'thread'): Promise<{ id: string } | undefined> {
+    assert.equal(kind, 'message');
+    this.searches.push(marker);
+    return this.messages.find(m => m.channel === channel && hasMarker(m.body.content, marker));
+  }
+}
+class FakeGate {
+  denied = false;
+  unreadable = false;
+  revision = 'fixture-v1';
+  review: unknown = undefined;
+  calls = 0;
+  // 실제 PolicyGate.authorize처럼 철회 목록(denied_actors)을 읽는다.
+  db: Pick<Database, 'query'> | undefined;
+  async authorize(actor?: string): Promise<Policy> {
+    this.calls++;
+    if (this.unreadable) throw new Error('policy_unavailable');
+    if (this.denied) throw new Denied();
+    if (this.db && (await this.db.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [actor])).rows.length) throw new Denied();
+    return { revision: this.revision, review: this.review } as unknown as Policy;
+  }
+}
+
+let messages = 7000;
+async function input(d: Database, outcome: InputOutcome | null = 'queued', receivedAt = NOW): Promise<InputJob> {
+  const messageId = String(messages++);
+  await insertInput(d, { messageId, scope: { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null }, actorId: OWNER,
+    sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt, stopGeneration: 0 }, receivedAt);
+  const job = (await inputByMessage(d, messageId))!;
+  if (outcome) await settleJob(d, 'front_input_jobs', job.jobId, outcome, receivedAt);
+  return (await inputByMessage(d, messageId))!;
+}
+const replyEffect = (inputJobId: string, candidateDigest: string, execution = 3) => {
+  const body = { job_id: randomUUID(), input_job_id: inputJobId, purpose: 'answer', candidate_digest: candidateDigest, stop_generation: 0, execution_generation: execution };
+  return { body, job: { job_id: body.job_id, action: 'reply_candidate', request_digest: digestOf(body) } };
+};
+
+async function setup(options: { bytes?: Buffer; outcome?: InputOutcome | null; periods?: Partial<ReplySenderPeriods>; database?: Database } = {}) {
+  let d = options.database;
+  if (!d) {
+    const local = await localDatabase();
+    opened.push(local);
+    d = local.db;
+  }
+  // 모든 질의와 매개변수(실패한 것 포함)를 적는다: 글자가 DB 쪽으로 가는 길이 PostgreSQL 서버 기록까지 덮이는지 본다.
+  const params: unknown[][] = [];
+  const sqls: string[] = [];
+  const spy: Database = {
+    query: (sql, p) => { sqls.push(sql); params.push(p ?? []); return d.query(sql, p); },
+    transaction: (fn, deadline) => d.transaction(tx => fn({ query: (sql, p) => { sqls.push(sql); params.push(p ?? []); return tx.query(sql, p); }, transaction: tx.transaction }), deadline),
+  };
+  await raiseExecutionGeneration(d, 3, NOW);
+  const queued = await input(d, options.outcome === undefined ? 'queued' : options.outcome);
+  const bytes = options.bytes ?? VECTOR;
+  const digest = sha256(bytes);
+  const clock = { t: NOW + 1_000 };
+  const link = new FakeLink(() => clock.t);
+  link.contents.set(digest, bytes);
+  const discord = new FakeDiscord();
+  const gate = new FakeGate();
+  gate.db = d;
+  const logs: { event: string; fields: Record<string, unknown> }[] = [];
+  const log = (event: string, fields: Record<string, unknown> = {}) => { logs.push({ event, fields }); };
+  const store = new Store(d, () => clock.t);
+  const ledger = new FrontReplies({ db: d, now: () => clock.t, log });
+  const x = replyEffect(queued.jobId, digest);
+  assert.deepEqual(await ledger.receive(x.job, x.body), { state: 'pending' });
+  const make = () => new FrontReplySender({ db: spy, link, gate, store, discord: () => discord, now: () => clock.t, log, periods: options.periods });
+  return { d, spy, params, sqls, queued, bytes, digest, clock, link, discord, gate, logs, store, ledger, x, sender: make(), make };
+}
+type Setup = Awaited<ReturnType<typeof setup>>;
+const job = async (s: Setup) => (await s.d.query<Record<string, unknown>>('SELECT state, outcome, refusal, page_count, attempts, retry_reason, retry_count,'
+  + ' next_attempt_at::text AS next FROM front_output_jobs WHERE job_id = $1', [s.x.job.job_id])).rows[0]!;
+const pageRows = async (s: Setup) => (await s.d.query<Record<string, unknown>>('SELECT page_index, state, dispatch_started, sent_digest, external_id, pause_reason,'
+  + ' pause_count, available_at::text AS available_at FROM front_reply_pages WHERE job_id = $1 ORDER BY page_index', [s.x.job.job_id])).rows;
+// 발송 루프를 할 일이 없을 때까지 돌린다.
+async function drain(s: Setup, sender = s.sender): Promise<void> { for (let i = 0; i < 64 && await sender.step(); i++) { /* 한 바퀴씩 */ } }
+
+// ---- 보내기
+
+test('보내기: 감독이 B-F04 벡터를 주면 원래 메시지에 답장으로 글 하나(꼬리 표식)를 보내고 posted, job_lookup은 confirmed/posted', async () => {
+  const s = await setup();
+  assert.equal(await s.sender.step(), true);
+  assert.equal(s.discord.messages.length, 1);
+  const marker = replyMarker(s.x.job.job_id, 0);
+  const sent = s.discord.messages[0]!;
+  assert.equal(sent.channel, 'fixture-chat');
+  assert.deepEqual(sent.body, { content: `${VECTOR_TEXT}\n-# ref:${marker}`, nonce: marker, enforce_nonce: true, allowed_mentions: { parse: [], replied_user: false },
+    message_reference: { message_id: s.queued.messageId, fail_if_not_exists: false } });
+  assert.deepEqual(s.link.fetches.map(f => [f.digest, f.offset]), [[s.digest, 0]]);
+  assert.deepEqual(await job(s), { state: 'confirmed', outcome: 'posted', refusal: null, page_count: 1, attempts: 0, retry_reason: null, retry_count: 0, next: String(NOW + 1_000) });
+  const [page] = await pageRows(s);
+  assert.equal(page!.state, 'sent');
+  assert.equal(page!.external_id, sent.id);
+  assert.equal(page!.sent_digest, sha256(sent.bytes));
+  assert.deepEqual(await s.ledger.lookup(s.x.job), { state: 'confirmed', result: { outcome: 'posted' } });
+  // 확정된 뒤에는 다시 묻지도 보내지도 않는다.
+  assert.equal(await s.sender.step(), false);
+  assert.equal(s.link.fetches.length, 1);
+  assert.match(s.sender.metrics(), /homelab_bot_olive_reply_posted_total 1\n/);
+});
+
+test('D-236: 보낸 뒤 DB 모든 표의 모든 행, 모든 질의의 매개변수(실패한 것 포함), 기록에 답 글 글자·base64·바이트가 없다', async () => {
+  const text = '평문-표지-QX17 답 글 본문입니다';
+  const s = await setup({ bytes: b04(text) });
+  // 쪽 기록 INSERT 하나를 한 번 실패시켜, 실패한 질의의 매개변수도 덮는다.
+  let failed = false;
+  const failing: Database = { query: s.spy.query, transaction: (fn, deadline) => s.spy.transaction(tx => fn({ query: (sql, p) => {
+    if (!failed && sql.startsWith('INSERT INTO front_reply_pages')) { failed = true; return Promise.reject(new Error('fixture_insert_failed')); }
+    return tx.query(sql, p);
+  }, transaction: tx.transaction }), deadline) };
+  const sender = new FrontReplySender({ db: failing, link: s.link, gate: s.gate, store: s.store, discord: () => s.discord, now: () => s.clock.t, log: (event, fields = {}) => { s.logs.push({ event, fields }); } });
+  assert.equal(await sender.step(), true);
+  assert.equal(failed, true);
+  assert.equal(s.discord.messages.length, 0);
+  s.clock.t += 2_000;
+  await drain(s, sender);
+  assert.equal(s.discord.messages.length, 1);
+  assert.equal((await job(s)).outcome, 'posted');
+  const needles = [text, '평문-표지', 'QX17', s.bytes.toString('base64'), s.bytes.toString('base64url'), JSON.stringify(text).slice(1, -1), s.bytes.toString('hex')];
+  const tables = (await s.d.query<{ t: string }>("SELECT tablename AS t FROM pg_tables WHERE schemaname = 'public'")).rows.map(r => r.t);
+  assert.ok(tables.length > 20);
+  for (const table of tables) {
+    const dump = JSON.stringify((await s.d.query(`SELECT row_to_json(x)::text AS r FROM ${table} x`)).rows);
+    for (const needle of needles) assert.equal(dump.includes(needle), false, `${table}: ${needle.slice(0, 8)}`);
+  }
+  const all = JSON.stringify(s.params, (_k, v: unknown) => Buffer.isBuffer(v) || v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v);
+  for (const needle of needles) assert.equal(all.includes(needle), false, `params: ${needle.slice(0, 8)}`);
+  const logged = JSON.stringify(s.logs);
+  for (const needle of needles) assert.equal(logged.includes(needle), false, `logs: ${needle.slice(0, 8)}`);
+  // 발송 쪽 질의는 outbox·events·enqueue를 쓰지 않는다.
+  assert.deepEqual(s.sqls.filter(sql => /\b(outbox|events)\b/.test(sql)), []);
+});
+
+test('D-236 연결 중에만: 연결이 없으면 묻지도 보내지도 않고, 다시 붙으면 candidate_fetch를 다시 보낸 뒤 보낸다', async () => {
+  const s = await setup();
+  s.link.conn = null;
+  assert.equal(await s.sender.step(), false);
+  s.clock.t += 120_000;
+  assert.equal(await s.sender.step(), false);
+  assert.equal(s.link.fetches.length, 0);
+  assert.equal(s.discord.messages.length, 0);
+  // 끊긴 동안 다음 시도 시각은 늘지 않는다.
+  assert.equal((await job(s)).attempts, 0);
+  s.link.reconnect();
+  assert.equal(await s.sender.step(), true);
+  assert.equal(s.link.fetches.length, 1);
+  assert.equal(s.discord.messages.length, 1);
+});
+
+// ---- 관문
+
+const gateCases: [string, (s: Setup) => Promise<void>, string | null][] = [
+  ['정지 준비', async s => { await prepareStop(new Store(s.d, () => s.clock.t), 'fixture_admin'); }, 'intake_closed'],
+  ['실행 세대 오름', async s => { await raiseExecutionGeneration(s.d, 4, s.clock.t); }, 'generation_mismatch'],
+  ['입력 취소', async s => { await insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: String(messages++) }, s.clock.t); }, 'input_withdrawn'],
+  ['기한 지남', async s => { s.clock.t = s.queued.expiresAt; }, 'input_expired'],
+  ['철회', async s => { await s.d.query("INSERT INTO denied_actors(actor_id,created_at) VALUES ($1,$2)", [OWNER, s.clock.t]); }, 'denied'],
+  ['연결 교체', async s => { s.link.reconnect(); }, null],
+];
+for (const [name, inject, refusal] of gateCases) {
+  test(`관문(조회와 발송 사이 주입): ${name} → Discord 쓰기 0, ${refusal ?? '이 시도만 버림'}`, async () => {
+    const s = await setup();
+    s.link.afterFetch = async () => { s.link.afterFetch = undefined; await inject(s); };
+    await s.sender.step();
+    assert.equal(s.link.fetches.length, 1);
+    assert.equal(s.discord.messages.length, 0);
+    const row = await job(s);
+    if (refusal) {
+      assert.deepEqual([row.state, row.outcome, row.refusal], ['confirmed', 'refused', refusal]);
+      // 남은 쪽은 모두 blocked(뒤 쪽만 따로 나가지 않는다).
+      assert.ok((await pageRows(s)).every(p => p.state === 'blocked'));
+      assert.deepEqual(await s.ledger.lookup(s.x.job), { state: 'confirmed', result: { outcome: 'refused' } });
+    } else {
+      assert.equal(row.state, 'open');
+      assert.deepEqual((await pageRows(s)).map(p => [p.state, p.dispatch_started]), [['pending', false]]);
+    }
+  });
+}
+
+test('관문: 검사 뒤 정책 판이 바뀌면 보내지 않고 미룬 뒤 새 판으로 다시 보낸다', async () => {
+  const s = await setup();
+  s.discord.beforeWire = () => { throw new Error('should not reach wire'); };
+  let calls = 0;
+  const authorize = s.gate.authorize.bind(s.gate);
+  // 사전 관문이 본 판(v1)으로 검사한 뒤, 발송 한 길의 revision이 보는 판은 v2다.
+  s.gate.authorize = async () => { calls++; const policy = await authorize(); if (calls === 1) s.gate.revision = 'fixture-v2'; return policy; };
+  await s.sender.step();
+  assert.equal(s.discord.messages.length, 0);
+  assert.deepEqual([(await job(s)).state, (await job(s)).retry_reason], ['open', 'policy_changed']);
+  s.discord.beforeWire = undefined;
+  s.clock.t += 1_000;
+  await drain(s);
+  assert.equal(s.discord.messages.length, 1);
+  assert.equal((await job(s)).outcome, 'posted');
+});
+
+test('관문: 감독 접수 확정 모름이면 묻지 않고 미루고, queued로 확정되면 보낸다. 거절로 확정되면 refused', async () => {
+  for (const [later, expect] of [['queued', 'posted'], ['refused', 'refused']] as const) {
+    const s = await setup({ outcome: null });
+    await s.sender.step();
+    assert.equal(s.link.fetches.length, 0);
+    assert.deepEqual([(await job(s)).state, (await job(s)).retry_reason], ['open', 'acceptance_unknown']);
+    await settleJob(s.d, 'front_input_jobs', s.queued.jobId, later, s.clock.t);
+    s.clock.t += 1_000;
+    await drain(s);
+    assert.equal((await job(s)).outcome, expect);
+    assert.equal(s.discord.messages.length, expect === 'posted' ? 1 : 0);
+    assert.equal(s.link.fetches.length, expect === 'posted' ? 1 : 0);
+  }
+});
+
+test('관문: 사전 관문의 확정 거절(취소·정지·철회·정책 거부·실행 세대)은 묻기 전에 끝난다', async () => {
+  for (const [name, inject, refusal] of gateCases.filter(c => c[2] !== null && c[2] !== 'input_expired')) {
+    const s = await setup();
+    await inject(s);
+    await s.sender.step();
+    assert.equal(s.link.fetches.length, 0, name);
+    assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal], ['refused', refusal], name);
+  }
+  const s = await setup();
+  s.gate.denied = true;
+  await s.sender.step();
+  assert.deepEqual([s.link.fetches.length, (await job(s)).refusal], [0, 'denied']);
+});
+
+// ---- 쪽
+
+const LINE = 'word '.repeat(179) + 'final';
+test('쪽 수: 900자 줄 18개(B-F04 16,251바이트)는 쪽 행 18개를 차례대로 보내고 posted. 일반 글 길의 최대 쪽 수는 상한 안이다', async () => {
+  assert.equal(LINE.length, 900);
+  const text = Array(18).fill(LINE).join('\n');
+  const bytes = b04(text);
+  assert.equal(bytes.length, 16_251);
+  assert.equal(messagePages(text).length, 18);
+  const s = await setup({ bytes });
+  await drain(s);
+  assert.equal(s.discord.messages.length, 18);
+  assert.deepEqual(s.discord.messages.map(m => hasMarker(m.body.content, replyMarker(s.x.job.job_id, s.discord.messages.indexOf(m)))), Array(18).fill(true));
+  // 답장은 첫 쪽에만.
+  assert.deepEqual(s.discord.messages.map(m => m.body.message_reference !== undefined), [true, ...Array(17).fill(false)]);
+  assert.equal(s.discord.messages.map(m => m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, '')).join(''), text);
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).page_count], ['posted', 18]);
+  assert.equal(s.link.fetches.length, 1);
+  // 상수 시험: 900자 줄로 16,384바이트를 채운 글의 쪽 수 ≤ MAX_REPLY_PAGES.
+  let full = LINE;
+  while (b04(`${full}\n${LINE}`).length <= REPLY_MAX_BYTES) full = `${full}\n${LINE}`;
+  const rest = REPLY_MAX_BYTES - b04(`${full}\n`).length;
+  if (rest > 0) full = `${full}\n${'w'.repeat(rest)}`;
+  assert.ok(b04(full).length <= REPLY_MAX_BYTES);
+  assert.ok(messagePages(full).length <= MAX_REPLY_PAGES, String(messagePages(full).length));
+});
+
+test('쪽 수 관문: [1e20,…] 3,273개(16,383바이트, 41쪽)는 쪽 행 0으로 refused(front_reply_too_many_pages)이고 조회는 그 한 번뿐이다', async () => {
+  const text = `[${Array(3273).fill('1e20').join(',')}]`;
+  const bytes = b04(text);
+  assert.equal(bytes.length, 16_383);
+  assert.equal(messagePages(text).length, 41);
+  const s = await setup({ bytes });
+  await s.sender.step();
+  s.clock.t += 120_000;
+  await drain(s);
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal, (await job(s)).page_count], ['refused', 'front_reply_too_many_pages', null]);
+  assert.equal((await pageRows(s)).length, 0);
+  assert.equal(s.link.fetches.length, 1);
+  assert.equal(s.discord.messages.length, 0);
+});
+
+test('쪽: 항목 하나가 1,800자를 넘는 JSON 배열은 refused(front_reply_item_too_large)', async () => {
+  const s = await setup({ bytes: b04(JSON.stringify(['word '.repeat(380)])) });
+  await s.sender.step();
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal], ['refused', 'front_reply_item_too_large']);
+  assert.equal(s.discord.messages.length, 0);
+});
+
+test('여러 쪽: 첫 쪽 뒤 연결이 끊기고 프로세스가 다시 떠도 다시 받아 쪽 지문을 대조한 뒤 남은 쪽만 이어 보낸다', async () => {
+  const text = Array(3).fill('word '.repeat(300).trim()).join('\n');
+  const s = await setup({ bytes: b04(text) });
+  // 첫 쪽을 보낸 뒤 연결이 끊긴 것으로 보이는 면.
+  const firstOnly = new FrontReplySender({ db: s.spy, link: { replyChannel: () => {
+    const channel = s.link.replyChannel();
+    if (!channel) return null;
+    return { ...channel, open: () => channel.open() && s.discord.messages.length < 1 };
+  } }, gate: s.gate, store: s.store, discord: () => s.discord, now: () => s.clock.t, log: () => {} });
+  await firstOnly.step();
+  assert.equal(s.discord.messages.length, 1);
+  assert.deepEqual((await pageRows(s)).map(p => p.state), ['sent', 'pending', 'pending']);
+  assert.equal((await job(s)).retry_reason, 'disconnected');
+  // 재시작: 새 발송기, 새 연결.
+  s.link.reconnect();
+  s.clock.t += 2_000;
+  await drain(s, s.make());
+  assert.equal(s.discord.messages.length, 3);
+  assert.equal(s.link.fetches.length, 2);
+  assert.deepEqual((await pageRows(s)).map(p => p.state), ['sent', 'sent', 'sent']);
+  assert.equal((await job(s)).outcome, 'posted');
+  assert.equal(s.discord.messages.map(m => m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, '')).join(''), text);
+});
+
+test('쪽 지문: 적힌 쪽과 다시 나눈 쪽이 다르면(쪽 수가 같아도 지문이 다르면) 보내지 않고 refused(page_mismatch), 남은 pending 쪽은 blocked', async () => {
+  for (const count of [1, 2]) {
+    const s = await setup();
+    await s.d.query('UPDATE front_output_jobs SET page_count = $2 WHERE job_id = $1', [s.x.job.job_id, count]);
+    for (let index = 0; index < count; index++) {
+      await s.d.query("INSERT INTO front_reply_pages(job_id,page_index,delivery_key,page_digest,state,available_at,created_at) VALUES ($1,$2,$3,repeat('f',64),'pending',$4,$4)",
+        [s.x.job.job_id, index, `olive-reply:${s.x.job.job_id}:${index}`, NOW]);
+    }
+    await s.sender.step();
+    assert.equal(s.discord.messages.length, 0, String(count));
+    assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal], ['refused', 'page_mismatch'], String(count));
+    assert.deepEqual((await pageRows(s)).map(p => p.state), Array(count).fill('blocked'));
+  }
+});
+
+test('거절 확정 때 남은 pending 쪽은 blocked이고, 이미 보낸 쪽이 있으면 감사 낱말은 front_reply_partial', async () => {
+  const text = Array(3).fill('word '.repeat(300).trim()).join('\n');
+  const s = await setup({ bytes: b04(text) });
+  // 첫 쪽이 나간 직후 취소가 적힌다: 둘째 쪽의 마지막 관문이 본다.
+  const sender = s.make();
+  let sentOnce = false;
+  s.discord.beforeWire = () => { sentOnce = true; };
+  const realWire = s.discord.wire.bind(s.discord);
+  s.discord.wire = async (method, path, body) => {
+    const result = await realWire(method, path, body);
+    if (s.discord.messages.length === 1) await insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: String(messages++) }, s.clock.t);
+    return result;
+  };
+  await sender.step();
+  assert.equal(sentOnce, true);
+  assert.equal(s.discord.messages.length, 1);
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal], ['refused', 'front_reply_partial']);
+  assert.deepEqual((await pageRows(s)).map(p => p.state), ['sent', 'blocked', 'blocked']);
+  assert.ok(s.logs.some(l => l.event === 'olive_reply_refused' && l.fields.reason === 'input_withdrawn' && l.fields.partial === true));
+});
+
+// ---- 물러남·예산·일시정지
+
+test('물러남: 감독이 candidate_fetch에 답하지 않으면 시도 간격이 1·2·4·8·16·32·60·60초이고 미룸 사유는 fetch_unknown', async () => {
+  const s = await setup();
+  s.link.mode = 'silent';
+  const start = s.clock.t;
+  while (s.clock.t < start + 250_000) { await s.sender.step(); s.clock.t += 250; }
+  const times = s.link.fetches.map(f => f.at - start);
+  const gaps = times.slice(1).map((t, i) => t - times[i]!);
+  assert.deepEqual(gaps.slice(0, 8).map(g => Math.round(g / 1000)), [1, 2, 4, 8, 16, 32, 60, 60]);
+  const row = await job(s);
+  assert.deepEqual([row.state, row.retry_reason, row.retry_count], ['open', 'fetch_unknown', 7]);
+  assert.equal(row.attempts, s.link.fetches.length);
+});
+
+test('조회 예산: 조회 뒤 관문이 늘 실패해도(정책 못 읽음) 연결 하나에서 60초 동안 candidate_fetch는 32회를 넘지 않는다', async () => {
+  // 물러남을 1ms로 줄여 예산만 남긴다.
+  const s = await setup({ periods: { retryMinMs: 1, retryMaxMs: 1 } });
+  s.gate.review = { internalMarkers: 'not-a-list' };
+  const start = s.clock.t;
+  while (s.clock.t < start + 60_000) { await s.sender.step(); s.clock.t += 50; }
+  assert.equal(s.link.fetches.length, 32);
+  assert.equal(s.discord.messages.length, 0);
+  assert.ok(s.link.fetches.every(f => f.at - start < 60_000));
+  assert.equal((await job(s)).retry_reason, 'fetch_budget');
+  // 창이 지나면 다시 쓴다.
+  s.clock.t = start + 60_001;
+  await s.sender.step();
+  assert.equal(s.link.fetches.length, 33);
+});
+
+test('Discord 일시정지 중에는 묻지 않고 끝 시각까지 미룬 뒤 보낸다. 재시작해도 다음 시도 시각 전에는 묻지 않는다', async () => {
+  const s = await setup();
+  const until = s.clock.t + 5_000;
+  await s.d.query("INSERT INTO controls VALUES ('discord_global_after', to_jsonb($1::bigint))", [until]);
+  await s.sender.step();
+  assert.equal(s.link.fetches.length, 0);
+  assert.deepEqual([(await job(s)).retry_reason, (await job(s)).next], ['discord_global_pause', String(until)]);
+  const restarted = s.make();
+  s.clock.t = until - 1;
+  assert.equal(await restarted.step(), false);
+  assert.equal(s.link.fetches.length, 0);
+  s.clock.t = until;
+  await drain(s, restarted);
+  assert.equal(s.discord.messages.length, 1);
+});
+
+test('첫 READY 전(Discord 길 없음)에는 묻지 않고 미룬다. 기한이 지났는데 발송 중 쪽이 있으면 쉬지 않고 다시 고르지 않고 그 결과를 기다린다', async () => {
+  const s = await setup();
+  const early = new FrontReplySender({ db: s.spy, link: s.link, gate: s.gate, store: s.store, discord: () => undefined, now: () => s.clock.t, log: () => {} });
+  assert.equal(await early.step(), true);
+  assert.deepEqual([s.link.fetches.length, (await job(s)).retry_reason], [0, 'discord_not_ready']);
+  // 다른 프로세스가 남긴 발송 중 쪽(lease 유효, 발송 시작)을 두고 기한을 넘긴다.
+  const id = s.x.job.job_id;
+  await s.d.query('UPDATE front_output_jobs SET page_count = 1 WHERE job_id = $1', [id]);
+  await s.d.query("INSERT INTO front_reply_pages(job_id,page_index,delivery_key,page_digest,state,available_at,created_at) VALUES ($1,0,$2,repeat('f',64),'pending',$3,$3)",
+    [id, `olive-reply:${id}:0`, NOW]);
+  await s.d.query("UPDATE front_reply_pages SET state = 'sending', lease_token = 'other', lease_until = $2, dispatch_started = true, sent_digest = repeat('1',64) WHERE job_id = $1",
+    [id, s.queued.expiresAt + 10_000]);
+  s.clock.t = s.queued.expiresAt;
+  assert.equal(await s.sender.step(), true);
+  assert.deepEqual([(await job(s)).state, (await job(s)).retry_reason], ['open', 'page_unresolved']);
+  assert.equal(await s.sender.step(), false);
+  // lease가 지나면 정리 박자가 결과 모름으로 돌리고, 기한이 지났으므로 찾지 않고 거절로 닫는다.
+  s.clock.t = s.queued.expiresAt + 10_000;
+  await s.sender.sweep();
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal, (await pageRows(s))[0]!.state], ['refused', 'front_reply_unresolved', 'blocked']);
+  assert.equal(s.discord.messages.length, 0);
+});
+
+// ---- 결과 모름·429
+
+test('결과 모름: 전송 뒤 응답을 잃으면 쪽 unknown, 다시 보내지 않고 묻지도 않으며, 정리 박자가 표식으로 찾아 sent → posted', async () => {
+  const s = await setup();
+  s.discord.next = 'lose';
+  await s.sender.step();
+  assert.equal(s.discord.messages.length, 1);
+  assert.deepEqual((await pageRows(s)).map(p => [p.state, p.external_id]), [['unknown', null]]);
+  s.clock.t += 120_000;
+  await drain(s);
+  assert.equal(s.discord.messages.length, 1);
+  assert.equal(s.link.fetches.length, 1);
+  // 감독 연결이 없어도 정리 박자는 돈다.
+  s.link.conn = null;
+  await s.sender.sweep();
+  assert.deepEqual(s.discord.searches, [replyMarker(s.x.job.job_id, 0)]);
+  assert.deepEqual((await pageRows(s)).map(p => [p.state, p.external_id]), [['sent', s.discord.messages[0]!.id]]);
+  assert.equal((await job(s)).outcome, 'posted');
+});
+
+test('결과 모름: 표식으로 못 찾으면 다시 보내지 않고 검색 간격을 늘리며, 기한에 쪽 blocked·작업 refused(front_reply_unresolved)', async () => {
+  const s = await setup();
+  s.discord.next = 'fail';
+  await s.sender.step();
+  assert.equal(s.discord.messages.length, 0);
+  assert.equal((await pageRows(s))[0]!.state, 'unknown');
+  for (let i = 0; i < 5; i++) { s.clock.t += 60_000; await s.sender.sweep(); await drain(s); }
+  assert.equal(s.discord.messages.length, 0);
+  assert.equal(s.link.fetches.length, 1);
+  assert.ok(s.discord.searches.length >= 3);
+  const page = (await pageRows(s))[0]!;
+  assert.deepEqual([page.state, page.pause_reason], ['unknown', 'marker_not_found']);
+  s.clock.t = s.queued.expiresAt;
+  await s.sender.sweep();
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal], ['refused', 'front_reply_unresolved']);
+  assert.equal((await pageRows(s))[0]!.state, 'blocked');
+  assert.equal(s.discord.messages.length, 0);
+});
+
+test('결과 모름: 응답 ID를 받은 뒤 sent 쓰기가 실패하면 unknown에 ID를 적고 정리 박자가 그 ID로 확정한다', async () => {
+  const s = await setup();
+  const sender = new FrontReplySender({ db: { query: (sql, p) => {
+    if (sql.startsWith("UPDATE front_reply_pages SET state = 'sent'")) return Promise.reject(new Error('fixture_write_failed'));
+    return s.spy.query(sql, p);
+  }, transaction: (fn, deadline) => s.spy.transaction(tx => fn({ query: (sql, p) => {
+    if (sql.startsWith("UPDATE front_reply_pages SET state = 'sent'")) return Promise.reject(new Error('fixture_write_failed'));
+    return tx.query(sql, p);
+  }, transaction: tx.transaction }), deadline) }, link: s.link, gate: s.gate, store: s.store, discord: () => s.discord, now: () => s.clock.t, log: () => {} });
+  await sender.step();
+  assert.deepEqual((await pageRows(s)).map(p => [p.state, p.external_id]), [['unknown', s.discord.messages[0]!.id]]);
+  await s.sender.sweep();
+  assert.deepEqual(s.discord.searches, []);
+  assert.deepEqual([(await pageRows(s))[0]!.state, (await job(s)).outcome], ['sent', 'posted']);
+});
+
+test('결과 모름: 전송 뒤 DB가 잠깐 끊겨 sending에 남으면, 감독 연결 없이도 정리 박자가 lease 뒤 unknown으로 돌리고 표식으로 확정한다', async () => {
+  const s = await setup();
+  let down = false;
+  const flaky: Database = { query: (sql, p) => down ? Promise.reject(new Error('connection terminated')) : s.spy.query(sql, p),
+    transaction: (fn, deadline) => down ? Promise.reject(new Error('connection terminated')) : s.spy.transaction(fn, deadline) };
+  const realWire = s.discord.wire.bind(s.discord);
+  s.discord.wire = async (method, path, body) => { const result = await realWire(method, path, body); down = true; return result; };
+  const sender = new FrontReplySender({ db: flaky, link: s.link, gate: s.gate, store: s.store, discord: () => s.discord, now: () => s.clock.t, log: () => {} });
+  await assert.rejects(sender.step());
+  down = false;
+  assert.deepEqual((await pageRows(s)).map(p => [p.state, p.dispatch_started]), [['sending', true]]);
+  s.link.conn = null;
+  await s.sender.sweep();
+  assert.equal((await pageRows(s))[0]!.state, 'sending');
+  s.clock.t += 30_000;
+  await s.sender.sweep();
+  await s.sender.sweep();
+  assert.deepEqual([(await pageRows(s))[0]!.state, (await job(s)).outcome], ['sent', 'posted']);
+  assert.equal(s.discord.messages.length, 1);
+});
+
+test('429: 발송 중 쪽은 같은 UPDATE에서 pending·발송 시작 거짓·discord_rate_limit·pause_count+1·available_at 뒤로, 같은 바이트로 다시 보낸다', async () => {
+  const s = await setup();
+  s.discord.next = 'rate';
+  await s.sender.step();
+  const [page] = await pageRows(s);
+  assert.deepEqual([page!.state, page!.dispatch_started, page!.pause_reason, page!.pause_count, page!.external_id], ['pending', false, 'discord_rate_limit', 1, null]);
+  assert.equal(Number(page!.available_at), s.clock.t + 2_000);
+  const digest = page!.sent_digest;
+  assert.match(String(digest), /^[0-9a-f]{64}$/);
+  // 게시자와 같은 controls 키(채널 일시정지)를 적는다.
+  assert.equal(await s.store.discordPauseUntil('fixture-chat'), s.clock.t + 2_000);
+  assert.deepEqual([(await job(s)).retry_reason, (await job(s)).next], ['discord_rate_limit', String(s.clock.t + 2_000)]);
+  s.clock.t += 1_000;
+  assert.equal(await s.sender.step(), false);
+  s.clock.t += 1_000;
+  await drain(s);
+  assert.equal(s.discord.messages.length, 1);
+  assert.equal(sha256(s.discord.messages[0]!.bytes), digest);
+  assert.deepEqual([(await pageRows(s))[0]!.sent_digest, (await job(s)).outcome], [digest, 'posted']);
+});
+
+test('Discord 거절(403)은 쪽 blocked·작업 refused(discord_rejected)', async () => {
+  const s = await setup();
+  s.discord.next = 'reject';
+  await s.sender.step();
+  assert.deepEqual([(await pageRows(s))[0]!.state, (await job(s)).refusal], ['blocked', 'discord_rejected']);
+});
+
+// ---- 크기·조립
+
+test('크기·조립: total > 16,384면 첫 조각 뒤 더 묻지 않고 refused, unavailable은 refused, 답 없음은 미룸(거절 아님), 여러 조각은 이어 붙여 보낸다', async () => {
+  const big = await setup({ bytes: b04('a'.repeat(20_000)) });
+  await big.sender.step();
+  assert.deepEqual([big.link.fetches.length, (await job(big)).refusal], [1, 'front_reply_too_large']);
+  const gone = await setup();
+  gone.link.mode = 'unavailable';
+  await gone.sender.step();
+  assert.equal((await job(gone)).refusal, 'candidate_unavailable');
+  const silent = await setup();
+  silent.link.mode = 'silent';
+  await silent.sender.step();
+  assert.deepEqual([(await job(silent)).state, (await job(silent)).retry_reason], ['open', 'fetch_unknown']);
+  const other = await setup();
+  other.link.contents.set(other.digest, b04('바뀐 내용'));
+  await other.sender.step();
+  assert.equal((await job(other)).refusal, 'candidate_rejected');
+  const malformed = await setup({ bytes: Buffer.from('{"v":1,"text":""}') });
+  await malformed.sender.step();
+  assert.equal((await job(malformed)).refusal, 'reply_malformed');
+  // 운영 축소에서는 늘 조각 하나지만, 여러 조각 길은 대역으로 지킨다.
+  const pieces = await setup();
+  pieces.link.chunk = 10;
+  await drain(pieces);
+  assert.deepEqual(pieces.link.fetches.map(f => f.offset), [0, 10, 20, 30]);
+  assert.equal(pieces.discord.messages[0]!.body.content.startsWith(VECTOR_TEXT), true);
+});
+
+test('공개 검사: 글 전체가 대화 답 기준에 걸리면 refused(public_check), Discord 쓰기 0', async () => {
+  const s = await setup({ bytes: b04('관리자 메일은 someone@example.com 입니다') });
+  await s.sender.step();
+  assert.deepEqual([(await job(s)).refusal, s.discord.messages.length], ['public_check', 0]);
+});
+
+// ---- 링크 루프백(실제 TLS)
+
+const POLICY = 'policy-7';
+const frontKeys = generateKeyPairSync('ed25519');
+const supervisorKeys = generateKeyPairSync('ed25519');
+const pem = (key: import('node:crypto').KeyObject, type: 'pkcs8' | 'spki') => key.export({ type, format: 'pem' }).toString();
+type Frame = { header: { action: string; request_id: string }; body: Record<string, unknown> };
+class Supervisor {
+  readonly frames: Frame[] = [];
+  readonly contents = new Map<string, Buffer>();
+  chunkDelayMs = 0;
+  answer = true;
+  socket: tls.TLSSocket | null = null;
+  server!: tls.Server;
+  port = 0;
+  async start(pki: ReturnType<typeof makePki>): Promise<void> {
+    const cert = pki.supervisor();
+    this.server = tls.createServer({ cert: cert.pem, key: cert.keyPem, ca: pki.ca.pem, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3' }, socket => {
+      this.socket = socket;
+      const decoder = new FrameDecoder();
+      socket.on('data', chunk => {
+        for (const e of decoder.push(chunk).envelopes) {
+          const frame = e.value as Frame;
+          this.frames.push(frame);
+          if (frame.header.action === 'handshake') this.send('handshake_reply', { in_reply_to: frame.header.request_id, policy_revision: POLICY });
+          if (frame.header.action === 'execution_generation_lookup') this.send('execution_generation_reply', { in_reply_to: frame.header.request_id, generation: 3 });
+          if (frame.header.action === 'candidate_fetch' && this.answer) {
+            const digest = frame.body.candidate_digest as string;
+            const offset = frame.body.offset as number;
+            const bytes = this.contents.get(digest);
+            const piece = bytes ? { state: 'chunk', total: bytes.length, chunk_b64url: bytes.subarray(offset, offset + CANDIDATE_CHUNK_MAX_BYTES).toString('base64url') } : { state: 'unavailable' };
+            const reply = () => this.send('candidate_chunk', { in_reply_to: frame.header.request_id, candidate_digest: digest, offset, piece });
+            if (this.chunkDelayMs) setTimeout(reply, this.chunkDelayMs); else reply();
+          }
+        }
+      });
+      socket.on('error', () => {});
+    });
+    this.server.on('tlsClientError', () => {});
+    await new Promise<void>(resolve => this.server.listen(0, '127.0.0.1', resolve));
+    this.port = (this.server.address() as AddressInfo).port;
+  }
+  send(action: string, body: unknown): string {
+    const { requestId, nonce } = freshIds();
+    const envelope = seal({ sender: 'supervisor', recipient: 'front-door', action, requestId, nonce, issuedAt: Date.now(), body }, supervisorKeys.privateKey);
+    const r = encodeFrame(Buffer.from(JSON.stringify(envelope)));
+    if (r.ok) this.socket!.write(r.frame);
+    return requestId;
+  }
+  statusFor(requestId: string): Frame | undefined { return this.frames.find(f => f.header.action === 'job_status' && f.body.in_reply_to === requestId); }
+  async close(): Promise<void> { this.socket?.destroy(); await new Promise<void>(resolve => this.server.close(() => resolve())); }
+}
+async function linked(options: { requestTimeoutMs?: number } = {}) {
+  const local = await localDatabase();
+  opened.push(local);
+  const d = local.db;
+  await raiseExecutionGeneration(d, 3, Date.now());
+  const pki = makePki('olive-test-ca');
+  const sup = new Supervisor();
+  await sup.start(pki);
+  const leaf = pki.frontDoor();
+  const settings: OliveLinkSettings = { supervisorHost: '127.0.0.1', supervisorPort: sup.port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS,
+    frontDoorNamespace: FRONT_DOOR_NS, policyRevision: POLICY, files: { OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt',
+      OLIVE_LINK_TLS_KEY_FILE: '/t/key', OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' } };
+  const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': pem(frontKeys.privateKey, 'pkcs8'),
+    '/v/sup': pem(supervisorKeys.publicKey, 'spki') };
+  const logs: { event: string; fields: Record<string, unknown> }[] = [];
+  const log = (event: string, fields: Record<string, unknown> = {}) => { logs.push({ event, fields }); };
+  const outputs = new FrontReplies({ db: d, now: Date.now, log });
+  const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, Date.now()), { db: d, store: new Store(d, Date.now), log, now: Date.now,
+    periods: { reconnectMinMs: 20, reconnectMaxMs: 40, requestTimeoutMs: options.requestTimeoutMs ?? 20_000, tickMs: 20 }, outputs });
+  link.start();
+  running.push(async () => { await link.stop(500); await sup.close(); });
+  await waitFor(() => link.agreed());
+  const discord = new FakeDiscord();
+  const sender = new FrontReplySender({ db: d, link, gate: new FakeGate(), store: new Store(d, Date.now), discord: () => discord, now: Date.now, log });
+  return { d, sup, link, logs, outputs, discord, sender };
+}
+
+test('링크 루프백: reply_candidate → pending, 발송기가 같은 연결로 candidate_fetch를 보내 B-F04 벡터를 받아 Discord에 보내고, job_lookup은 confirmed/posted', async () => {
+  const l = await linked();
+  const queued = await input(l.d, 'queued', Date.now());
+  const x = replyEffect(queued.jobId, sha256(VECTOR));
+  l.sup.contents.set(sha256(VECTOR), VECTOR);
+  const asked = l.sup.send('reply_candidate', x.body);
+  await waitFor(() => l.sup.statusFor(asked) !== undefined);
+  assert.deepEqual(l.sup.statusFor(asked)!.body.status, { state: 'pending' });
+  assert.equal(await l.sender.step(), true);
+  assert.equal(l.discord.messages.length, 1);
+  assert.match(l.discord.messages[0]!.body.content, new RegExp(`^${VECTOR_TEXT}\\n-# ref:[0-9a-f]{24}$`));
+  const fetch = l.sup.frames.find(f => f.header.action === 'candidate_fetch')!;
+  assert.deepEqual(fetch.body, { candidate_digest: sha256(VECTOR), offset: 0 });
+  const lookup = l.sup.send('job_lookup', x.job);
+  await waitFor(() => l.sup.statusFor(lookup) !== undefined);
+  assert.deepEqual(l.sup.statusFor(lookup)!.body.status, { state: 'confirmed', result: { outcome: 'posted' } });
+  assert.deepEqual(l.logs.filter(e => e.event === 'olive_link_rejected'), []);
+});
+
+test('링크 루프백: 조회 답을 기다리는 동안에도 받기 줄은 막히지 않아 같은 연결의 job_lookup이 먼저 답해지고, 조회 시한은 연결을 닫지 않는다', async () => {
+  const l = await linked({ requestTimeoutMs: 400 });
+  const queued = await input(l.d, 'queued', Date.now());
+  const x = replyEffect(queued.jobId, sha256(VECTOR));
+  l.sup.contents.set(sha256(VECTOR), VECTOR);
+  const asked = l.sup.send('reply_candidate', x.body);
+  await waitFor(() => l.sup.statusFor(asked) !== undefined);
+  l.sup.chunkDelayMs = 250;
+  const stepping = l.sender.step();
+  await waitFor(() => l.sup.frames.some(f => f.header.action === 'candidate_fetch'));
+  const lookup = l.sup.send('job_lookup', x.job);
+  await waitFor(() => l.sup.statusFor(lookup) !== undefined, 200);
+  assert.deepEqual(l.sup.statusFor(lookup)!.body.status, { state: 'pending' });
+  assert.equal(l.discord.messages.length, 0);
+  await stepping;
+  assert.equal(l.discord.messages.length, 1);
+  // 답하지 않는 감독: 시한이 지나면 이 시도만 버리고 연결은 그대로다.
+  const second = await input(l.d, 'queued', Date.now());
+  const y = replyEffect(second.jobId, 'e'.repeat(64));
+  l.sup.answer = false;
+  const asked2 = l.sup.send('reply_candidate', y.body);
+  await waitFor(() => l.sup.statusFor(asked2) !== undefined);
+  const connects = l.link.metrics().match(/connects_total (\d+)/)![1];
+  await l.sender.step();
+  assert.equal(l.link.agreed(), true);
+  assert.equal(l.link.metrics().match(/connects_total (\d+)/)![1], connects);
+  assert.equal((await l.d.query<{ r: string }>('SELECT retry_reason AS r FROM front_output_jobs WHERE job_id = $1', [y.job.job_id])).rows[0]!.r, 'fetch_unknown');
+});
+
+// ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다.
+const PG_SOCKET = process.env.HOMELAB_TEST_PG_SOCKET;
+const realPg = { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' };
+async function withRealPg(run: (database: Database) => Promise<void>): Promise<void> {
+  const pg = (await import('pg')).default;
+  const { Postgres, migrate } = await import('../src/database.js');
+  const admin = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `f10b2b_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  let pool: import('pg').Pool | undefined;
+  try {
+    await admin.query(`CREATE DATABASE ${name}`);
+    pool = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 });
+    pool.on('error', () => {});
+    const database = new Postgres(pool);
+    assert.equal((await migrate(database)).at(-1), 34);
+    assert.match((await database.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
+    await run(database);
+  } finally {
+    await pool?.end().catch(() => {});
+    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+}
+test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바이트로 posted, 결과 모름 → 표식으로 확정(다시 보내지 않음), 41쪽 글은 쪽 행 0으로 거절', realPg, async () => {
+  await withRealPg(async database => {
+    const rate = await setup({ database });
+    rate.discord.next = 'rate';
+    await rate.sender.step();
+    const [paused] = await pageRows(rate);
+    assert.deepEqual([paused!.state, paused!.dispatch_started, paused!.pause_reason, paused!.pause_count], ['pending', false, 'discord_rate_limit', 1]);
+    rate.clock.t += 2_000;
+    await drain(rate);
+    assert.deepEqual([rate.discord.messages.length, sha256(rate.discord.messages[0]!.bytes), (await job(rate)).outcome], [1, paused!.sent_digest, 'posted']);
+    // 앞 사례가 적은 채널 일시정지(같은 DB의 controls)를 지운다.
+    await database.query("DELETE FROM controls WHERE key LIKE 'discord_%'");
+    const text = Array(3).fill('word '.repeat(300).trim()).join('\n');
+    const lost = await setup({ database, bytes: b04(text) });
+    lost.discord.next = 'lose';
+    await lost.sender.step();
+    assert.deepEqual((await pageRows(lost)).map(p => p.state), ['unknown', 'pending', 'pending']);
+    lost.clock.t += 5_000;
+    await drain(lost);
+    assert.equal(lost.discord.messages.length, 1);
+    await lost.sender.sweep();
+    lost.clock.t += 5_000;
+    await drain(lost);
+    assert.deepEqual([lost.discord.messages.length, (await job(lost)).outcome], [3, 'posted']);
+    const many = await setup({ database, bytes: b04(`[${Array(3273).fill('1e20').join(',')}]`) });
+    await many.sender.step();
+    assert.deepEqual([(await job(many)).refusal, (await pageRows(many)).length, many.link.fetches.length], ['front_reply_too_many_pages', 0, 1]);
+  });
+});
+
+// ---- 정적
+
+const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
+const sources = readdirSync(SRC).filter(name => name.endsWith('.ts')).map(name => ({ name, text: readFileSync(SRC + name, 'utf8') }));
+const code = (text: string) => text.replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
+const importers = (module: string) => sources.filter(s => new RegExp(`from '\\./${module}\\.js'`).test(s.text)).map(s => s.name).sort();
+
+test('정적: 발송기는 main.ts와 olive-link.ts(형만), 해석기는 발송기만 가져오고, 발송기는 링크·outbox·enqueue·게시자를 쓰지 않으며 발송 한 길 하나로 보낸다', () => {
+  assert.deepEqual(importers('front-reply-sender'), ['main.ts', 'olive-link.ts']);
+  assert.match(readFileSync(SRC + 'olive-link.ts', 'utf8'), /^import type \{ ReplyChannel \} from '\.\/front-reply-sender\.js';$/m);
+  assert.deepEqual(importers('olive-link'), ['main.ts']);
+  assert.deepEqual(importers('front-reply-content'), ['front-reply-sender.ts']);
+  const sender = code(sources.find(s => s.name === 'front-reply-sender.ts')!.text);
+  for (const needle of [/enqueue/, /\boutbox\b/, /DiscordPublisher/, /markedContent/, /front_raw|rawStore/, /JSON\.parse/]) assert.doesNotMatch(sender, needle, String(needle));
+  assert.equal(sender.match(/sendOutbound\(/g)?.length, 1);
+  assert.equal(code(sources.find(s => s.name === 'front-reply-content.ts')!.text).match(/catch \{/g)?.length, 2);
+});
+
+test('정적: 발송 루프와 정리 박자는 링크를 켰을 때만 만들고 alive=false로 등록한다(하트비트 생존 근거가 아니다)', () => {
+  const main = code(sources.find(s => s.name === 'main.ts')!.text);
+  assert.equal(main.match(/new FrontReplySender\(/g)?.length, 1);
+  const block = main.slice(main.indexOf('  if (oliveLink) {'));
+  assert.match(block, /^ {2}if \(oliveLink\) \{\s*\n {4}const replies = new FrontReplySender\(/);
+  assert.match(block, /loop\('front_reply_send', \(\) => replies\.step\(\), false\);/);
+  assert.match(block, /loop\('front_reply_sweep', \(\) => replies\.sweep\(\), false\);/);
+});
