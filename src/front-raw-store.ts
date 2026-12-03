@@ -8,20 +8,26 @@
 //   {"v":1,"id":<UUID>,"receivedAt":<ms>,"expiresAt":<ms>,"sha256":<원문 바이트의 SHA-256>,"size":<원문 바이트 수>}\n
 // 각 디스크의 파일이 자기 기한을 스스로 들고 있어, 봇 밖의 정리 작업이나 주 디스크를 잃은 뒤 사본 복원도 그 디스크만으로 기한을 안다.
 // 기한은 머리에서만 읽는다. 수정 시각·복사 시각으로 다시 세면 복원한 옛 원문이 다시 열린다.
+// 머리나 하한 파일의 꼴을 바꾸면 표식 판(FRONT_RAW_MARKER_VERSION)도 올린다. 봇 밖 정리 작업은 봇과 다른 이미지로 돌 수 있고,
+// 정리는 머리가 깨진 최종 파일을 유예 없이 지우므로 옛 이미지가 새 꼴의 파일을 깨진 것으로 보고 지운다. 판이 다르면 옛 이미지는
+// 표식을 marker_invalid로 거절해 폴더를 열지 않는다(지우지 않고 실패로 끝난다).
 // 읽기 가림은 만료 정각부터 즉시다. 물리 삭제는 정리(purgeExpired 또는 봇 밖 정리 작업)가 돌아 성공해야 일어난다:
 // 정리가 돌지 않거나 실패하는 동안 만료 파일은 디스크에 남고, 그 수는 overdue·unreadable 지표로 드러난다.
 //
 // 전제(깨지면 보관소가 지켜 주지 못한다. 하한을 낮은 값으로 덮거나, 쓰는 중인 임시 파일을 정리가 지울 수 있다):
-// 1. 한 프로세스, 한 JS 실행 환경(이 모듈 인스턴스 하나)만 연다. 점유 표는 모듈 변수라 worker thread가 같은 폴더 쌍을 따로 열면
-//    서로를 보지 못한다. 그 안에서는 같은 경로를 여는 보관소를 하나만 허용한다: 첫 연산이 두 경로를 한 번에(동기로) 잡고,
+// 1. 한 폴더 쌍은 보관소 하나만 연다. 프로세스 사이(봇 밖 정리 작업, 겹친 두 봇 파드, worker thread 포함)는 두 폴더 디렉터리 자체에
+//    거는 배타 flock이 막는다: 첫 연산이 주 → 사본 순서로 기다리지 않고 잡아 close()까지 쥐고, 하나라도 못 잡으면 잡은 것을 놓고
+//    어느 폴더도 열지 않은 채 in_use(단계 lock)다. 잠금 파일은 만들지 않는다(전제 2). 잠금은 같은 커널 안에서만 통한다(두 폴더는
+//    한 노드의 로컬 디스크다). 한 모듈 인스턴스 안에서는 점유 표가 먼저 막는다: 첫 연산이 두 경로를 한 번에(동기로) 잡고,
 //    둘째 보관소는 어느 폴더에도 손대기 전에 in_use다. 앞의 것을 close()한 뒤에 연다. 한 보관소의 연산(쓰기·읽기·정리·잊기·닫기)은
 //    한 줄로 차례로 돈다.
 // 2. 두 폴더·표식과 그 위 경로는 설치기가 보관소를 열기 전에 준비하고, 보관소는 그것들을 만들거나 지우지 않는다(하한 파일과 원문만 쓴다).
 //    운영 조건: 보관소가 열린 동안(첫 연산부터 close()까지) 아무도 두 폴더와 그 위 경로를 옮기거나 바꿔치지 않는다. 경로 대조(confirm)는
 //    보이는 교체만 잡고, 마지막 대조 뒤(참조를 돌려주기 직전) 교체나 같은 폴더를 다른 경로로 여는 것(bind mount 등)은 보지 못한다.
-// 3. 운영 조건: 봇은 replicas 1·배포 전략 Recreate이고 두 PVC는 한 노드 RWO다. Recreate가 옛 파드의 종료를 기다리는 것은 배포
-//    롤아웃뿐이라, 관리자가 파드를 직접 지우거나 파드가 축출되면 옛 파드가 끝나기 전에 새 파드가 떠 두 프로세스가 같은 폴더 쌍을
-//    열 수 있다(이 겹침 동안 전제 1이 깨진다). 봇 밖의 정리 작업도 봇과 같은 때에 같은 폴더를 열지 않아야 한다.
+// 3. 봇은 replicas 1·배포 전략 Recreate이고 두 PVC는 한 노드 RWO다. Recreate가 옛 파드의 종료를 기다리는 것은 배포 롤아웃뿐이라,
+//    관리자가 파드를 직접 지우거나 파드가 축출되면 옛 파드가 끝나기 전에 새 파드가 뜰 수 있다. 그 겹침 동안 새 파드의 보관소는
+//    옛 파드가 끝나 잠금이 풀릴 때까지 in_use다. 봇 밖의 정리 작업(front-raw-purge.ts)도 같은 잠금을 잡으므로, 봇이 보관소를
+//    쥔 동안에는 아무것도 열지 않고 건너뛴다.
 //
 // 시각 하한: 두 폴더에 각각 하한 파일(front-raw-clock.json)을 두고, 쓰기·읽기·정리 때 그때의 시각으로 올린다(낮추지 않는다).
 // 하한은 임시 이름에 쓰고 fsync한 뒤 rename하고 디렉터리를 fsync한다. 그래서 하한 이름이 가리키는 파일은 언제나 완성된 한 줄이고,
@@ -48,6 +54,7 @@
 // 한계: 두 하한 모두에 남기지 못한 채 프로세스가 사라지면 그 시각을 잃는다. 재시작한 인스턴스의 시계가 그보다 되감겨 있으면
 // 그 사이 만료를 본 원문이 다시 열릴 수 있다(밖의 믿을 시각이 있어야 막는다).
 // 한계: 두 디스크를 함께 옛 상태로 되돌린 복원(하한 파일까지 옛 값)은 막지 못한다. 복원 절차가 반입 전에 머리의 기한을 확인해야 한다.
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
@@ -79,7 +86,8 @@ export function frontRawSendable(expiresAt: number, now: number, marginMs: numbe
   if (!msValue(expiresAt) || !msValue(now) || !msValue(marginMs)) return false;
   return now < expiresAt && expiresAt - now > marginMs;
 }
-// 정리 주기 권장값. 다른 원문 정리(raw-text-retention.ts)와 같은 1시간이다. 첫 그물은 봇 밖의 정리 작업이고 이것은 둘째 그물이다.
+// 정리 주기 권장값. 다른 원문 정리(raw-text-retention.ts)와 같은 1시간이다. 봇이 보관소를 쥔 동안에는 봇 밖의 정리 작업이
+// 잠금을 못 잡아 건너뛰므로, 그때의 정리는 이 주기다.
 export const FRONT_RAW_PURGE_EVERY_MS = 3_600_000;
 // 머리가 온전하지 않은 임시 파일을 지우는 나이 문턱. 머리와 원문을 한 번에 쓰고 머리가 앞이라, 머리가 온전하기 전에는 원문 바이트가 없다.
 // 머리가 온전한 임시 파일과 최종 파일에는 쓰지 않는다(due 참고).
@@ -109,7 +117,7 @@ function parseClock(data: Buffer): number | null {
 }
 
 export type FrontRawDir = 'primary' | 'copy';
-export type FrontRawStage = 'config' | 'input' | 'clock' | 'verify' | 'write' | 'fsync' | 'link' | 'unlink' | 'dirsync' | 'read' | 'list';
+export type FrontRawStage = 'config' | 'input' | 'lock' | 'clock' | 'verify' | 'write' | 'fsync' | 'link' | 'unlink' | 'dirsync' | 'read' | 'list';
 export type FrontRawReason = 'invalid_path' | 'missing' | 'symlink' | 'not_directory' | 'not_regular_file' | 'owner_mismatch'
   | 'permissions_too_open' | 'permissions_mismatch' | 'marker_invalid' | 'marker_role' | 'same_device' | 'replaced' | 'invalid_ref'
   | 'invalid_time' | 'too_large' | 'empty' | 'expired' | 'expired_during_write' | 'corrupt' | 'clock_unknown' | 'clock_regressed'
@@ -225,6 +233,32 @@ const closeDirs = async (dirs: OpenDir[]): Promise<{ error: unknown; role: Front
   }
   return failure;
 };
+// 폴더 잠금. Node에는 flock(2) API가 없어 util-linux flock에 디렉터리 fd를 자식의 fd 3으로 넘겨 비차단으로 잡는다.
+// flock(2) 잠금은 열린 파일 설명에 붙으므로 자식이 끝나도 이 프로세스가 같은 설명의 fd를 쥔 동안 남고, 그 fd를 닫거나 프로세스가
+// 죽으면 커널이 푼다. Node가 여는 fd는 O_CLOEXEC라 봇이 띄우는 다른 자식은 잠금 fd를 물려받지 않는다(물려받으면 그 자식이 사는 동안
+// 봇이 끝나도 잠금이 남는다). PATH를 믿지 않고 이미지가 빌드 때 확인하는 절대 경로를 쓴다(Dockerfile).
+const FLOCK = '/usr/bin/flock';
+const FLOCK_BUSY = 75;
+// 폴더 잠금 핸들을 열지 못했을 때 잠금 실패로 보지 않는 errno. verify가 같은 경로를 열어 없음·심링크·권한으로 알린다.
+const VERIFY_EXPLAINS = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES']);
+// -n이 있어 기다리지 않지만, 자식이 멈추면 연산 줄 전체가 멈추므로 시한을 둔다. 시한에 걸리면 잠금 실패(io)로 본다.
+const FLOCK_TIMEOUT_MS = 10_000;
+// 잡았으면 true, 다른 열린 파일 설명이 쥐고 있으면 false.
+function flockNow(fd: number): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (run: () => void) => { if (!settled) { settled = true; run(); } };
+    const child = spawn(FLOCK, ['-n', '-E', String(FLOCK_BUSY), '3'], {
+      stdio: ['ignore', 'ignore', 'ignore', fd], env: {}, timeout: FLOCK_TIMEOUT_MS, killSignal: 'SIGKILL',
+    });
+    child.once('error', error => settle(() => reject(error)));
+    child.once('exit', code => settle(() => {
+      if (code === 0) resolve(true);
+      else if (code === FLOCK_BUSY) resolve(false);
+      else reject(new Error('flock_failed'));
+    }));
+  });
+}
 // run이 끝나면 핸들을 닫는다. run이 실패하면 그 오류를, 닫기만 실패하면 닫기 오류를 던진다(닫기 오류를 삼키지 않는다).
 async function closing<T>(handle: FileHandle, run: () => Promise<T>, onClose: (error: unknown) => unknown): Promise<T> {
   let result: T;
@@ -255,6 +289,8 @@ export class FrontRawStore {
   private readonly sameDevice: (primary: BigIntStats, copy: BigIntStats) => boolean;
   // 폴더마다 파일·디렉터리 fsync까지 확인한 하한: 그 폴더 (dev, ino), 하한 파일 inode, 값 한 쌍만 둔다.
   private readonly durable: Partial<Record<FrontRawDir, { dir: string; ino: bigint; value: number }>> = {};
+  // 폴더마다 close()까지 쥐는 잠금 핸들과 잡을 때의 (dev, ino). 연산마다 verify가 연 디렉터리와 견준다.
+  private readonly locks: Partial<Record<FrontRawDir, { handle: FileHandle; stat: BigIntStats }>> = {};
   // unlink는 됐지만 디렉터리 fsync를 아직 확인하지 못한 수. 키는 그 디렉터리의 (dev, ino)라, 다른 디렉터리의 fsync로는 확정하지 않는다.
   private readonly unsynced = new Map<string, number>();
   // 연산을 한 줄로 세운다. 겹친 연산이 서로의 하한·정리 판정·쓰는 중인 임시 파일을 덮지 않게.
@@ -288,10 +324,8 @@ export class FrontRawStore {
   close(): Promise<void> {
     this.closed = true;
     if (!this.closing) {
-      if (this.queued === 0 && !this.lagging()) {
-        this.release();
-        this.closing = Promise.resolve();
-      } else this.closing = this.enqueue(() => this.closeOnce());
+      if (this.queued === 0 && !this.lagging()) this.closing = this.unlock().then(() => this.release());
+      else this.closing = this.enqueue(() => this.closeOnce());
     }
     return this.closing;
   }
@@ -305,10 +339,13 @@ export class FrontRawStore {
         UNRECORDED.set(this.key, { paths: this.paths, at: Math.max(held, this.observed()) });
         throw error;
       }
-    } finally { this.release(); }
+    } finally {
+      await this.unlock();
+      this.release();
+    }
   }
 
-  // 순서: 두 폴더 표식·장치 확인 → 두 하한을 지금으로 올림 → 주 폴더 임시 파일(배타 생성) 쓰기·fsync → 최종 이름 링크(있으면 실패,
+  // 순서: (첫 연산이면 두 폴더 잠금) → 두 폴더 표식·장치 확인 → 두 하한을 지금으로 올림 → 주 폴더 임시 파일(배타 생성) 쓰기·fsync → 최종 이름 링크(있으면 실패,
   // 덮어쓰지 않음) → 임시 이름 지움 → 디렉터리 fsync → 사본 폴더 같은 순서 → 폴더 핸들 닫기 → 두 폴더가 그대로인지 확인 → 시각 다시 확인.
   // 둘 다 끝나야 참조를 돌려준다. 마지막 I/O 뒤에 만료면 그 시각을 두 하한에 남기고 참조 대신 expired_during_write로(못 남기면 그 오류로),
   // 시계가 시작 때 믿은 시각보다 되감겼으면 clock_regressed로 실패한다. 원문·폴더 핸들의 닫기 오류도 실패다.
@@ -424,6 +461,7 @@ export class FrontRawStore {
     const opened: OpenDir[] = [];
     try {
       this.claim();
+      await this.lockPair();
       for (const role of ROLES) {
         try { opened.push(await this.verify(role, null)); } catch (error) { failure ??= this.asError(error, 'verify', role); }
       }
@@ -461,7 +499,8 @@ export class FrontRawStore {
   // 판정 시각은 이번에 내구성을 확인한 하한 중 가장 늦은 것이다. 장치가 다름을 확인한 쌍이면 먼저 지금 시계(at가 있으면 그것)·
   // 믿은 시각·두 하한 중 가장 늦은 것을 두 하한에 남기고, 남긴 값만 판정에 더한다(시계가 뒤로 가도 덜 지우지 않는다).
   // 시계를 모르거나 연 폴더의 표식 초기화보다 이르면 그 시계는 하한에도 판정에도 쓰지 않는다. 같은 장치·한쪽 표식을 못 읽은 쌍은
-  // 하한을 쓰지 않고 이미 있던 하한까지만 지운다. 이때는 완료가 아니다. 다른 보관소가 잡은 폴더 쌍이면 어느 폴더도 열지 않는다.
+  // 하한을 쓰지 않고 이미 있던 하한까지만 지운다. 이때는 완료가 아니다. 다른 보관소(같은 프로세스의 점유, 다른 프로세스의 폴더 잠금)가
+// 잡은 폴더 쌍이면 어느 폴더도 열지 않고 결과 대신 in_use(단계 lock)를 던진다(부분 결과가 없다).
   // 한 항목을 읽지 못해도 다음 항목으로 넘어가고, 지운 것이 없어도 디렉터리를 fsync한다. 표식을 확인하지 못한 폴더는 건드리지 않는다.
   // 같은 장치 구성이어도 지울 것은 지우되 완료로 보지 않는다.
   // 마지막 성공 시각은 두 폴더를 모두 끝까지 보고 지울 것·판정 못 한 것·fsync 못 한 삭제가 남지 않았을 때만 바꾼다.
@@ -474,10 +513,23 @@ export class FrontRawStore {
       tally.failed = true;
       this.report('front_raw_purge_failed', this.asError(error, stage, role));
     };
+    try {
+      this.claim();
+      await this.lockPair();
+    } catch (error) {
+      // 점유·잠금을 못 잡았으면 어느 폴더도 열지 않았다. 부분 결과가 없으니 결과 대신 던진다(봇 밖 정리 작업이 이것으로 건너뜀을 가른다).
+      // 지표는 두 폴더를 모두 훑지 못한 정리로 남긴다.
+      const failure = this.asError(error, 'lock');
+      this.report('front_raw_purge_failed', failure);
+      this.overdue = this.unsyncedCount();
+      this.unreadable = 0;
+      this.unscanned = 2;
+      this.lastComplete = false;
+      throw failure;
+    }
     const opened: OpenDir[] = [];
     let now = 0;
     try {
-      this.claim();
       const local = at ?? this.now();
       for (const role of ROLES) {
         try { opened.push(await this.verify(role, null)); } catch (error) {
@@ -532,8 +584,7 @@ export class FrontRawStore {
     } finally {
       await closeDirs(opened);
     }
-    let pending = 0;
-    for (const count of this.unsynced.values()) pending += count;
+    const pending = this.unsyncedCount();
     tally.overdue += pending;
     this.purgedTotal += tally.purged;
     this.overdue = tally.overdue;
@@ -572,13 +623,60 @@ export class FrontRawStore {
     for (const role of ROLES) if (CLAIMS.get(this.paths[role]) === this) CLAIMS.delete(this.paths[role]);
     this.claimed = false;
   }
+  private unsyncedCount(): number {
+    let count = 0;
+    for (const value of this.unsynced.values()) count += value;
+    return count;
+  }
+  // 아직 쥐지 않은 폴더 잠금을 주 → 사본 순서로 잡는다. 하나라도 다른 열린 파일 설명이 쥐고 있으면(다른 프로세스, 같은 프로세스의
+  // 다른 모듈 인스턴스) 이미 잡은 잠금도 놓고 in_use로 실패한다. 기다리지 않으니 두 프로세스가 서로 반쪽씩 쥔 채 멈추지 않는다.
+  // 폴더가 없거나 디렉터리가 아니거나 권한이 없어 열지 못한 폴더는 건너뛴다: 곧 verify가 같은 경로를 열어 그 사유를 알리고,
+  // 다음 연산이 다시 잡는다. 그 밖의 열기 오류는 잠금 실패다.
+  private async lockPair(): Promise<void> {
+    for (const role of ROLES) {
+      if (this.locks[role]) continue;
+      let handle: FileHandle;
+      try { handle = await this.io.open(this.paths[role], constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); } catch (error) {
+        if (VERIFY_EXPLAINS.has(errnoCode(error) ?? '')) continue;
+        await this.unlock();
+        throw this.ioError(error, 'lock', role);
+      }
+      try {
+        const stat = await handle.stat({ bigint: true });
+        // 두 경로가 같은 디렉터리(bind mount 등)면 이미 쥔 잠금을 같이 쓴다. 다시 잡으면 자기 잠금과 부딪혀 in_use가 되고
+        // verify의 same_device를 가린다.
+        const alias = ROLES.map(other => this.locks[other]).find(lock => lock && sameNode(lock.stat, stat));
+        if (alias) {
+          await handle.close().catch(() => {});
+          this.locks[role] = { handle: alias.handle, stat };
+          continue;
+        }
+        if (!(await flockNow(handle.fd))) throw new FrontRawError('in_use', 'lock', role);
+        this.locks[role] = { handle, stat };
+      } catch (error) {
+        await handle.close().catch(() => {});
+        await this.unlock();
+        throw this.ioError(error, 'lock', role);
+      }
+    }
+  }
+  // 잠금 핸들을 닫아 잠금을 푼다. 읽기 전용 디렉터리 핸들이라 닫기 오류가 알릴 쓰기가 없고, 오류여도 fd는 풀린다.
+  private async unlock(role?: FrontRawDir): Promise<void> {
+    for (const each of role ? [role] : ROLES) {
+      const lock = this.locks[each];
+      if (!lock) continue;
+      delete this.locks[each];
+      if (ROLES.some(other => this.locks[other]?.handle === lock.handle)) continue;
+      await lock.handle.close().catch(() => {});
+    }
+  }
   // 두 경로를 이 보관소 몫으로 한 번에 잡는다. 어느 하나라도 다른 보관소가 잡았으면 아무것도 잡지 않고 in_use로 거절한다.
   // I/O 없이 동기로 끝나, 앞선 보관소의 첫 열기가 I/O를 기다리는 동안에도 둘째가 한쪽만 잡는 일이 없다.
   private claim(): void {
     if (this.claimed) return;
     for (const role of ROLES) {
       const holder = CLAIMS.get(this.paths[role]);
-      if (holder && holder !== this) throw new FrontRawError('in_use', 'verify', role);
+      if (holder && holder !== this) throw new FrontRawError('in_use', 'lock', role);
     }
     for (const role of ROLES) CLAIMS.set(this.paths[role], this);
     for (const [key, entry] of UNRECORDED) {
@@ -725,6 +823,7 @@ export class FrontRawStore {
     const opened: OpenDir[] = [];
     let failure: FrontRawError | undefined;
     try {
+      await this.lockPair();
       for (const role of ROLES) {
         try { opened.push(await this.verify(role, null)); } catch (error) { failure ??= this.asError(error, 'clock', role); }
       }
@@ -791,6 +890,7 @@ export class FrontRawStore {
   }
   // 두 폴더를 확인하고 장치까지 다름을 확인해야 둘 다 준비로 본다.
   private async openPair(now: number, opened: OpenDir[]): Promise<void> {
+    await this.lockPair();
     for (const role of ROLES) opened.push(await this.verify(role, now));
     if (this.settle(opened) !== 'different') throw new FrontRawError('same_device', 'verify', 'copy');
   }
@@ -823,6 +923,13 @@ export class FrontRawStore {
         throw this.asError(error, 'verify', role);
       }
       const stat = this.check(await handle.stat({ bigint: true }), 'directory', role);
+      // 잠근 디렉터리가 지금 연 그 디렉터리여야 한다. 다르면(잠근 뒤 폴더 바꿔치기·마운트 교체) 이 연산은 닫고, 옛 실체의 잠금은
+      // 놓아 다음 연산이 지금 폴더를 다시 잠그게 한다.
+      const lock = this.locks[role];
+      if (!lock || !sameNode(lock.stat, stat)) {
+        await this.unlock(role);
+        throw new FrontRawError('replaced', 'lock', role);
+      }
       const markerHandle = await this.io.open(join(path, FRONT_RAW_MARKER_FILE), READ_ONLY).catch((error: unknown) => { throw this.asError(error, 'verify', role); });
       let marker: FrontRawMarker;
       try {
