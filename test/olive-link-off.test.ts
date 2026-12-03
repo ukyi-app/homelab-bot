@@ -41,13 +41,15 @@ async function boot(config: PublisherConfig, oliveLink: NonNullable<Parameters<t
   return { publisher, logs };
 }
 
-test('꺼짐: 게시 서버를 띄우고 멈춰도 링크 연결 0·키·인증서 파일 읽기 0·링크 타이머 0이고 기동 기록 첫 줄이 olive_link mode=off다', async () => {
+test('꺼짐: 게시 서버를 띄우고 재료 다시 읽기 주기를 여러 번 넘겨도 링크 연결 0·키·인증서 파일 읽기 0·링크 타이머 0이고 기동 기록 첫 줄이 olive_link mode=off다', async () => {
   const { calls, timers } = spies();
   const { publisher, logs } = await boot(publisherConfig(), {
     connect: () => { calls.connect++; throw new Error('connect must not run'); },
     readFile: () => { calls.readFile++; throw new Error('readFile must not run'); },
-    timers,
+    timers, periods: { materialReloadMs: 20, tickMs: 20 },
   });
+  // 다시 읽기 주기(시험 값 20ms)의 열 배 넘게 띄워 둔다. 꺼짐에는 링크가 없으므로 주기가 와도 읽을 것이 없다.
+  await new Promise(resolve => setTimeout(resolve, 250));
   const metrics = await (await fetch(`http://127.0.0.1:${publisher.ports.app}/metrics`)).text();
   assert.equal((await fetch(`http://127.0.0.1:${publisher.ports.app}/readyz`)).status, 200);
   await publisher.stop();
@@ -76,17 +78,25 @@ test('켜짐(대조군): 같은 주입 자리로 재료 파일 다섯 읽기·�
   const { publisher, logs } = await boot(publisherConfig({ oliveLink: settings }), {
     connect: options => { calls.connect++; return tls.connect(options); },
     readFile: path => { calls.readFile++; return files[path]!; },
-    timers, periods: { reconnectMinMs: 10_000 },
+    timers, periods: { reconnectMinMs: 10_000, materialReloadMs: 200 },
   });
-  const deadline = Date.now() + 3000;
+  const booted = calls.readFile;
+  const deadline = Date.now() + 5000;
   while (!logs.some(l => l.event === 'olive_link_closed') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  // 같은 주입 자리의 readFile로 주기마다 다섯을 다시 읽는다(같은 내용이라 기록은 없다).
+  while (calls.readFile < booted + 10 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
   const metrics = await (await fetch(`http://127.0.0.1:${publisher.ports.app}/metrics`)).text();
   await publisher.stop();
   assert.deepEqual(logs[0], { event: 'olive_link', fields: { mode: 'on' } });
-  assert.equal(calls.readFile, 5);
+  assert.equal(booted, 5);
+  assert.ok(calls.readFile >= 15, String(calls.readFile));
+  assert.equal(calls.readFile % 5, 0);
   assert.equal(calls.connect, 1);
-  assert.ok(calls.timers >= 2);
+  // 박자·다시 읽기 주기·재연결 셋.
+  assert.ok(calls.timers >= 3);
+  assert.equal(logs.filter(l => l.event.startsWith('olive_link_material')).length, 0);
   assert.match(metrics, /homelab_bot_olive_link_agreed 0\n/);
+  assert.match(metrics, /homelab_bot_olive_link_material_rejecting 0\n/);
 });
 
 // F2(#166)의 olive-stop 보고. 이 PR은 관리 진입점을 바꾸지 않으므로 같은 바이트여야 한다(homelab CLI가 이 JSON을 읽는다).
@@ -115,7 +125,10 @@ test('정적: node:tls를 가져오는 모듈은 olive-link.ts 하나이고, 게
   const main = sources.find(s => s.name === 'main.ts')!.text;
   assert.equal(main.match(/new OliveLink\(/g)?.length, 1);
   assert.equal(main.match(/loadOliveLinkMaterial\(/g)?.length, 1);
-  assert.match(main, /const oliveLink = config\.oliveLink \? new OliveLink\(config\.oliveLink,\n\s+loadOliveLinkMaterial\(/);
+  assert.match(main, /const oliveLink = config\.oliveLink \? new OliveLink\(config\.oliveLink,\n\s+loadOliveLinkMaterial\(config\.oliveLink, readOliveFile, now\(\)\),\n\s+\{ db: deps\.db, store, log, now, readFile: readOliveFile,/);
+  // 다시 읽기의 타이머는 링크 안에만 있다. 조립은 다시 읽기를 따로 띄우지 않는다.
+  assert.doesNotMatch(main, /readOliveLinkMaterial|materialReloadMs/);
+  assert.deepEqual(sources.filter(s => /readOliveLinkMaterial\(/.test(s.text)).map(s => s.name).sort(), ['olive-link-config.ts', 'olive-link.ts']);
   // 관리 진입점(olive-stop)은 링크를 모른다. 걸기·풀기 결과는 원장만으로 정해진다.
   for (const name of ['admin.ts', 'admin-main.ts']) assert.doesNotMatch(sources.find(s => s.name === name)!.text, /olive-link/);
 });

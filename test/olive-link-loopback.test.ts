@@ -102,11 +102,11 @@ type LogLine = { event: string; fields: Record<string, unknown> };
 
 async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
-  timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[] } = {}) {
+  timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued } = {}) {
   const pki = makePki('olive-test-ca', options.from);
   const fake = new FakeSupervisor(pki, (options.supervisorCert ?? (p => p.supervisor()))(pki), options.now);
   await fake.start();
-  const leaf = pki.frontDoor();
+  const leaf = (options.leaf ?? (p => p.frontDoor()))(pki);
   const settings: OliveLinkSettings = { supervisorHost: '127.0.0.1', supervisorPort: fake.port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS,
     frontDoorNamespace: FRONT_DOOR_NS, policyRevision: options.policy ?? POLICY, files: { OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt',
       OLIVE_LINK_TLS_KEY_FILE: '/t/key', OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' } };
@@ -344,7 +344,8 @@ test('표본 재생: 감독 구현이 서명한 handshake_reply는 agreed, 정�
 
 test('감독 인증서 만료 정각: notAfter 1ms 전에는 그대로, 정각의 박자에서 peer_expired로 닫고 새 인증서로 다시 붙으면 인사부터 한다', async () => {
   let clock = Date.now();
-  const h = await harness({ now: () => clock });
+  // 현관 leaf는 감독 인증서보다 늦게 만료되게 둔다. 같은 시각이면 링크가 만료된 자기 leaf로는 다시 열지 않는다(olive_link_no_material).
+  const h = await harness({ now: () => clock, leaf: p => p.frontDoor({ notAfter: Date.now() + 13 * 3_600_000 }) });
   await agreedSide(h);
   const notAfter = new X509Certificate(h.fake.cert.pem).validToDate.getTime();
   // 감독이 인증서를 갈았다. 다음 연결은 새 인증서로 받는다.

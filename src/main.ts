@@ -219,9 +219,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const store = new Store(deps.db, now, config.colleagueEnabled === true);
   // 현관 → 감독 v2 연결. 꺼져 있으면 키·인증서 파일을 열지 않고 링크·타이머를 만들지 않는다. 켰는데 재료가 틀리면 다른 자원을 열기 전에 기동을 거절한다.
   log('olive_link', { mode: config.oliveLink ? 'on' : 'off' });
+  // 링크는 기동 때 재료를 읽은 이 함수로 주기마다 다시 읽는다(D-231). 꺼져 있으면 아무도 부르지 않는다.
+  const readOliveFile = deps.oliveLink?.readFile ?? ((path: string) => readFileSync(path, 'utf8'));
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
-    loadOliveLinkMaterial(config.oliveLink, deps.oliveLink?.readFile ?? (path => readFileSync(path, 'utf8')), now()),
-    { db: deps.db, store, log, now, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods }) : undefined;
+    loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
+    { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods }) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.

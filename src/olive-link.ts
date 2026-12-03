@@ -1,11 +1,14 @@
 // 현관 → 감독 v2 연결(olive 링크). 감독 Service에 상호 TLS 연결 하나를 열고(D-66), 연결마다 인사부터 한 뒤 감독의 조회에 답한다.
 // 이 조각이 하는 것: 연결·재연결, 인사, stop_record_lookup → stop_record, 감독의 job_lookup → job_status(unknown),
-// 정지 원장을 따라 감독에 정지·풀기 효과 보내기(olive-link-stop.ts, 연결마다 하나).
+// 정지 원장을 따라 감독에 정지·풀기 효과 보내기(olive-link-stop.ts, 연결마다 하나), 재료 파일 다섯을 주기마다 다시 읽어 바뀌고 한 벌로
+// 맞으면 통째로 바꾼 뒤 새 재료로 다시 붙기(D-231. 맞지 않으면 옛 재료 그대로 + 경보 기록).
 // 하지 않는 것: 감독 출력 처리(검증만 하고 기록 한 줄), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인, 실행 세대 조회의 답을
 // 현관의 실행 세대로 받기(정지 기록 재대조의 판정에만 묻는다).
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
+import { readFileSync } from 'node:fs';
 import * as tls from 'node:tls';
+import { ConfigError } from './config.js';
 import type { Database } from './database.js';
 import type { Log } from './log.js';
 import { afterHandshake, freshIds, seal, verify } from './olive-control.js';
@@ -13,8 +16,10 @@ import type { AwaitedRequest, Generations, HandshakeState, Party, Verified } fro
 import { NonceBook } from './olive-control-nonces.js';
 import { encodeFrame, FrameDecoder } from './olive-framing.js';
 import type { DecodedEnvelope } from './olive-framing.js';
-import type { OliveLinkMaterial, OliveLinkSettings } from './olive-link-config.js';
+import { readOliveLinkMaterial } from './olive-link-config.js';
+import type { MaterialVerdict, OliveLinkMaterial, OliveLinkSettings } from './olive-link-config.js';
 import { checkSupervisor, supervisorUri } from './olive-tls.js';
+import type { TlsMaterial } from './olive-tls.js';
 import { LINK_LOCK_HOLD_MS, STOP_RECORD_REPLY_MS, StopFollower } from './olive-link-stop.js';
 import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
@@ -27,7 +32,7 @@ const PEER: Party = 'supervisor';
 
 // 시험만 바꾼다. 값은 VM에서 다시 잰다.
 export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' | 'reconnectResetMs' | 'requestTimeoutMs' | 'tickMs' | 'keepAliveMs' | 'resendMinMs' | 'resendMaxMs'
-  | 'lockHoldMs' | 'stopRecordReplyMs']: number } = Object.freeze({
+  | 'lockHoldMs' | 'stopRecordReplyMs' | 'materialReloadMs']: number } = Object.freeze({
   // 끊긴 뒤 다시 열 때까지. 실패가 이어지면 두 배씩 늘려 상한에서 멈춘다.
   reconnectMinMs: 1_000,
   reconnectMaxMs: 30_000,
@@ -47,6 +52,9 @@ export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' 
   // 원장 표 잠금을 쥐는 트랜잭션 하나의 총시한과 정지 기록 물음의 답 기한. 값의 근거는 olive-link-stop.ts에 있다.
   lockHoldMs: LINK_LOCK_HOLD_MS,
   stopRecordReplyMs: STOP_RECORD_REPLY_MS,
+  // 재료 파일 다시 읽기 주기(D-231, 감독의 다시 읽기와 같은 값). 적용 시각은 kubelet의 볼륨 동기화(1분 안팎)가 더 크게 정하고,
+  // 현관 leaf는 만료 240h 전에 갱신되므로 이 주기의 몇 배가 걸려도 된다.
+  materialReloadMs: 60_000,
 });
 export type LinkPeriods = typeof LINK_PERIODS;
 
@@ -86,6 +94,11 @@ export interface OliveLinkPorts {
   handlersOff?: readonly string[];
   // 원장 표 잠금을 쥐는 트랜잭션(권위 답·효과 송신·released 쓰기). 필수다: 이 링크의 답은 모두 이 잠금 안에서 읽은 원장으로 나간다.
   store: Store;
+  // 재료 파일을 다시 읽는 자리. 조립은 기동 때 재료를 읽은 함수를 그대로 넘긴다. 동기라서 다시 읽기 한 번이 한 차례 안에서 끝나
+  // 겹치거나 읽는 사이 다른 처리가 끼어드는 일이 없다. 대가: 읽기에 시한이 없고, 읽는 동안 같은 이벤트 루프의 webhook·Gateway·링크 박자가
+  // 함께 멈춘다. Secret 볼륨은 tmpfs지만 ConfigMap 볼륨(신뢰 묶음·감독 키)의 기본 매체는 노드 디스크라, 노드 디스크가 늦으면 그만큼 늦는다.
+  // 주기마다 작은 파일 다섯이라 이 비용을 받는다.
+  readFile?: (path: string) => string;
 }
 
 // 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다.
@@ -116,8 +129,12 @@ export type LinkState = 'stopped' | 'connecting' | 'handshaking' | 'agreed' | 'p
 
 export class OliveLink {
   readonly #settings: OliveLinkSettings;
-  readonly #material: OliveLinkMaterial;
+  // 다시 읽기가 통째로 바꾼다. 쓰는 곳(새 연결, 감독 인증서 판정, 받은 봉투 검증, 보내는 봉투 서명)은 모두 그때 이 칸을 읽는다.
+  #material: OliveLinkMaterial;
+  // #material.tls로 미리 만든 TLS 문맥. 재료와 함께만 바꾸고, 새 연결은 이것만 쓴다.
+  #context: tls.SecureContext;
   readonly #ports: OliveLinkPorts;
+  readonly #readFile: (path: string) => string;
   readonly #periods: LinkPeriods;
   readonly #timers: LinkTimers;
   readonly #connect: (options: tls.ConnectionOptions) => tls.TLSSocket;
@@ -132,15 +149,22 @@ export class OliveLink {
   #attempt = 0;
   #reconnect: unknown = null;
   #tick: unknown = null;
+  #reload: unknown = null;
   #stopping = false;
   #started = false;
   readonly #counts = { connects: 0, reconnects: 0, rejected: 0, handshakes: { agreed: 0, policy_mismatch: 0 } };
   readonly #stops: StopCounts = { resends: 0, lookupTimeouts: 0, openJobs: 0, lastConfirmedAt: null };
+  // rejecting: 마지막 다시 읽기가 바뀐 파일을 받지 않았다. 바꾸거나 파일이 지금 재료로 돌아오면 내린다.
+  readonly #reloads = { replaced: 0, rejected: 0, rejecting: false };
 
   constructor(settings: OliveLinkSettings, material: OliveLinkMaterial, ports: OliveLinkPorts) {
     this.#settings = settings;
     this.#material = material;
+    const context = secureContextOf(material.tls);
+    if (!context) throw new ConfigError(['OLIVE_LINK_TLS(context_failed)']);
+    this.#context = context;
     this.#ports = ports;
+    this.#readFile = ports.readFile ?? (path => readFileSync(path, 'utf8'));
     this.#periods = { ...LINK_PERIODS, ...ports.periods };
     this.#timers = ports.timers ?? SYSTEM_TIMERS;
     this.#connect = ports.connect ?? tls.connect;
@@ -152,6 +176,7 @@ export class OliveLink {
     if (this.#started) return;
     this.#started = true;
     this.#tick = this.#timers.setInterval(() => this.#onTick(), this.#periods.tickMs);
+    this.#reload = this.#timers.setInterval(() => this.#reloadMaterial(), this.#periods.materialReloadMs);
     this.#open();
   }
 
@@ -159,8 +184,9 @@ export class OliveLink {
   async stop(deadlineMs = 2_000): Promise<void> {
     this.#stopping = true;
     if (this.#tick !== null) this.#timers.clearInterval(this.#tick);
+    if (this.#reload !== null) this.#timers.clearInterval(this.#reload);
     if (this.#reconnect !== null) this.#timers.clearTimeout(this.#reconnect);
-    this.#tick = this.#reconnect = null;
+    this.#tick = this.#reload = this.#reconnect = null;
     const conn = this.#conn;
     if (conn) this.#close(conn, 'shutdown');
     if (this.#draining.size === 0) return;
@@ -189,24 +215,41 @@ export class OliveLink {
       + `homelab_bot_olive_link_stop_jobs_open ${this.#stops.openJobs}\n`
       + `homelab_bot_olive_link_stop_resends_total ${this.#stops.resends}\n`
       + `homelab_bot_olive_link_lookup_timeouts_total ${this.#stops.lookupTimeouts}\n`
-      + `homelab_bot_olive_link_stop_last_confirmed_seconds ${this.#stops.lastConfirmedAt === null ? 0 : Math.floor(this.#stops.lastConfirmedAt / 1000)}\n`;
+      + `homelab_bot_olive_link_stop_last_confirmed_seconds ${this.#stops.lastConfirmedAt === null ? 0 : Math.floor(this.#stops.lastConfirmedAt / 1000)}\n`
+      + `homelab_bot_olive_link_material_reloads_total{result="replaced"} ${this.#reloads.replaced}\n`
+      + `homelab_bot_olive_link_material_reloads_total{result="rejected"} ${this.#reloads.rejected}\n`
+      + `homelab_bot_olive_link_material_rejecting ${Number(this.#reloads.rejecting)}\n`
+      + `homelab_bot_olive_link_material_not_after_seconds ${Math.floor(this.#material.tls.notAfter / 1000)}\n`;
   }
 
   #open(): void {
     if (this.#stopping) return;
     const { tls: material } = this.#material;
+    // 자기 leaf가 만료됐으면 감독이 핸드셰이크에서 끊을 연결을 열지 않는다(감독의 만료 뒤 no_material과 같은 꼴, D-210).
+    // 실패처럼 간격을 늘려 다시 보고, 다시 읽기가 새 재료를 받으면 그 기다림을 당긴다.
+    if (this.#ports.now() >= material.notAfter) {
+      this.#ports.log('olive_link_no_material', { notAfter: material.notAfter });
+      this.#scheduleReconnect();
+      return;
+    }
     this.#counts.connects++;
-    const socket = this.#connect({
-      host: this.#settings.supervisorHost,
-      port: this.#settings.supervisorPort,
-      servername: this.#settings.supervisorDnsName,
-      ca: material.trustBundlePem,
-      cert: material.certificatePem,
-      key: material.privateKeyPem,
-      minVersion: 'TLSv1.3',
-      maxVersion: 'TLSv1.3',
-      rejectUnauthorized: true,
-    });
+    let socket: tls.TLSSocket;
+    try {
+      socket = this.#connect({
+        host: this.#settings.supervisorHost,
+        port: this.#settings.supervisorPort,
+        servername: this.#settings.supervisorDnsName,
+        secureContext: this.#context,
+        rejectUnauthorized: true,
+      });
+    } catch (error) {
+      // 재연결 타이머 콜백 안이라 여기서 던지면 받을 곳 없이 프로세스가 끝난다. 실패로 쳐서 간격을 두고 다시 연다.
+      this.#ports.log('olive_link_connect_failed', { error: error instanceof Error ? error.name : 'unknown' });
+      // 소켓 오류로 닫힌 연결(#close)과 같은 기준으로, 실패 뒤 다시 열기를 예약할 때 한 번 센다. 예약을 당기거나 멈추며 지우는 쪽은 세지 않는다.
+      this.#counts.reconnects++;
+      this.#scheduleReconnect();
+      return;
+    }
     const id = ++this.#ids;
     const channel: StopChannel = {
       id,
@@ -420,12 +463,70 @@ export class OliveLink {
     if (this.#conn !== conn) return;
     this.#conn = null;
     if (this.#stopping) return;
-    // 인사만 하고 곧 끊기는 연결은 실패로 쳐서 간격을 계속 늘린다.
-    if (conn.agreedAt !== null && this.#ports.now() - conn.agreedAt >= this.#periods.reconnectResetMs) this.#attempt = 0;
-    const delay = Math.min(this.#periods.reconnectMaxMs, this.#periods.reconnectMinMs * 2 ** Math.min(this.#attempt, 16));
-    this.#attempt++;
+    // 인사만 하고 곧 끊기는 연결은 실패로 쳐서 간격을 계속 늘린다. 재료를 바꿔 닫은 것은 실패가 아니라 처음 간격으로 다시 연다.
+    const replaced = reason === 'material_changed';
+    if (replaced) this.#attempt = 0;
+    else if (conn.agreedAt !== null && this.#ports.now() - conn.agreedAt >= this.#periods.reconnectResetMs) this.#attempt = 0;
     this.#counts.reconnects++;
+    this.#scheduleReconnect(!replaced);
+  }
+
+  // failure가 아니면(재료 교체가 거는 처음 간격) 실패 횟수를 올리지 않는다. 그래야 새 재료의 첫 실제 실패도 기동 직후처럼 처음 간격을 받는다.
+  #scheduleReconnect(failure = true): void {
+    const delay = Math.min(this.#periods.reconnectMaxMs, this.#periods.reconnectMinMs * 2 ** Math.min(this.#attempt, 16));
+    if (failure) this.#attempt++;
     this.#reconnect = this.#timers.setTimeout(() => { this.#reconnect = null; this.#open(); }, delay);
+  }
+
+  // 주기마다 재료 파일 다섯을 기동과 같은 판정으로 다시 읽는다. 바꾸는 단위는 다섯 통째다(D-210): 하나라도 읽지 못하거나 맞지 않으면
+  // 아무것도 바꾸지 않고 경보 한 줄을 남긴다(바뀐 채 맞지 않는 동안 주기마다). 같은 바이트면 기록하지 않는다.
+  // 바꾸기·기록·연결 정리는 await 없는 한 구간이라, 옛 연결의 어떤 처리도 새 재료를 쓰지 않는다(#receive·#send가 conn.closed를 먼저 본다).
+  #reloadMaterial(): void {
+    if (this.#stopping || !this.#started) return;
+    let verdict: MaterialVerdict;
+    try { verdict = readOliveLinkMaterial(this.#settings, this.#readFile, () => this.#ports.now(), this.#material.stamp); }
+    catch { verdict = { kind: 'rejected', problems: ['OLIVE_LINK(reload_failed)'] }; }
+    if (verdict.kind === 'unchanged') { this.#reloads.rejecting = false; return; }
+    // 판정을 지나도 OpenSSL이 문맥을 거절하는 재료가 있다(보안 수준에 못 미치는 leaf 키 길이 등). 문맥을 먼저 만들어 보고, 못 만들면 거절과 같게 다룬다.
+    const context = verdict.kind === 'ok' ? secureContextOf(verdict.material.tls) : null;
+    if (verdict.kind === 'rejected' || !context) {
+      this.#reloads.rejected++;
+      this.#reloads.rejecting = true;
+      // 사유는 기동 거절과 같은 문자열(키 이름과 사유)이다. 값·경로는 싣지 않는다.
+      // 문맥 실패는 감독 쪽이 맨 context_failed로 쓰는 사유를 봇의 다른 재료 경보처럼 OLIVE_LINK_TLS(...)로 감싼다.
+      this.#ports.log('olive_link_material_alert', { reason: verdict.kind === 'rejected' ? verdict.problems.join(',') : 'OLIVE_LINK_TLS(context_failed)' });
+      return;
+    }
+    this.#material = verdict.material;
+    this.#context = context;
+    this.#reloads.replaced++;
+    this.#reloads.rejecting = false;
+    this.#ports.log('olive_link_material_reloaded', { files: [...verdict.changed], notAfter: verdict.material.tls.notAfter });
+    const conn = this.#conn;
+    // 기다리던 답은 #close가 lost로 끝낸다. 진행 중인 정지·풀기 작업은 작업 표에 open으로 남고, 새 연결의 따라잡기가 같은 job_id로 먼저 묻는다.
+    if (conn) { this.#close(conn, 'material_changed'); return; }
+    // 연결 없이 재연결을 기다리는 중이면(만료 재료로 간격이 늘었을 수 있다) 처음 간격으로 당긴다.
+    if (this.#reconnect !== null) {
+      this.#timers.clearTimeout(this.#reconnect);
+      this.#attempt = 0;
+      this.#scheduleReconnect(false);
+    }
+  }
+}
+
+// 연결과 같은 옵션으로 TLS 문맥을 만든다. 못 만들면 null. 함정: 자체 판정(olive-tls.ts)을 지난 재료도 OpenSSL이 여기서 거절할 수
+// 있다(보안 수준에 못 미치는 키 길이 등). 문맥을 tls.connect가 처음 만들게 두면 그 예외가 재연결 타이머 콜백에서 나와 프로세스가
+// 끝나므로, 재료를 받아들이기 전에 만든다(기동과 다시 읽기 둘 다).
+// ca에는 묶음 원문이 아니라 판정한 인증서(material.trust)를 하나씩 PEM으로 넘긴다. 블록 사이 줄바꿈이 빠진 묶음을 OpenSSL은
+// 예외 없이 덜 읽을 수 있어, 원문을 넘기면 봇이 믿는다고 판정한 기관과 문맥이 믿는 기관이 갈린다. cert는 원문 그대로다: OpenSSL은
+// leaf 뒤 체인 블록을 찾지 못하면(들여쓴 시작 표지 등) 예외 없이 체인을 끝내므로 문맥 실패로 드러나지 않는다. 그래서 판정이 표지마다
+// 홀로 한 줄인 원문만 받아(certificate_unreadable), 판정한 블록과 문맥이 읽는 블록이 같다.
+function secureContextOf(material: TlsMaterial): tls.SecureContext | null {
+  try {
+    return tls.createSecureContext({ ca: material.trust.map(ca => ca.toString()), cert: material.certificatePem, key: material.privateKeyPem,
+      minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' });
+  } catch {
+    return null;
   }
 }
 

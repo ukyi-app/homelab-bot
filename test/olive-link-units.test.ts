@@ -1,10 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
 import { X509Certificate } from 'node:crypto';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import { encodeFrame, FRAME_MAX_BODY_BYTES, FrameDecoder } from '../src/olive-framing.js';
-import { loadOliveLinkMaterial, OLIVE_LINK_ENVIRONMENT, oliveLinkConfig, oliveLinkSwitch } from '../src/olive-link-config.js';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { dataLinkOf, loadOliveLinkMaterial, OLIVE_LINK_ENVIRONMENT, OLIVE_LINK_FILE_KEYS, oliveLinkConfig, oliveLinkSwitch, readDataLink,
+  readOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
 import { checkSupervisor, prepareFrontDoorMaterial } from '../src/olive-tls.js';
 import { CLIENT_AUTH, FRONT_DOOR_NS, makePki, SERVER_AUTH, SUPERVISOR_DNS, SUPERVISOR_URI } from './olive-link-certs.js';
@@ -198,6 +204,148 @@ test('재료: 키·인증서를 읽지 못하거나 꼴이 틀리면 기동을 �
   assert.deepEqual(problemsOf({ '/etc/olive/v2/front-door.key': '' }), ['OLIVE_LINK_SIGNING_KEY_FILE(invalid)']);
   assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': own.publicKey.export({ type: 'spki', format: 'pem' }).toString() }),
     ['OLIVE_LINK_SUPERVISOR_KEY_FILE(own_key)']);
-  assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': leaf.pem }), ['OLIVE_LINK_SUPERVISOR_KEY_FILE(invalid)']);
+  // 감독 키 자리는 공개 키 PEM 한 블록만 받는다(createPublicKey는 인증서·개인 키에서도 공개 키를 꺼낸다).
+  const spki = (key: KeyObject) => key.export({ type: 'spki', format: 'pem' }).toString();
+  assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': leaf.pem }), ['OLIVE_LINK_SUPERVISOR_KEY_FILE(not_public)']);
+  assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': supervisor.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() }),
+    ['OLIVE_LINK_SUPERVISOR_KEY_FILE(not_public)']);
+  assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': spki(supervisor.publicKey) + spki(generateKeyPairSync('ed25519').publicKey) }),
+    ['OLIVE_LINK_SUPERVISOR_KEY_FILE(not_public)']);
+  assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': spki(generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey) }),
+    ['OLIVE_LINK_SUPERVISOR_KEY_FILE(invalid)']);
+  // 앞뒤 빈 줄(Helm 블록 끝)은 받는다.
+  assert.deepEqual(problemsOf({ '/etc/olive/v2/supervisor.pub': '\n' + spki(supervisor.publicKey) + '\n\n' }), []);
   assert.deepEqual(problemsOf({ '/etc/olive/tls/tls.key': pki.frontDoor().keyPem }), ['OLIVE_LINK_TLS(key_mismatch)']);
+});
+
+test('재료 세대: 한 마운트 폴더의 ..data가 읽는 사이 바뀌면 그 폴더의 파일 키마다 generation_changed로 거절하고, 기동은 세 번까지 다시 읽는다. ..data가 없으면 보지 않는다', () => {
+  const problems: string[] = [];
+  const settings = oliveLinkConfig(ON, problems) as OliveLinkSettings;
+  const leaf = pki.frontDoor();
+  const files: Record<string, string> = {
+    '/etc/olive/tls/ca.crt': pki.ca.pem, '/etc/olive/tls/tls.crt': leaf.pem, '/etc/olive/tls/tls.key': leaf.keyPem,
+    '/etc/olive/v2/front-door.key': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    '/etc/olive/v2/supervisor.pub': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  };
+  // 세대 조회는 읽기 앞뒤로 한 번씩이다. /etc/olive/tls만 ..data가 있고 /etc/olive/v2에는 없다.
+  const once = readOliveLinkMaterial(settings, path => files[path]!, Date.now, undefined, (() => { let n = 0; return (dir: string) => dir === '/etc/olive/tls' ? (n++ === 0 ? '..a' : '..b') : null; })());
+  assert.deepEqual(once, { kind: 'rejected', problems: ['OLIVE_LINK_TLS_TRUST_FILE(generation_changed)', 'OLIVE_LINK_TLS_CERT_FILE(generation_changed)',
+    'OLIVE_LINK_TLS_KEY_FILE(generation_changed)'] });
+  const steady = readOliveLinkMaterial(settings, path => files[path]!, Date.now, undefined, () => '..a');
+  assert.equal(steady.kind, 'ok');
+  assert.equal(readOliveLinkMaterial(settings, path => files[path]!, Date.now, undefined, () => null).kind, 'ok');
+  // 기동: 첫 읽기가 두 세대에 걸쳐도 다음 읽기는 한 세대라 뜬다. 세 번 다 걸치면 거절한다.
+  let reads = 0;
+  const counting = (path: string) => { reads++; return files[path]!; };
+  const shifting = () => { let n = 0; return (dir: string) => dir === '/etc/olive/tls' ? (n++ < 2 ? '..' + n : '..2') : null; };
+  assert.equal(loadOliveLinkMaterial(settings, counting, Date.now(), shifting()).signingKey.asymmetricKeyType, 'ed25519');
+  assert.equal(reads, 10);
+  let n = 0;
+  assert.throws(() => loadOliveLinkMaterial(settings, path => files[path]!, Date.now(), dir => dir === '/etc/olive/tls' ? '..' + n++ : null),
+    (error: unknown) => error instanceof ConfigError && error.problems.every(p => p.endsWith('(generation_changed)')) && error.problems.length === 3);
+  assert.equal(n, 6);
+});
+
+test('재료 세대 조회 실패: 파일은 읽히는데 ..data 조회만 EIO·EPERM으로 실패하면 그 폴더의 파일 키마다 generation_unreadable로 거절한다(기동은 다시 읽지 않는다). 링크 없음(ENOENT)·링크 아님(EINVAL)은 일반 폴더로 받는다', () => {
+  const problems: string[] = [];
+  const settings = oliveLinkConfig(ON, problems) as OliveLinkSettings;
+  const leaf = pki.frontDoor();
+  const files: Record<string, string> = {
+    '/etc/olive/tls/ca.crt': pki.ca.pem, '/etc/olive/tls/tls.crt': leaf.pem, '/etc/olive/tls/tls.key': leaf.keyPem,
+    '/etc/olive/v2/front-door.key': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    '/etc/olive/v2/supervisor.pub': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  };
+  const fail = (code: string) => Object.assign(new Error(code), { code });
+  // /etc/olive/tls의 ..data 조회만 실패시킨다. at: 몇 번째 조회부터 실패하는가(0이면 앞, 1이면 뒤 조회).
+  const failing = (code: string, at = 0) => { let n = 0; return dataLinkOf(path => {
+    if (path === '/etc/olive/tls/..data') { if (n++ >= at) throw fail(code); return '..a'; }
+    throw fail('ENOENT');
+  }); };
+  let reads = 0;
+  const read = (path: string) => { reads++; return files[path]!; };
+  const tlsUnreadable = ['OLIVE_LINK_TLS_TRUST_FILE(generation_unreadable)', 'OLIVE_LINK_TLS_CERT_FILE(generation_unreadable)',
+    'OLIVE_LINK_TLS_KEY_FILE(generation_unreadable)'];
+  for (const [code, at] of [['EIO', 0], ['EPERM', 0], ['EIO', 1]] as const) {
+    reads = 0;
+    assert.deepEqual(readOliveLinkMaterial(settings, read, Date.now, undefined, failing(code, at)), { kind: 'rejected', problems: tlsUnreadable });
+    assert.equal(reads, 5);
+  }
+  // 다시 읽기: 바뀐 파일이 있으면 같은 사유로 거절하고, 같은 바이트면 판정하지 않는다(경보 없음).
+  const first = readOliveLinkMaterial(settings, read, Date.now, undefined, () => '..a');
+  assert.equal(first.kind, 'ok');
+  if (first.kind !== 'ok') return;
+  const fresh = pki.frontDoor();
+  const changed = (path: string) => path === '/etc/olive/tls/tls.crt' ? fresh.pem : path === '/etc/olive/tls/tls.key' ? fresh.keyPem : files[path]!;
+  assert.deepEqual(readOliveLinkMaterial(settings, changed, Date.now, first.material.stamp, failing('EIO')), { kind: 'rejected', problems: tlsUnreadable });
+  assert.deepEqual(readOliveLinkMaterial(settings, read, Date.now, first.material.stamp, failing('EIO')), { kind: 'unchanged' });
+  // 기동: 세대가 바뀐 것과 달리 다시 읽어도 나아질 근거가 없어 한 번에 거절한다.
+  reads = 0;
+  assert.throws(() => loadOliveLinkMaterial(settings, read, Date.now(), failing('EIO')),
+    (error: unknown) => error instanceof ConfigError && JSON.stringify(error.problems) === JSON.stringify(tlsUnreadable));
+  assert.equal(reads, 5);
+  for (const code of ['ENOENT', 'EINVAL']) assert.equal(readOliveLinkMaterial(settings, read, Date.now, undefined, failing(code)).kind, 'ok');
+  // 실제 파일 시스템: ..data가 없거나 일반 파일이면 null, 심볼릭 링크면 대상 이름.
+  const root = mkdtempSync(join(tmpdir(), 'olive-data-link-'));
+  try {
+    assert.equal(readDataLink(root), null);
+    writeFileSync(join(root, '..data'), 'not a link');
+    assert.equal(readDataLink(root), null);
+    const linked = join(root, 'linked');
+    mkdirSync(linked);
+    symlinkSync('..2026_a', join(linked, '..data'));
+    assert.equal(readDataLink(linked), '..2026_a');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('다시 읽기 판정: 문제 문자열은 기동 거절과 같고, 지문은 파일마다 SHA-256이며, 같은 바이트면 시계도 읽지 않고 unchanged다', () => {
+  const problems: string[] = [];
+  const settings = oliveLinkConfig(ON, problems) as OliveLinkSettings;
+  const leaf = pki.frontDoor();
+  const own = generateKeyPairSync('ed25519');
+  const files: Record<string, string> = {
+    '/etc/olive/tls/ca.crt': pki.ca.pem, '/etc/olive/tls/tls.crt': leaf.pem, '/etc/olive/tls/tls.key': leaf.keyPem,
+    '/etc/olive/v2/front-door.key': own.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    '/etc/olive/v2/supervisor.pub': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  };
+  const read = (over: Record<string, string | null>) => (path: string) => {
+    const value = path in over ? over[path] : files[path];
+    if (value === null || value === undefined) throw new Error('ENOENT');
+    return value;
+  };
+  let clockReads = 0;
+  const clock = () => { clockReads++; return Date.now(); };
+  const first = readOliveLinkMaterial(settings, read({}), clock);
+  assert.equal(first.kind, 'ok');
+  if (first.kind !== 'ok') return;
+  assert.deepEqual(first.changed, [...OLIVE_LINK_FILE_KEYS]);
+  for (const key of OLIVE_LINK_FILE_KEYS) assert.equal(first.material.stamp[key], createHash('sha256').update(files[settings.files[key]]!).digest('hex'));
+  clockReads = 0;
+  // 같은 바이트(새 문자열 객체)면 판정하지 않는다.
+  const same = readOliveLinkMaterial(settings, path => files[path]!.slice(0), clock, first.material.stamp);
+  assert.deepEqual([same, clockReads], [{ kind: 'unchanged' }, 0]);
+  const fresh = pki.frontDoor();
+  const changed = readOliveLinkMaterial(settings, read({ '/etc/olive/tls/tls.crt': fresh.pem, '/etc/olive/tls/tls.key': fresh.keyPem }), clock, first.material.stamp);
+  assert.equal(changed.kind, 'ok');
+  assert.deepEqual(changed.kind === 'ok' && changed.changed, ['OLIVE_LINK_TLS_CERT_FILE', 'OLIVE_LINK_TLS_KEY_FILE']);
+  assert.equal(clockReads, 1);
+  // 기동 거절(ConfigError)과 같은 문자열.
+  const startup = (over: Record<string, string | null>) => {
+    try { loadOliveLinkMaterial(settings, read(over), Date.now()); return []; }
+    catch (error) { assert.ok(error instanceof ConfigError); return error.problems; }
+  };
+  for (const over of [{ '/etc/olive/tls/tls.key': null }, { '/etc/olive/v2/front-door.key': '' },
+    { '/etc/olive/v2/supervisor.pub': own.publicKey.export({ type: 'spki', format: 'pem' }).toString() }, { '/etc/olive/tls/tls.key': fresh.keyPem },
+    { '/etc/olive/tls/ca.crt': makePki('other-ca').ca.pem }, { '/etc/olive/tls/tls.crt': null, '/etc/olive/v2/supervisor.pub': null }] as Record<string, string | null>[]) {
+    const verdict = readOliveLinkMaterial(settings, read(over), Date.now, first.material.stamp);
+    assert.equal(verdict.kind, 'rejected');
+    assert.deepEqual(verdict.kind === 'rejected' && [...verdict.problems], startup(over));
+  }
+  assert.deepEqual(startup({ '/etc/olive/tls/tls.crt': null, '/etc/olive/v2/supervisor.pub': null }),
+    ['OLIVE_LINK_TLS_CERT_FILE(unreadable)', 'OLIVE_LINK_SUPERVISOR_KEY_FILE(unreadable)']);
+  // 시계: 바뀐 파일을 판정할 때만 읽고, 유한한 수가 아니면 거절한다.
+  assert.deepEqual(readOliveLinkMaterial(settings, read({ '/etc/olive/tls/tls.crt': fresh.pem }), () => Number.NaN, first.material.stamp),
+    { kind: 'rejected', problems: ['OLIVE_LINK(clock_failed)'] });
+  assert.deepEqual(readOliveLinkMaterial(settings, read({}), () => Number.NaN, first.material.stamp), { kind: 'unchanged' });
 });

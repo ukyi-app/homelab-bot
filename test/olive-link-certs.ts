@@ -76,8 +76,9 @@ export function issue(spec: Spec): Issued {
   const pair = spec.pair ?? generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const spki = pair.publicKey.export({ type: 'spki', format: 'der' });
   const jwk = pair.publicKey.export({ format: 'jwk' });
-  // 주체 키 식별자: 공개 키 점(0x04 || x || y)의 SHA-1(RFC 5280 4.2.1.2 (1)).
-  const keyId = createHash('sha1').update(bytes([4], Buffer.from(jwk.x!, 'base64url'), Buffer.from(jwk.y!, 'base64url'))).digest();
+  // 주체 키 식별자: 공개 키 점(0x04 || x || y)의 SHA-1(RFC 5280 4.2.1.2 (1)). EC가 아닌 키(문맥 실패 시험의 작은 RSA leaf)는 SPKI의 SHA-1.
+  const keyId = jwk.x && jwk.y ? createHash('sha1').update(bytes([4], Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url'))).digest()
+    : createHash('sha1').update(spki).digest();
   const serial = randomBytes(16);
   serial[0] = serial[0]! & 0x7f;
   const algorithm = seq(oid('1.2.840.10045.4.3.2'));
