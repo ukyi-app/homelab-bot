@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, readFileSync } from 'node:fs';
@@ -562,19 +562,37 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
   }
 }
 
-async function pool<T>(items: T[], size: number, work: (item: T) => Promise<void>): Promise<void> {
+// 시간 초과로 끝난 시험이 남은 경우를 계속 꺼내면 다음 상태 시험과 flock 자식 프로세스가 겹쳐 그 시험까지 느려진다.
+// 중단 신호를 받으면 돌던 실행만 마치고 새 경우는 꺼내지 않는다.
+async function pool<T>(items: T[], size: number, signal: AbortSignal, work: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   await Promise.all(Array.from({ length: size }, async () => {
-    while (next < items.length) await work(items[next++]!);
+    while (next < items.length && !signal.aborted) await work(items[next++]!);
   }));
 }
 
-test('단일 장애 전수 주입: 상태 × 공개 연산 × k(호출·시계 표본)마다 예약한 장애가 일어나고 I1~I5와 장애 없는 기준 결과를 지킨다', { timeout: 240_000 }, async () => {
-  const started = Date.now();
-  const table: { state: string; op: Op; runs: number; io: number; lies: Record<Lie, number>; skipped: number; violations: string[] }[] = [];
-  const all: string[] = [];
-  for (const state of STATES) {
+type Row = { state: string; op: Op; runs: number; io: number; lies: Record<Lie, number>; skipped: number; violations: string[] };
+const tag = (line: string) => /: (I\d|주입|기준|준비|시험 실패)/.exec(line)?.[1] ?? '기타';
+const tally = (lines: string[]) => {
+  const counts = new Map<string, number>();
+  for (const line of lines) counts.set(tag(line), (counts.get(tag(line)) ?? 0) + 1);
+  return [...counts].map(([key, count]) => `${key} ${count}`).join(' · ') || '-';
+};
+// 모든 상태의 표. 상태별 시험이 끝날 때마다 채우고, 파일 끝에 합계를 한 번 적는다.
+const table: Row[] = [];
+let spent = 0;
+
+// 상태마다 시험을 따로 둔다. 보관소 인스턴스의 첫 연산이 두 폴더 잠금마다 flock 자식 프로세스를 띄워(실행당 약 4번, 전체 약 2만 7천 번)
+// 부모 프로세스를 복제하는 동안 이벤트 루프가 멈춘다. 그 시간이 시험 대부분이라 한 시험에 모으면 다른 시험 파일과 CPU를 나눌 때
+// 시간 제한을 넘는다. 잠금은 가짜로 바꾸지 않는다: 보관소가 잠금 핸들을 놓지 않으면 같은 실행에서 다시 연 보관소가 실제 flock에
+// 막혀 in_use로 드러나는데, 가짜 잠금이면 그대로 지나간다.
+// 경우 생성과 예약 대조는 상태 × 연산 단위라 시험 경계와 무관하다.
+for (const state of STATES) {
+  test(`단일 장애 전수 주입(${state.name}): 공개 연산 × k(호출·시계 표본)마다 예약한 장애가 일어나고 I1~I5와 장애 없는 기준 결과를 지킨다`, { timeout: 240_000 }, async t => {
+    const started = Date.now();
+    const rows: Row[] = [];
     for (const op of OPS) {
+      t.signal.throwIfAborted();
       if (op === 'put-expired' && state.start < FRONT_RAW_RETENTION_MS) continue;
       const base = await within(run(state, op, { kind: 'none' }), 20_000);
       const faults: Fault[] = [];
@@ -595,7 +613,7 @@ test('단일 장애 전수 주입: 상태 × 공개 연산 × k(호출·시계 �
       // 실제로 끝난 실행과 그 실행이 실제로 일으킨 주입. 표와 대조는 계획 길이가 아니라 이것으로 한다.
       const done = { runs: 1, io: 0, lies: { past: 0, nan: 0, exact: 0 } as Record<Lie, number> };
       const happened = new Set<string>();
-      await pool(faults, 8, async fault => {
+      await pool(faults, 8, t.signal, async fault => {
         let finished = true;
         const result = await within(run(state, op, fault), 20_000).catch((error: unknown): Result => {
           finished = false;
@@ -615,23 +633,31 @@ test('단일 장애 전수 주입: 상태 × 공개 연산 × k(호출·시계 �
       if (missing.length || happened.size !== planned.length) {
         found.push(`${state.name} / ${op}: 주입 예약 ${planned.length}건 중 실제로 일어나 끝난 것 ${planned.length - missing.length}건, 예약 밖 ${happened.size - (planned.length - missing.length)}건(빠짐 예: ${missing.slice(0, 3).join(', ') || '-'})`);
       }
-      table.push({ state: state.name, op, runs: done.runs, io: done.io, lies: done.lies, skipped, violations: found });
-      all.push(...found);
+      rows.push({ state: state.name, op, runs: done.runs, io: done.io, lies: done.lies, skipped, violations: found });
     }
-  }
-  const runs = table.reduce((sum, row) => sum + row.runs, 0);
-  const sum = (pick: (row: typeof table[number]) => number) => table.reduce((total, row) => total + pick(row), 0);
-  console.log(`전수 주입: 상태 ${STATES.length} × 연산 ${OPS.length}(0ms 시계는 지난 입력 제외), 실행 ${runs}(기준 ${table.length} · I/O ${sum(row => row.io)} · 과거 ${sum(row => row.lies.past)} · NaN ${sum(row => row.lies.nan)} · 기한 ${sum(row => row.lies.exact)}), 만들지 않은 시계 변이 ${sum(row => row.skipped)}, 위반 ${all.length}, ${Date.now() - started}ms`);
-  const tag = (line: string) => /: (I\d|주입|기준|준비|시험 실패)/.exec(line)?.[1] ?? '기타';
-  const tally = (lines: string[]) => {
-    const counts = new Map<string, number>();
-    for (const line of lines) counts.set(tag(line), (counts.get(tag(line)) ?? 0) + 1);
-    return [...counts].map(([key, count]) => `${key} ${count}`).join(' · ') || '-';
-  };
-  console.log(`전수 주입 위반 내역: ${tally(all)}`);
-  for (const row of table) {
-    console.log(`전수 주입 | ${row.state} | ${row.op} | 실행 ${row.runs} | I/O ${row.io} · 과거 ${row.lies.past} · NaN ${row.lies.nan} · 기한 ${row.lies.exact} · 생략 ${row.skipped} | 위반 ${row.violations.length} | ${tally(row.violations)}`);
-  }
-  for (const line of all.slice(0, 40)) console.log(`위반 | ${line}`);
-  assert.equal(all.length, 0, all.slice(0, 10).join('\n'));
+    table.push(...rows);
+    const all = rows.flatMap(row => row.violations);
+    const ms = Date.now() - started;
+    spent += ms;
+    console.log(`전수 주입(${state.name}): 연산 ${rows.length}, 실행 ${rows.reduce((sum, row) => sum + row.runs, 0)}, 위반 ${all.length}(${tally(all)}), ${ms}ms`);
+    for (const row of rows) {
+      console.log(`전수 주입 | ${row.state} | ${row.op} | 실행 ${row.runs} | I/O ${row.io} · 과거 ${row.lies.past} · NaN ${row.lies.nan} · 기한 ${row.lies.exact} · 생략 ${row.skipped} | 위반 ${row.violations.length} | ${tally(row.violations)}`);
+    }
+    for (const line of all.slice(0, 40)) console.log(`위반 | ${line}`);
+    assert.equal(all.length, 0, all.slice(0, 10).join('\n'));
+    // 위반 0은 연산을 건너뛰거나 장애 실행이 하나도 끝나지 않아도 성립하므로, 돈 연산과 연산마다의 장애 실행을 따로 본다.
+    const expected = OPS.filter(op => !(op === 'put-expired' && state.start < FRONT_RAW_RETENTION_MS));
+    assert.deepEqual(rows.map(row => row.op), expected, `${state.name}: 돈 연산이 예상과 다르다`);
+    // 한 번도 연산하지 않은 인스턴스의 close는 파일 시스템도 시계도 건드리지 않아 장애를 넣을 자리가 없다.
+    for (const row of rows) {
+      const idle = row.op === 'close' && !state.warm;
+      assert.ok(idle ? row.runs === 1 : row.runs > 1, `${state.name} / ${row.op}: 끝난 장애 실행 ${row.runs - 1}건`);
+    }
+  });
+}
+
+after(() => {
+  const all = table.flatMap(row => row.violations);
+  const sum = (pick: (row: Row) => number) => table.reduce((total, row) => total + pick(row), 0);
+  console.log(`전수 주입: 상태 ${new Set(table.map(row => row.state)).size}/${STATES.length} × 연산 ${OPS.length}(0ms 시계는 지난 입력 제외), 실행 ${sum(row => row.runs)}(기준 ${table.length} · I/O ${sum(row => row.io)} · 과거 ${sum(row => row.lies.past)} · NaN ${sum(row => row.lies.nan)} · 기한 ${sum(row => row.lies.exact)}), 만들지 않은 시계 변이 ${sum(row => row.skipped)}, 위반 ${all.length}(${tally(all)}), ${spent}ms`);
 });
