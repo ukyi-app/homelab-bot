@@ -294,6 +294,9 @@ const ALLOWED: Record<string, number> = {
   // 발송 한 길을 부르는 자리: Discord 게시·고치기, ACK 대체 글, 리뷰 게시·안내 글, 변경 PR 쓰기.
   'discord.ts: sendOutbound(': 2,
   'discord-protocol.ts: sendOutbound(': 1,
+  // 감독 답 글 발송기(링크를 켰을 때만): 쪽마다 한 번, 전송 자리는 Discord 프로토콜의 wire를 감싸 닿았는지만 센다.
+  'front-reply-sender.ts: sendOutbound(': 1,
+  'front-reply-sender.ts: .wire(': 1,
   'github-review-io.ts: sendOutbound(': 2,
   'github-writer.ts: sendOutbound(': 1,
   // 전송 자리: 발송 한 길이 준 OutboundBytes를 넘기기만 한다(그 밖의 본문은 아래 막음이 거절). 꼴 선언 포함.
