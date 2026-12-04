@@ -19,6 +19,7 @@ import { assembleCandidate } from './olive-control-candidates.js';
 import type { CandidateFetchOutcome } from './olive-control-candidates.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
 import { CANDIDATE_MAX_CHUNKS } from './olive-control-limits.js';
+import { DISCORD_REST_TIMEOUT_MS } from './discord-protocol.js';
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { discordScan, freeTextRisk } from './public-check.js';
@@ -43,6 +44,11 @@ export const REPLY_SENDER_PERIODS: { readonly [K in 'leaseMs' | 'retryMinMs' | '
   searchMaxMs: 900_000,
 });
 export type ReplySenderPeriods = typeof REPLY_SENDER_PERIODS;
+// 마지막 관문이 요구하는 남은 lease: 전송 시한에 관문 COMMIT·결과 쓰기 여유를 더한 값. 이보다 짧으면 전송 중에 lease가 지나 정리 박자가 쪽을
+// 결과 모름으로 돌리고, 그 뒤 온 429·거절 답은 토큰이 지워져 적지 못한다(다시 보낼 수 있던 글을 잃는다). leaseMs는 이보다 길어야 한다(시험이 본다).
+export const ADMIT_LEASE_RESERVE_MS = DISCORD_REST_TIMEOUT_MS + 5_000;
+// 정리 박자 간격. 쪽 표는 지우지 않고 state 인덱스가 없어 박자마다 훑으므로 게시 루프의 쉬는 간격(500ms)보다 길게 둔다.
+export const REPLY_SWEEP_MS = 1_000;
 const RETRY_COUNT_MAX = 7;
 const SEARCH_COUNT_MAX = 11;
 const DISCORD_ID = /^[0-9]{1,20}$/;
@@ -159,7 +165,7 @@ export class FrontReplySender {
     return true;
   }
 
-  // 정리 박자. 연결과 무관하다. 늘 false(게시 루프의 쉬는 간격으로 돈다).
+  // 정리 박자. 연결과 무관하다. 늘 false(main.ts가 REPLY_SWEEP_MS 간격으로 돌린다).
   async sweep(): Promise<boolean> {
     const now = this.ports.now();
     // lease 지난 쪽: 발송을 시작했으면 Discord에 닿았을 수 있어 결과 모름, 아니면 다시 잡을 수 있게 pending(게시자 expire와 같은 규칙).
@@ -247,7 +253,6 @@ export class FrontReplySender {
     if (assembly.kind === 'unknown') return defer('fetch_unknown');
     if (assembly.kind === 'unavailable') return refuse('candidate_unavailable');
     if (assembly.kind === 'rejected') return refuse('candidate_rejected');
-    await db.query("UPDATE front_output_jobs SET retry_count = 0, retry_reason = NULL WHERE job_id = $1 AND state = 'open'", [job.jobId]);
     const content = parseReplyContent(assembly.bytes);
     assembly.bytes.fill(0);
     if (!content.ok) {
@@ -265,6 +270,12 @@ export class FrontReplySender {
     }
     // 쪽 수 관문은 쪽 행을 쓰기 전이다. 넘는 글은 확정 거절이라 같은 작업으로 다시 묻지 않는다(CHECK는 받침일 뿐이다).
     if (texts.length > MAX_REPLY_PAGES) return refuse('front_reply_too_many_pages');
+    // 쪽 나누기는 긴 JSON 배열을 풀어 다시 직렬화하므로 이스케이프가 풀린다(\u0040 → @). 위 글 전체 검사를 지난 값이 쪽에서 드러날 수 있어
+    // 실제로 보낼 쪽마다 같은 기준(메타데이터 꼴 포함)으로 다시 본다. 아래 discordScan은 메타데이터 꼴을 보지 않는다.
+    for (const page of texts) {
+      try { risk = freeTextRisk(page, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
+      if (risk !== null) return refuse('public_check');
+    }
     const digests = texts.map(sha256);
     if (job.pageCount === null) {
       if (!await this.#recordPages(job.jobId, digests)) return { kind: 'stop' };
@@ -290,6 +301,10 @@ export class FrontReplySender {
     const { db } = this.ports;
     const rest = this.ports.discord();
     if (!rest) return defer('discord_not_ready');
+    // 쪽마다 일시정지를 다시 본다(게시자 deliverRow와 같은 꼴): 조회를 기다리거나 앞 쪽을 보내는 사이 게시자나 정리 박자의 대조가 429로
+    // 같은 controls 키에 일시정지를 적었을 수 있다. 이 쪽은 아직 잡지 않아 pending 그대로 미룬다.
+    const paused = await this.ports.store.discordPauseUntil(input.channelId);
+    if (paused > this.ports.now()) return defer('discord_global_pause', paused);
     const token = randomUUID();
     const now = this.ports.now();
     const claimed = (await db.query("UPDATE front_reply_pages SET state = 'sending', attempt = attempt + 1, lease_token = $3, lease_until = $4"
@@ -336,7 +351,10 @@ export class FrontReplySender {
       }
       if (error instanceof RateLimited && wired) {
         // 429는 Discord가 메시지를 만들지 않았다는 확정 답이다. 같은 UPDATE에 034가 요구하는 표시를 남겨 같은 바이트로 다시 보낸다.
-        await this.ports.store.recordRateLimit(error, input.channelId);
+        // 채널 일시정지 기록이 실패해도 되돌림은 적는다. 못 적으면 쪽이 sending·발송 시작에 남아 lease 뒤 결과 모름이 되고, 메시지가 없으니 잃는다.
+        try { await this.ports.store.recordRateLimit(error, input.channelId); } catch (recordError) {
+          this.ports.log('olive_reply_rate_record_failed', { job: job.jobId, error: recordError instanceof Error ? recordError.name : 'unknown' });
+        }
         const until = this.ports.now() + Math.max(1000, error.retryAfterMs);
         await this.#rateLimited(job.jobId, index, token, until);
         return defer('discord_rate_limit', until);
@@ -384,16 +402,19 @@ export class FrontReplySender {
       if (input.outcome !== 'queued') return 'input_refused';
       if (await inputWithdrawn(tx, input.jobId)) return 'input_withdrawn';
       if (this.ports.now() >= job.deadlineAt) return 'input_expired';
-      // 게시자의 발송 시작 기준점(store.dispatchDelivery)과 같은 판정: 철회된 사람, 다른 사람이 맡은 대화.
+      // 게시자의 발송 시작 기준점(store.dispatchDelivery)이 현관 outbox 글(conversation_id NULL)에 내리는 판정과 같다: 철회된 사람, 다른 사람이
+      // 맡은 대화. 현관 글은 conversation_id가 없어 dispatchDelivery의 구독(active)·gap 갈래에 닿지 않으므로 여기서도 보지 않는다.
+      // 두 판정이 같은 답을 내는지는 표 시험이 본다(test/front-reply-sender.test.ts).
       if ((await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [input.actorId])).rows.length) return 'denied';
       const scope = inputScope(input);
       if (scope.kind !== 'channel'
         && (await tx.query('SELECT 1 FROM conversations WHERE id = $1 AND owner_id <> $2', [this.ports.store.scopeId(scope), input.actorId])).rows.length) return 'conversation';
-      const now = this.ports.now();
+      // 남은 lease가 전송 시한과 여유보다 짧으면 lost(놓고 다음 시도가 새로 잡는다).
+      const leaseFloor = this.ports.now() + ADMIT_LEASE_RESERVE_MS;
       const marked = (await tx.query('UPDATE front_reply_pages p SET dispatch_started = true, sent_digest = $4 WHERE p.job_id = $1 AND p.page_index = $2'
         + " AND p.lease_token = $3 AND p.state = 'sending' AND p.lease_until > $5 AND p.external_id IS NULL AND (p.sent_digest IS NULL OR p.sent_digest = $4)"
         + ' AND NOT EXISTS (SELECT 1 FROM front_reply_pages o WHERE o.sent_digest = $4 AND (o.job_id <> p.job_id OR o.page_index <> p.page_index))'
-        + ' RETURNING p.page_index', [job.jobId, index, token, digest, now])).rows.length === 1;
+        + ' RETURNING p.page_index', [job.jobId, index, token, digest, leaseFloor])).rows.length === 1;
       if (!marked) return 'lost';
       // 마지막 await 뒤다. 그 사이 연결이 닫혔으면 표시를 되돌린다(던지면 트랜잭션이 되돌려진다).
       if (!channel.open()) throw new LinkClosed();
@@ -501,10 +522,11 @@ export class FrontReplySender {
     this.ports.log('olive_reply_refused', { job: jobId, reason: code, ...(settled.sent ? { partial: true } : {}) });
   }
 
-  // 기한(입력 원문의 만료)이 지난 열린 답 글. 발송 중(lease 유효)인 쪽이 있으면 그 결과를 기다린다. 결과 모름이 남았으면 front_reply_unresolved,
+  // 기한(입력 원문의 만료)이 지난 열린 답 글. 먼저 결과 모름 쪽을 한 번 대조한다(#lastLook). 발송 중(lease 유효)인 쪽이 있으면 그 결과를 기다린다. 결과 모름이 남았으면 front_reply_unresolved,
   // 일부만 보냈으면 front_reply_partial, 아니면 input_expired. 감독이 다시 내도 받자마자 거절이라 중복이 없다.
   // 확정했거나 이미 확정돼 있으면 true, 발송 중인 쪽을 기다리면 false.
   async #expire(jobId: string): Promise<boolean> {
+    await this.#lastLook(jobId);
     const now = this.ports.now();
     const settled = await this.ports.db.transaction(async tx => {
       const open = (await tx.query("SELECT 1 FROM front_output_jobs WHERE job_id = $1 AND state = 'open' AND deadline_at <= $2 FOR UPDATE", [jobId, now])).rows.length === 1;
@@ -528,7 +550,7 @@ export class FrontReplySender {
   }
 
   // 결과 모름 쪽의 대조. 메시지 ID를 받은 쪽은 그 ID로 확정하고, 없는 쪽은 표식 검색으로만 확정한다. 못 찾으면 다시 보내지 않고 검색 간격을
-  // 늘린다(한정된 검색의 빈손은 없다는 증거가 아니다). 기한이 지나면 sweep이 닫는다.
+  // 늘린다(한정된 검색의 빈손은 없다는 증거가 아니다). 기한이 지나면 #expire가 마지막으로 한 번 대조한 뒤 닫는다.
   async #reconcile(now: number): Promise<void> {
     const rows = (await this.ports.db.query<Record<string, unknown>>('SELECT p.job_id, p.page_index, p.external_id, p.pause_reason, p.pause_count, i.channel_id'
       + ' FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id LEFT JOIN front_input_jobs i ON i.job_id = o.input_job_id'
@@ -538,20 +560,43 @@ export class FrontReplySender {
       const jobId = String(row.job_id);
       const index = num(row.page_index);
       if (typeof row.external_id === 'string') { await this.#resolved(jobId, index, row.external_id); continue; }
-      const rest = this.ports.discord();
-      const channel = typeof row.channel_id === 'string' ? row.channel_id : null;
-      if (!rest || channel === null || await this.ports.store.discordPauseUntil(channel) > now) continue;
-      let found: { id: string } | undefined;
-      try { found = await rest.findDelivery(channel, replyMarker(jobId, index), 'message'); } catch (error) {
-        if (error instanceof RateLimited) { await this.ports.store.recordRateLimit(error, channel); return; }
-        found = undefined;
-      }
-      if (found && DISCORD_ID.test(found.id)) { await this.#resolved(jobId, index, found.id); continue; }
-      const count = row.pause_reason === 'marker_not_found' ? Math.min(num(row.pause_count) + 1, SEARCH_COUNT_MAX) : 1;
-      await this.ports.db.query("UPDATE front_reply_pages SET pause_reason = 'marker_not_found', pause_count = $3, reconcile_after = $4"
-        + " WHERE job_id = $1 AND page_index = $2 AND state = 'unknown' AND external_id IS NULL",
-      [jobId, index, count, now + Math.min(this.#periods.searchMaxMs, this.#periods.retryMinMs * 2 ** (count - 1))]);
+      if (await this.#search(jobId, index, row, now) === 'rate') return;
     }
+  }
+
+  // 기한 거절 직전의 대조. 대조 박자는 기한 전 쪽만 보므로, 기한 직전에 결과 모름이 된 쪽은 이것이 없으면 한 번도 찾지 않고 닫힌다.
+  // 받은 ID가 있는 쪽은 그 ID로 확정하고, 없는 쪽은 아직 한 번도 찾지 않았을 때만 표식으로 한 번 찾는다(이미 찾은 쪽은 반복하지 않는다).
+  // 함정: Discord READY 전이거나 일시정지·429면 찾지 못한 채 닫힌다(기한 뒤 작업을 열어 두지 않는다).
+  async #lastLook(jobId: string): Promise<void> {
+    const now = this.ports.now();
+    const rows = (await this.ports.db.query<Record<string, unknown>>('SELECT p.page_index, p.external_id, p.pause_reason, p.pause_count, i.channel_id'
+      + ' FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id LEFT JOIN front_input_jobs i ON i.job_id = o.input_job_id'
+      + " WHERE p.job_id = $1 AND p.state = 'unknown' AND o.state = 'open' ORDER BY p.page_index", [jobId])).rows;
+    for (const row of rows) {
+      const index = num(row.page_index);
+      if (typeof row.external_id === 'string') { await this.#resolved(jobId, index, row.external_id); continue; }
+      if (row.pause_reason === 'marker_not_found') continue;
+      if (await this.#search(jobId, index, row, now) === 'rate') return;
+    }
+  }
+
+  // 외부 ID 없는 결과 모름 쪽의 표식 검색 한 번. 찾으면 그 ID로 확정, 못 찾으면 다시 보내지 않고 검색 간격을 늘린다.
+  // Discord READY 전·일시정지 중이면 찾지 않는다. 429면 'rate'(이 박자의 검색을 멈춘다).
+  async #search(jobId: string, index: number, row: Record<string, unknown>, now: number): Promise<'done' | 'rate'> {
+    const rest = this.ports.discord();
+    const channel = typeof row.channel_id === 'string' ? row.channel_id : null;
+    if (!rest || channel === null || await this.ports.store.discordPauseUntil(channel) > now) return 'done';
+    let found: { id: string } | undefined;
+    try { found = await rest.findDelivery(channel, replyMarker(jobId, index), 'message'); } catch (error) {
+      if (error instanceof RateLimited) { await this.ports.store.recordRateLimit(error, channel); return 'rate'; }
+      found = undefined;
+    }
+    if (found && DISCORD_ID.test(found.id)) { await this.#resolved(jobId, index, found.id); return 'done'; }
+    const count = row.pause_reason === 'marker_not_found' ? Math.min(num(row.pause_count) + 1, SEARCH_COUNT_MAX) : 1;
+    await this.ports.db.query("UPDATE front_reply_pages SET pause_reason = 'marker_not_found', pause_count = $3, reconcile_after = $4"
+      + " WHERE job_id = $1 AND page_index = $2 AND state = 'unknown' AND external_id IS NULL",
+    [jobId, index, count, now + Math.min(this.#periods.searchMaxMs, this.#periods.retryMinMs * 2 ** (count - 1))]);
+    return 'done';
   }
   async #resolved(jobId: string, index: number, externalId: string): Promise<void> {
     this.#counts.reconciled++;
