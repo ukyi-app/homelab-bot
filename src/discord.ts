@@ -733,6 +733,11 @@ export function markedContent(content: string, marker: string): string {
   const data = jsonBody(content);
   return data === undefined ? `${content}\n-# ref:${marker}` : JSON.stringify({ ref: marker, data });
 }
+// markedContent가 표식 밖에 싣는 본문. JSON으로 읽히면 다시 직렬화한 글이라 저장한 글과 다를 수 있다(게시 직전 검사가 둘을 견준다).
+function shownContent(content: string): string {
+  const data = jsonBody(content);
+  return data === undefined ? content : JSON.stringify(data);
+}
 // 옛 꼬리(`[ref:<marker>]`)도 찾는다. 배포 전에 보낸 글이 unknown으로 남아 있을 수 있어서다.
 export function hasMarker(content: string, marker: string): boolean {
   if (content.endsWith(`\n-# ref:${marker}`) || content.endsWith(`[ref:${marker}]`)) return true;
@@ -832,7 +837,9 @@ export class DiscordPublisher {
       const payload = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker));
       // 공개 검사는 이 행을 인가한 그 정책의 표식으로 한다. 결과는 같은 판에 묶여, 보내기 전에 판이 바뀌면 다시 검사된다.
       // 저장된 라벨(safe_summary)은 통과 근거가 아니다. 걸리면 blocked이고 사유 코드만 감사에 남는다.
-      const check = checkOutbound(payload, { policyRevision: row.policy_revision, scan: discordScan(policy, await this.wholeMessage(row)) });
+      const pages = await this.storedPages(row);
+      const check = checkOutbound(payload, { policyRevision: row.policy_revision, scan: discordScan(policy, pages.length > 1 ? pages.join('') : undefined,
+        pages.map(stored => ({ stored, shown: shownContent(stored) }))) });
       // authorized() 뒤의 대기 사이에 커밋된 /revoke·구독 끄기는 여기서 막힌다(발송 시작 기준점, store.dispatchDelivery).
       const dispatch = await this.store.dispatchDelivery(row);
       if (dispatch === 'gap') throw new HistoryGap();
@@ -885,13 +892,12 @@ export class DiscordPublisher {
       wire: this.rest,
     });
   }
-  // 여러 쪽으로 나뉜 글(같은 message_key)의 모든 쪽을 차례대로 이은 원래 본문. 쪽은 원래 본문을 자른 조각이라 빈 문자열로 이으면 되살아난다.
-  // 모든 쪽이 같은 전체를 보므로 한 쪽이 걸리면 그 글의 모든 쪽이 막힌다. 한 쪽짜리 글은 undefined다.
-  private async wholeMessage(row: Delivery): Promise<string | undefined> {
-    if (row.payload.kind !== 'message') return;
-    const pages = (await this.store.db.query<{ content: string }>(`SELECT payload->>'content' AS content FROM outbox
-      WHERE message_key=$1 ORDER BY page_index`, [row.message_key])).rows;
-    return pages.length > 1 ? pages.map(page => page.content).join('') : undefined;
+  // 같은 글(같은 message_key)의 저장한 쪽을 차례대로. 쪽은 원래 본문을 자른 조각이라 빈 문자열로 이으면 되살아난다.
+  // 모든 쪽이 같은 쪽 목록을 보므로 한 쪽이 걸리면 그 글의 모든 쪽이 막힌다. 스레드 행은 빈 목록이다.
+  private async storedPages(row: Delivery): Promise<string[]> {
+    if (row.payload.kind !== 'message') return [];
+    return (await this.store.db.query<{ content: string }>(`SELECT payload->>'content' AS content FROM outbox
+      WHERE message_key=$1 ORDER BY page_index`, [row.message_key])).rows.map(page => page.content);
   }
   private async laterPageButtons(row: Delivery): Promise<OutboxButton[] | undefined> {
     if (row.payload.kind !== 'message') return;
