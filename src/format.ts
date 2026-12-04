@@ -15,19 +15,41 @@ export function messagePages(content: string, lastPage = PAGE_SIZE): string[] {
   if (Array.isArray(list)) {
     if (content.length <= PAGE_SIZE) return [content];
     const pages: string[] = [];
-    let page: unknown[] = [];
-    for (const item of list) {
-      if (JSON.stringify([item]).length > PAGE_SIZE) throw new Error('message_item_too_large');
-      if (JSON.stringify([...page, item]).length > PAGE_SIZE) { pages.push(JSON.stringify(page)); page = []; }
+    let page: string[] = [];
+    const joined = (items: string[]) => `[${items.join(',')}]`;
+    for (const item of arrayItems(content)) {
+      if (joined([item]).length > PAGE_SIZE) throw new Error('message_item_too_large');
+      if (joined([...page, item]).length > PAGE_SIZE) { pages.push(joined(page)); page = []; }
       page.push(item);
     }
-    if (page.length) pages.push(JSON.stringify(page));
+    if (page.length) pages.push(joined(page));
     return pages;
   }
   const tail = lastPage < PAGE_SIZE ? lastParagraph(content, lastPage) : 0;
   const pages = textPages(content, PAGE_SIZE, tail);
   const last = pages.pop()!;
   return [...pages, ...textPages(last, Math.min(PAGE_SIZE, lastPage), tail)];
+}
+// 배열로 읽힌 JSON 원문을 최상위 항목의 원문 조각으로 나눈다. 다시 직렬화하지 않는다: 직렬화하면 `\u0040` 같은 이스케이프가
+// 풀려 글을 만든 쪽이 검사한 원문에 없던 글자가 쪽에 생긴다. 게시 직전 검사(discordScan)가 저장한 쪽과 실릴 글을 견주려면
+// 쪽이 원문 조각이어야 한다. JSON.parse를 통과한 글에만 부른다(따옴표 밖의 괄호·쉼표만 구조로 본다).
+function arrayItems(content: string): string[] {
+  const items: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let start = 0;
+  for (let at = 0; at < content.length; at++) {
+    const char = content[at];
+    if (quoted) {
+      if (char === '\\') at++;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === '[' || char === '{') { if (depth++ === 0) start = at + 1; }
+    else if (char === ']' || char === '}') { if (--depth === 0) items.push(content.slice(start, at)); }
+    else if (char === ',' && depth === 1) { items.push(content.slice(start, at)); start = at + 1; }
+  }
+  // 빈 배열([])의 빈 조각만 빠진다. 항목은 JSON 값이라 공백을 뺀 뒤 비지 않는다.
+  return items.map(item => item.trim()).filter(item => item !== '');
 }
 // 끝 단락의 길이. 빈 줄이 없거나 단락이 한 쪽(size)보다 길거나 앞이 공백뿐이면 0(지키지 않는다).
 function lastParagraph(content: string, size: number): number {

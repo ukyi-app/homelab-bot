@@ -289,6 +289,13 @@ const SECRET_PATTERNS = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}
 const METADATA_PATTERNS = [/(?<![0-9a-f])\d{17,20}(?![0-9a-f])/, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/, /(?:^|[^A-Za-z0-9_])\/(?:home|Users|root)\//,
   /\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, /\b192\.168\.\d{1,3}\.\d{1,3}\b/, /\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b/];
 const stripInvisible = (text: string) => text.replace(/\p{Cf}/gu, '');
+// after에서 메타데이터 꼴에 맞는 조각 가운데 before(보이지 않는 글자를 뺀 원문)에 그대로 없는 것이 있는가.
+// 같은 글을 다른 꼴로 바꿔 실을 때(이스케이프를 푸는 재직렬화) 바꾸면서 생긴 꼴만 가려내는 데 쓴다.
+export function newMetadata(before: string, after: string): boolean {
+  const visible = stripInvisible(before);
+  return METADATA_PATTERNS.some(pattern => [...stripInvisible(after).matchAll(new RegExp(pattern.source, `${pattern.flags}g`))]
+    .some(match => !visible.includes(match[0])));
+}
 // 문자열 연결로 쪼갠 토큰을 잇는다. 점·콜론은 남겨 호스트·IP 형태를 유지한다.
 const joinPieces = (text: string) => text.replace(/["'`+,\s\\]+/g, '');
 const alnumOnly = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
