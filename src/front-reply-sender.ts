@@ -168,10 +168,7 @@ export class FrontReplySender {
   // 정리 박자. 연결과 무관하다. 늘 false(main.ts가 REPLY_SWEEP_MS 간격으로 돌린다).
   async sweep(): Promise<boolean> {
     const now = this.ports.now();
-    // lease 지난 쪽: 발송을 시작했으면 Discord에 닿았을 수 있어 결과 모름, 아니면 다시 잡을 수 있게 pending(게시자 expire와 같은 규칙).
-    await this.ports.db.query("UPDATE front_reply_pages SET state = CASE WHEN dispatch_started THEN 'unknown' ELSE 'pending' END,"
-      + ' available_at = CASE WHEN dispatch_started THEN $1 ELSE available_at END, lease_token = NULL, lease_until = NULL'
-      + " WHERE state = 'sending' AND lease_until <= $1", [now]);
+    await this.#lapse(now);
     const expired = (await this.ports.db.query<{ job_id: string }>("SELECT job_id FROM front_output_jobs WHERE state = 'open' AND action = 'reply_candidate'"
       + ' AND deadline_at <= $1 ORDER BY deadline_at, job_id LIMIT 32', [now])).rows;
     for (const { job_id: jobId } of expired) await this.#expire(jobId);
@@ -522,12 +519,24 @@ export class FrontReplySender {
     this.ports.log('olive_reply_refused', { job: jobId, reason: code, ...(settled.sent ? { partial: true } : {}) });
   }
 
+  // lease 지난 발송 중 쪽: 발송을 시작했으면 Discord에 닿았을 수 있어 결과 모름, 아니면 다시 잡을 수 있게 pending(게시자 expire와 같은 규칙).
+  // jobId를 주면 그 작업의 쪽만 돌린다.
+  async #lapse(now: number, jobId?: string): Promise<void> {
+    await this.ports.db.query("UPDATE front_reply_pages SET state = CASE WHEN dispatch_started THEN 'unknown' ELSE 'pending' END,"
+      + ' available_at = CASE WHEN dispatch_started THEN $1 ELSE available_at END, lease_token = NULL, lease_until = NULL'
+      + " WHERE state = 'sending' AND lease_until <= $1" + (jobId === undefined ? '' : ' AND job_id = $2'), jobId === undefined ? [now] : [now, jobId]);
+  }
+
   // 기한(입력 원문의 만료)이 지난 열린 답 글. 먼저 결과 모름 쪽을 한 번 대조한다(#lastLook). 발송 중(lease 유효)인 쪽이 있으면 그 결과를 기다린다. 결과 모름이 남았으면 front_reply_unresolved,
   // 일부만 보냈으면 front_reply_partial, 아니면 input_expired. 감독이 다시 내도 받자마자 거절이라 중복이 없다.
   // 확정했거나 이미 확정돼 있으면 true, 발송 중인 쪽을 기다리면 false.
+  // 함정: 발송 루프와 정리 박자는 따로 돌아 이 함수가 정리 박자의 lease 정리보다 먼저 올 수 있다. 전송 뒤 결과를 적지 못해 sending에 남은 쪽은
+  // 대조(unknown만 본다)를 거치지 않고 닫혀 실제 메시지가 있어도 거절로 굳으므로, 대조 전에 이 작업의 쪽에 같은 lease 규칙을 먼저 건다.
+  // 확정도 같은 시각으로 lease를 본다: 시각을 다시 읽으면 그 사이 lease가 지난 쪽이 대조 없이 닫힌다(그 쪽은 기다림으로 남아 다음에 돌린다).
   async #expire(jobId: string): Promise<boolean> {
-    await this.#lastLook(jobId);
     const now = this.ports.now();
+    await this.#lapse(now, jobId);
+    await this.#lastLook(jobId);
     const settled = await this.ports.db.transaction(async tx => {
       const open = (await tx.query("SELECT 1 FROM front_output_jobs WHERE job_id = $1 AND state = 'open' AND deadline_at <= $2 FOR UPDATE", [jobId, now])).rows.length === 1;
       if (!open) return 'gone' as const;

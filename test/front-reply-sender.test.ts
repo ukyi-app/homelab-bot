@@ -767,6 +767,45 @@ test('결과 모름: 전송 뒤 DB가 잠깐 끊겨 sending에 남으면, 감독
   assert.equal(s.discord.messages.length, 1);
 });
 
+// 전송 뒤 DB가 끊겨 결과를 적지 못한 쪽(sending·발송 시작)을 남긴 채 입력 기한과 lease가 모두 지나고, 발송 루프가 정리 박자보다 먼저 돈다.
+// wire는 Discord 쪽 결과: ok는 메시지가 생기고 응답이 오며, fail은 닿은 뒤 실패해 메시지가 없다.
+async function strandedPastDeadline(s: Setup, wire: 'ok' | 'fail'): Promise<void> {
+  let down = false;
+  const flaky: Database = { query: (sql, p) => down ? Promise.reject(new Error('connection terminated')) : s.spy.query(sql, p),
+    transaction: (fn, deadline) => down ? Promise.reject(new Error('connection terminated')) : s.spy.transaction(fn, deadline) };
+  const realWire = s.discord.wire.bind(s.discord);
+  s.discord.wire = async (method, path, body) => { try { return await realWire(method, path, body); } finally { down = true; } };
+  s.discord.next = wire === 'fail' ? 'fail' : undefined;
+  const sender = new FrontReplySender({ db: flaky, link: s.link, gate: s.gate, store: s.store, discord: () => s.discord, now: () => s.clock.t, log: () => {} });
+  await assert.rejects(sender.step());
+  down = false;
+  s.discord.wire = realWire;
+  assert.deepEqual((await pageRows(s)).map(p => [p.state, p.dispatch_started]), [['sending', true]]);
+  s.clock.t = Math.max(s.queued.expiresAt, s.clock.t + REPLY_SENDER_PERIODS.leaseMs) + 1;
+  assert.equal(await s.sender.step(), true);
+}
+async function assertStrandedFound(s: Setup): Promise<void> {
+  await strandedPastDeadline(s, 'ok');
+  assert.deepEqual([(await job(s)).state, (await job(s)).outcome, (await job(s)).refusal], ['confirmed', 'posted', null]);
+  assert.deepEqual((await pageRows(s)).map(p => [p.state, p.external_id]), [['sent', s.discord.messages[0]!.id]]);
+  assert.deepEqual(s.discord.searches, [replyMarker(s.x.job.job_id, 0)]);
+  assert.deepEqual([s.discord.messages.length, s.link.fetches.length], [1, 1]);
+}
+async function assertStrandedMissing(s: Setup): Promise<void> {
+  await strandedPastDeadline(s, 'fail');
+  assert.deepEqual(s.discord.searches, [replyMarker(s.x.job.job_id, 0)]);
+  assert.deepEqual([(await pageRows(s))[0]!.state, (await job(s)).outcome, (await job(s)).refusal], ['blocked', 'refused', 'front_reply_unresolved']);
+  assert.deepEqual([s.discord.messages.length, s.link.fetches.length], [0, 1]);
+}
+
+test('결과 모름: 전송 뒤 결과를 적지 못해 sending에 남은 쪽은 기한·lease가 모두 지난 뒤 발송 루프가 먼저 돌아도 표식으로 한 번 찾아 sent → posted(다시 보내지 않음)', async () => {
+  await assertStrandedFound(await setup());
+});
+
+test('결과 모름: 같은 꼴에서 메시지가 실제로 없으면 표식으로 한 번 찾은 뒤 쪽 blocked·작업 refused(front_reply_unresolved), Discord 쓰기 0', async () => {
+  await assertStrandedMissing(await setup());
+});
+
 test('429: 발송 중 쪽은 같은 UPDATE에서 pending·발송 시작 거짓·discord_rate_limit·pause_count+1·available_at 뒤로, 같은 바이트로 다시 보낸다', async () => {
   const s = await setup();
   s.discord.next = 'rate';
@@ -1049,6 +1088,13 @@ test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바
     const many = await setup({ database, bytes: b04(`[${Array(3273).fill('1e20').join(',')}]`) });
     await many.sender.step();
     assert.deepEqual([(await job(many)).refusal, (await pageRows(many)).length, many.link.fetches.length], ['front_reply_too_many_pages', 0, 1]);
+  });
+});
+
+test('실제 PostgreSQL: 전송 뒤 sending에 남은 쪽이 기한·lease 뒤 발송 루프에서 먼저 만나도 표식 대조를 거친다(있으면 posted, 없으면 front_reply_unresolved)', realPg, async () => {
+  await withRealPg(async database => {
+    await assertStrandedFound(await setup({ database }));
+    await assertStrandedMissing(await setup({ database }));
   });
 });
 
