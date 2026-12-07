@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { scanPublicText } from './change-publication.js';
+import { newMetadata, scanPublicText } from './change-publication.js';
 import { PolicyUnavailable } from './contracts.js';
 import type { PublicScan } from './outbound.js';
 import type { Policy } from './policy.js';
@@ -57,13 +57,17 @@ function scanMarkers(policy: MarkerPolicy): string[] {
 // 게시 직전 검사(발송 한 길 checkOutbound의 scan). 나갈 바이트를 다시 푼 모든 문자열을 하나씩 본다.
 // 메타데이터 꼴은 보지 않는다: 본문의 구조 칸(답장 대상, 호출할 사용자)에 Discord ID(긴 숫자)가 늘 들어간다.
 // whole은 여러 쪽으로 나뉜 글의 모든 쪽을 이은 원래 본문이다. 쪽마다 보면 쪽 경계에 걸친 값이 두 글로 나뉘어 지나간다.
-export function discordScan(policy: MarkerPolicy, whole?: string): PublicScan {
+// pages는 그 글의 저장한 쪽마다 실제로 실릴 본문(shown)을 짝지은 것이다. 게시 표식은 JSON으로 읽히는 쪽을 다시 직렬화해
+// 싣는데(discord.ts markedContent), 그때 `\u0040` 같은 이스케이프가 풀려 글을 만든 쪽의 검사(대화 답의 chatReplyRisk 등)가 본
+// 원문에 없던 이메일·사설 IP·홈 경로 꼴이 생길 수 있다. 풀리면서 생긴 꼴만 막는다. 저장한 쪽에 이미 있던 꼴은 글을 만든 쪽의 기준을 따른다.
+// 비밀 꼴과 표식은 texts가 이미 풀린 글이라 위 검사가 본다. 한 쪽이라도 걸리면 그 글의 모든 쪽이 막힌다(whole과 같다).
+export function discordScan(policy: MarkerPolicy, whole?: string, pages: readonly { stored: string; shown: string }[] = []): PublicScan {
   const list = scanMarkers(policy);
   return texts => {
     for (const text of whole === undefined ? texts : [...texts, whole]) {
       const reason = common(text, list);
       if (reason) return reason;
     }
-    return null;
+    return pages.some(page => newMetadata(page.stored, page.shown)) ? 'metadata_sensitive' : null;
   };
 }
