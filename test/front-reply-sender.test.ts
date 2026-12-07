@@ -6,6 +6,7 @@ import * as tls from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import type { PGlite } from '@electric-sql/pglite';
+import { newMetadata } from '../src/change-publication.js';
 import { Denied, DiscordRejected, RateLimited } from '../src/contracts.js';
 import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
@@ -490,19 +491,31 @@ test('쪽 수: 900자 줄 18개(B-F04 16,251바이트)는 쪽 행 18개를 차�
   assert.ok(messagePages(full).length <= MAX_REPLY_PAGES, String(messagePages(full).length));
 });
 
-test('쪽 수 관문: [1e20,…] 3,273개(16,383바이트, 41쪽)는 쪽 행 0으로 refused(front_reply_too_many_pages)이고 조회는 그 한 번뿐이다', async () => {
+test('쪽 수 관문: 원문 조각 쪽 나누기에서 16,384바이트 안의 글은 32쪽에 닿지 않는다(배열 최악 18쪽). [1e20,…] 3,273개(16,383바이트)는 원문 조각 10쪽으로 posted이고 조회는 그 한 번뿐이다', async () => {
+  // 쪽 수 관문(front_reply_too_many_pages)은 지금 바이트 상한에서 닿는 입력이 없다. 상한을 올려 아래 상수 단언이 깨지면 관문을 끝까지 도는 시험을 다시 둔다.
   const text = `[${Array(3273).fill('1e20').join(',')}]`;
   const bytes = b04(text);
   assert.equal(bytes.length, 16_383);
-  assert.equal(messagePages(text).length, 41);
+  const pages = messagePages(text);
+  assert.equal(pages.length, 10);
+  // 쪽은 원문 조각이다. 다시 직렬화하면 1e20이 21자 숫자가 되어 41쪽이 된다.
+  assert.equal(pages.some(page => page.includes('100000000000000000000')), false);
+  assert.equal(pages.flatMap(page => JSON.parse(page) as number[]).length, 3273);
   const s = await setup({ bytes });
   await s.sender.step();
   s.clock.t += 120_000;
   await drain(s);
-  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal, (await job(s)).page_count], ['refused', 'front_reply_too_many_pages', null]);
-  assert.equal((await pageRows(s)).length, 0);
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal, (await job(s)).page_count], ['posted', null, 10]);
+  assert.equal((await pageRows(s)).length, 10);
   assert.equal(s.link.fetches.length, 1);
-  assert.equal(s.discord.messages.length, 0);
+  assert.deepEqual(s.discord.messages.map(m => m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, '')), pages);
+  // 상수 시험: 배열 길의 최악(두 항목이 한 쪽에 들지 않는 899자 항목)으로 16,384바이트를 채워도 쪽 수 ≤ MAX_REPLY_PAGES.
+  const item = `"${'a'.repeat(897)}"`;
+  let count = 1;
+  while (b04(`[${Array(count + 1).fill(item).join(',')}]`).length <= REPLY_MAX_BYTES) count++;
+  const worst = messagePages(`[${Array(count).fill(item).join(',')}]`);
+  assert.deepEqual([count, worst.length], [18, 18]);
+  assert.ok(worst.length <= MAX_REPLY_PAGES);
 });
 
 test('쪽: 공백으로 1,800자를 넘긴 빈 JSON 배열은 쪽이 0개라 쪽 행 0으로 refused(reply_malformed)이고 조회는 그 한 번뿐이다', async () => {
@@ -894,21 +907,27 @@ test('크기·조립: total > 16,384면 첫 조각 뒤 더 묻지 않고 refused
   assert.equal(pieces.discord.messages[0]!.body.content.startsWith(VECTOR_TEXT), true);
 });
 
-test('공개 검사: 긴 JSON 배열에 이스케이프로 숨긴 이메일은 쪽 나누기에서 풀리므로 쪽마다 다시 보아 refused(public_check), Discord 쓰기 0, 글자 누출 0', async () => {
-  // 글자 그대로의 역슬래시-u 이스케이프. 글 전체 검사에는 @가 없고, 쪽 나누기가 배열을 풀어 다시 직렬화하면 @가 된다.
+test('공개 검사: 긴 JSON 배열에 이스케이프로 숨긴 이메일은 쪽(원문 조각)에서도 풀리지 않고 표식은 꼬리 꼴이라, Discord에 쓰인 바이트를 풀어도 이메일 0이고 글자는 매개변수·기록에 0', async () => {
+  // 글자 그대로의 역슬래시-u 이스케이프. 쪽 나누기나 표식 붙이기가 다시 직렬화하면 @가 된다(게시자의 markedContent가 그렇게 싣는다).
   const text = `["mail-QZ9\\u0040example.com",${Array(10).fill(`"${'word '.repeat(40).trim()}"`).join(',')}]`;
   assert.equal(text.includes('@'), false);
   assert.ok(text.length > 1_800);
-  assert.ok(messagePages(text).join('').includes('mail-QZ9@example.com'));
-  // 글 전체 검사는 지나고(새 쪽 검사가 막는 것임을 고정), 풀린 쪽은 걸린다.
+  const pages = messagePages(text);
+  assert.ok(pages.length > 1);
+  assert.ok(pages[0]!.includes('mail-QZ9\\u0040example.com'));
   const policy = await new FakeGate().authorize();
   assert.equal(freeTextRisk(text, policy), null);
-  assert.ok(messagePages(text).some(page => freeTextRisk(page, policy) !== null));
+  assert.deepEqual(pages.map(page => freeTextRisk(page, policy)), pages.map(() => null));
   const s = await setup({ bytes: b04(text) });
   await s.sender.step();
-  assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal, (await job(s)).page_count], ['refused', 'public_check', null]);
-  assert.equal((await pageRows(s)).length, 0);
-  assert.equal(s.discord.messages.length, 0);
+  assert.deepEqual([(await job(s)).outcome, (await job(s)).page_count, s.discord.messages.length], ['posted', pages.length, pages.length]);
+  // Discord가 받은 바이트를 Discord처럼 풀어 실린 본문을 본다. 쪽 + 꼬리 표식 그대로이고, 게시자의 게시 직전 대조(newMetadata)로도 새 꼴 0이다.
+  const shown = s.discord.messages.map(m => (JSON.parse(m.bytes) as { content: string }).content);
+  assert.deepEqual(shown.map(content => content.replace(/\n-# ref:[0-9a-f]{24}$/, '')), pages);
+  assert.deepEqual(shown.map((content, i) => newMetadata(pages[i]!, content)), pages.map(() => false));
+  assert.deepEqual(shown.map(content => freeTextRisk(content, policy)), pages.map(() => null));
+  assert.ok(shown[0]!.includes('mail-QZ9\\u0040example.com'));
+  assert.equal(s.discord.messages.some(m => m.bytes.includes('@')), false);
   const leaked = JSON.stringify([s.params, s.logs]);
   for (const needle of ['mail-QZ9', 'example.com']) assert.equal(leaked.includes(needle), false, needle);
 });
@@ -1075,7 +1094,7 @@ async function withRealPg(run: (database: Database) => Promise<void>): Promise<v
     await admin.end();
   }
 }
-test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바이트로 posted, 결과 모름 → 표식으로 확정(다시 보내지 않음), 41쪽 글·빈 배열 글은 쪽 행 0으로 거절', realPg, async () => {
+test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바이트로 posted, 결과 모름 → 표식으로 확정(다시 보내지 않음), 16,384바이트 안 최다 쪽(18쪽) 배열 글은 쪽 행 18로 posted, 빈 배열 글은 쪽 행 0으로 거절', realPg, async () => {
   await withRealPg(async database => {
     const rate = await setup({ database });
     rate.discord.next = 'rate';
@@ -1099,9 +1118,10 @@ test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바
     lost.clock.t += 5_000;
     await drain(lost);
     assert.deepEqual([lost.discord.messages.length, (await job(lost)).outcome], [3, 'posted']);
-    const many = await setup({ database, bytes: b04(`[${Array(3273).fill('1e20').join(',')}]`) });
-    await many.sender.step();
-    assert.deepEqual([(await job(many)).refusal, (await pageRows(many)).length, many.link.fetches.length], ['front_reply_too_many_pages', 0, 1]);
+    // 16,384바이트 안 최다 쪽(배열 최악 18쪽)도 034의 page_count CHECK(1~32) 안이다.
+    const most = await setup({ database, bytes: b04(`[${Array(18).fill(`"${'a'.repeat(897)}"`).join(',')}]`) });
+    await most.sender.step();
+    assert.deepEqual([(await job(most)).outcome, (await job(most)).page_count, (await pageRows(most)).length, most.link.fetches.length], ['posted', 18, 18, 1]);
     const none = await setup({ database, bytes: b04(`[${' '.repeat(1800)}]`) });
     await none.sender.step();
     assert.deepEqual([(await job(none)).refusal, (await pageRows(none)).length, none.link.fetches.length], ['reply_malformed', 0, 1]);

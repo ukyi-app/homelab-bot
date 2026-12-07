@@ -273,9 +273,12 @@ export class FrontReplySender {
       return refuse('reply_malformed');
     }
     // 쪽 수 관문은 쪽 행을 쓰기 전이다. 넘는 글은 확정 거절이라 같은 작업으로 다시 묻지 않는다(CHECK는 받침일 뿐이다).
+    // 함정: 지금 바이트 상한(REPLY_MAX_BYTES)에서는 닿지 않는다. 쪽 나누기는 이웃한 두 쪽을 합치면 1,800자를 넘게 자르므로 16,384바이트 글은
+    // 많아야 19쪽이다(시험이 배열·일반 글의 최악 18쪽을 본다). 상한을 올리면 닿는다.
     if (texts.length > MAX_REPLY_PAGES) return refuse('front_reply_too_many_pages');
-    // 쪽 나누기는 긴 JSON 배열을 풀어 다시 직렬화하므로 이스케이프가 풀린다(\u0040 → @). 위 글 전체 검사를 지난 값이 쪽에서 드러날 수 있어
-    // 실제로 보낼 쪽마다 같은 기준(메타데이터 꼴 포함)으로 다시 본다. 아래 discordScan은 메타데이터 꼴을 보지 않는다.
+    // 실제로 보낼 쪽마다 대화 답과 같은 기준(메타데이터 꼴 포함)으로 다시 본다. 쪽은 글의 원문 조각이지만(긴 JSON 배열도 다시 직렬화하지
+    // 않는다) 배열 쪽은 괄호·쉼표를 다시 붙이고 항목 사이 공백을 빼 글 전체와 같은 글자열이 아니다. 쪽 나누기(format.ts, 게시자와 함께 씀)가
+    // 원문 조각만 낸다는 데 기대지 않고 나갈 쪽 그대로를 본다. 아래 discordScan은 메타데이터 꼴을 보지 않는다.
     for (const page of texts) {
       try { risk = freeTextRisk(page, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
       if (risk !== null) return refuse('public_check');
@@ -287,7 +290,7 @@ export class FrontReplySender {
       // 같은 digest면 같은 바이트지만, 봇을 새 판으로 올리는 사이 쪽 나누기가 바뀌면 경계가 달라진다. 앞 쪽과 이어지지 않는 쪽은 보내지 않는다.
       return refuse('page_mismatch');
     }
-    // 배열 꼴 글은 보내는 바이트가 검사한 글과 다르므로 쪽을 이은 글도 본다(게시자의 여러 쪽 글과 같은 꼴).
+    // 여러 쪽 글은 쪽을 이은 글도 본다. 쪽마다만 보면 쪽 경계에 걸친 표식·비밀 꼴이 두 글로 나뉘어 지나간다(게시자의 여러 쪽 글과 같은 꼴).
     const scan = discordScan(policy, texts.length > 1 ? texts.join('') : undefined);
     const states = job.pageCount === null ? texts.map(() => 'pending') : pages.map(page => page.state);
     for (let index = 0; index < texts.length; index++) {
@@ -317,7 +320,9 @@ export class FrontReplySender {
     if (!claimed) return defer('page_busy');
     const marker = replyMarker(job.jobId, index);
     const first = index === 0;
-    // 표식은 늘 꼬리 꼴로 붙인다. 게시자의 markedContent는 JSON처럼 보이는 글을 {ref,data}로 감싸는데 모델 글은 그럴 수 있다.
+    // 표식은 늘 꼬리 꼴로 붙인다. 게시자의 markedContent는 JSON으로 읽히는 글을 {ref,data}로 감싸 다시 직렬화하는데, 모델 글은 그럴 수 있고
+    // 다시 직렬화하면 `\u0040` 같은 이스케이프가 풀려 위 공개 검사가 본 쪽에 없던 이메일·사설 IP·홈 경로 꼴이 실린다. 꼬리 꼴이면 실리는
+    // 본문은 검사한 쪽 그대로라 게시자처럼 저장한 쪽과 실릴 글을 견주는 검사(discordScan의 pages)가 필요 없다.
     // 원래 메시지 답장·답장 알림 끔은 첫 쪽에만 건다. 원래 메시지가 지워졌으면 Discord가 일반 글로 게시한다.
     const body: DiscordMessageBody = { content: `${text}\n-# ref:${marker}`, nonce: marker, enforce_nonce: true,
       allowed_mentions: first ? { parse: [], replied_user: false } : { parse: [] },
