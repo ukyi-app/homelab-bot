@@ -265,6 +265,13 @@ export class FrontReplySender {
       if (error instanceof Error && error.message === 'message_item_too_large') return refuse('front_reply_item_too_large');
       throw error;
     }
+    // 쪽이 0개인 글은 JSON 공백으로 1,800자를 넘긴 빈 배열('[' + 공백 + ']')뿐이다. 빈 text(해석기의 empty)와 같은 내용 결함으로 보고
+    // 쪽 행을 쓰기 전에 확정 거절한다. 그대로 두면 #recordPages가 034의 page_count CHECK(1~32)에 걸려 던지고, step이 그 예외를
+    // gate_unreadable로 미뤄 기한까지 같은 글을 거듭 묻는다.
+    if (texts.length === 0) {
+      this.ports.log('olive_reply_content_rejected', { job: job.jobId, fault: 'empty' });
+      return refuse('reply_malformed');
+    }
     // 쪽 수 관문은 쪽 행을 쓰기 전이다. 넘는 글은 확정 거절이라 같은 작업으로 다시 묻지 않는다(CHECK는 받침일 뿐이다).
     if (texts.length > MAX_REPLY_PAGES) return refuse('front_reply_too_many_pages');
     // 쪽 나누기는 긴 JSON 배열을 풀어 다시 직렬화하므로 이스케이프가 풀린다(\u0040 → @). 위 글 전체 검사를 지난 값이 쪽에서 드러날 수 있어

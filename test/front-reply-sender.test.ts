@@ -505,6 +505,20 @@ test('쪽 수 관문: [1e20,…] 3,273개(16,383바이트, 41쪽)는 쪽 행 0�
   assert.equal(s.discord.messages.length, 0);
 });
 
+test('쪽: 공백으로 1,800자를 넘긴 빈 JSON 배열은 쪽이 0개라 쪽 행 0으로 refused(reply_malformed)이고 조회는 그 한 번뿐이다', async () => {
+  for (const text of [`[${' '.repeat(1800)}]`, `[${'\n'.repeat(900)}${'\t'.repeat(900)}]`]) {
+    assert.deepEqual(messagePages(text), []);
+    const s = await setup({ bytes: b04(text) });
+    await s.sender.step();
+    s.clock.t += 120_000;
+    await drain(s);
+    assert.deepEqual([(await job(s)).outcome, (await job(s)).refusal, (await job(s)).page_count], ['refused', 'reply_malformed', null]);
+    assert.equal((await pageRows(s)).length, 0);
+    assert.equal(s.link.fetches.length, 1);
+    assert.equal(s.discord.messages.length, 0);
+  }
+});
+
 test('쪽: 항목 하나가 1,800자를 넘는 JSON 배열은 refused(front_reply_item_too_large)', async () => {
   const s = await setup({ bytes: b04(JSON.stringify(['word '.repeat(380)])) });
   await s.sender.step();
@@ -1061,7 +1075,7 @@ async function withRealPg(run: (database: Database) => Promise<void>): Promise<v
     await admin.end();
   }
 }
-test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바이트로 posted, 결과 모름 → 표식으로 확정(다시 보내지 않음), 41쪽 글은 쪽 행 0으로 거절', realPg, async () => {
+test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바이트로 posted, 결과 모름 → 표식으로 확정(다시 보내지 않음), 41쪽 글·빈 배열 글은 쪽 행 0으로 거절', realPg, async () => {
   await withRealPg(async database => {
     const rate = await setup({ database });
     rate.discord.next = 'rate';
@@ -1088,6 +1102,9 @@ test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바
     const many = await setup({ database, bytes: b04(`[${Array(3273).fill('1e20').join(',')}]`) });
     await many.sender.step();
     assert.deepEqual([(await job(many)).refusal, (await pageRows(many)).length, many.link.fetches.length], ['front_reply_too_many_pages', 0, 1]);
+    const none = await setup({ database, bytes: b04(`[${' '.repeat(1800)}]`) });
+    await none.sender.step();
+    assert.deepEqual([(await job(none)).refusal, (await pageRows(none)).length, none.link.fetches.length], ['reply_malformed', 0, 1]);
   });
 });
 
