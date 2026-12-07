@@ -31,6 +31,7 @@ import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReplies } from './front-replies.js';
+import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
 import type { DiscordApi } from './discord-protocol.js';
@@ -379,12 +380,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // alive: 이 루프의 한 바퀴가 성공했다는 것이 DB에 닿았다는 증거인지. 하트비트 조건(조율 루프가 최근 60초 안에 돎)은
   // 그런 루프로만 잰다. runtime(store.expire)·publisher(claimDelivery)는 늘 DB를 거친다. 복구 루프는 대기 항목이 없으면
   // DB 없이 끝나므로 생존 근거가 아니다(DB 장애 중에도 정상 ping이 나가지 않게).
-  const loop = (name: string, step: () => Promise<boolean>, alive = true) => loops.push((async () => {
+  const loop = (name: string, step: () => Promise<boolean>, alive = true, idleMs = deps.idleMs ?? 500) => loops.push((async () => {
     while (!stop.signal.aborted) {
       try {
         const busy = await step();
         if (alive) health.loop();
-        if (!busy) await pause(deps.idleMs ?? 500);
+        if (!busy) await pause(idleMs);
       } catch (error) {
         log(`${name}_failed`, errorInfo(error));
         await pause(1000);
@@ -727,7 +728,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   });
   gateway.start();
   if (oliveLink) {
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? ''));
+    // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
+    // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
+    loop('front_reply_send', () => replies.step(), false);
+    loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics());
     oliveLink.start();
     desk?.start();
   }

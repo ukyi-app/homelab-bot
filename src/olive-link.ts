@@ -6,7 +6,9 @@
 // 감독의 원문 조회(source_fetch)는 받기 줄 밖에서 원문 조회 응답기(front-source-responder.ts)에 넘긴다. 응답기가 없으면 처리기 없는 조회다.
 // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup은 받기 줄 안에서 출력 장부(front-replies.ts)에 적고 읽어 job_status로 답한다.
 // 출력 효과를 검증할 때는 DB에 남은 실행 세대(033·032)를 이 연결의 권위 값에 합친다. 장부가 없으면 출력 효과는 검증만 하고 job_lookup은 unknown이다.
-// 하지 않는 것: 답 글 내용 조회·Discord 발송(받은 답 글은 pending에 머문다), 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
+// 답 글 발송기(front-reply-sender.ts)가 지금 연결로 감독에 답 글 내용을 묻는다(candidate_fetch → candidate_chunk, replyChannel). 링크는 묻고 답을
+// 기다림에 넘기기만 하고, 그 기다림은 받기 줄 밖(발송기)에 있다. Discord에는 링크가 보내지 않는다.
+// 하지 않는 것: 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
 import { readFileSync } from 'node:fs';
@@ -28,10 +30,12 @@ import { InputFollower, syncExecutionGeneration } from './olive-link-input.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
 import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
+import type { CandidateChunkReply, CandidateFetchOutcome } from './olive-control-candidates.js';
 import type { SourceFetch } from './olive-control-sources.js';
 import type { FrontSourceResponder } from './front-source-responder.js';
 import { OUTPUT_ACTIONS } from './front-replies.js';
 import type { FrontReplies } from './front-replies.js';
+import type { ReplyChannel } from './front-reply-sender.js';
 import { knownExecutionGeneration } from './front-input-jobs.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
@@ -120,8 +124,9 @@ export interface OliveLinkPorts {
   outputs?: Pick<FrontReplies, 'receive' | 'lookup' | 'metrics'>;
 }
 
-// 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다.
-type RequestKind = 'handshake' | 'effect' | 'lookup' | 'generation';
+// 기다리는 요청의 종류. 인사와 job_lookup의 시한은 연결을 닫고, 효과의 시한은 job_lookup으로 잇는다. 내용 조회(fetch)의 시한은 닫지 않는다:
+// 감독은 장부·보관소를 읽지 못하면 답하지 않으므로, 묻는 쪽(발송기)이 그 시도만 버리고 물러난다.
+type RequestKind = 'handshake' | 'effect' | 'lookup' | 'generation' | 'fetch';
 type Waiting = AwaitedRequest & { deadline: number; kind: RequestKind; settle?: (reply: Record<string, unknown> | null | 'lost') => void };
 
 // 연결 하나의 상태. 연결이 끝나면 통째로 버린다(인사 상태, 기다리는 요청, 디코더, 처리 줄).
@@ -409,6 +414,13 @@ export class OliveLink {
       waiting?.settle?.(body);
       return;
     }
+    if (v.action === 'candidate_chunk') {
+      // 발송기가 물은 답 글 내용의 조각이다(검증이 물은 digest·위치와 대조했다). 기다리는 쪽에 넘기기만 한다: 조각을 이어 보는 쪽은 받기 줄 밖이다.
+      const waiting = conn.awaiting.get(body.in_reply_to as string);
+      conn.awaiting.delete(body.in_reply_to as string);
+      waiting?.settle?.(body);
+      return;
+    }
     if (v.action === 'execution_generation_reply') {
       // 재대조가 물은 실행 세대의 답이다(검증이 기다리는 조회와 대조했다). 기다리는 쪽에 넘기기만 하고 generations에 넣지 않는다.
       const waiting = conn.awaiting.get(body.in_reply_to as string);
@@ -479,7 +491,7 @@ export class OliveLink {
 
   // 틀 하나를 한 번의 write로 넘긴다. 인사 답을 받기 전에는 인사 밖의 것을 싣지 않는다. write에 넘겼으면 요청 ID를, 넘기기 전에 거부했으면
   // null을 돌려준다(쓰기 뒤 버퍼 초과로 닫아도 이미 넘긴 것이라 요청 ID다: 일부가 나갔을 수 있다).
-  #send(conn: Connection, action: string, body: unknown, wait?: { kind: RequestKind; job: Job | null; issuedAt?: number; settle?: Waiting['settle'] }): string | null {
+  #send(conn: Connection, action: string, body: unknown, wait?: { kind: RequestKind; job: Job | null; issuedAt?: number; settle?: Waiting['settle']; body?: unknown }): string | null {
     if (conn.closed || this.#conn !== conn) return null;
     if (conn.handshake === 'none' && action !== 'handshake') {
       this.#ports.log('olive_link_send_refused', { connection: conn.id, action });
@@ -491,7 +503,9 @@ export class OliveLink {
     const encoded = encodeFrame(Buffer.from(JSON.stringify(envelope), 'utf8'));
     if (!encoded.ok) { this.#ports.log('olive_link_send_failed', { connection: conn.id, action, reason: encoded.reason }); return null; }
     // 싣기 전에 기다림을 적는다: 답이 write보다 먼저 처리될 수 있다.
-    if (wait) conn.awaiting.set(requestId, { action, job: wait.job, kind: wait.kind, settle: wait.settle, deadline: this.#ports.now() + this.#periods.requestTimeoutMs });
+    // 답이 물은 본문을 되풀이해야 하는 요청(candidate_fetch)은 그 본문을 함께 적는다. 없으면 검증이 모든 답을 reply_mismatch로 버린다.
+    if (wait) conn.awaiting.set(requestId, { action, job: wait.job, kind: wait.kind, settle: wait.settle, deadline: this.#ports.now() + this.#periods.requestTimeoutMs,
+      ...(wait.body === undefined ? {} : { body: wait.body }) });
     try { conn.socket.write(encoded.frame); }
     catch { this.#close(conn, 'write_failed'); return null; }
     if (conn.socket.writableLength > LINK_LIMITS.writeBufferBytes) this.#close(conn, 'write_overflow');
@@ -541,6 +555,28 @@ export class OliveLink {
 
   // 접수대(front-olive-desk.ts)가 보는 면. 새 입력은 지금 연결이 인사를 마쳤고 정책이 같을 때만 배정한다.
   agreed(): boolean { return this.state() === 'agreed'; }
+
+  // 답 글 발송기가 보는 면. 지금 연결이 agreed일 때만 그 연결을 붙잡은 면을 주고, 아니면 null이다(연결이 없으면 묻지도 보내지도 않는다).
+  replyChannel(): ReplyChannel | null {
+    const conn = this.#conn;
+    if (this.#stopping || !conn || conn.closed || conn.handshake !== 'agreed') return null;
+    const open = () => !conn.closed && this.#conn === conn && conn.handshake === 'agreed' && !this.#stopping;
+    return {
+      id: conn.id,
+      open,
+      execution: () => conn.execution,
+      fetch: (candidateDigest, offset) => new Promise<CandidateFetchOutcome>(resolve => {
+        if (!open()) { resolve({ answered: false, cause: 'disconnected' }); return; }
+        const body = { candidate_digest: candidateDigest, offset };
+        // 답은 받기 줄의 #accept가 넘긴다. 이 약속은 받기 줄에 걸지 않는다: 걸면 답 조각이 그 뒤에 줄 서 시한까지 풀리지 않는다.
+        const settle: Waiting['settle'] = reply => {
+          resolve(reply === 'lost' ? { answered: false, cause: 'disconnected' } : reply === null ? { answered: false, cause: 'timeout' }
+            : { answered: true, reply: reply as unknown as CandidateChunkReply });
+        };
+        if (this.#send(conn, 'candidate_fetch', body, { kind: 'fetch', job: null, body, settle }) === null) resolve({ answered: false, cause: 'disconnected' });
+      }),
+    };
+  }
   // 새 입력·취소 행이 생겼다. 지금 연결이 agreed면 따라잡기를 깨운다(기다리지 않는다). 아니면 다음 인사 뒤에 실린다.
   kickInputs(): void {
     const conn = this.#conn;

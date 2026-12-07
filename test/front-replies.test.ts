@@ -30,7 +30,7 @@ import { publisherConfig } from './t20-harness.js';
 
 // O08 F10b-2a 감독 출력 효과의 장부: 이관 034(두 표, 트리거·CHECK, 평문 칸 0), 받기(기록 뒤 답, 재전달·충돌, 바로 거절과 축소 밖 셋, 접수 확정 모름은 열어 둠),
 // job_lookup 대조, 링크 배선(받기 줄 안 기록, DB에 남은 실행 세대로 검증), 꺼짐 무변화와 켜짐 대조군, 정적 간선.
-// 발송·내용 조회는 이 조각에 없다: 받은 답 글은 pending에 머문다.
+// 내용 조회·발송은 발송기(front-reply-sender.ts)의 일이고 시험은 test/front-reply-sender.test.ts에 있다. 장부 자체는 묻지도 보내지도 않는다.
 
 const OWNER = 'fixture-owner';
 const chat: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null };
@@ -701,9 +701,12 @@ test('꺼짐(env 없음·명시적 off): 출력 장부를 만들지 않아 034 �
   const files = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': pem(generateKeyPairSync('ed25519').privateKey, 'pkcs8'),
     '/v/sup': pem(generateKeyPairSync('ed25519').publicKey, 'spki') };
   const config = loadPublisherConfig({ ...BASE_ENV, ...ON_ENV }, Date.now());
-  const { calls, metrics } = await boot(publisherConfig({ oliveLink: config.oliveLink }), files);
+  const { calls, metrics, seen } = await boot(publisherConfig({ oliveLink: config.oliveLink }), files);
   assert.equal(calls.connect, 1);
   assert.match(metrics, /homelab_bot_olive_link_output_total\{action="reply_candidate",result="open"\} 0\n/);
+  // 켜짐에서는 답 글 발송기의 정리 박자가 쪽 표를 읽고 발송 지표가 보인다(꺼짐에서 0인 것의 대조군).
+  assert.ok(seen.some(sql => /front_reply_pages/.test(sql)));
+  assert.match(metrics, /homelab_bot_olive_reply_posted_total 0\n/);
   assert.match(metrics, /homelab_bot_olive_link_output_lookup_total\{result="unknown"\} 0\n/);
 });
 
@@ -713,14 +716,15 @@ const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
 const sources = readdirSync(SRC).filter(name => name.endsWith('.ts')).map(name => ({ name, text: readFileSync(SRC + name, 'utf8') }));
 const code = (text: string) => text.replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
 
-test('정적: 출력 장부를 가져오는 비시험 모듈은 main.ts·olive-link.ts뿐이고, 장부는 outbox·enqueue·게시자·발송 한 길·Discord를 쓰지 않으며 링크는 내용 조회를 싣지 않는다', () => {
-  assert.deepEqual(sources.filter(s => /from '\.\/front-replies\.js'/.test(s.text)).map(s => s.name).sort(), ['main.ts', 'olive-link.ts']);
+test('정적: 출력 장부를 가져오는 비시험 모듈은 답 글 발송기·main.ts·olive-link.ts뿐이고, 장부는 outbox·enqueue·게시자·발송 한 길·Discord를 쓰지 않으며 링크는 내용 조회만 싣는다', () => {
+  assert.deepEqual(sources.filter(s => /from '\.\/front-replies\.js'/.test(s.text)).map(s => s.name).sort(), ['front-reply-sender.ts', 'main.ts', 'olive-link.ts']);
   const replies = code(sources.find(s => s.name === 'front-replies.ts')!.text);
   assert.deepEqual([...replies.matchAll(/from '\.\/([a-z-]+)\.js'/g)].map(m => m[1]).sort(), ['database', 'front-input-jobs', 'log', 'olive-control', 'olive-control-common']);
   for (const needle of [/enqueue/, /outbox/, /DiscordPublisher/, /sendOutbound/, /discord/i, /candidate_fetch/, /\.wire\(/, /front_raw|rawStore/]) {
     assert.doesNotMatch(replies, needle, String(needle));
   }
-  assert.doesNotMatch(code(sources.find(s => s.name === 'olive-link.ts')!.text), /candidate_fetch/);
+  // 링크는 candidate_fetch를 발송기의 물음으로만 싣는다(한 자리). 장부 받기 갈래는 묻지 않는다.
+  assert.equal(code(sources.find(s => s.name === 'olive-link.ts')!.text).match(/'candidate_fetch'/g)?.length, 1);
   const main = sources.find(s => s.name === 'main.ts')!.text;
   assert.equal(main.match(/new FrontReplies\(/g)?.length, 1);
   assert.match(main, /const outputs = config\.oliveLink \? new FrontReplies\(/);
