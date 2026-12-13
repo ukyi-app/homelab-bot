@@ -57,20 +57,37 @@ const go = (v: IsolatedVerifier, input: VerificationInput) => v.run(input, new A
 
 test('registry: smoke-unit은 고정 Bun의 bun test src/server.test.ts이고 셸·후보 script를 거치지 않는다', () => {
   const smoke = VERIFICATION_COMMANDS['smoke-unit']!;
-  assert.deepEqual(smoke.argv, ['/opt/verifier/bun-1.4.3/bun', 'test', 'src/server.test.ts']);
+  assert.deepEqual(smoke.argv, ['/opt/verifier/bun-1.4.5/bun', 'test', 'src/server.test.ts']);
   assert.equal(smoke.cwd, '.');
-  assert.equal(smoke.toolchain, VERIFIER_TOOLCHAINS['bun-1.4.3']);
+  assert.equal(smoke.toolchain, VERIFIER_TOOLCHAINS['bun-1.4.5']);
   assert.deepEqual(Object.keys(VERIFICATION_COMMANDS), ['smoke-unit']);
   assert.ok(!smoke.argv.some(arg => /sh$|npm|run/.test(arg)));
 });
 
+// Dockerfile을 명령 단위로 읽는다. 줄 끝 \로 이은 줄은 하나로 합치고 주석 줄은 뺀다. 파일 전체에 대한 포함 검사는
+// 다른 명령에 같은 경로가 남아 있으면 한 명령의 경로가 틀려도 통과하므로, 명령마다 따로 대조한다.
+function dockerInstructions(text: string): string[] {
+  return text.replace(/\\\n/g, ' ').split('\n').map(line => line.trim().replace(/\s+/g, ' ')).filter(line => line !== '' && !line.startsWith('#'));
+}
+// 기대 이미지는 Dockerfile에서 읽지 않고 따로 적는다. 같은 원천에서 읽으면 Dockerfile이 틀려도 기대값이 함께 바뀐다.
+const VERIFIER_BUN_IMAGE = 'docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643';
+
 test('고정값: Dockerfile의 경로·해시·이미지 digest가 실행기 표와 같다', async () => {
-  const dockerfile = await readFile('Dockerfile', 'utf8');
-  const tool = VERIFIER_TOOLCHAINS['bun-1.4.3'];
-  assert.ok(dockerfile.includes(tool.path));
-  assert.ok(dockerfile.includes(tool.sha256));
-  assert.match(dockerfile, /FROM docker\.io\/oven\/bun:1\.4\.3-slim@sha256:[0-9a-f]{64} AS verifier-bun/);
-  assert.doesNotMatch(dockerfile, /(curl|wget)\b.*bun/i, '런타임·빌드 다운로드 없이 digest 고정 이미지에서 복사한다');
+  const instructions = dockerInstructions(await readFile('Dockerfile', 'utf8'));
+  const tool = VERIFIER_TOOLCHAINS['bun-1.4.5'];
+  assert.deepEqual(Object.keys(VERIFIER_TOOLCHAINS), ['bun-1.4.5']);
+  assert.deepEqual(instructions.filter(line => / AS verifier-bun$/.test(line)), [`FROM ${VERIFIER_BUN_IMAGE} AS verifier-bun`]);
+  assert.deepEqual(instructions.filter(line => line.startsWith('COPY --from=verifier-bun ')), [`COPY --from=verifier-bun --chown=root:root /usr/local/bin/bun ${tool.path}`]);
+  const checks = instructions.filter(line => line.startsWith('RUN ') && line.includes('/opt/verifier/'));
+  assert.equal(checks.length, 1);
+  assert.deepEqual(checks[0]!.slice('RUN '.length).split(' && '), [
+    `chmod 0555 ${tool.path}`,
+    `test "$(sha256sum ${tool.path} | cut -d' ' -f1)" = ${tool.sha256}`,
+    `test "$(env -i HOME=/tmp TMPDIR=/tmp ${tool.path} --version)" = 1.4.5`,
+    'test -z "$(ls -A /tmp)"',
+  ]);
+  assert.deepEqual([...new Set(instructions.flatMap(line => line.match(/\/opt\/verifier\/[^\s)"]+/g) ?? []))], [tool.path], '실행기 표에 없는 검증기 경로가 남지 않는다');
+  assert.ok(!instructions.some(line => /(curl|wget)\b.*bun/i.test(line)), '런타임·빌드 다운로드 없이 digest 고정 이미지에서 복사한다');
 });
 
 test('샌드박스 인자: 빈 루트에 허용 목록만 올린다. 자격·상태·앱·네트워크 공유가 없다', async () => {
@@ -79,7 +96,7 @@ test('샌드박스 인자: 빈 루트에 허용 목록만 올린다. 자격·상
   for (const flag of ['--share-net', '--dev-bind', '--bind', '--bind-try', '--dev-bind-try']) assert.ok(!args.includes(flag), flag);
   // 쓰기 마운트가 없다. 소스도 읽기 전용이다.
   const roots = args.flatMap((arg, index) => arg === '--ro-bind' || arg === '--ro-bind-try' ? [args[index + 2]!] : []);
-  assert.deepEqual(roots.sort(), ['/bin', '/etc/alternatives', '/etc/ld.so.cache', '/lib', '/lib64', '/opt/verifier/bun-1.4.3/bun', '/source', '/usr'].sort());
+  assert.deepEqual(roots.sort(), ['/bin', '/etc/alternatives', '/etc/ld.so.cache', '/lib', '/lib64', '/opt/verifier/bun-1.4.5/bun', '/source', '/usr'].sort());
   assert.ok(!args.some(arg => /worker-credential|homelab-worker|\/app\b|cc-socks/.test(arg)));
   assert.deepEqual(args.slice(args.indexOf('--') + 1), [...VERIFICATION_COMMANDS['smoke-unit']!.argv]);
   const env = args.flatMap((arg, index) => arg === '--setenv' ? [args[index + 1]!] : []);
@@ -104,6 +121,15 @@ test('판정: 표에 없는 ID·다른 묶음·바뀐 toolchain·남은 작성�
   assert.deepEqual(await statusOf(await verifier({ started: false, exitCode: 1 }), await inputFor('unit')), ['not_run', 'sandbox_unavailable'], 'bwrap이 띄우지 못하면 시험 실패가 아니다');
   const bad = { ...fixed.artifact, files: [{ path: 'src/app.txt', content: Buffer.from('tampered\n') }] };
   assert.deepEqual(await statusOf(await verifier({}), await inputFor('unit', { artifact: bad })), ['not_run', 'artifact_incomplete'], '고정 바이트와 manifest가 다르면 짓지 않는다');
+});
+
+// Bun 1.4.3 작업자가 쓰던 판. 그 작업자가 낸 묶음을 지금 판이 받으면 다른 toolchain의 시험 결과가 섞인다.
+const BUN_143_REVISION = 'change-verifier-v1';
+test('판: Bun 1.4.3 작업자 판(change-verifier-v1)의 묶음은 bundle_mismatch이고 시험을 돌리지 않는다', async () => {
+  let ran = 0;
+  const v = await verifier(async () => { ran++; return baseRun(); });
+  const record = await go(v, await inputFor('unit', { bundle: bundleOf({ verifierRevision: BUN_143_REVISION }) }));
+  assert.deepEqual([record.receipt.status, record.log.detail, ran], ['not_run', 'bundle_mismatch', 0]);
 });
 
 test('판정: 시작 표식과 종료 코드 조합. 표식이 없으면 종료 코드와 상관없이 미실행이고, 있으면 종료 코드가 결과다', async () => {

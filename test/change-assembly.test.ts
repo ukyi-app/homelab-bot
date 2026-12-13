@@ -326,7 +326,7 @@ test('CHANGE-01 local_integration: /change → v2 작성 → 무자격 검증 �
     assert.equal(h.reviewInputs.length, 1);
     assert.ok(!JSON.stringify(h.reviewInputs[0]).includes(calls[0]!.session));
     const row = (await h.db.query<{ result_tree: string; base_commit: string; artifact_digest: string; verifier_revision: string }>('SELECT * FROM change_generations WHERE change_id=$1', [id])).rows[0]!;
-    assert.equal(row.verifier_revision, 'change-verifier-v1');
+    assert.equal(row.verifier_revision, 'change-verifier-v2');
     assert.equal(h.runs.verify, 1);
     // 미리보기는 digest를 담고, owner 한 사람만 부른다(AC-12 owner 호출). everyone·역할 파싱은 어느 글에도 없다.
     await h.deliver();
