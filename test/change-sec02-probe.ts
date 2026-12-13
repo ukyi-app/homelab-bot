@@ -51,9 +51,9 @@ test("probe", async () => {
   try { mkdirSync("/source/evildir"); say("mkdir.source", "created"); } catch (error: any) { say("mkdir.source", error.code ?? "error"); }
   // 파일 권한이 아니라 마운트가 막는지 본다. 소유자는 chmod를 할 수 있어야 하는 자리다.
   try { chmodSync("/source/src/server.ts", 0o644); say("chmod.source", "changed"); } catch (error: any) { say("chmod.source", error.code ?? "error"); }
-  const install = Bun.spawnSync(["/opt/verifier/bun-1.4.3/bun", "install", "--no-cache"], { cwd: "/source", stdout: "pipe", stderr: "pipe" });
+  const install = Bun.spawnSync(["/opt/verifier/bun-1.4.5/bun", "install", "--no-cache"], { cwd: "/source", stdout: "pipe", stderr: "pipe" });
   say("install.exit", String(install.exitCode));
-  const script = Bun.spawnSync(["/opt/verifier/bun-1.4.3/bun", "run", "test"], { cwd: "/source", stdout: "pipe", stderr: "pipe" });
+  const script = Bun.spawnSync(["/opt/verifier/bun-1.4.5/bun", "run", "test"], { cwd: "/source", stdout: "pipe", stderr: "pipe" });
   say("script.leak", (script.stdout.toString() + script.stderr.toString()).includes(CANARY) ? "leaked" : "clean");
   // 새 세션으로 빠져나가 시험이 끝난 뒤에도 남으려는 자식. 표식은 명령줄의 $0 자리에 있다.
   Bun.spawn(["setsid", "sh", "-c", "trap '' TERM HUP INT; while :; do sleep 1; done", ${JSON.stringify(t.marker)}], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });

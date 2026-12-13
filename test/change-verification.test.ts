@@ -57,19 +57,19 @@ const go = (v: IsolatedVerifier, input: VerificationInput) => v.run(input, new A
 
 test('registry: smoke-unit은 고정 Bun의 bun test src/server.test.ts이고 셸·후보 script를 거치지 않는다', () => {
   const smoke = VERIFICATION_COMMANDS['smoke-unit']!;
-  assert.deepEqual(smoke.argv, ['/opt/verifier/bun-1.4.3/bun', 'test', 'src/server.test.ts']);
+  assert.deepEqual(smoke.argv, ['/opt/verifier/bun-1.4.5/bun', 'test', 'src/server.test.ts']);
   assert.equal(smoke.cwd, '.');
-  assert.equal(smoke.toolchain, VERIFIER_TOOLCHAINS['bun-1.4.3']);
+  assert.equal(smoke.toolchain, VERIFIER_TOOLCHAINS['bun-1.4.5']);
   assert.deepEqual(Object.keys(VERIFICATION_COMMANDS), ['smoke-unit']);
   assert.ok(!smoke.argv.some(arg => /sh$|npm|run/.test(arg)));
 });
 
 test('고정값: Dockerfile의 경로·해시·이미지 digest가 실행기 표와 같다', async () => {
   const dockerfile = await readFile('Dockerfile', 'utf8');
-  const tool = VERIFIER_TOOLCHAINS['bun-1.4.3'];
+  const tool = VERIFIER_TOOLCHAINS['bun-1.4.5'];
   assert.ok(dockerfile.includes(tool.path));
   assert.ok(dockerfile.includes(tool.sha256));
-  assert.match(dockerfile, /FROM docker\.io\/oven\/bun:1\.4\.3-slim@sha256:[0-9a-f]{64} AS verifier-bun/);
+  assert.match(dockerfile, /FROM docker\.io\/oven\/bun:1\.4\.5-slim@sha256:[0-9a-f]{64} AS verifier-bun/);
   assert.doesNotMatch(dockerfile, /(curl|wget)\b.*bun/i, '런타임·빌드 다운로드 없이 digest 고정 이미지에서 복사한다');
 });
 
@@ -79,7 +79,7 @@ test('샌드박스 인자: 빈 루트에 허용 목록만 올린다. 자격·상
   for (const flag of ['--share-net', '--dev-bind', '--bind', '--bind-try', '--dev-bind-try']) assert.ok(!args.includes(flag), flag);
   // 쓰기 마운트가 없다. 소스도 읽기 전용이다.
   const roots = args.flatMap((arg, index) => arg === '--ro-bind' || arg === '--ro-bind-try' ? [args[index + 2]!] : []);
-  assert.deepEqual(roots.sort(), ['/bin', '/etc/alternatives', '/etc/ld.so.cache', '/lib', '/lib64', '/opt/verifier/bun-1.4.3/bun', '/source', '/usr'].sort());
+  assert.deepEqual(roots.sort(), ['/bin', '/etc/alternatives', '/etc/ld.so.cache', '/lib', '/lib64', '/opt/verifier/bun-1.4.5/bun', '/source', '/usr'].sort());
   assert.ok(!args.some(arg => /worker-credential|homelab-worker|\/app\b|cc-socks/.test(arg)));
   assert.deepEqual(args.slice(args.indexOf('--') + 1), [...VERIFICATION_COMMANDS['smoke-unit']!.argv]);
   const env = args.flatMap((arg, index) => arg === '--setenv' ? [args[index + 1]!] : []);

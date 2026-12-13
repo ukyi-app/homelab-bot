@@ -21,14 +21,14 @@ import type { ArchiveLimits } from './task-workspace.js';
 export const VERIFIER_REVISION = 'change-verifier-v1';
 // Dockerfile의 고정값과 같다. 시험이 대조한다.
 export const VERIFIER_TOOLCHAINS = Object.freeze({
-  'bun-1.4.3': { path: '/opt/verifier/bun-1.4.3/bun', sha256: '7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b' },
+  'bun-1.4.5': { path: '/opt/verifier/bun-1.4.5/bun', sha256: 'f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083' },
 } as const);
 export interface VerificationToolchain { path: string; sha256: string }
 export interface VerificationCommand {
   argv: readonly string[]; cwd: string; timeoutMs: number; outputBytes: number; scratchBytes: number;
   env: Readonly<Record<string, string>>; toolchain: VerificationToolchain;
 }
-const BUN = VERIFIER_TOOLCHAINS['bun-1.4.3'];
+const BUN = VERIFIER_TOOLCHAINS['bun-1.4.5'];
 export const VERIFICATION_COMMANDS: Readonly<Record<string, VerificationCommand>> = Object.freeze({
   // homelab-smoke의 기존 시험. 설치 없이 네트워크 없는 샌드박스에서 3건이 돈다(VERIFICATION "T19 B1 artifact·검증").
   'smoke-unit': { argv: [BUN.path, 'test', 'src/server.test.ts'], cwd: '.', timeoutMs: 120_000, outputBytes: 1024 * 1024, scratchBytes: 64 * 1024 * 1024,
