@@ -32,7 +32,7 @@ RUN npm run build \
   && npm prune --omit=dev \
   && chmod -R a+rX,go-w node_modules dist package.json migrations
 
-# CHANGE_PR 검증 실행기의 고정 Bun. homelab-smoke main이 쓰는 이미지와 같은 digest다. 올릴 때는 smoke 고정값·src/change-verifier.ts의 해시와 함께 올린다.
+# CHANGE_PR 검증 실행기의 고정 Bun. homelab-smoke main이 쓰는 이미지와 같은 digest다. 올릴 때는 smoke 고정값·src/change-verifier.ts의 해시·VERIFIER_REVISION과 함께 올린다.
 FROM docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS verifier-bun
 
 FROM docker.io/library/node:24.22.0-trixie-slim@sha256:a6155384446670e9719bdc4fd0ebe4d4b29fb32a8d6aa523da3547a6cfbcf22c

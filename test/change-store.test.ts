@@ -7,6 +7,7 @@ import {
 } from '../src/change-contracts.js';
 import type { ChangePhase, EffectExpected, EffectResult, EffectStage, EffectState } from '../src/change-contracts.js';
 import { ChangePrivateInputs, ChangeStore } from '../src/change-store.js';
+import { VERIFIER_REVISION } from '../src/change-verifier.js';
 import type { Database } from '../src/database.js';
 import { MIGRATIONS, migrate } from '../src/database.js';
 import { localDatabase } from './helpers.js';
@@ -618,6 +619,18 @@ test('T19 B0 잘못된 verifier revision은 묶음 칸에 남지 않아 같은 g
     assert.equal(ok(await s.store.generationRecord(key)).verifierRevision, null);
     assert.equal(ok(await s.store.get(r.id)).phase, 'snapshot_ready');
     assert.equal(ok(await s.store.startVerification({ ...key, verifierRevision: 'fixture-verifier-1' })).verifierRevision, 'fixture-verifier-1');
+  } finally { await s.close(); }
+});
+
+test('T19 B0 Bun 1.4.3 작업자 판(change-verifier-v1)의 receipt는 지금 판으로 시작한 generation에 bundle_mismatch다', async () => {
+  const s = await setup();
+  try {
+    const r = await driveTo(s.store, 'snapshot_ready');
+    const key = { changeId: r.id, generation: 1 };
+    const bundle = ok(await s.store.startVerification({ ...key, verifierRevision: VERIFIER_REVISION }));
+    const stale = 'change-verifier-v1';
+    failure(await s.store.recordVerification({ ...key, receipt: fixtureVerification({ runnerRevision: stale, bundle: { ...bundle, verifierRevision: stale } }) }), 'bundle_mismatch');
+    assert.equal(ok(await s.store.recordVerification({ ...key, receipt: fixtureVerification({ runnerRevision: VERIFIER_REVISION, bundle }) })).created, true);
   } finally { await s.close(); }
 });
 
