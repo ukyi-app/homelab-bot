@@ -2,6 +2,7 @@ import { createPublicKey } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import type { Server } from 'node:http';
+import { isIPv4 } from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
@@ -53,10 +54,22 @@ export interface WorkerConfig {
   // file-mutable 자격(Codex)의 영속 홈. 그 프로필에서만 있다.
   codexHome?: string;
   proxy?: { https: string; noProxy: string };
+  // 모델 API 중계 주소(MODEL_RELAY_URL). 있으면 모델 CLI가 이 주소로 부르고, 작업자는 진짜 자격 대신 방식 표시만 읽는다.
+  modelRelay?: string;
   // 있으면 작업 레인 전용 작업자다. 없으면 지금처럼 대화·리뷰다.
   task?: { stateRoot: string };
   // 시험 receipt에 남는 이미지 식별값. 판정에 쓰지 않고 어떤 이미지에서 돌았는지 추적하려고 남긴다.
   imageRevision: string;
+}
+
+// MODEL_RELAY_URL은 http://<IPv4>:<포트> 꼴만 받는다. 작업자 파드에는 DNS가 없고(고정 ClusterIP), 평문 HTTP는 클러스터 안 중계다.
+// URL 파서가 받아들이는 변형(8진수·축약 IPv4, 기본 포트 생략, 경로·쿼리·사용자 정보)은 원문이 정규형과 같지 않아 거부된다.
+export function modelRelayUrl(raw: string): string {
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new WorkerStartError('config_invalid:MODEL_RELAY_URL'); }
+  const canonical = `http://${url.hostname}:${url.port}`;
+  if (url.protocol !== 'http:' || !isIPv4(url.hostname) || url.port === '' || raw !== canonical) throw new WorkerStartError('config_invalid:MODEL_RELAY_URL');
+  return canonical;
 }
 
 // 미설정과 chat,review는 대화·리뷰 작업자다. 그 밖의 값은 오타일 수 있어 기동하지 않는다.
@@ -104,11 +117,21 @@ export function workerConfig(env: Record<string, string | undefined>): WorkerCon
   const https = env.HTTPS_PROXY?.trim();
   const proxy = https ? { https, noProxy: env.NO_PROXY?.trim() || '127.0.0.1,localhost' } : undefined;
   const task = taskLaneConfig(env, profile, nonceDir);
+  // 빈 값은 미설정과 같다(지금 동작). 중계 모드는 방식 표시를 읽는 Claude 프로필만 된다.
+  const relayRaw = env.MODEL_RELAY_URL?.trim();
+  const modelRelay = relayRaw ? modelRelayUrl(relayRaw) : undefined;
+  if (modelRelay && !profile.methods) throw new WorkerStartError('config_invalid:MODEL_RELAY_URL');
   const imageRevision = env.WORKER_IMAGE_REVISION?.trim() || 'unversioned';
   if (!RevisionSchema.safeParse(imageRevision).success) throw new WorkerStartError('config_invalid:WORKER_IMAGE_REVISION');
   return { profile, model: value('WORKER_MODEL'), credentialFile: join(credentialDir, value('WORKER_CREDENTIAL_KEY')), nonceDir,
-    publicKey, executorBin, ...(codexHome ? { codexHome } : {}), ...(proxy ? { proxy } : {}), ...(task ? { task } : {}), imageRevision };
+    publicKey, executorBin, ...(codexHome ? { codexHome } : {}), ...(proxy ? { proxy } : {}), ...(modelRelay ? { modelRelay } : {}),
+    ...(task ? { task } : {}), imageRevision };
 }
+
+// 새 판 요청(실행마다 방식 고르기)을 받는지. 계정 묶음을 읽는 프로필(methods)이어야 하고, 중계 모드면 받지 않는다
+// (묶음 대조에 쓸 두 자격이 작업자에 없다. RelayMethodCredential은 선택을 selection_unsupported로 거부한다).
+// 대화·리뷰의 지원 확인 경로와 작업 접수의 지원 표시가 이 값 하나를 쓴다.
+export const acceptsExecutionSelection = (config: WorkerConfig): boolean => config.profile.methods !== null && config.modelRelay === undefined;
 
 // 압축본 다운로더 기본값(시험·조립용). 운영 진입점 main()은 createArchiveFetcher를 넘긴다. 이 값이면 리뷰는 archive_fetch_failed로 끝나고 모델을 부르지 않는다.
 export const closedArchiveFetcher: ArchiveFetcher = async () => { throw new Error('archive_fetcher_unavailable'); };
@@ -152,7 +175,7 @@ async function startTaskWorker(config: WorkerConfig, stateRoot: string, options:
     try { cleanup = await PodPidSpace.record({ dedicatedTaskPod: true }); }
     catch (error) { startup.push(`pid_${error instanceof ContainmentUnavailable ? error.code : 'record_failed'}`); }
   }
-  const credential = staticCredential(config.profile, config.credentialFile, homes);
+  const credential = staticCredential(config.profile, config.credentialFile, homes, config.modelRelay);
   const launcher = cleanup && (options.launcher ?? new ProcessGroupLauncher([config.executorBin], { cleanup }));
   let control: RunControl | undefined;
   if (launcher) {
@@ -179,8 +202,7 @@ async function startTaskWorker(config: WorkerConfig, stateRoot: string, options:
     survivors: async job => launcher ? launcher.survivors(job) : null,
     accepting: () => control?.accepting() ?? true,
     credentialReady: () => credential.ready(),
-    // 계정 묶음을 읽는 프로필(methods)만 방식 선택을 받는다.
-    executionSelection: config.profile.methods !== null,
+    executionSelection: acceptsExecutionSelection(config),
     log: options.log,
     ...options.taskProbe });
   const server = taskWorkerServer(service, config.profile.taskCapabilities!, options.log);
@@ -207,7 +229,8 @@ export async function startWorker(config: WorkerConfig, options: StartWorkerOpti
   assertNotPersonal('WORKER_CREDENTIAL_DIR', dirname(config.credentialFile), homes);
   assertNotPersonal('WORKER_NONCE_DIR', config.nonceDir, homes);
   const executor = createExecutor(config.profile,
-    { credentialFile: config.credentialFile, ...(config.codexHome ? { codexHome: config.codexHome } : {}) }, homes);
+    { credentialFile: config.credentialFile, ...(config.codexHome ? { codexHome: config.codexHome } : {}),
+      ...(config.modelRelay ? { modelRelay: config.modelRelay } : {}) }, homes);
   const { adapter, credential } = executor;
   const cliVersion = await executorVersion(adapter, config.executorBin);
   if (cliVersion !== adapter.capabilities.cliVersion) throw new WorkerStartError('executor_version_mismatch');
@@ -251,9 +274,9 @@ export async function startWorker(config: WorkerConfig, options: StartWorkerOpti
     options.log?.({ level: 'warn', event: 'review_lane_closed', reason: error.code });
   }
   const accepting = () => control.accepting();
-  // 지원 확인 경로는 레인과 무관하게 연다. 방식 고르기는 계정 묶음을 읽는 프로필(methods)만 받고, 연 레인의 경로만 알린다.
+  // 지원 확인 경로는 레인과 무관하게 연다. 방식 고르기를 받는 작업자(acceptsExecutionSelection)만 연 레인의 경로를 알린다.
   const opened = { chat: true, review: !!review, change_review: !!changeReview };
-  const selectable = config.profile.methods ? EXECUTION_SELECTION_PATHS.filter(path => opened[path]) : [];
+  const selectable = acceptsExecutionSelection(config) ? EXECUTION_SELECTION_PATHS.filter(path => opened[path]) : [];
   const routes = new Map([[WORKER_CONTRACTS_PATH, contractsRoute(selectable)],
     ...(review ? reviewRoutes(review, accepting) : []), ...(review && changeReview ? changeReviewRoutes(changeReview, accepting) : [])]);
   // 종료가 시작되면 새 실행 요청은 실행 전에 거부한다(취소는 계속 받는다).
@@ -294,7 +317,7 @@ export async function main(env: Record<string, string | undefined> = process.env
   }
   // 값 없는 식별자만 남긴다: 프로필·실행기 버전·모델 ID·자격 상태(seeded/kept/present).
   log({ level: 'info', event: 'worker_started', port: (worker.server.address() as { port?: number } | null)?.port,
-    profile: worker.profile, cli: worker.cliVersion, model: config.model, credential: worker.credential,
+    profile: worker.profile, cli: worker.cliVersion, model: config.model, credential: worker.credential, modelRelay: config.modelRelay ? 'on' : 'off',
     review: worker.reviewClosed ?? 'open', ...(worker.taskIntake ? { taskIntake: worker.taskIntake() } : {}) });
   let stopping = false;
   const stop = (signal: string) => {

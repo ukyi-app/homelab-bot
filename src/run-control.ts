@@ -25,17 +25,19 @@ export const RUN_STOP_MARGIN_MS = 5000;
 // 취소 응답 안에 끝내야 한다(게시 서버 cancel 5초, 서버 requestTimeout 5초).
 const STOP_WAIT_MS = 4000;
 // 자식 env의 공통 기본 이름. 어댑터는 이 이름을 바꾸지 못하고 자기 envNames만 더한다.
-export const BASE_ENV_NAMES: readonly string[] = Object.freeze(['PATH', 'HOME', 'LANG', 'TMPDIR', TASK_MARKER, 'HTTPS_PROXY', 'NO_PROXY']);
+// ANTHROPIC_BASE_URL은 자격이 중계 주소(RunCredential.modelRelay)를 실을 때만 공통부가 넣는다. 어댑터가 넣으면 env_not_allowed다.
+export const BASE_ENV_NAMES: readonly string[] = Object.freeze(['PATH', 'HOME', 'LANG', 'TMPDIR', TASK_MARKER, 'HTTPS_PROXY', 'NO_PROXY', 'ANTHROPIC_BASE_URL']);
 // 유출 검사에서 읽는 실행 디렉터리 파일의 상한(실행 전이라 어댑터가 쓴 설정·스키마뿐이다).
 const SCAN_LIMIT = { files: 64, bytes: 1024 * 1024 };
 
 export function runDeadline(timeoutMs: number): number {
   return Math.max(Math.ceil(timeoutMs / 2), timeoutMs - RUN_STOP_MARGIN_MS);
 }
-export function baseEnvironment(dirs: RunDirs, job: string, proxy?: { https: string; noProxy: string }): Record<string, string> {
+export function baseEnvironment(dirs: RunDirs, job: string, proxy?: { https: string; noProxy: string }, modelRelay?: string): Record<string, string> {
   const env: Record<string, string> = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: dirs.home, LANG: 'C.UTF-8',
     TMPDIR: dirs.tmp, [TASK_MARKER]: job };
   if (proxy) Object.assign(env, { HTTPS_PROXY: proxy.https, NO_PROXY: proxy.noProxy });
+  if (modelRelay !== undefined) env.ANTHROPIC_BASE_URL = modelRelay;
   return env;
 }
 
@@ -277,7 +279,7 @@ export class RunControl {
       credential = await this.credential.forRun(spec.selection);
       plan = state.plan = await adapter.start({ job: spec.job, model: spec.model, dirs, credential, schema: spec.schema });
       // 작업자 프로세스 env를 읽거나 병합하지 않는다. 작업자 env에는 다른 자격·공개 키·플랫폼 값이 있을 수 있다.
-      env = { ...plan.env, ...baseEnvironment(dirs, spec.job, this.options.proxy) };
+      env = { ...plan.env, ...baseEnvironment(dirs, spec.job, this.options.proxy, credential.modelRelay) };
       await assertLaunchSafe(adapter, plan, env, credential, spec.session ? null : dirs.root);
     } catch (error) {
       // 프로세스를 띄우기 전 실패다. 남은 프로세스가 없으니 unknown이 아니다.

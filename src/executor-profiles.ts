@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { assertWorkerRoot } from './codex-config.js';
-import { API_KEY_FILE, FileMutableCredential, METHOD_FILE, MethodEnvCredential, StaticEnvCredential } from './credentials.js';
+import { API_KEY_FILE, FileMutableCredential, METHOD_FILE, MethodEnvCredential, RelayMethodCredential, SUBSCRIPTION_TOKEN_FILE, StaticEnvCredential } from './credentials.js';
 import type { CredentialKind, WorkerCredential } from './credentials.js';
 import { CLAUDE_CHAT_CAPABILITIES, ClaudeChatAdapter, ClaudeReviewAdapter } from './executor-claude.js';
 import { CLAUDE_TASK_CAPABILITIES } from './executor-claude-task.js';
@@ -42,7 +42,7 @@ export interface ExecutorProfile {
 // claude-subscription은 이름이 옛 그대로지만 API 크레딧 방식도 맡는다. 방식은 기동 env가 아니라 실행마다 방식 표시 파일이 고른다
 // (owner의 계정 전환이 파드 재시작 없이 반영돼야 한다). 프로필 이름·WORKER_CREDENTIAL_KEY를 바꾸지 않아 sandbox 값과 호환된다.
 export const PROFILES: readonly ExecutorProfile[] = Object.freeze([
-  Object.freeze({ id: 'claude-subscription', executor: 'claude', credentialKey: 'CLAUDE_CODE_OAUTH_TOKEN',
+  Object.freeze({ id: 'claude-subscription', executor: 'claude', credentialKey: SUBSCRIPTION_TOKEN_FILE,
     auth: 'subscription-token', credential: 'env-static', bin: '/usr/local/bin/claude',
     model: /^claude-[a-z0-9]+(?:-[a-z0-9]+){1,8}$/, capabilities: CLAUDE_CHAT_CAPABILITIES, taskCapabilities: CLAUDE_TASK_CAPABILITIES, requiredEnv: Object.freeze([]),
     methods: Object.freeze({ marker: METHOD_FILE, apiKey: API_KEY_FILE, bundle: ACCOUNT_BUNDLE_FILE }) }),
@@ -68,13 +68,15 @@ export function selectProfile(executor: string, credentialKey: string, model: st
 // reviewAdapter: 리뷰 레인 어댑터. 무도구 경계를 시험하지 않은 실행기는 null이다(능력표 lanes.review와 같은 뜻).
 export interface Executor { adapter: ChatAdapter; credential: WorkerCredential; reviewAdapter: ChatAdapter | null }
 // 프로필 → 어댑터·자격 방식. 어댑터가 쓰는 경로(CODEX_HOME)가 사람 홈·개인 CLI 홈이면 여기서 거부된다.
-export function createExecutor(profile: ExecutorProfile, paths: { credentialFile: string; codexHome?: string },
+// modelRelay: 모델 API 중계 주소. 있으면 진짜 자격 대신 중계 자격(방식 표시 + 가짜 값)을 쓴다.
+export function createExecutor(profile: ExecutorProfile, paths: { credentialFile: string; codexHome?: string; modelRelay?: string },
   homes: readonly string[]): Executor {
   switch (profile.executor) {
     case 'claude':
-      return { adapter: new ClaudeChatAdapter('subscription-token'), credential: staticCredential(profile, paths.credentialFile, homes),
+      return { adapter: new ClaudeChatAdapter('subscription-token'), credential: staticCredential(profile, paths.credentialFile, homes, paths.modelRelay),
         reviewAdapter: new ClaudeReviewAdapter('subscription-token') };
     case 'codex': {
+      if (paths.modelRelay !== undefined) throw new WorkerStartError('config_invalid:MODEL_RELAY_URL');
       // 홈을 여기서 한 번 검증·해석해 어댑터와 자격이 같은 실제 경로를 쓴다. 정상 별칭(심링크) 경로를 자격에 그대로
       // 넘기면 O_NOFOLLOW 읽기가 실패해 반사 검사가 비밀을 모른 채 실행된다.
       let home: string;
@@ -87,9 +89,15 @@ export function createExecutor(profile: ExecutorProfile, paths: { credentialFile
 
 // env-static 자격. 방식을 고르는 프로필이면 같은 디렉터리의 방식 표시·API 키 파일까지 함께 읽는다. 대화·리뷰 작업자와
 // 작업 레인 작업자가 같은 조립을 쓴다(작업 레인 Secret도 같은 파일 이름으로 마운트된다).
-export function staticCredential(profile: ExecutorProfile, credentialFile: string, homes: readonly string[]): WorkerCredential {
+// 중계 모드(modelRelay)는 방식 표시를 읽는 프로필만 된다. 작업자 설정(workerConfig)이 먼저 거르지만, 여기서도 다른 자격으로
+// 몰래 돌지 않게 막는다.
+export function staticCredential(profile: ExecutorProfile, credentialFile: string, homes: readonly string[], modelRelay?: string): WorkerCredential {
+  if (modelRelay !== undefined && !profile.methods) throw new WorkerStartError('config_invalid:MODEL_RELAY_URL');
   if (!profile.methods) return new StaticEnvCredential(credentialFile, homes);
   const dir = dirname(credentialFile);
+  if (modelRelay !== undefined) {
+    return new RelayMethodCredential({ subscription: credentialFile, api: join(dir, profile.methods.apiKey) }, join(dir, profile.methods.marker), homes, modelRelay);
+  }
   return new MethodEnvCredential({ subscription: credentialFile, api: join(dir, profile.methods.apiKey) }, join(dir, profile.methods.marker), homes,
     join(dir, profile.methods.bundle));
 }
