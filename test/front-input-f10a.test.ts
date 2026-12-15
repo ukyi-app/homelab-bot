@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -49,7 +49,8 @@ async function waitFor(cond: () => boolean | Promise<boolean>, ms = 3000): Promi
   }
 }
 const opened: { pg: PGlite }[] = [];
-after(async () => { for (const d of opened) await d.pg.close(); });
+// PGlite 하나가 수백 MB를 잡는다. 파일 끝까지 모아 두면 시험 수만큼 쌓이므로 시험마다 닫는다.
+afterEach(async () => { for (const d of opened.splice(0)) await d.pg.close(); });
 async function db() { const d = await localDatabase(); opened.push(d); return d; }
 
 const COMPLETE: FrontRawPurge = { purged: 0, overdue: 0, unreadable: 0, complete: true };
