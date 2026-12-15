@@ -335,6 +335,8 @@ const ALLOWED: Record<string, number> = {
   "main.ts: method: 'POST'": 1,
   "read-transports.ts: method: 'POST'": 1,
   "external-task-receiver.ts: method: 'POST'": 1,
+  // 모델 API 중계의 업스트림 호출(고정 모델 API 호스트, 경로 허용 목록·본문 검사를 지난 요청만). Discord·GitHub 쓰기가 아니다.
+  "model-relay.ts: method: 'POST'": 1,
   // 원형 없는 사전(Object.create(null)). 바깥 쓰기와 무관하다.
   'change-ci-policy.ts: Object.create(': 1,
   'change-artifact.ts: Object.create(': 2,

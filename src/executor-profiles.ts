@@ -39,12 +39,14 @@ export interface ExecutorProfile {
   // 대조하는 계정 묶음 파일이다. credentialKey는 구독 토큰 파일이다. null이면 credentialKey 하나만 읽고 방식 고르기를 받지 않는다.
   readonly methods: { readonly marker: string; readonly apiKey: string; readonly bundle: string } | null;
 }
+// Claude 모델 ID 모양. 작업자 WORKER_MODEL과 모델 API 중계의 허용 모델(MODEL_RELAY_MODELS)이 같은 규칙을 쓴다.
+export const CLAUDE_MODEL_ID = /^claude-[a-z0-9]+(?:-[a-z0-9]+){1,8}$/;
 // claude-subscription은 이름이 옛 그대로지만 API 크레딧 방식도 맡는다. 방식은 기동 env가 아니라 실행마다 방식 표시 파일이 고른다
 // (owner의 계정 전환이 파드 재시작 없이 반영돼야 한다). 프로필 이름·WORKER_CREDENTIAL_KEY를 바꾸지 않아 sandbox 값과 호환된다.
 export const PROFILES: readonly ExecutorProfile[] = Object.freeze([
   Object.freeze({ id: 'claude-subscription', executor: 'claude', credentialKey: SUBSCRIPTION_TOKEN_FILE,
     auth: 'subscription-token', credential: 'env-static', bin: '/usr/local/bin/claude',
-    model: /^claude-[a-z0-9]+(?:-[a-z0-9]+){1,8}$/, capabilities: CLAUDE_CHAT_CAPABILITIES, taskCapabilities: CLAUDE_TASK_CAPABILITIES, requiredEnv: Object.freeze([]),
+    model: CLAUDE_MODEL_ID, capabilities: CLAUDE_CHAT_CAPABILITIES, taskCapabilities: CLAUDE_TASK_CAPABILITIES, requiredEnv: Object.freeze([]),
     methods: Object.freeze({ marker: METHOD_FILE, apiKey: API_KEY_FILE, bundle: ACCOUNT_BUNDLE_FILE }) }),
   // Codex 대화 경로(D4). 모델은 CLI 기본값(`cli-default`, -m 없음)이다.
   Object.freeze({ id: 'codex-subscription', executor: 'codex', credentialKey: 'CODEX_AUTH_JSON',
