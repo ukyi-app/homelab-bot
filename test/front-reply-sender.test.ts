@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -45,9 +45,11 @@ const OWNER = 'fixture-owner';
 const NOW = 1_800_000_000_000;
 const opened: { pg: PGlite }[] = [];
 const running: (() => Promise<void>)[] = [];
-after(async () => {
-  for (const stop of running) await stop();
-  for (const d of opened) await d.pg.close();
+// PGlite 하나가 수백 MB를 잡는다. 파일 끝까지 모아 두면 시험 수만큼 쌓여 CI 러너 메모리를 넘기므로 시험마다 닫는다.
+// 링크가 DB를 쓰므로 링크를 먼저 멈춘다.
+afterEach(async () => {
+  for (const stop of running.splice(0)) await stop();
+  for (const d of opened.splice(0)) await d.pg.close();
 });
 const settle = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
 async function waitFor(cond: () => boolean | Promise<boolean>, ms = 4000): Promise<void> {

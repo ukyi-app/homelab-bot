@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { after, afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -34,8 +34,9 @@ const VECTOR_BYTES = Buffer.from(VECTOR.bytes_b64url, 'base64url');
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const opened: { pg: PGlite }[] = [];
 const realStores: { store: FrontRawStore; root: string }[] = [];
+// PGlite 하나가 수백 MB를 잡는다. 파일 끝까지 모아 두면 시험 수만큼 쌓이므로 시험마다 닫는다.
+afterEach(async () => { for (const d of opened.splice(0)) await d.pg.close(); });
 after(async () => {
-  for (const d of opened) await d.pg.close();
   for (const r of realStores) { await r.store.close().catch(() => {}); await rm(r.root, { recursive: true, force: true }); }
 });
 
