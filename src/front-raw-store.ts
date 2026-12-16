@@ -240,35 +240,37 @@ const closeDirs = async (dirs: OpenDir[]): Promise<{ error: unknown; role: Front
   return failure;
 };
 // 폴더 잠금. Node에는 flock(2) API가 없어 util-linux flock에 디렉터리 fd를 자식의 fd 3으로 넘겨 비차단으로 잡는다.
-// flock(2) 잠금은 열린 파일 설명에 붙으므로 자식이 끝나도 이 프로세스가 같은 설명의 fd를 쥔 동안 남고, 그 fd를 닫거나 프로세스가
-// 죽으면 커널이 푼다. Node가 여는 fd는 O_CLOEXEC라 봇이 띄우는 다른 자식은 잠금 fd를 물려받지 않는다(물려받으면 그 자식이 사는 동안
-// 봇이 끝나도 잠금이 남는다). PATH를 믿지 않고 이미지가 빌드 때 확인하는 절대 경로를 쓴다(Dockerfile).
+// flock(2) 잠금은 열린 파일 설명에 붙으므로 자식이 끝나도 이 프로세스가 같은 설명의 fd를 쥔 동안 남는다. 놓을 때는 -u로 먼저 풀고
+// 닫는다(unlock 참고). 프로세스가 죽으면 커널이 푼다. Node가 여는 fd는 O_CLOEXEC라 봇이 띄우는 다른 자식은 exec 뒤에는 잠금 fd를
+// 쥐지 않는다(fork부터 exec까지는 사본을 쥔다). PATH를 믿지 않고 이미지가 빌드 때 확인하는 절대 경로를 쓴다(Dockerfile).
 const FLOCK = '/usr/bin/flock';
 const FLOCK_BUSY = 75;
 // 폴더 잠금 핸들을 열지 못했을 때 잠금 실패로 보지 않는 errno. verify가 같은 경로를 열어 없음·심링크·권한으로 알린다.
 const VERIFY_EXPLAINS = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES']);
 // -n이 있어 기다리지 않지만, 자식이 멈추면 연산 줄 전체가 멈추므로 시한을 둔다. 시한에 걸리면 잠금 실패(io, flock_timeout)로 본다.
 const DEFAULT_FLOCK: FrontRawFlock = { path: FLOCK, timeoutMs: 10_000 };
-// 잡았으면 true, 다른 열린 파일 설명이 쥐고 있으면 false. 도구를 돌리지 못하면 그 폴더의 io(lock)로 실패하고 code에 고정 이름을 싣는다:
-// spawn 오류의 errno(ENOENT 등)를 그대로 실으면 폴더를 열지 못한 것과 구별되지 않는다.
-function flockNow(fd: number, role: FrontRawDir, flock: FrontRawFlock): Promise<boolean> {
-  return new Promise((resolve, reject) => {
+// 도구가 끝난 모양: 종료 코드, 신호로 끝남, 띄우지 못함, 시한에 죽임.
+type FlockExit = number | 'signal' | 'spawn' | 'timeout';
+// 디렉터리 fd를 자식의 fd 3으로 넘겨 도구를 돌린다. 시한에 죽인 자식은 신호로 끝나 이상 종료와 모양이 같으므로 표시로 가른다.
+function runFlock(fd: number, args: string[], flock: FrontRawFlock): Promise<FlockExit> {
+  return new Promise(resolve => {
     let settled = false;
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const settle = (run: () => void) => { if (!settled) { settled = true; clearTimeout(timer); run(); } };
-    const fail = (code: 'flock_spawn' | 'flock_failed' | 'flock_timeout') => settle(() => reject(new FrontRawError('io', 'lock', role, code)));
-    const child = spawn(flock.path, ['-n', '-E', String(FLOCK_BUSY), '3'], { stdio: ['ignore', 'ignore', 'ignore', fd], env: {} });
-    // 시한에 죽인 자식은 신호로 끝나 이상 종료와 모양이 같으므로 표시로 가른다.
+    const settle = (exit: FlockExit) => { if (!settled) { settled = true; clearTimeout(timer); resolve(exit); } };
+    const child = spawn(flock.path, [...args, '3'], { stdio: ['ignore', 'ignore', 'ignore', fd], env: {} });
     timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, flock.timeoutMs);
-    child.once('error', () => fail(timedOut ? 'flock_timeout' : 'flock_spawn'));
-    child.once('exit', code => {
-      if (timedOut) fail('flock_timeout');
-      else if (code === 0) settle(() => resolve(true));
-      else if (code === FLOCK_BUSY) settle(() => resolve(false));
-      else fail('flock_failed');
-    });
+    child.once('error', () => settle(timedOut ? 'timeout' : 'spawn'));
+    child.once('exit', code => settle(timedOut ? 'timeout' : code ?? 'signal'));
   });
+}
+// 잡았으면 true, 다른 열린 파일 설명이 쥐고 있으면 false. 도구를 돌리지 못하면 그 폴더의 io(lock)로 실패하고 code에 고정 이름을 싣는다:
+// spawn 오류의 errno(ENOENT 등)를 그대로 실으면 폴더를 열지 못한 것과 구별되지 않는다.
+async function flockNow(fd: number, role: FrontRawDir, flock: FrontRawFlock): Promise<boolean> {
+  const exit = await runFlock(fd, ['-n', '-E', String(FLOCK_BUSY)], flock);
+  if (exit === 0) return true;
+  if (exit === FLOCK_BUSY) return false;
+  throw new FrontRawError('io', 'lock', role, exit === 'spawn' ? 'flock_spawn' : exit === 'timeout' ? 'flock_timeout' : 'flock_failed');
 }
 // run이 끝나면 핸들을 닫는다. run이 실패하면 그 오류를, 닫기만 실패하면 닫기 오류를 던진다(닫기 오류를 삼키지 않는다).
 async function closing<T>(handle: FileHandle, run: () => Promise<T>, onClose: (error: unknown) => unknown): Promise<T> {
@@ -687,6 +689,10 @@ export class FrontRawStore {
       if (!lock) continue;
       delete this.locks[each];
       if (ROLES.some(other => this.locks[other]?.handle === lock.handle)) continue;
+      // 닫기 전에 잠금을 먼저 푼다. 잠금은 열린 파일 설명에 붙어, 이 프로세스가 같은 때 띄운 다른 자식이 fork부터 exec까지 쥐는
+      // fd 사본이 남으면 닫아도 풀리지 않는다. 그러면 close() 뒤 같은 쌍을 곧바로 연 보관소와 봇 밖 정리 작업이 in_use로 막힌다.
+      // 풀기를 돌리지 못해도 닫기는 한다(사본이 사라지면 커널이 푼다).
+      await runFlock(lock.handle.fd, ['-u'], this.flock).catch(() => {});
       await lock.handle.close().catch(() => {});
     }
   }

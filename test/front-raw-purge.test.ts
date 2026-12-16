@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, readdirSync, readFileSync } from 'node:fs';
+import { constants, readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -236,6 +237,43 @@ test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열�
 
 // 잠금 도구를 돌리지 못하면 그 폴더의 io(lock)이고 code는 고정 이름이다(spawn의 ENOENT가 폴더 없음으로 읽히지 않게).
 // 연산은 폴더를 바꾸지 않고 어느 폴더 잠금도 남기지 않으며, 같은 보관소의 다음 연산도 같은 이름으로 닫는다.
+// flock 잠금은 열린 파일 설명에 붙어, 그 설명을 가리키는 fd가 어느 프로세스에든 남으면 fd를 닫아도 풀리지 않는다. 같은 프로세스가
+// 띄우는 다른 자식은 fork부터 exec까지 잠금 fd의 사본을 쥔다. 그 틈은 시험에서 맞추지 못해, 잠금 fd를 넘겨받아 기다리는 자식으로
+// 닫는 순간 사본이 있는 상태를 만든다. 연산이 끝난 뒤 이 프로세스에서 두 폴더를 가리키는 fd는 잠금 핸들뿐이다.
+const fdsOf = (paths: string[]) => readdirSync('/proc/self/fd').map(Number).filter(fd => {
+  try { return paths.includes(readlinkSync(`/proc/self/fd/${fd}`)); } catch { return false; }
+});
+async function borrow(fd: number): Promise<ChildProcess> {
+  const child = spawn('/usr/bin/sleep', ['60'], { stdio: ['ignore', 'ignore', 'ignore', fd], env: {} });
+  await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  return child;
+}
+test('닫기 뒤 잠금: 닫는 순간 다른 프로세스가 잠금 fd 사본을 쥐고 있어도 close()가 끝나면 두 잠금이 풀려, 같은 쌍을 다시 연 보관소가 in_use가 아니다', { timeout: 60_000 }, async () => {
+  await withDirs(async dirs => {
+    const ref = await seed(dirs, Date.now());
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    const again = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    const borrowers: ChildProcess[] = [];
+    try {
+      assert.equal((await within(raw.purgeExpired())).complete, true);
+      const fds = fdsOf([dirs.dir, dirs.copyDir]);
+      assert.equal(fds.length, 2);
+      for (const fd of fds) borrowers.push(await borrow(fd));
+      await within(raw.close());
+      assert.deepEqual([probeLock(dirs.dir), probeLock(dirs.copyDir)], [0, 0]);
+      assert.deepEqual((await within(again.read(ref)))?.bytes, Buffer.from(BYTES));
+    } finally {
+      await raw.close().catch(() => {});
+      await again.close().catch(() => {});
+      for (const child of borrowers) {
+        const exited = new Promise<void>(resolve => { child.once('exit', () => resolve()); });
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        await exited;
+      }
+    }
+  });
+});
+
 test('잠금 도구 실패: 없는 도구는 flock_spawn, 이상 종료는 flock_failed, 시한은 flock_timeout으로 닫고 잠금을 남기지 않는다', { timeout: 60_000 }, async () => {
   await withDirs(async dirs => {
     const ref = await seed(dirs, Date.now());
