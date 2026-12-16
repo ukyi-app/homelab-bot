@@ -85,6 +85,6 @@ RUN chmod 0555 /opt/verifier/bun-1.4.5/bun \
   && test "$(env -i HOME=/tmp TMPDIR=/tmp /opt/verifier/bun-1.4.5/bun --version)" = 1.4.5 \
   && test -z "$(ls -A /tmp)"
 USER 65532:65532
-EXPOSE 8080 8081 8082
+EXPOSE 8080 8081 8082 8083
 ENTRYPOINT []
 CMD ["node", "dist/src/main.js"]

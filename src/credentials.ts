@@ -22,6 +22,7 @@ export type CredentialMethod = (typeof CREDENTIAL_METHODS)[number];
 // Secret 볼륨 파일 이름(= Infisical 키 이름, DECISIONS "C23 API 크레딧 방식" 표). 구독 토큰 파일 이름은 WORKER_CREDENTIAL_KEY다.
 export const METHOD_FILE = 'CLAUDE_AUTH_METHOD';
 export const API_KEY_FILE = 'ANTHROPIC_API_KEY';
+export const SUBSCRIPTION_TOKEN_FILE = 'CLAUDE_CODE_OAUTH_TOKEN';
 // 안 쓰는 방식의 키에 두는 값. ExternalSecret은 키가 Infisical에 있어야 Ready라 키를 지우지 않고 이 값으로 비운다.
 export const CREDENTIAL_PLACEHOLDER = 'unset';
 
@@ -32,6 +33,9 @@ export interface RunCredential {
   method?: CredentialMethod;
   // 반사 검사·유출 검사에 쓰는 비밀 문자열(실행 전에 읽은 값).
   secrets: readonly string[];
+  // 모델 API 중계 주소(http://<IPv4>:<포트>). 중계 자격(RelayMethodCredential)만 싣는다. 공통부가 이 값으로만 자식 env의
+  // ANTHROPIC_BASE_URL을 넣어, 가짜 자격과 중계 주소가 늘 함께 간다.
+  modelRelay?: string;
 }
 export interface WorkerCredential {
   readonly kind: CredentialKind;
@@ -113,16 +117,7 @@ export class MethodEnvCredential implements WorkerCredential {
     if (!found.length) throw new WorkerStartError('credential_unreadable');
     return found;
   }
-  private async method(): Promise<CredentialMethod> {
-    let raw: Buffer;
-    try { raw = await readSecretFile(this.methodFile, this.homes, { prefix: 'credential_method', limit: METHOD_LIMIT }); } catch (error) {
-      if (error instanceof WorkerStartError && error.code === 'credential_method_missing') return 'subscription';
-      throw error;
-    }
-    const value = raw.toString('utf8').replace(/^\s+|\s+$/g, '');
-    if (!(CREDENTIAL_METHODS as readonly string[]).includes(value)) throw new WorkerStartError('credential_method_invalid');
-    return value as CredentialMethod;
-  }
+  private method(): Promise<CredentialMethod> { return readMethod(this.methodFile, this.homes); }
   private async selected(selection: ExecutionSelection): Promise<RunCredential> {
     if (!this.bundleFile) throw new SelectionRefused('selection_unsupported');
     const bundlePath = await resolved(this.bundleFile, 'bundle_missing');
@@ -149,6 +144,44 @@ export class MethodEnvCredential implements WorkerCredential {
     return readStatic(path, this.homes).catch(() => { throw new SelectionRefused('credential_missing'); });
   }
 }
+async function readMethod(methodFile: string, homes: readonly string[]): Promise<CredentialMethod> {
+  let raw: Buffer;
+  try { raw = await readSecretFile(methodFile, homes, { prefix: 'credential_method', limit: METHOD_LIMIT }); } catch (error) {
+    if (error instanceof WorkerStartError && error.code === 'credential_method_missing') return 'subscription';
+    throw error;
+  }
+  const value = raw.toString('utf8').replace(/^\s+|\s+$/g, '');
+  if (!(CREDENTIAL_METHODS as readonly string[]).includes(value)) throw new WorkerStartError('credential_method_invalid');
+  return value as CredentialMethod;
+}
+
+// 모델 API 중계 모드의 작업자 자격(O27). 진짜 자격은 중계 파드만 쥐고, 작업자 볼륨에는 방식 표시 하나만 있다.
+// - 방식 표시는 MethodEnvCredential과 같은 규칙으로 실행마다 다시 읽는다. 방식에 맞는 자격 변수에 아래 고정 가짜 값을 넣어
+//   CLI가 그 방식의 헤더(authorization 또는 x-api-key)를 보내게 한다. 중계는 받은 헤더 종류만 방식과 대조하고 값은 버린다.
+// - 가짜 값은 비밀이 아니다. 그래도 반사 검사에 싣는 것은 검사 계약(비밀 목록이 비면 실행하지 않음)을 그대로 두려는 것이다.
+// - 볼륨에 진짜 자격(자리 표시값 unset이 아닌 토큰·API 키)이 보이면 실행하지 않는다. 중계 모드의 목적이 작업자에서 자격을
+//   빼는 것이라, 남은 자격은 설정 실수다. 그 자격으로 몰래 돌지도 않는다.
+// - 새 판 요청(selection)은 받지 않는다. 계정 묶음 대조에는 두 자격 값이 필요한데 작업자에 없다.
+export const RELAY_PLACEHOLDERS: Readonly<Record<CredentialMethod, string>> = Object.freeze({
+  subscription: 'model-relay-placeholder-subscription-token', api: 'model-relay-placeholder-api-key' });
+export class RelayMethodCredential implements WorkerCredential {
+  readonly kind = 'env-static';
+  constructor(private readonly files: Readonly<Record<CredentialMethod, string>>, private readonly methodFile: string,
+    private readonly homes: readonly string[], private readonly relay: string) {}
+  async open(): Promise<'present'> { await this.forRun(); return 'present'; }
+  async ready(): Promise<boolean> { return this.forRun().then(() => true, () => false); }
+  async forRun(selection?: ExecutionSelection): Promise<RunCredential> {
+    if (selection) throw new SelectionRefused('selection_unsupported');
+    const method = await readMethod(this.methodFile, this.homes);
+    for (const file of CREDENTIAL_METHODS.map(m => this.files[m])) {
+      if (await readStatic(file, this.homes).then(() => true, () => false)) throw new WorkerStartError('credential_present_in_relay_mode');
+    }
+    const value = RELAY_PLACEHOLDERS[method];
+    return { value, method, secrets: [value], modelRelay: this.relay };
+  }
+  async secrets(): Promise<string[]> { return Object.values(RELAY_PLACEHOLDERS); }
+}
+
 // 심링크를 끝까지 푼 실제 경로. 없거나 못 풀면 그 사유로 거부한다.
 async function resolved(path: string, missing: SelectionRefusal): Promise<string> {
   try { return await realpath(path); } catch { throw new SelectionRefused(missing); }

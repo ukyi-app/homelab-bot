@@ -5,7 +5,8 @@ import type { Health } from './health.js';
 import { z } from 'zod';
 
 // externalEvents: R08 전용 리스너(POST /external-task-events만). 8080·8081과 경로를 섞지 않는다. 프로세스 자원까지 나누는 것은 아니다.
-export const PORTS = Object.freeze({ publisher: 8080, alerts: 8081, worker: 8080, externalEvents: 8082 });
+// modelRelay: 모델 API 중계(model-relay-main, 작업자와 같은 이미지의 다른 진입점).
+export const PORTS = Object.freeze({ publisher: 8080, alerts: 8081, worker: 8080, externalEvents: 8082, modelRelay: 8083 });
 export async function body(request: IncomingMessage, limit = 65_536): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;

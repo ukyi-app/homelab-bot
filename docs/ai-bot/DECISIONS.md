@@ -1607,3 +1607,22 @@ owner 결정(2026-11-11 "좋아 그렇게해", 전체 리뷰 1차 명세 질문 
 - **하지 않은 것:** 답에 든 내부 이름을 게시 서버가 결정적으로 막는 검사는 넣지 않았다. 서비스 ID가 봇 이름과 같아 정상 답까지 막고, 값 자체는 공개 저장소에 있어 비밀이 아니다. 수정 차례 커밋 제목(`AMENDMENT_COMMIT_TITLE`)의 "owner"는 GitHub 글이고 진행 중인 수정의 대조에 쓰일 수 있어 그대로 뒀다.
 
 **알려진 한계.** 답 규칙은 모델 지시라 어길 수 있다. 이미 게시된 옛 답(목록이 든 글)은 그 대화의 기록으로 7일 동안 모델에 다시 들어간다. 작업자 이미지를 다시 배포해야 적용된다.
+
+## O27 모델 API 중계: 작업자 밖 자격과 본문 검사 (관리자 2026-12-16)
+
+**결정(관리자).** 샌드박스 작업자가 모델 API 호스트에 직접 터널을 열지 않게 한다. 모델 호출은 같은 이미지의 작은 자체 중계(`node dist/src/model-relay-main.js`, 8083)를 거치고, 중계가 레인 자격으로 고정 업스트림(`https://api.anthropic.com`)에 보낸다. 본문 검사를 넣는다. 차트(Deployment·Service·NetworkPolicy·프록시 허용 목록)는 homelab 저장소 몫이다.
+
+**중계(`model-relay.ts`).**
+
+- **경로:** `POST /v1/messages`, `POST /v1/messages/count_tokens`, 쿼리 키 `beta`만. 그 밖은 403(`path_not_allowed`·`method_not_allowed`·`query_not_allowed`). `GET /healthz`는 모델을 부르지 않고 자격 모양만 본다.
+- **자격:** 받은 `authorization`·`x-api-key`를 버리고 방식 표시가 고른 자격 하나를 넣는다(구독 `authorization: Bearer`, API `x-api-key`). 받은 헤더 종류가 방식과 다르면 403 `credential_kind_mismatch`. 자격 읽기는 작업자와 같은 `MethodEnvCredential`이라 요청마다 파일을 다시 읽고 모양·자리 표시값 규칙이 같다.
+- **본문:** JSON으로 읽어 최상위 `mcp_servers`·`container`, 사용자 정의가 아닌 도구, 허용 밖 `model`, URL 출처 이미지·문서를 403으로 거절하고, 검사한 객체를 다시 직렬화해 보낸다(같은 키 중복으로 검사를 건너뛰지 못하게).
+- **도구 규칙의 모양:** `type`이 없거나 `null`이거나 `custom`인 도구만 받는다. Messages API에서 `type`은 선택이고 없으면 사용자 정의 도구다. 고정 CLI 2.1.308은 대화·작업 레인 도구 전부를 `type` 없이 보낸다(로컬 가짜 업스트림 실측). `type: custom`만 받으면 모든 요청이 막힌다. 대화 중간에 도구를 더하는 `tool_definition`(inline-tools 베타)도 같은 규칙으로 본다.
+- **URL 출처 거절:** 처음 정한 본문 규칙 넷 밖이다. 업스트림이 이미지·PDF URL을 가져가 쿼리에 실은 내용이 바깥으로 나가는 길이라 더했다. 고정 CLI는 URL 출처를 보내지 않는다.
+- **로그:** 레인·방식·경로(허용 경로만)·상태·크기·사유 코드만.
+
+**작업자(`MODEL_RELAY_URL`).** 값은 `http://<IPv4>:<포트>` 정규형만 받고 그 밖은 기동 실패다. 있으면 `RelayMethodCredential`이 방식 표시만 읽어 방식에 맞는 자격 변수에 비밀 아닌 고정 가짜 값을 넣고, 공통부(`run-control`)가 그때만 `ANTHROPIC_BASE_URL`을 넣는다. 어댑터는 이 이름을 넣지 못한다. 볼륨에 진짜 자격이 보이면 실행하지 않는다. init의 `apiKeySource` 대조는 그대로다(가짜 구독 토큰은 `none`, 가짜 API 키는 `ANTHROPIC_API_KEY`). Codex 프로필과는 함께 쓰지 못한다.
+
+**실행마다 방식 고르기(C39)와의 관계.** 중계 모드에서 새 판 요청은 `selection_unsupported`로 모델 호출 없이 `not_run`이고, 지원 확인 경로·작업 접수가 방식 고르기를 알리지 않는다. 계정 묶음 대조에는 두 자격 값이 필요한데 작업자에 없어서다. 게시 서버 운영 경로는 아직 새 판을 보내지 않는다(C39 끝 "C40이 쓸 진입점").
+
+**알려진 한계.** 중계는 구독 OAuth의 `anthropic-beta` 값을 고치지 않으므로 CLI가 방식에 맞는 헤더로 불러야 한다. 실제 레인 자격으로 업스트림까지 가는 정상 호출은 클러스터 시험 몫이다. 방식 고르기를 중계 모드에서 쓰려면 선택을 중계에 전하는 새 계약이 필요하다.

@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { CLAUDE_TASK_CAPABILITIES, ClaudeTaskAdapter, compactTaskEvent, judgeTaskRun, runChangeTurn, runTaskTurn, taskImageProblems, taskPrompt, taskStreamPolicy } from '../src/executor-claude-task.js';
 import { interpretClaudeStream } from '../src/executor-claude.js';
 import type { ClaudeExpectation } from '../src/executor-claude.js';
+import { RELAY_PLACEHOLDERS, RelayMethodCredential } from '../src/credentials.js';
 import type { RunCredential, WorkerCredential } from '../src/credentials.js';
 import { RunControl } from '../src/run-control.js';
 import type { RunReport } from '../src/run-control.js';
@@ -568,4 +569,20 @@ test('이미지 검사: 관리 설정이 있거나 도구가 없으면 사유를
   assert.deepEqual(await taskImageProblems(root), []);
   await mkdir(join(root, 'etc/claude-code'), { recursive: true });
   assert.deepEqual(await taskImageProblems(root), ['managed_settings_present']);
+});
+
+test('중계 모드(작업 레인): 자식 env에 ANTHROPIC_BASE_URL과 구독 가짜 자격 하나가 들어가고 init 대조가 성립해 완료된다', async () => {
+  const volume = await mkdtemp(join(scratch, 'relay-volume-'));
+  await writeFile(join(volume, 'CLAUDE_AUTH_METHOD'), 'subscription\n');
+  const relay = new RelayMethodCredential({ subscription: join(volume, 'CLAUDE_CODE_OAUTH_TOKEN'), api: join(volume, 'ANTHROPIC_API_KEY') },
+    join(volume, 'CLAUDE_AUTH_METHOD'), ['/nonexistent-home'], 'http://10.43.0.30:8083');
+  const { deps, seen } = await harness([{ lines: [INIT, resultS({ status: 'completed', summary: '끝', question: '' })], files: { 'README.md': 'changed\n' } }], { credential: relay });
+  const response = parsed(await runTaskTurn(deps, startRequest(), new AbortController().signal));
+  assert.equal(response.status, 'completed');
+  const [run] = await seen();
+  assert.equal(run!.env.ANTHROPIC_BASE_URL, 'http://10.43.0.30:8083');
+  assert.equal(run!.env.CLAUDE_CODE_OAUTH_TOKEN, RELAY_PLACEHOLDERS.subscription);
+  assert.equal('ANTHROPIC_API_KEY' in run!.env, false);
+  // 자격 env는 샌드박스 명령에 넘기지 않는 설정이 그대로다.
+  assert.equal(run!.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, '1');
 });
