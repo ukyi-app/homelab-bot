@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import pg from 'pg';
@@ -211,7 +211,10 @@ class FakeSupervisor {
 }
 
 const cleanup: (() => Promise<void>)[] = [];
-after(async () => { for (const fn of cleanup.reverse()) await fn().catch(() => {}); });
+// PGlite 하나가 수백 MB를 잡아 파일 끝까지 모으면 시험 수만큼 쌓이므로 시험마다 닫는다. 링크·가짜 감독이 DB를 쓰므로 넣은 역순으로 돌려
+// 그것들을 DB보다 먼저 멈춘다. 최상위 afterEach는 하위 시험(t.test)이 끝날 때도 돌아 부모 시험이 연 DB를 닫으므로, 하위 시험을 쓰려면
+// 그 시험의 정리를 그 안에서 한다.
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn().catch(() => {}); });
 
 async function harness(options: { policy?: string; db?: Awaited<ReturnType<typeof localDatabase>>; periods?: Partial<LinkPeriods>; monotonic?: () => number } = {}) {
   const local = options.db ?? await localDatabase();
