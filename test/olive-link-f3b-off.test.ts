@@ -37,7 +37,7 @@ async function entry(env: Record<string, string | undefined>) {
   return { run, seen, count, close: () => local.pg.close() };
 }
 
-for (const [name, env] of [['키 없음', {}], ['OLIVE_LINK=off', { OLIVE_LINK: 'off' }], ['off이고 클러스터 이름이 다름', { OLIVE_LINK: 'off', OLIVE_LINK_ENVIRONMENT: 'prod' }]] as const) {
+for (const [name, env] of [['키 없음', {}], ['OLIVE_LINK=off', { OLIVE_LINK: 'off' }], ['off이고 클러스터 이름이 허용 밖', { OLIVE_LINK: 'off', OLIVE_LINK_ENVIRONMENT: 'staging' }]] as const) {
   test(`꺼짐(${name}): olive-stop status/on/on/off/off/status의 stdout·exit가 F2와 바이트까지 같고 작업 표는 비어 있고 그 표를 담은 질의가 0건이다`, async () => {
     const e = await entry(env);
     try {
@@ -63,7 +63,7 @@ test('켜짐(대조군): 같은 길에 OLIVE_LINK=on·vm이면 off가 release_pe
 });
 
 test('스위치 판정 문제(빈 값·모르는 값·on인데 이름 없음·다른 이름): olive-stop은 원장을 건드리지 않고 failed(exit 1)다', async () => {
-  for (const env of [{ OLIVE_LINK: '' }, { OLIVE_LINK: 'ON' }, { OLIVE_LINK: 'on' }, { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'prod' }]) {
+  for (const env of [{ OLIVE_LINK: '' }, { OLIVE_LINK: 'ON' }, { OLIVE_LINK: 'on' }, { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'staging' }]) {
     const e = await entry(env);
     try {
       assert.deepEqual(await e.run(['olive-stop', 'on']), [1, '{"schema":"homelab-bot-admin/v1","command":"olive-stop","result":"failed"}'], JSON.stringify(env));

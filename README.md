@@ -82,7 +82,7 @@ sandbox 작업자는 모델만 실행한다. 대화와 리뷰는 실행 자리 �
 ## 현관 → 감독 링크 (olive 링크)
 
 기본은 **꺼짐**이다. 꺼져 있으면 아래 키를 읽지 않고, 링크·원문 보관소·타이머를 만들지 않으며, Discord 말에는 지금의 고정 안내로만 답한다.
-켤 수 있는 곳은 시험 클러스터 하나다(`OLIVE_LINK_ENVIRONMENT`가 코드 상수와 같아야 한다).
+켤 수 있는 곳은 시험 클러스터 `vm`과 운영 클러스터 `prod`뿐이다(`OLIVE_LINK_ENVIRONMENT`가 코드 목록 `OLIVE_LINK_ENVIRONMENTS`의 한 이름과 글자까지 같아야 한다).
 
 **켰을 때 하는 일**
 
@@ -101,7 +101,7 @@ sandbox 작업자는 모델만 실행한다. 대화와 리뷰는 실행 자리 �
 | 키 | 언제 읽나 | 값 |
 |---|---|---|
 | `OLIVE_LINK` | 늘 | 없음·`off`는 꺼짐, `on`은 켜짐, 그 밖은 기동 거절 |
-| `OLIVE_LINK_ENVIRONMENT` | `on`일 때 | 허용된 클러스터 이름과 글자까지 같아야 한다 |
+| `OLIVE_LINK_ENVIRONMENT` | `on`일 때 | `vm`이나 `prod`와 글자까지 같아야 한다. 그 밖·빈 값·없음은 기동 거절 |
 | `OLIVE_LINK_SUPERVISOR_*`, `OLIVE_LINK_FRONT_DOOR_NAMESPACE`, `OLIVE_LINK_POLICY_REVISION`, `OLIVE_LINK_*_FILE` | `on`일 때 | 감독 주소·이름, 정책 판, TLS·서명 재료 파일(절대 경로). 빠지거나 틀리면 기동 거절 |
 | `FRONT_RAW_DIR`, `FRONT_RAW_COPY_DIR` | `on`일 때 | 원문 보관소의 주 폴더와 사본 폴더(절대 경로, 서로 겹치지 않음). 둘 다 없으면 보관소 없이 뜨고 입력 갈래만 닫힌다. 하나만 있거나 틀리면 기동 거절 |
 
