@@ -1,8 +1,7 @@
 // 현관 → 감독 v2 연결(olive 링크)의 스위치 판정만 둔다. 관리 진입점(admin-main.ts)도 이 판정을 부르므로 TLS·키 재료 코드를 가져오지 않는다.
-// 켤 수 있는 곳은 OLIVE_LINK_ENVIRONMENTS의 클러스터뿐이다: 감독의 같은 판정처럼 클러스터 이름을 코드 목록과 글자까지 견준다.
 
-// 연결을 켤 수 있는 클러스터 이름의 닫힌 목록. 시험 클러스터 vm과 운영 prod다.
-// 값은 그 클러스터의 감독 OLIVE_ENVIRONMENT·등록표 environment와 같은 이름이다(현관 env ConfigMap이 감독 값을 그대로 옮긴다).
+// 봇 쪽에서 연결을 켤 수 있는 클러스터 이름의 닫힌 목록. 감독이 받는 이름은 감독 쪽 판정이 따로 정하므로, 여기 있는 이름이라도
+// 그 클러스터의 감독이 기동한다는 뜻은 아니다. 감독과 봇의 클러스터 이름 일치는 homelab CI의 olive-front-door 검사가 견준다.
 // 이 목록은 링크를 켜는 데만 쓴다. 시험 대역·고정 답처럼 시험 클러스터에만 열어야 하는 길의 판정에 재사용하지 않는다.
 export const OLIVE_LINK_ENVIRONMENTS: readonly string[] = Object.freeze(['vm', 'prod']);
 export const OLIVE_LINK_SWITCH_KEYS = Object.freeze(['OLIVE_LINK', 'OLIVE_LINK_ENVIRONMENT'] as const);

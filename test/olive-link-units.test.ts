@@ -125,7 +125,7 @@ test('TLS 재료: 현관 leaf는 클라이언트 용도·현관 URI(설정한 �
 });
 
 test('스위치: 없음·off는 꺼짐, on은 클러스터 이름이 vm·prod 중 하나와 글자까지 같을 때만 켜짐, 그 밖은 기동 거절', () => {
-  assert.deepEqual(OLIVE_LINK_ENVIRONMENTS, ['vm', 'prod']);
+  assert.deepEqual([...OLIVE_LINK_ENVIRONMENTS].sort(), ['prod', 'vm']);
   assert.ok(Object.isFrozen(OLIVE_LINK_ENVIRONMENTS));
   const read: string[] = [];
   const env = (base: Record<string, string>) => new Proxy(base, { get: (target, key) => { if (typeof key === 'string') read.push(key); return target[key as string]; } });

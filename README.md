@@ -82,7 +82,7 @@ sandbox 작업자는 모델만 실행한다. 대화와 리뷰는 실행 자리 �
 ## 현관 → 감독 링크 (olive 링크)
 
 기본은 **꺼짐**이다. 꺼져 있으면 아래 키를 읽지 않고, 링크·원문 보관소·타이머를 만들지 않으며, Discord 말에는 지금의 고정 안내로만 답한다.
-켤 수 있는 곳은 시험 클러스터 `vm`과 운영 클러스터 `prod`뿐이다(`OLIVE_LINK_ENVIRONMENT`가 코드 목록 `OLIVE_LINK_ENVIRONMENTS`의 한 이름과 글자까지 같아야 한다).
+켤 수 있는 곳은 시험 클러스터 `vm`과 운영 클러스터 `prod`뿐이다(`OLIVE_LINK_ENVIRONMENT`가 코드 목록 `OLIVE_LINK_ENVIRONMENTS`의 한 이름과 글자까지 같아야 한다). 이것은 봇이 받는 이름이다. 감독이 그 이름을 받는지는 감독 쪽 판정이 따로 정하고, 감독과 봇의 이름 일치는 homelab CI의 `olive-front-door` 검사가 견준다.
 
 **켰을 때 하는 일**
 
