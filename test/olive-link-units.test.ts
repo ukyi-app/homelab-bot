@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dataLinkOf, loadOliveLinkMaterial, OLIVE_LINK_ENVIRONMENT, OLIVE_LINK_FILE_KEYS, oliveLinkConfig, oliveLinkSwitch, readDataLink,
+import { dataLinkOf, loadOliveLinkMaterial, OLIVE_LINK_ENVIRONMENTS, OLIVE_LINK_FILE_KEYS, oliveLinkConfig, oliveLinkSwitch, readDataLink,
   readOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
 import { checkSupervisor, prepareFrontDoorMaterial } from '../src/olive-tls.js';
@@ -124,14 +124,18 @@ test('TLS 재료: 현관 leaf는 클라이언트 용도·현관 URI(설정한 �
   assert.equal(material({ key: 'not a key' }), 'key_unreadable');
 });
 
-test('스위치: 없음·off는 꺼짐, on은 클러스터 이름이 vm과 글자까지 같을 때만 켜짐, 그 밖은 기동 거절', () => {
-  assert.equal(OLIVE_LINK_ENVIRONMENT, 'vm');
-  assert.deepEqual(oliveLinkSwitch({}), { on: false, problems: [] });
-  assert.deepEqual(oliveLinkSwitch({ OLIVE_LINK: 'off', OLIVE_LINK_ENVIRONMENT: 'prod' }), { on: false, problems: [] });
-  assert.deepEqual(oliveLinkSwitch({ OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm' }), { on: true, problems: [] });
+test('스위치: 없음·off는 꺼짐, on은 클러스터 이름이 vm·prod 중 하나와 글자까지 같을 때만 켜짐, 그 밖은 기동 거절', () => {
+  assert.deepEqual([...OLIVE_LINK_ENVIRONMENTS].sort(), ['prod', 'vm']);
+  assert.ok(Object.isFrozen(OLIVE_LINK_ENVIRONMENTS));
+  const read: string[] = [];
+  const env = (base: Record<string, string>) => new Proxy(base, { get: (target, key) => { if (typeof key === 'string') read.push(key); return target[key as string]; } });
+  assert.deepEqual(oliveLinkSwitch(env({})), { on: false, problems: [] });
+  assert.deepEqual(oliveLinkSwitch(env({ OLIVE_LINK: 'off', OLIVE_LINK_ENVIRONMENT: 'staging' })), { on: false, problems: [] });
+  assert.deepEqual([...new Set(read)], ['OLIVE_LINK']);
+  for (const name of ['vm', 'prod']) assert.deepEqual(oliveLinkSwitch({ OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: name }), { on: true, problems: [] });
   for (const raw of ['', 'true', 'ON', ' on']) assert.deepEqual(oliveLinkSwitch({ OLIVE_LINK: raw }), { on: false, problems: ['OLIVE_LINK(invalid)'] });
   assert.deepEqual(oliveLinkSwitch({ OLIVE_LINK: 'on' }), { on: false, problems: ['OLIVE_LINK_ENVIRONMENT(missing)'] });
-  for (const name of ['prod', 'VM', ' vm', 'vm ', '']) {
+  for (const name of ['staging', 'prod-vm', 'VM', ' vm', 'vm ', 'PROD', 'prod ', '']) {
     assert.deepEqual(oliveLinkSwitch({ OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: name }), { on: false, problems: ['OLIVE_LINK_ENVIRONMENT(not_allowed)'] });
   }
 });
@@ -165,7 +169,7 @@ test('설정: 꺼져 있으면 OLIVE_LINK 밖의 올리브 값을 읽지 않고,
   assert.deepEqual([...new Set(read)], ['OLIVE_LINK']);
 });
 
-test('설정: 게시 서버 설정에서 꺼짐이면 oliveLink 칸이 없고, on인데 이름이 vm이 아니면 기동을 거절한다', () => {
+test('설정: 게시 서버 설정에서 꺼짐이면 oliveLink 칸이 없고, on인데 이름이 vm·prod 밖이면 기동을 거절한다', () => {
   const base = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
     GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret', WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/',
     WORKER_CONTROL_PRIVATE_KEY: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
@@ -173,9 +177,10 @@ test('설정: 게시 서버 설정에서 꺼짐이면 oliveLink 칸이 없고, o
       notificationChannel: '100000000000000004', dmEnabled: false, services: ['homelab-bot'] }) };
   const off = loadPublisherConfig(base, Date.now());
   assert.equal('oliveLink' in off, false);
-  assert.throws(() => loadPublisherConfig({ ...base, ...ON, OLIVE_LINK_ENVIRONMENT: 'prod' }, Date.now()),
+  assert.throws(() => loadPublisherConfig({ ...base, ...ON, OLIVE_LINK_ENVIRONMENT: 'staging' }, Date.now()),
     (error: unknown) => error instanceof ConfigError && error.problems.includes('OLIVE_LINK_ENVIRONMENT(not_allowed)'));
   assert.ok(loadPublisherConfig({ ...base, ...ON }, Date.now()).oliveLink);
+  assert.ok(loadPublisherConfig({ ...base, ...ON, OLIVE_LINK_ENVIRONMENT: 'prod' }, Date.now()).oliveLink);
 });
 
 test('재료: 키·인증서를 읽지 못하거나 꼴이 틀리면 기동을 거절한다(빈 키로 뜨지 않는다)', () => {

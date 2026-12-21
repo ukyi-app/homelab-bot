@@ -10,7 +10,7 @@ import { LABEL, prepareFrontDoorMaterial } from './olive-tls.js';
 import type { TlsMaterial } from './olive-tls.js';
 import { oliveLinkSwitch } from './olive-switch.js';
 
-export { OLIVE_LINK_ENVIRONMENT, OLIVE_LINK_SWITCH_KEYS, oliveLinkSwitch } from './olive-switch.js';
+export { OLIVE_LINK_ENVIRONMENTS, OLIVE_LINK_SWITCH_KEYS, oliveLinkSwitch } from './olive-switch.js';
 // 켰을 때만 읽는 값. 파일 경로는 절대 경로만 받는다.
 export const OLIVE_LINK_VALUE_KEYS = Object.freeze(['OLIVE_LINK_SUPERVISOR_HOST', 'OLIVE_LINK_SUPERVISOR_PORT',
   'OLIVE_LINK_SUPERVISOR_NAMESPACE', 'OLIVE_LINK_SUPERVISOR_DNS_NAME', 'OLIVE_LINK_FRONT_DOOR_NAMESPACE',
