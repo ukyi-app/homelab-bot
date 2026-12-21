@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { afterHandshake, canonicalJson, digestOf, verify } from '../src/olive-control.js';
 import type { AwaitedRequest, Generations, HandshakeState, Party, VerifyContext, VerifyOutcome } from '../src/olive-control.js';
 
-// olive-control/v2(후보) 표본 재생. olive 저장소의 표본 사본(test/fixtures/olive-control-v2/SOURCE.md)을 받는 쪽 문맥 그대로
+// olive-control/v2 표본 재생. olive 저장소의 표본 사본(test/fixtures/olive-control-v2/SOURCE.md)을 받는 쪽 문맥 그대로
 // 검증하고 expect와 맞춘다. node --test는 시험이 0개인 파일도 통과시키므로 재생한 수를 정확한 수로 단언한다(201개 전부, 남김 0).
 const ROOT = fileURLToPath(new URL('../../test/fixtures/olive-control-v2/', import.meta.url));
 // 재생기가 읽는 폴더는 서명 표본 둘뿐이다. content/의 비서명 바이트 벡터는 봉투가 아니라서 여기 넣으면 꼴 검사·재생 수가 깨진다.
@@ -18,7 +18,6 @@ const UNSIGNED_DIR = 'content';
 interface Fixture {
   fixture: string;
   name: string;
-  status: string;
   expect: { ok: true; handshake_after: HandshakeState | null } | { ok: false; reason: string };
   keys: Record<string, string>;
   context: {
@@ -109,7 +108,7 @@ const signedListed = listedIn(/^([0-9a-f]{64}) {2}((?:accept|reject)\/[a-z0-9-]+
 const unsignedListed = listedIn(/^([0-9a-f]{64}) {2}(content\/[a-z0-9-]+\.json)$/gm);
 
 test('서명 표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 66, 거절 135)', () => {
-  assert.match(SOURCE_MD, /`a4e27deae594e665a5ee715419d9fa71b55fc433`/);
+  assert.match(SOURCE_MD, /`d33bebfe204ed901fd5be435056542292dd0a76d`/);
   assert.equal(signedListed.size, 201);
   assert.deepEqual([...signedListed.keys()].sort(), loaded.map((item) => item.rel).sort());
   for (const item of loaded) assert.equal(sha256Of(item.bytes), signedListed.get(item.rel), item.rel);
@@ -131,10 +130,10 @@ test('비서명 바이트 벡터 2개는 따로 세고 재생기에 들어가지
   assert.equal(new Set([...signedListed.keys(), ...unsignedListed.keys()]).size, 203);
 });
 
-test('표본의 꼴: 후보 표시, 이름, 받는 쪽은 상대 키 하나만 믿는다', () => {
+test('표본의 꼴: 후보 표시(status 칸)가 없고, 이름이 파일 이름과 같고, 받는 쪽은 상대 키 하나만 믿는다', () => {
   for (const { rel, fx } of loaded) {
     assert.equal(fx.fixture, 'olive-control/v2', rel);
-    assert.equal(fx.status, 'candidate', rel);
+    assert.equal(Object.hasOwn(fx, 'status'), false, rel);
     assert.equal(`${fx.name}.json`, rel);
     assert.deepEqual(Object.keys(fx.keys), [other(fx.context.expected_recipient)], rel);
   }

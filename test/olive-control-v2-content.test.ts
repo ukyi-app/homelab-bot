@@ -11,7 +11,6 @@ const ROOT = fileURLToPath(new URL('../../test/fixtures/olive-control-v2/', impo
 
 interface Vector {
   vector: string;
-  status: string;
   description: string;
   value: unknown;
   bytes_b64url: string;
@@ -42,8 +41,8 @@ const PINNED = {
 test('비서명 벡터: 칸이 닫혀 있고, 바이트가 정규 base64url이며, 길이·SHA-256이 양쪽이 고정한 값과 같다', () => {
   for (const [name, pin] of Object.entries(PINNED)) {
     const v = vectorOf(name);
-    assert.deepEqual(Object.keys(v).sort(), ['byte_length', 'bytes_b64url', 'description', 'sha256', 'status', 'value', 'vector'], name);
-    assert.deepEqual([v.vector, v.status, v.byte_length, v.sha256], [pin.vector, 'candidate', pin.byte_length, pin.sha256], name);
+    assert.deepEqual(Object.keys(v).sort(), ['byte_length', 'bytes_b64url', 'description', 'sha256', 'value', 'vector'], name);
+    assert.deepEqual([v.vector, v.byte_length, v.sha256], [pin.vector, pin.byte_length, pin.sha256], name);
     assert.match(v.bytes_b64url, /^[A-Za-z0-9_-]+$/, name);
     const bytes = bytesOf(v);
     assert.equal(bytes.toString('base64url'), v.bytes_b64url, name);
