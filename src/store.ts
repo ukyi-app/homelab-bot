@@ -41,7 +41,9 @@ export interface Delivery {
 }
 export interface DeliveryNotice { ownerCall?: boolean }
 export interface OutboxButton { id: string; label: string; style: 'primary' | 'secondary' }
-// dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
+// 이 머리로 시작하는 키의 글은 현관 접수가 닫힌 동안(정지 준비~풀기 확정 전) 보내지 않고 blocked로 닫는다(dispatchDelivery).
+export const STOP_GATED_KEY = 'front-refused:';
+// dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
 const json = (value: unknown) => JSON.stringify(value);
@@ -714,11 +716,13 @@ export class Store {
   // 이미 시작한 발송을 되돌리지 못한다(confirm의 재인가가 unknown으로 남긴다).
   // 조건은 DiscordPublisher.authorized()의 대화 검사와 같다. 대화 id는 Store.scopeId와 같은 식이다.
   // 철회·대화 거부는 같은 문장에서 blocked로 닫는다(우리 lease일 때만). gap은 일시 상태라 sending 그대로 두고 호출자가 미룬다.
+  // STOP_GATED_KEY 글은 정지 원장의 마지막 행도 본다. 조건은 intakeOpen(stop-ledger.ts)과 같아야 한다(시험이 단계마다 견준다).
   // 행이 없으면 lease를 잃었다(다른 상태로 옮겨졌거나 만료). 예약 끄기는 state를 바꿔 여기서 lost가 된다.
   async dispatchDelivery(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<DispatchOutcome> {
-    const result = (await this.db.query<{ reason: 'ok' | 'revoked' | 'conversation' | 'gap' }>(`WITH gate AS (
+    const result = (await this.db.query<{ reason: 'ok' | 'revoked' | 'stopped' | 'conversation' | 'gap' }>(`WITH gate AS (
       SELECT o.id, CASE
         WHEN EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id=o.owner_id) THEN 'revoked'
+        WHEN starts_with(o.idempotency_key,$4) AND (SELECT l.phase FROM front_stop_ledger l ORDER BY l.seq DESC LIMIT 1)<>'released' THEN 'stopped'
         WHEN o.scope->>'kind'='channel' THEN 'ok'
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.owner_id<>o.owner_id) THEN 'conversation'
         WHEN o.conversation_id IS NULL THEN 'ok'
@@ -728,9 +732,9 @@ export class Store {
       FROM outbox o CROSS JOIN LATERAL (SELECT (o.scope->>'kind') || ':' || COALESCE(o.scope->>'guild','direct') || ':' || (o.scope->>'channel') AS id) s
       WHERE o.id=$1)
     UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
-      state=CASE WHEN gate.reason IN ('revoked','conversation') THEN 'blocked' ELSE o.state END
+      state=CASE WHEN gate.reason IN ('revoked','stopped','conversation') THEN 'blocked' ELSE o.state END
     FROM gate WHERE o.id=gate.id AND o.lease_token=$2 AND o.state='sending' AND o.lease_until>$3
-    RETURNING gate.reason`, [row.id, row.lease_token, this.now()])).rows[0];
+    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY])).rows[0];
     if (!result) return 'lost';
     return result.reason === 'ok' ? 'dispatched' : result.reason === 'gap' ? 'gap' : 'blocked';
   }

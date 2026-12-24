@@ -11,13 +11,14 @@ import { Denied, DiscordRejected, RateLimited } from '../src/contracts.js';
 import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { DISCORD_REST_TIMEOUT_MS } from '../src/discord-protocol.js';
-import { hasMarker } from '../src/discord.js';
-import type { DiscordMessageBody } from '../src/discord.js';
+import { DiscordPublisher, hasMarker } from '../src/discord.js';
+import type { DiscordMessageBody, DiscordRest } from '../src/discord.js';
 import { messagePages } from '../src/format.js';
 import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
 import { FrontReplies, MAX_REPLY_PAGES } from '../src/front-replies.js';
 import { parseReplyContent, REPLY_MAX_BYTES } from '../src/front-reply-content.js';
+import { noticeRefusal, REPLY_NOTICES, REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { ADMIT_LEASE_RESERVE_MS, FrontReplySender, REPLY_SENDER_PERIODS, REPLY_SWEEP_MS, replyMarker } from '../src/front-reply-sender.js';
 import type { ReplyChannel, ReplySenderPeriods } from '../src/front-reply-sender.js';
 import { digestOf } from '../src/olive-control-canonical.js';
@@ -32,8 +33,8 @@ import type { OliveLinkSettings } from '../src/olive-link-config.js';
 import { openOutbound } from '../src/outbound.js';
 import { freeTextRisk } from '../src/public-check.js';
 import type { OutboundBytes } from '../src/outbound.js';
-import type { Policy } from '../src/policy.js';
-import { prepareStop } from '../src/stop-ledger.js';
+import type { Policy, PolicyGate } from '../src/policy.js';
+import { commitRelease, commitStop, intakeOpen, prepareRelease, prepareStop, readStopLedger } from '../src/stop-ledger.js';
 import { Store } from '../src/store.js';
 import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
@@ -200,6 +201,8 @@ class FakeGate {
     if (this.db && (await this.db.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [actor])).rows.length) throw new Denied();
     return { revision: this.revision, review: this.review } as unknown as Policy;
   }
+  // PGlite는 연결이 하나라, 트랜잭션 안의 판정이 바깥 db로 질의하면 서로 기다린다. 실제 PolicyGate처럼 넘겨받은 db를 쓴다.
+  withDatabase(db: Database): FakeGate { const gate = Object.assign(new FakeGate(), this); gate.db = db; return gate; }
 }
 
 let messages = 7000;
@@ -860,7 +863,7 @@ test('429: 채널 일시정지 기록(recordRateLimit)이 실패해도 되돌림
   const s = await setup();
   s.discord.next = 'rate';
   const store = { discordPauseUntil: (channel?: string) => s.store.discordPauseUntil(channel), recordRateLimit: () => Promise.reject(new Error('fixture_controls_failed')),
-    scopeId: (scope: Scope) => s.store.scopeId(scope) };
+    scopeId: (scope: Scope) => s.store.scopeId(scope), enqueue: s.store.enqueue.bind(s.store) };
   const sender = new FrontReplySender({ db: s.spy, link: s.link, gate: s.gate, store, discord: () => s.discord, now: () => s.clock.t,
     log: (event, fields = {}) => { s.logs.push({ event, fields }); } });
   await sender.step();
@@ -938,6 +941,226 @@ test('공개 검사: 글 전체가 대화 답 기준에 걸리면 refused(public
   const s = await setup({ bytes: b04('관리자 메일은 someone@example.com 입니다') });
   await s.sender.step();
   assert.deepEqual([(await job(s)).refusal, s.discord.messages.length], ['public_check', 0]);
+});
+
+// ---- 거절 안내
+
+const SECRET_NOTICE = '답에 비밀로 보이는 값이 섞여 있어 그대로 보내지 않았어요. 값을 빼고 다시 물어봐 주세요.';
+const UNDELIVERED_NOTICE = '답을 만들었지만 보내지 못했어요. 한 번 더 말해 주세요.';
+const PARTIAL_NOTICE = '답의 뒷부분을 보내지 못했어요. 한 번 더 말해 주세요.';
+const RISKY = b04('관리자 메일은 someone@example.com 입니다');
+const LONG = b04(Array(3).fill('word '.repeat(300).trim()).join('\n'));
+const notices = async (s: Setup) => (await s.d.query<{ key: string; state: string; content: string }>("SELECT idempotency_key AS key, state, payload->>'content' AS content"
+  + ' FROM outbox ORDER BY created_at, idempotency_key')).rows;
+const publisherOf = (s: Setup) => new DiscordPublisher(new Store(s.d, () => s.clock.t), s.gate as unknown as PolicyGate, s.discord as unknown as DiscordRest, () => {});
+// 게시 루프를 보낼 글이 없을 때까지 돌린다.
+async function publish(s: Setup, publisher = publisherOf(s)): Promise<void> { for (let i = 0; i < 16 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } }
+const shownNotices = (s: Setup) => s.discord.messages.map(m => m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, '')).filter(text => [SECRET_NOTICE, UNDELIVERED_NOTICE, PARTIAL_NOTICE].includes(text));
+// 같은 입력에 감독이 낸 다른 답.
+async function another(s: Setup, bytes: Buffer): Promise<Setup> {
+  const digest = sha256(bytes);
+  s.link.contents.set(digest, bytes);
+  const x = replyEffect(s.queued.jobId, digest);
+  await s.ledger.receive(x.job, x.body);
+  return { ...s, x };
+}
+const stopTo = async (s: Setup, phase: 'stop_prepared' | 'stopped' | 'release_prepared' | 'released') => {
+  const store = new Store(s.d, () => s.clock.t);
+  await prepareStop(store, 'fixture_admin');
+  if (phase === 'stop_prepared') return;
+  await commitStop(store, 1, 'fixture_admin');
+  if (phase === 'stopped') return;
+  await prepareRelease(store, 1, 'fixture_admin');
+  if (phase === 'released') await commitRelease(store, 1, 'fixture_admin');
+};
+
+test('거절 안내: public_check로 버린 답은 답이 갔을 자리(채널·스레드, 원래 메시지 답장)에 고정 글 하나를 내고, 막힌 글·걸린 값·사유 코드는 outbox와 Discord에 없다', async () => {
+  for (const scope of [CHAT, { kind: 'thread', guild: 'fixture-guild', channel: 'fixture-thread', parent: 'fixture-chat' }] as Scope[]) {
+    const s = await setup({ bytes: RISKY, scope });
+    await drain(s);
+    assert.equal(s.discord.messages.length, 0);
+    await publish(s);
+    assert.equal(s.discord.messages.length, 1);
+    const sent = s.discord.messages[0]!;
+    assert.equal(sent.channel, scope.channel);
+    assert.equal(sent.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, ''), SECRET_NOTICE);
+    assert.deepEqual(sent.body.message_reference, { message_id: s.queued.messageId, fail_if_not_exists: false });
+    assert.deepEqual(sent.body.allowed_mentions, { parse: [], replied_user: false });
+    const stored = JSON.stringify((await s.d.query('SELECT row_to_json(o)::text AS r FROM outbox o')).rows);
+    for (const needle of ['someone', 'example.com', 'public_check', 'metadata_sensitive']) {
+      assert.equal(stored.includes(needle), false, needle);
+      assert.equal(sent.bytes.includes(needle), false, needle);
+    }
+    // 뒤에 다시 돌아도 하나다.
+    s.clock.t += 60_000;
+    await drain(s);
+    await s.sender.sweep();
+    await publish(s);
+    assert.equal(s.discord.messages.length, 1);
+  }
+});
+
+test('거절 안내: 사유마다 낼 글과 내지 않는 사유(취소·정지·권한·감독 거절)', async () => {
+  const withdraw = async (s: Setup) => { await insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: String(messages++) }, s.clock.t); };
+  const cases: [string, Parameters<typeof setup>[0], (s: Setup) => void | Promise<void>, string, string | null][] = [
+    ['너무 큼', { bytes: b04('a'.repeat(20_000)) }, () => {}, 'front_reply_too_large', UNDELIVERED_NOTICE],
+    ['꼴 틀림', { bytes: Buffer.from('{"v":1,"text":""}') }, () => {}, 'reply_malformed', UNDELIVERED_NOTICE],
+    ['내용 없음', {}, s => { s.link.mode = 'unavailable'; }, 'candidate_unavailable', UNDELIVERED_NOTICE],
+    ['Discord 거절', {}, s => { s.discord.next = 'reject'; }, 'discord_rejected', UNDELIVERED_NOTICE],
+    ['실행 세대', {}, async s => { await raiseExecutionGeneration(s.d, 4, s.clock.t); }, 'generation_mismatch', UNDELIVERED_NOTICE],
+    ['정지·풀기 뒤의 옛 답', {}, s => stopTo(s, 'released'), 'generation_mismatch', UNDELIVERED_NOTICE],
+    ['기한', {}, s => { s.clock.t = s.queued.expiresAt; }, 'input_expired', UNDELIVERED_NOTICE],
+    ['취소', {}, withdraw, 'input_withdrawn', null],
+    ['정지', {}, s => stopTo(s, 'stopped'), 'intake_closed', null],
+    ['권한 없음', {}, s => { s.gate.denied = true; }, 'denied', null],
+    ['감독이 거절한 입력', { outcome: null }, async s => { await settleJob(s.d, 'front_input_jobs', s.queued.jobId, 'refused', s.clock.t); }, 'input_refused', null],
+    // 거절 사유가 취소가 아니어도, 거절을 적는 때 취소가 적혀 있으면 내지 않는다.
+    ['막힌 답 + 취소', { bytes: RISKY }, s => { s.link.afterFetch = () => withdraw(s); }, 'public_check', null],
+  ];
+  for (const [name, options, inject, refusal, text] of cases) {
+    const s = await setup(options);
+    await inject(s);
+    await drain(s);
+    assert.equal((await job(s)).refusal, refusal, name);
+    assert.deepEqual((await notices(s)).map(n => [n.key, n.content]), text === null ? [] : [[`front-refused:${s.queued.messageId}`, text]], name);
+  }
+  // 시험이 직접 만들지 못하는 사유까지 고정한다.
+  assert.deepEqual(Object.entries(REPLY_NOTICES).filter(([, notice]) => notice === null).map(([code]) => code).sort(),
+    ['conversation', 'denied', 'front_reply_unresolved', 'input_refused', 'input_withdrawn', 'intake_closed', 'unknown_input']);
+  assert.deepEqual(Object.entries(REPLY_NOTICES).filter(([, notice]) => notice === 'secret').map(([code]) => code), ['public_check']);
+  const policy = await new FakeGate().authorize();
+  for (const text of Object.values(REPLY_NOTICE_TEXT)) assert.equal(freeTextRisk(text, policy), null, text);
+});
+
+test('거절 안내: 앞쪽만 나간 답은 뒷부분을 못 보냈다고 말하고, 나갔는지 모르는 쪽이 있으면 내지 않는다', async () => {
+  const cut = async (options: { next?: 'reject' | 'lose' }) => {
+    const s = await setup({ bytes: LONG });
+    const wire = s.discord.wire.bind(s.discord);
+    s.discord.wire = async (method, path, body) => {
+      if (s.discord.messages.length === 1) s.discord.next = options.next;
+      return wire(method, path, body);
+    };
+    await s.sender.step();
+    return s;
+  };
+  const partial = await cut({ next: 'reject' });
+  assert.deepEqual([(await job(partial)).refusal, (await notices(partial)).map(n => n.content)], ['front_reply_partial', [PARTIAL_NOTICE]]);
+  // 둘째 쪽의 결과를 모르는 채 실행 세대가 바뀌어 거절된다.
+  const unknown = await cut({ next: 'lose' });
+  assert.deepEqual((await pageRows(unknown)).map(p => p.state), ['sent', 'unknown', 'pending']);
+  await raiseExecutionGeneration(unknown.d, 4, unknown.clock.t);
+  unknown.clock.t += 60_000;
+  await drain(unknown);
+  assert.deepEqual([(await job(unknown)).refusal, await notices(unknown)], ['front_reply_partial', []]);
+  // 기한까지 결과를 모르는 쪽(front_reply_unresolved).
+  const lost = await setup();
+  lost.discord.next = 'fail';
+  await lost.sender.step();
+  lost.clock.t = lost.queued.expiresAt;
+  await lost.sender.sweep();
+  assert.deepEqual([(await job(lost)).refusal, await notices(lost)], ['front_reply_unresolved', []]);
+  // 기한에 앞쪽만 나가 있던 답은 정리 박자가 닫아도 안내가 나간다.
+  const late = await setup({ bytes: LONG });
+  const wire = late.discord.wire.bind(late.discord);
+  late.discord.wire = async (method, path, body) => { const sent = await wire(method, path, body); late.link.conn = null; return sent; };
+  await late.sender.step();
+  late.clock.t = late.queued.expiresAt;
+  await late.sender.sweep();
+  assert.deepEqual([(await job(late)).refusal, (await notices(late)).map(n => n.content)], ['front_reply_partial', [PARTIAL_NOTICE]]);
+});
+
+test('거절 안내는 입력마다 한 번: 재시작, 같은 답의 다시 내기, 같은 입력의 둘째 답이 거절돼도 하나이고, 이미 게시된 답이 있으면 없다. 열린 다른 답이 있으면 그 답의 끝을 기다린다', async () => {
+  const s = await setup({ bytes: RISKY });
+  await drain(s);
+  await publish(s);
+  assert.deepEqual(await s.ledger.receive(s.x.job, s.x.body), { state: 'confirmed', result: { outcome: 'refused' } });
+  await drain(s, s.make());
+  const second = await another(s, b04('둘째 답도 other@example.com'));
+  await drain(second, s.make());
+  assert.equal((await job(second)).refusal, 'public_check');
+  await publish(s);
+  assert.deepEqual([shownNotices(s), (await notices(s)).length], [[SECRET_NOTICE], 1]);
+
+  const posted = await setup();
+  await drain(posted);
+  const after = await another(posted, RISKY);
+  await drain(after);
+  assert.deepEqual([(await job(after)).refusal, await notices(posted)], ['public_check', []]);
+
+  // 막힌 답을 다루는 동안 열린 둘째 답이 있다: 나가면 안내가 없고, 그 답도 막히면 그때 하나다.
+  for (const [bytes, expected] of [[VECTOR, []], [b04('둘째도 other@example.com'), [SECRET_NOTICE]]] as [Buffer, string[]][]) {
+    const first = await setup({ bytes: RISKY });
+    first.clock.t += 1;
+    const open = await another(first, bytes);
+    await first.sender.step();
+    assert.deepEqual([(await job(first)).refusal, (await job(open)).state, await notices(first)], ['public_check', 'open', []]);
+    await drain(first);
+    assert.deepEqual((await notices(first)).map(n => n.content), expected);
+  }
+});
+
+test('거절 안내와 정지: 넣은 뒤 보내기 전에 정지하면(정지 준비~풀기 준비) Discord 쓰기 0·blocked로 끝나고 풀어도 나가지 않는다. 판정은 intakeOpen과 같고 다른 현관 글은 막지 않는다', async () => {
+  for (const phase of [null, 'stop_prepared', 'stopped', 'release_prepared', 'released'] as const) {
+    const s = await setup({ bytes: RISKY });
+    await drain(s);
+    assert.equal((await notices(s)).length, 1);
+    if (phase) await stopTo(s, phase);
+    const open = intakeOpen(await readStopLedger(s.d));
+    await s.store.enqueue({ key: 'front:fixture-stopped', actor: OWNER, scope: CHAT, revision: 'fixture-v1',
+      payload: { kind: 'message', channel: CHAT.channel, content: '정지 안내', classification: 'safe_summary' } });
+    await publish(s);
+    assert.deepEqual(shownNotices(s), open ? [SECRET_NOTICE] : [], String(phase));
+    assert.equal(s.discord.messages.length, open ? 2 : 1, String(phase));
+    assert.equal((await notices(s)).find(n => n.key.startsWith('front-refused:'))!.state, open ? 'sent' : 'blocked', String(phase));
+    if (phase !== 'stopped') continue;
+    await prepareRelease(new Store(s.d, () => s.clock.t), 1, 'fixture_admin');
+    await commitRelease(new Store(s.d, () => s.clock.t), 1, 'fixture_admin');
+    await publish(s);
+    assert.deepEqual(shownNotices(s), []);
+  }
+});
+
+test('거절 안내와 죽는 자리: 거절 커밋 앞이면 거절도 안내도 없이 다시 해서 하나, 커밋 뒤 발송 앞이면 새 프로세스가 하나, 발송 뒤 결과 쓰기 앞이면 다시 보내지 않고 표식으로 확정한다', async () => {
+  // 거절과 안내는 한 트랜잭션이다: 안내 행을 넣은 뒤 커밋 전에 죽으면 둘 다 없다.
+  const s = await setup({ bytes: RISKY });
+  let died = false;
+  const dying: Database = { query: s.spy.query, transaction: (fn, deadline) => s.spy.transaction(async tx => {
+    const result = await fn(tx);
+    if (!died && (await tx.query("SELECT 1 FROM outbox WHERE idempotency_key LIKE 'front-refused:%'")).rows.length) { died = true; throw new Error('fixture_died'); }
+    return result;
+  }, deadline) };
+  await assert.rejects(new FrontReplySender({ db: dying, link: s.link, gate: s.gate, store: s.store, discord: () => s.discord, now: () => s.clock.t, log: () => {} }).step(), /fixture_died/);
+  assert.equal(died, true);
+  assert.deepEqual([(await job(s)).state, await notices(s)], ['open', []]);
+  await drain(s, s.make());
+  assert.deepEqual([(await job(s)).refusal, (await notices(s)).map(n => n.state)], ['public_check', ['pending']]);
+  // 커밋 뒤 발송 앞: 새 게시자가 남은 행을 보낸다.
+  await publish(s);
+  assert.deepEqual(shownNotices(s), [SECRET_NOTICE]);
+
+  // 발송 뒤 결과 쓰기 앞: Discord에는 글이 있고 응답만 잃었다.
+  const lost = await setup({ bytes: RISKY });
+  await drain(lost);
+  lost.discord.next = 'lose';
+  await publish(lost);
+  assert.equal((await notices(lost))[0]!.state, 'unknown');
+  await publish(lost);
+  await publisherOf(lost).reconcile();
+  assert.deepEqual([(await notices(lost))[0]!.state, shownNotices(lost)], ['sent', [SECRET_NOTICE]]);
+
+  // 닿은 뒤 실패(글 없음)와 Discord 거절은 되풀이하지 않는다.
+  for (const [next, state] of [['fail', 'unknown'], ['reject', 'blocked']] as const) {
+    const failed = await setup({ bytes: RISKY });
+    await drain(failed);
+    failed.discord.next = next;
+    await publish(failed);
+    failed.clock.t += 600_000;
+    await drain(failed);
+    await failed.sender.sweep();
+    await publisherOf(failed).reconcile();
+    await publish(failed);
+    assert.deepEqual([(await notices(failed)).map(n => n.state), failed.discord.messages.length], [[state], 0], next);
+  }
 });
 
 // ---- 링크 루프백(실제 TLS)
@@ -1173,6 +1396,26 @@ test('실제 PostgreSQL 표: 범위(channel·thread·dm)×철회×대화(없음�
       }
     }
     assert.equal(n, 18);
+  });
+});
+
+test('실제 PostgreSQL: 같은 입력의 두 답이 다른 연결에서 동시에 거절돼도 거절 안내는 정확히 하나다(서로를 열린 답으로 보고 둘 다 넘기지 않는다)', realPg, async () => {
+  await withRealPg(async database => {
+    const s = await setup({ database, bytes: RISKY });
+    const other = await another(s, b04('둘째 답도 other@example.com'));
+    let arrived = 0;
+    let meet!: () => void;
+    const both = new Promise<void>(resolve => { meet = resolve; });
+    const refuseOne = (one: Setup) => database.transaction(async tx => {
+      await tx.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'refused', refusal = 'public_check', settled_at = $2 WHERE job_id = $1", [one.x.job.job_id, s.clock.t]);
+      if (++arrived === 2) meet();
+      await both;
+      await noticeRefusal(tx, s.store, { jobId: one.x.job.job_id, inputJobId: s.queued.jobId }, 'public_check');
+      // 커밋을 늦춰, 잠금이 없으면 두 판정이 모두 상대의 커밋 앞에서 끝나게 한다.
+      await settle(200);
+    });
+    await Promise.all([refuseOne(s), refuseOne(other)]);
+    assert.deepEqual((await notices(s)).map(n => [n.key, n.content]), [[`front-refused:${s.queued.messageId}`, SECRET_NOTICE]]);
   });
 });
 

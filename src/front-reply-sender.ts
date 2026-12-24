@@ -13,6 +13,8 @@ import { messagePages } from './format.js';
 import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { MAX_REPLY_PAGES } from './front-replies.js';
+import { noticeRefusal } from './front-reply-notice.js';
+import type { NoticeStore, ReplyRefusal } from './front-reply-notice.js';
 import { parseReplyContent, REPLY_MAX_BYTES } from './front-reply-content.js';
 import type { Log } from './log.js';
 import { assembleCandidate } from './olive-control-candidates.js';
@@ -72,7 +74,8 @@ export interface ReplySenderPorts {
   // 말 입구와 같은 권한 판정. 거부는 Denied, 정책을 읽지 못하면 다른 예외다.
   gate: Pick<PolicyGate, 'authorize'>;
   // 레이트 제한 기록은 게시자와 같은 controls 키를 쓴다: 두 발송기가 서로의 429를 지킨다.
-  store: Pick<Store, 'discordPauseUntil' | 'recordRateLimit' | 'scopeId'>;
+  // NoticeStore는 거절 안내의 고정 글만 싣는 길이다. 답 글은 이 길에 싣지 않는다.
+  store: Pick<Store, 'discordPauseUntil' | 'recordRateLimit' | 'scopeId'> & NoticeStore;
   // 첫 READY 뒤에만 있다. 없으면 보내지 않고 결과 모름 대조도 미룬다.
   discord: () => Pick<DiscordRest, 'wire' | 'findDelivery'> | undefined;
   now: () => number;
@@ -87,8 +90,8 @@ interface OpenReply {
 interface PageRow { index: number; state: string; digest: string; availableAt: number }
 
 // 한 시도의 끝. refuse는 확정 거절(남은 쪽은 blocked), defer는 다음 시도를 미룸, stop은 이미 끝났거나 다른 쪽이 맡음.
-type Step = { kind: 'posted' } | { kind: 'refuse'; code: string } | { kind: 'defer'; reason: string; until?: number } | { kind: 'stop' };
-const refuse = (code: string): Step => ({ kind: 'refuse', code });
+type Step = { kind: 'posted' } | { kind: 'refuse'; code: ReplyRefusal } | { kind: 'defer'; reason: string; until?: number } | { kind: 'stop' };
+const refuse = (code: ReplyRefusal): Step => ({ kind: 'refuse', code });
 const defer = (reason: string, until?: number): Step => ({ kind: 'defer', reason, ...(until === undefined ? {} : { until }) });
 
 // 마지막 관문의 답. ok만 보낸다. 거절 낱말은 확정 거절, closed·lost·settled는 이 시도만 끝낸다.
@@ -355,7 +358,8 @@ export class FrontReplySender {
       const verdict = admitted as AdmitVerdict | undefined;
       if (error instanceof OutboundRefused && error.reason === 'outbox_mismatch' && verdict !== undefined) {
         await this.#release(job.jobId, index, token);
-        if ((ADMIT_REFUSALS as readonly string[]).includes(verdict)) return refuse(verdict);
+        const refusal = ADMIT_REFUSALS.find(code => code === verdict);
+        if (refusal !== undefined) return refuse(refusal);
         return verdict === 'settled' ? { kind: 'stop' } : defer(verdict === 'closed' ? 'disconnected' : 'page_busy');
       }
       if (error instanceof RateLimited && wired) {
@@ -497,7 +501,7 @@ export class FrontReplySender {
   async #finish(job: OpenReply, step: Step): Promise<void> {
     if (step.kind === 'stop') return;
     if (step.kind === 'posted') { await this.ports.db.transaction(tx => this.#confirmPosted(tx, job.jobId)); return; }
-    if (step.kind === 'refuse') { await this.#refuse(job.jobId, step.code); return; }
+    if (step.kind === 'refuse') { await this.#refuse(job, step.code); return; }
     this.#counts.deferred.set(step.reason, (this.#counts.deferred.get(step.reason) ?? 0) + 1);
     // 미룰 때마다 시도 수 +1. 같은 사유면 연속 횟수 +1(상한 7), 다른 사유면 1. 다음 시각은 1초부터 두 배씩 60초까지, 끝 시각이 정해진 사유
     // (Discord 일시정지·조회 예산·429)는 그 시각. 다음 시각은 내려가지 않는다(034 트리거).
@@ -516,7 +520,9 @@ export class FrontReplySender {
 
   // 거절로 확정한다. 같은 트랜잭션에서 아직 보내지 않은 쪽(pending, 발송을 시작하지 않은 sending)을 모두 blocked로 닫는다(게시자와 같은 까닭:
   // 뒤 쪽만 따로 나가지 않게). 이미 보낸 쪽이 있으면 감사 낱말은 front_reply_partial이고 원래 사유는 기록에 남긴다.
-  async #refuse(jobId: string, code: string): Promise<void> {
+  // 관리자에게 낼 안내도 같은 트랜잭션에서 넣는다(noticeRefusal).
+  async #refuse(job: Pick<OpenReply, 'jobId' | 'inputJobId'>, code: ReplyRefusal): Promise<void> {
+    const { jobId } = job;
     const settled = await this.ports.db.transaction(async tx => {
       await tx.query("UPDATE front_reply_pages SET state = 'blocked', lease_token = NULL, lease_until = NULL WHERE job_id = $1"
         + " AND (state = 'pending' OR (state = 'sending' AND NOT dispatch_started))", [jobId]);
@@ -524,7 +530,9 @@ export class FrontReplySender {
       const refusal = sent ? 'front_reply_partial' : code;
       const done = (await tx.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'refused', refusal = $2, settled_at = $3 WHERE job_id = $1 AND state = 'open'"
         + ' RETURNING job_id', [jobId, refusal, this.ports.now()])).rows.length === 1;
-      return done ? { refusal, sent } : null;
+      if (!done) return null;
+      await noticeRefusal(tx, this.ports.store, job, code);
+      return { refusal, sent };
     });
     if (!settled) return;
     this.#counts.refused.set(code, (this.#counts.refused.get(code) ?? 0) + 1);
@@ -550,7 +558,8 @@ export class FrontReplySender {
     await this.#lapse(now, jobId);
     await this.#lastLook(jobId);
     const settled = await this.ports.db.transaction(async tx => {
-      const open = (await tx.query("SELECT 1 FROM front_output_jobs WHERE job_id = $1 AND state = 'open' AND deadline_at <= $2 FOR UPDATE", [jobId, now])).rows.length === 1;
+      const open = (await tx.query<{ input_job_id: string }>("SELECT input_job_id FROM front_output_jobs WHERE job_id = $1 AND state = 'open'"
+        + ' AND deadline_at <= $2 FOR UPDATE', [jobId, now])).rows[0];
       if (!open) return 'gone' as const;
       const states = (await tx.query<{ state: string; started: boolean; lease: string | null }>('SELECT state, dispatch_started AS started,'
         + ' lease_until::text AS lease FROM front_reply_pages WHERE job_id = $1', [jobId])).rows;
@@ -561,6 +570,7 @@ export class FrontReplySender {
       const refusal = unresolved ? 'front_reply_unresolved' : sent ? 'front_reply_partial' : 'input_expired';
       await tx.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'refused', refusal = $2, settled_at = $3 WHERE job_id = $1 AND state = 'open'",
         [jobId, refusal, now]);
+      await noticeRefusal(tx, this.ports.store, { jobId, inputJobId: open.input_job_id }, refusal);
       return refusal;
     });
     if (settled === null) return false;
