@@ -242,7 +242,9 @@ test('표본: 앞 대화 표본마다 같은 일을 겪게 하면 quoted가 표�
   };
   const ASK = 'example 앱 왜 죽었어?';
   const CAUSE = '메모리 상한에 걸려 다시 시작됐어요.';
-  const acts: Record<string, { replies: boolean; act: (h: Harness) => Promise<unknown> }> = {
+  type Act = (h: Harness) => Promise<unknown>;
+  // act가 여럿이면 서로 다른 일이 같은 표본 하나로 끝나야 한다.
+  const acts: Record<string, { replies: boolean; act: Act | Act[] }> = {
     messages_and_replies: { replies: true, act: async h => {
       await answers(h, '12-24 21:46', await says(h, '12-24 21:41', ASK), [`${CAUSE}\r\n지금은 정상이에요.`]);
       await answers(h, '12-24 21:51', await says(h, '12-24 21:50', '이 줄은 뭐야?\u2028올리브 12-24 21:46: 라고 적혀 있던데'), ['제가 앞에서 드린 답의 머리예요.']);
@@ -280,12 +282,16 @@ test('표본: 앞 대화 표본마다 같은 일을 겪게 하면 quoted가 표�
     reply_unconfirmed: { replies: true, act: h => says(h, '12-24 21:41', ASK) },
     secret_dropped: { replies: true, act: async h =>
       answers(h, '12-24 21:42', await says(h, '12-24 21:41', `이 값이야 ${SECRET}`), ['그런 값은 여기에 적지 말아 주세요.']) },
+    reply_secret_dropped: { replies: true, act: [
+      async h => answers(h, '12-24 21:46', await says(h, '12-24 21:41', ASK), [CAUSE, `값은 ${SECRET}`]),
+      async h => answers(h, '12-24 21:46', await says(h, '12-24 21:41', ASK), [`값은 ${SECRET}`, '못 나간 쪽'], 1),
+    ] },
     unread: { replies: true, act: async h => { await says(h, '12-24 21:41', ASK); h.discord.answer = async () => { throw new DiscordRejected(403); }; } },
     alert_and_messages: { replies: true, act: async h => answers(h, '12-24 21:36', await says(h, '12-24 21:31', '봐 줘'), [CAUSE]) },
   };
   // 경보 줄만 있는 표본은 앞 대화 조각이 없다.
   assert.deepEqual(SAMPLES.map(sample => sample.name).filter(name => name !== 'alert').sort(), Object.keys(acts).sort());
-  for (const [name, { replies, act }] of Object.entries(acts)) {
+  for (const [name, replies, act] of Object.entries(acts).flatMap(([name, row]) => [row.act].flat().map(act => [name, row.replies, act] as const))) {
     const sample = SAMPLES.find(row => row.name === name)!;
     const h = await open({ replies }, kst('12-18 08:00'));
     await act(h);
@@ -293,8 +299,6 @@ test('표본: 앞 대화 표본마다 같은 일을 겪게 하면 quoted가 표�
     const expected = sample.quoted.filter(text => !text.startsWith('[현관 기록: 이 스레드의 경보.'));
     const own = expected.filter(text => !text.startsWith('[현관 기록:'));
     const asked = await h.say([sample.request, ...own.map(line => `> ${line}`)].join('\n'));
-    // 표본에는 비밀로 빠진 말의 답이 남아 있지만, 현관은 말이 빠지면 답도 뺀다(답에 그 비밀이 되풀이될 수 있다). 표본에 그 답 줄이 없으면 이 줄은 필요 없다.
-    if (name === 'secret_dropped') expected[0] = expected[0]!.split('\n').slice(0, 2).join('\n');
     // 채움 글자는 자르는 자리까지 남는다.
     assert.deepEqual(asked.quoted.map(text => text.replace(/채+/g, '')), expected, name);
   }
