@@ -157,8 +157,8 @@ function asRequested(request: WorkerRequest, result: FixtureResult): FixtureResu
   return { status: 'succeeded', stopped: true, rateLimit: null,
     output: { reply: items.join('\n'), proposal: null, ack_only: false, ...extra } };
 }
-export async function fixture(db: Database, options: { colleague?: boolean } = {}) {
-  let time = 1_800_000_000_000;
+export async function fixture(db: Database, options: { colleague?: boolean; start?: number } = {}) {
+  let time = options.start ?? 1_800_000_000_000;
   const now = () => time;
   const policy: Policy = { revision: 'fixture-v1', confirmedAt: time, owner: 'fixture-owner', guild: 'fixture-guild',
     conversationChannel: 'fixture-chat', notificationChannel: 'fixture-notifications', dmEnabled: null, services: [service.id] };
