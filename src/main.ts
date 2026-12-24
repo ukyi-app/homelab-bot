@@ -28,6 +28,7 @@ import type { DeletionLedger, LedgerStatus } from './deletion-ledger.js';
 import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
+import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReplies } from './front-replies.js';
@@ -245,6 +246,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
       forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
+  if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
     const response = await send(config.healthchecksUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -631,8 +633,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         // 답 봉인은 스위치와 무관하다. 켰다가 끈 뒤에도 남은 CHANGE 질문의 답이 events로 들어가면 대화 모델에 샌다.
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
+        const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: protocol, raw: () => desk.source(),
+          agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
-          front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk), publisher: new DiscordPublisher(store, gate, protocol) };
+          front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk, history), publisher: new DiscordPublisher(store, gate, protocol) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;

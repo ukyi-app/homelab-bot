@@ -1632,8 +1632,9 @@ test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스�
     'front-raw-purge-main.ts -> front-raw-purge.ts', 'front-raw-purge.ts -> front-raw-config.ts', 'front-raw-purge.ts -> front-raw-store.ts',
     'front-raw-store.ts -> front-raw-config.ts',
   ]);
-  // 조각을 붙여 입력 바이트를 만드는 모듈은 접수대만 가져온다: 링크가 꺼지면 이 길로도 입력 바이트를 만들지 않는다.
-  assert.deepEqual([...new Set(edges.filter(edge => edge.to === 'front-context.ts').map(edge => edge.from))], ['front-olive-desk.ts']);
+  // 조각을 붙여 입력 바이트를 만드는 모듈은 접수대만 값으로 가져온다: 링크가 꺼지면 이 길로도 입력 바이트를 만들지 않는다. 앞말 모듈은 타입만 가져온다.
+  assert.deepEqual([...new Set(edges.filter(edge => edge.to === 'front-context.ts').map(edge => edge.from))].sort(), ['front-history.ts', 'front-olive-desk.ts']);
+  assert.match(sources.find(s => s.name === 'front-history.ts')!.text, /^import type \{[^}]+\} from '\.\/front-context\.js';$/m);
   // 접수대를 값으로 가져오는 곳은 조립(main.ts) 하나이고, 말 입구는 타입만 가져온다.
   const deskImporters = [...new Set(edges.filter(edge => edge.to === 'front-olive-desk.ts').map(edge => edge.from))].sort();
   assert.deepEqual(deskImporters, ['front-intake.ts', 'main.ts']);

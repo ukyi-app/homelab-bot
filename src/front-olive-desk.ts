@@ -3,7 +3,7 @@
 // 하는 것: 받은 말의 원문을 원문 보관소에 넣고 입력 행(033)을 배정하기, 취소 행을 적기, 보관소 정리 타이머와 준비 판정, 링크를 깨우기.
 // 감독에 싣고 결과를 적는 일은 링크(olive-link-input.ts)가 한다. 이 모듈은 감독의 답을 기다리지 않는다(Gateway 이벤트 차례를 막지 않게).
 import { contextBytes, gatherContext } from './front-context.js';
-import type { ContextSource } from './front-context.js';
+import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
 import { FrontRawBytesError } from './front-raw-bytes.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
@@ -90,13 +90,17 @@ export class FrontOliveDesk {
     if (!this.store || !this.#ready || !this.#link?.agreed()) { this.#counts.unavailable++; return 'unavailable'; }
     const pieces = message.context?.length ? await gatherContext(message.context, this.log) : [];
     let bytes: Buffer;
-    try { bytes = contextBytes({ request: message.request, quoted: message.quoted }, pieces, this.log); }
+    let kept: readonly ContextPiece[];
+    try { ({ bytes, kept } = contextBytes({ request: message.request, quoted: message.quoted }, pieces, this.log)); }
     catch (error) {
       this.#counts.unavailable++;
       this.log('front_input_refused', { reason: error instanceof FrontRawBytesError ? error.reason : 'unknown' });
       return 'unavailable';
     }
-    const receivedAt = this.now();
+    const arrivedAt = this.now();
+    // 옮긴 말의 사본은 그 말의 만료를 넘겨 남으면 안 된다. 만료는 늘 received_at + 168시간이라(033 CHECK) 받은 때를 옮긴 말 가운데 가장 이른
+    // 때로 적는다. 실제로 받은 때는 created_at에 남으므로 입력의 차례와 나이는 received_at이 아니라 created_at으로 본다.
+    const receivedAt = Math.min(arrivedAt, ...kept.flatMap(piece => piece.receivedAt ?? []));
     let stored: FrontRawStored;
     try { stored = await this.store.put(bytes, receivedAt); }
     catch (error) {
@@ -113,7 +117,8 @@ export class FrontOliveDesk {
     let inserted: boolean;
     try {
       inserted = await insertInput(this.db, { messageId: message.messageId, scope: message.scope, actorId: message.actorId,
-        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration }, this.now());
+        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration,
+        context: kept.flatMap(piece => piece.from ?? []) }, arrivedAt);
     } catch (error) {
       // 질의가 던져도 서버에서는 커밋됐을 수 있다(커밋 응답 전에 연결이 끊김). 다시 읽어 이 참조를 쓰는 행이 없다고 확인될 때만 잊는다.
       // 다시 읽지 못하면 잊지 않는다: 행이 가리키는 원문을 지우면 그 입력은 끝까지 원문 없이 남고, 행 없는 원문은 168시간 만료에 정리된다.
@@ -123,6 +128,7 @@ export class FrontOliveDesk {
     }
     // 다른 처리가 같은 메시지를 먼저 배정했다. 그 행의 원문을 쓰고 이것은 참조가 나가지 않은 채 잊는다.
     if (!inserted) await this.forget(stored.ref);
+    else for (const piece of kept) piece.onStored?.();
     this.#counts.accepted++;
     this.#link?.kickInputs();
     return 'accepted';

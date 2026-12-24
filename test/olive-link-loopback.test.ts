@@ -160,8 +160,12 @@ test('인사: 새 연결의 첫 봉투는 현관 키로 서명한 handshake이�
   assert.ok(first.ok);
   assert.deepEqual(first.body, { policy_revision: POLICY });
   assert.equal(h.link.state(), 'handshaking');
+  assert.equal(h.link.agreedSince(), null);
+  const before = Date.now();
   side.replyHandshake();
   await waitFor(() => h.link.state() === 'agreed');
+  const since = h.link.agreedSince();
+  assert.ok(since !== null && since >= before && since <= Date.now(), String(since));
   assert.match(h.link.metrics(), /homelab_bot_olive_link_agreed 1\n/);
   assert.ok(h.logs.some(l => l.event === 'olive_link_handshake' && l.fields.result === 'agreed'));
 });
@@ -274,6 +278,7 @@ test('재연결: 옛 연결의 기다림은 버린다. 새 연결에 온 옛 인
   await waitFor(() => h.logs.some(l => l.event === 'olive_link_rejected'));
   assert.equal(h.logs.find(l => l.event === 'olive_link_rejected')?.fields.reason, 'reply_mismatch');
   assert.equal(h.link.state(), 'handshaking');
+  assert.equal(h.link.agreedSince(), null);
   second.replyHandshake();
   await waitFor(() => h.link.state() === 'agreed');
 });
