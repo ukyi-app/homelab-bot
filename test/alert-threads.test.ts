@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import type { PGlite } from '@electric-sql/pglite';
 import { alertContext, alertRecordText } from '../src/alert-threads.js';
 import { AlertIngress } from '../src/alerts.js';
-import { DiscordRejected } from '../src/contracts.js';
+import { DEFAULTS, DiscordRejected } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
@@ -13,6 +13,7 @@ import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import { purgeExpiredRawText } from '../src/raw-text-retention.js';
+import { Store } from '../src/store.js';
 import { fixture, localDatabase, service, wireBody } from './helpers.js';
 
 // 경보 스레드(ALERT_THREADS=post): 고르기, 글과 스레드 이름, 몰릴 때의 수, 그 스레드에서 부를 때 붙는 경보 줄.
@@ -133,6 +134,105 @@ test('스레드를 지우면: 막힌 뒤의 다음 울림은 새 스레드를 �
   assert.equal(h.f.rest.threads.length, 2);
   assert.equal(h.f.rest.messages.at(-1)!.channel, h.f.rest.threads[1]!.id);
   assert.match(await alertContext(h.db, `thread:fixture-guild:${h.f.rest.threads[1]!.id}`) ?? '', /울림: AdGuardDown, 심각$/);
+});
+
+// 지워진 스레드로 가던 풀림이 막히고, 다음 울림이 대체 스레드의 생성을 예약한 자리. 생성은 아직 나가지 않았다.
+const ADGUARD = { name: 'AdGuardDown', severity: 'critical' };
+async function replacing() {
+  const h = await setup();
+  await h.receive(ADGUARD);
+  const gone = h.f.rest.threads[0]!.id;
+  const refused: string[] = [];
+  const send = h.f.rest.sendMessage.bind(h.f.rest);
+  h.f.rest.sendMessage = async (channel, body) => {
+    if (channel === gone) { refused.push(body.content.split('\n-# ref:')[0]!); throw new DiscordRejected(404); }
+    return send(channel, body);
+  };
+  await h.receive({ ...ADGUARD, status: 'resolved' });
+  assert.deepEqual(refused, ['AdGuardDown 경보가 풀렸어요. (심각)']);
+  await h.ingress.receive(group(ADGUARD));
+  const states = async () => (await h.db.query<{ state: string }>("SELECT state FROM outbox WHERE payload->>'kind'='thread' ORDER BY created_at, state DESC")).rows.map(r => r.state);
+  assert.deepEqual((await states()).sort(), ['pending', 'sent']);
+  // 대체 스레드들에 나간 글. 첫 스레드의 글은 뺀다.
+  const later = () => h.f.rest.messages.filter(m => m.channel !== gone).map(m => [m.channel, m.body.content.split('\n-# ref:')[0]]);
+  return { ...h, refused, states, later };
+}
+const FIRED = 'AdGuardDown 경보가 울렸어요. (심각)';
+const RESOLVED = 'AdGuardDown 경보가 풀렸어요. (심각)';
+
+for (const [label, next, line, context] of [
+  ['풀림', ['resolved'], RESOLVED, '풀림'],
+  ['되풀이', ['firing', 'firing'], FIRED, '울림'],
+  ['풀렸다 다시 울림', ['resolved', 'firing'], FIRED, '울림'],
+  ['풀림의 되풀이', ['resolved', 'resolved'], RESOLVED, '풀림'],
+] as const) test(`대체 스레드의 생성을 기다리는 동안 온 알림(${label})은 지워진 스레드로 가지 않고 새 스레드 하나에 마지막 상태로 나간다`, async () => {
+  const h = await replacing();
+  for (const status of next) await h.ingress.receive(group({ ...ADGUARD, status }));
+  await h.drain();
+  assert.equal(h.refused.length, 1);
+  assert.equal(h.f.rest.threads.length, 2);
+  const fresh = h.f.rest.threads[1]!.id;
+  assert.deepEqual(h.later(), [[fresh, line]]);
+  assert.match(await alertContext(h.db, `thread:fixture-guild:${fresh}`) ?? '', new RegExp(`${context}: AdGuardDown, 심각$`));
+  // 확정된 뒤의 다음 변화도 새 스레드에 붙는다.
+  await h.receive({ ...ADGUARD, status: line === FIRED ? 'resolved' : 'firing' });
+  assert.deepEqual(h.later().slice(1), [[fresh, line === FIRED ? RESOLVED : FIRED]]);
+  assert.equal(h.refused.length, 1);
+});
+
+test('대체 스레드의 생성이 거절되면: 기다리던 풀림은 지워진 스레드로 가지 않고, 다음 울림이 새 스레드를 연다', async () => {
+  const h = await replacing();
+  const create = h.f.rest.createThread.bind(h.f.rest);
+  h.f.rest.createThread = async () => { throw new DiscordRejected(403); };
+  await h.ingress.receive(group({ ...ADGUARD, status: 'resolved' }));
+  await h.drain();
+  h.f.rest.createThread = create;
+  await h.receive({ ...ADGUARD, status: 'resolved' });
+  assert.deepEqual([h.later(), h.refused.length], [[], 1]);
+  await h.receive(ADGUARD);
+  assert.deepEqual([h.later(), h.refused.length], [[[h.f.rest.threads[1]!.id, FIRED]], 1]);
+});
+
+test('대체 스레드의 생성 응답을 잃은 사이에 풀리면: 대조가 찾은 그 스레드에 풀림이 나가고 스레드를 더 만들지 않는다', async () => {
+  const h = await replacing();
+  h.f.rest.loseResponse = true;
+  await h.drain();
+  assert.ok((await h.states()).includes('unknown'));
+  await h.receive({ ...ADGUARD, status: 'resolved' });
+  assert.deepEqual([h.later(), h.refused.length], [[], 1]);
+  await h.f.publisher.reconcile();
+  await h.drain();
+  assert.equal(h.f.rest.threads.length, 2);
+  assert.deepEqual([h.later(), h.refused.length], [[[h.f.rest.threads[1]!.id, RESOLVED]], 1]);
+});
+
+test('풀린 뒤 24시간 동안 대체 스레드를 찾지 못해 버려지면: 풀림의 되풀이는 글이 없고, 다음 울림이 새 스레드를 연다', async () => {
+  const h = await replacing();
+  h.f.rest.createThread = async () => { throw new Error('response_lost'); };
+  await h.drain();
+  delete (h.f.rest as { createThread?: unknown }).createThread;
+  await h.receive({ ...ADGUARD, status: 'resolved' });
+  h.f.advance(DEFAULTS.unknownDeliveryMs);
+  await h.f.publisher.reconcile();
+  assert.ok((await h.states()).includes('blocked'));
+  await h.receive({ ...ADGUARD, status: 'resolved' });
+  assert.deepEqual([h.f.rest.threads.length, h.later(), h.refused.length], [1, [], 1]);
+  await h.receive(ADGUARD);
+  assert.deepEqual([h.later(), h.refused.length], [[[h.f.rest.threads[1]!.id, FIRED]], 1]);
+});
+
+test('대체 스레드의 생성을 집은 채 봇이 다시 떠도: 그 사이의 풀림이 새 스레드 하나에 나간다', async () => {
+  const h = await replacing();
+  assert.equal((await h.f.store.claimDelivery())?.payload.kind, 'thread');
+  const store = new Store(h.db, h.f.now);
+  await new AlertIngress(store, h.f.gate, true, h.log).receive(group({ ...ADGUARD, status: 'resolved' }));
+  h.f.advance(DEFAULTS.leaseMs);
+  await store.expire();
+  h.f.advance(DEFAULTS.retryDelayMs);
+  const publisher = new DiscordPublisher(store, h.f.gate, h.f.rest, h.log);
+  while (await publisher.deliver()) { /* 보낼 것이 없을 때까지 */ }
+  assert.equal(h.f.rest.threads.length, 2);
+  assert.deepEqual([h.later(), h.refused.length], [[[h.f.rest.threads[1]!.id, RESOLVED]], 1]);
 });
 
 test('이름이 붙은 스레드의 생성 응답을 잃어도 실제 대조가 표식으로 찾아 두 번 만들지 않는다', async () => {

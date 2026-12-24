@@ -61,7 +61,8 @@ export class AlertIngress {
       await tx.query('UPDATE incidents SET status=$2,fingerprint=$3,count=count+1,updated_at=$4 WHERE group_key=$1', [key, alert.status, fingerprint, this.store.now()]);
       if (old.fingerprint === fingerprint && (pendingThread || (previous && previous.state !== 'blocked'))) return;
       // 관리자가 스레드를 지우면 그리로 가는 글은 계속 막힌다. 앞 글이 막혔으면 새 스레드를 연다.
-      const thread = named && previous?.state === 'blocked' ? null : old.conversation_id;
+      // 함정: conversation_id는 새 스레드가 확정될 때까지 지워진 스레드를 가리킨다. 만드는 중이면 그 값을 쓰지 않고 만드는 글에 합친다.
+      const thread = named && (pendingThread || previous?.state === 'blocked') ? null : old.conversation_id;
       // 울린 글이 나간 적 없는 경보의 풀림은 새 스레드로 알리지 않는다.
       if (named && alert.status === 'resolved' && !thread && !pendingThread) return;
       const pending = (await tx.query<{ count: string }>("SELECT count(*) FROM outbox WHERE state IN ('pending','sending')")).rows[0]!;
