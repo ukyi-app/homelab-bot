@@ -144,7 +144,7 @@ export class DiscordProtocol implements DiscordRest {
       const threads = z.object({ threads: z.array(z.object({ id: z.string(), parent_id: z.string(), name: z.string() })) });
       const active = threads.parse(await this.api.request('GET', `/guilds/${part(c.guild_id)}/threads/active`));
       const archived = threads.parse(await this.api.request('GET', `/channels/${part(channel)}/threads/archived/public?limit=100`));
-      return [...active.threads, ...archived.threads].find(t => t.parent_id === channel && t.name === `homelab-${marker}`);
+      return [...active.threads, ...archived.threads].find(t => t.parent_id === channel && (t.name === `homelab-${marker}` || t.name.endsWith(` homelab-${marker}`)));
     }
     let before = '';
     for (let page = 0; page < 10; page++) {

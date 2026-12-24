@@ -1532,7 +1532,7 @@ WORKER_EXECUTOR=codex WORKER_MODEL=cli-default WORKER_CREDENTIAL_KEY=CODEX_AUTH_
 | `src/discord.ts`, `src/discord-protocol.ts` | Gateway payload 정규화, 명령·버튼, 1440분 공개 스레드, ACK·REST·대조 |
 | `src/read.ts` | 등록 서비스와 승인 템플릿, namespace·시간·행·바이트 제한, 현재 근거와 미확인 구분 |
 | `src/worker.ts`, `src/worker-http.ts`, `src/runtime.ts` | 서명 capability, 포트 8080 HTTP 계약, 두 레인 합산 직렬 1, 취소·한도·unknown |
-| `src/alerts.ts`, `src/health.ts`, `src/http.ts` | Alertmanager 사건 요약, 8080/8081 수신기, readiness·Gateway 지표·조건부 하트비트 |
+| `src/alerts.ts`, `src/alert-threads.ts`, `src/health.ts`, `src/http.ts` | Alertmanager 사건 요약, 이름 허용 표와 경보 스레드(스위치 `ALERT_THREADS`), 8080/8081 수신기, readiness·Gateway 지표·조건부 하트비트 |
 | `src/main.ts`, `src/config.ts`, `src/log.ts` | 게시 서버 진입점(T16b): env 설정, pg Pool, 수신기·루프·Gateway 조립, SIGTERM 정리 |
 | `src/migrate-main.ts` | 마이그레이션 진입점(차트 `migration.command`), advisory lock |
 | `src/front-raw-purge-main.ts`, `src/front-raw-purge.ts` | 봇 밖 원문 정리 작업 진입점(시험 클러스터 CronJob command `["node", "dist/src/front-raw-purge-main.js"]`). env `FRONT_RAW_DIR`·`FRONT_RAW_COPY_DIR`만 읽고(링크 스위치 무관) 보관소 `purgeExpired()` 한 번 → `close()` → 기록 `front_raw_purge_job` 한 줄. DB·Discord·원장·자격·리스너·타이머 없음. 종료 코드 0 완료 또는 건너뜀(봇이 폴더 잠금을 쥠), 1 미완료·보관소 오류·닫기 실패, 2 설정 오류. 봇과의 배제는 보관소의 폴더 flock(`src/front-raw-store.ts` 전제 1) |

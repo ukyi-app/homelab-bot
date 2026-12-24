@@ -53,6 +53,14 @@ test('T17 REVIEW_ENABLED: 없으면 꺼짐, true·false만 받음, 켜졌는데 
   assert.deepEqual(problems(publisherEnv({ REVIEW_ENABLED: 'true', GITHUB_REVIEW_APP_ID: 'not-a-number', GITHUB_REVIEW_APP_PRIVATE_KEY: app.GITHUB_REVIEW_APP_PRIVATE_KEY })), ['GITHUB_REVIEW_APP_ID(invalid)']);
 });
 
+test('경보 스레드 스위치: 없음·off는 꺼짐, post는 켜짐이고, 아직 없는 diagnose와 그 밖의 값은 기동을 거절한다', () => {
+  assert.equal(loadPublisherConfig(publisherEnv(), 1).alertThreads, false);
+  assert.equal(loadPublisherConfig(publisherEnv({ ALERT_THREADS: 'off' }), 1).alertThreads, false);
+  assert.equal(loadPublisherConfig(publisherEnv({ ALERT_THREADS: 'post' }), 1).alertThreads, true);
+  assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: 'diagnose' })), ['ALERT_THREADS(diagnose_not_implemented)']);
+  for (const value of ['', 'on', 'true', 'POST', ' post']) assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: value })), ['ALERT_THREADS(invalid)'], value);
+});
+
 test('T16b 설정: 키가 모두 맞으면 읽고, 정책 confirmedAt은 기동 시각', () => {
   const config = loadPublisherConfig(publisherEnv(), 1_800_000_000_000);
   assert.equal(config.policy.confirmedAt, 1_800_000_000_000); assert.equal(config.policy.owner, 'fixture-owner-id');

@@ -98,8 +98,10 @@ export class FrontIntake {
   private readonly lookups: PlainLookup;
   // cutoff: 종료 기한. abort되면 기다리던 조회를 버리고 같은 키의 고정 안내로 답한다(정상 종료가 DB를 닫기 전에 답 한 행을 남기게).
   // olive: 감독 접수대. 링크를 켰을 때만 조립이 넘긴다. 없으면 취소·입력 갈래가 없고 답은 지금의 고정 안내 그대로다.
+  // alertOf: 그 스레드가 알리는 경보(alert-threads.ts). 경보 스레드 스위치를 켰을 때만 조립이 넘긴다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
-    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort) {
+    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
+    private readonly alertOf?: (scope: Scope) => Promise<string | undefined>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -141,11 +143,13 @@ export class FrontIntake {
     // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
     const answer = lookup && await this.answer(input.actor, input.scope, lookup);
     const reply = answer && !('unanswered' in answer) ? answer : undefined;
+    const alertOf = input.scope.kind === 'thread' ? this.alertOf : undefined;
     // 감독 갈래: 접수대가 있고, 관리 요청·조회가 아니고, 원장이 열렸을 때만. 링크 인사·보관소 준비는 접수대가 본다.
     // 본문의 정지 세대는 열린 원장의 세대다(기록 없음이면 0, 풀린 세대면 그 세대).
     const submitted = !action && !closed && !lookup && this.olive && ledger && ledger.state !== 'unreadable'
       ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
-        stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0 }) === 'accepted' : false;
+        stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0,
+        ...(alertOf ? { context: [{ kind: 'alert' as const, read: () => alertOf(input.scope) }] } : {}) }) === 'accepted' : false;
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { DEFAULTS, Denied, DiscordRejected, DiscordUnauthorized, HistoryGap, PolicyUnavailable, RateLimited, ScopeSchema } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { controlText, taskLaneClosedText } from './control-format.js';
+import { alertThreadName, storedAlert } from './alert-threads.js';
 import { errorInfo, jsonLog } from './log.js';
 import type { Log } from './log.js';
 import { CHANGE_TEXT, PUBLISH_TEXT } from './change-commands.js';
@@ -934,9 +935,13 @@ export class DiscordPublisher {
     return row.payload.fromMessage ? { name, auto_archive_duration: 1440 } : { name, type: 11, auto_archive_duration: 1440 };
   }
   // 메시지에서 여는 스레드는 owner 원문으로 제목을 짓는다. 원문은 outbox에 두지 않고 게시 때 events에서 읽는다
-  // (outbox 본문 보존 정리가 이 칸을 모른다). 경보·'/' 스레드는 표식 이름이고 대조도 그 이름으로 한다.
+  // (outbox 본문 보존 정리가 이 칸을 모른다). '/' 스레드는 표식 이름이고, 이름을 실은 경보 스레드는 표식 이름을 끝에 둔다.
+  // 대조는 그 표식으로 한다.
   private async threadName(row: Delivery, marker: string): Promise<string> {
-    if (!row.payload.fromMessage) return `homelab-${marker}`;
+    if (!row.payload.fromMessage) {
+      const event = (await this.store.db.query<{ alert: unknown }>("SELECT payload->'alert' AS alert FROM events WHERE id=$1", [row.payload.content])).rows[0];
+      return alertThreadName(storedAlert(event?.alert), `homelab-${marker}`);
+    }
     const event = (await this.store.db.query<{ text: string | null }>("SELECT payload->>'text' AS text FROM events WHERE id=$1", [row.payload.content])).rows[0];
     return threadTitle(event?.text ?? '');
   }
