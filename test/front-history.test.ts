@@ -97,7 +97,7 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   const link: { since: number | null; raw: boolean } = { since: 1, raw: true };
   const history = mode ? new FrontHistory({ db, gate: f.gate, reader: new DiscordProtocol(discord, BOT, f.now), raw: () => link.raw ? desk.source() : null,
     agreedSince: () => link.since, limits: f.store, replies: mode.replies, now: f.now, log }) : undefined;
-  const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk, history);
+  const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk, undefined, history);
   const receive = (id: string, text: string, scope: Scope, actor = OWNER) =>
     front.receive({ id, actor, scope, kind: 'message', text, mention: true, botUser: BOT });
   // 관리자가 부르고 현관이 받는다. queued면 감독이 큐에 넣었다고 확정한 상태까지 둔다.
@@ -220,7 +220,7 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   assert.equal(main.match(/new FrontHistory\(/g)?.length, 1);
   assert.match(main, /const history = config\.frontHistory && desk && oliveLink \? new FrontHistory\(/);
   assert.match(main, /replies: config\.frontHistory\.replies,/);
-  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk, history\)/);
+  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history\)/);
   assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && /new FrontHistory\(/.test(readFileSync(src + name, 'utf8'))), ['main.ts']);
 });
 

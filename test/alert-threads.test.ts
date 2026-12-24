@@ -326,7 +326,7 @@ test('경보 규칙의 심각도가 바뀌면 같은 스레드에 새 줄이 나
 
 test('정적: 조립은 스위치를 켰을 때만 말 입구에 이 스레드의 경보를 넘긴다', () => {
   // 실제 감독 링크까지 띄워야 바이트로 드러나는 배선이라 소스로 본다.
-  assert.match(readFileSync('src/main.ts', 'utf8'), /new FrontIntake\([^;]*config\.alertThreads \? scope => alertContext\(deps\.db, store\.scopeId\(scope\)\) : undefined\)/);
+  assert.match(readFileSync('src/main.ts', 'utf8'), /new FrontIntake\([^;]*config\.alertThreads \? scope => alertContext\(deps\.db, store\.scopeId\(scope\)\) : undefined, history\)/);
 });
 
 test('7일 보존 정리가 글을 비운 뒤에도 계속 울리는 경보의 스레드에서 경보 줄이 붙는다', async () => {
