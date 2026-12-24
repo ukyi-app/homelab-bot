@@ -957,10 +957,12 @@ const publisherOf = (s: Setup) => new DiscordPublisher(new Store(s.d, () => s.cl
 async function publish(s: Setup, publisher = publisherOf(s)): Promise<void> { for (let i = 0; i < 16 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } }
 const shownNotices = (s: Setup) => s.discord.messages.map(m => m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, '')).filter(text => [SECRET_NOTICE, UNDELIVERED_NOTICE, PARTIAL_NOTICE].includes(text));
 // 같은 입력에 감독이 낸 다른 답.
-async function another(s: Setup, bytes: Buffer): Promise<Setup> {
+async function another(s: Setup, bytes: Buffer, execution = 3): Promise<Setup> {
   const digest = sha256(bytes);
   s.link.contents.set(digest, bytes);
-  const x = replyEffect(s.queued.jobId, digest);
+  let x = replyEffect(s.queued.jobId, digest, execution);
+  // 기한이 같은 답은 정리 박자가 job_id 차례로 닫는다. 늘 앞 답이 먼저 닫히게 한다.
+  while (x.job.job_id <= s.x.job.job_id) x = replyEffect(s.queued.jobId, digest, execution);
   await s.ledger.receive(x.job, x.body);
   return { ...s, x };
 }
@@ -1096,6 +1098,72 @@ test('거절 안내는 입력마다 한 번: 재시작, 같은 답의 다시 내
     assert.deepEqual([(await job(first)).refusal, (await job(open)).state, await notices(first)], ['public_check', 'open', []]);
     await drain(first);
     assert.deepEqual((await notices(first)).map(n => n.content), expected);
+  }
+});
+
+test('거절 안내와 같은 입력의 다른 답: 그 답이 나갔는지 모르거나 다 보이면 내지 않고, 앞쪽만 보이면 보내지 못했다는 말 대신 뒷부분을 못 보냈다고 한다', async () => {
+  // 첫 답의 결과를 모르는 채 두 답의 기한이 지나, 첫 답이 front_reply_unresolved로 닫힌 뒤 둘째 답이 거절된다.
+  const lost = await setup();
+  lost.discord.next = 'fail';
+  await lost.sender.step();
+  const afterLost = await another(lost, b04('둘째 답'));
+  lost.clock.t = lost.queued.expiresAt;
+  // 채널 일시정지 중이면 표식으로 찾지 못한 채 닫힌다.
+  await lost.store.recordRateLimit(new RateLimited(60_000, false, 'fixture'), CHAT.channel);
+  await lost.sender.sweep();
+  assert.deepEqual([(await job(lost)).refusal, (await pageRows(lost)).map(p => p.state), (await job(afterLost)).refusal, await notices(lost)],
+    ['front_reply_unresolved', ['blocked'], 'input_expired', []]);
+
+  // 결과 모름 쪽을 둔 채 다른 사유로 거절된 첫 답. 그 쪽을 나중에 표식으로 찾으면 답은 거절로 남아도 글은 다 보인다.
+  for (const found of [false, true]) {
+    const first = await setup();
+    first.discord.next = 'lose';
+    await first.sender.step();
+    await raiseExecutionGeneration(first.d, 4, first.clock.t);
+    first.clock.t += 60_000;
+    await drain(first);
+    if (found) await first.sender.sweep();
+    assert.deepEqual([(await job(first)).refusal, (await pageRows(first)).map(p => p.state)], ['generation_mismatch', [found ? 'sent' : 'unknown']]);
+    const second = await another(first, b04('둘째 답'));
+    await drain(second);
+    assert.deepEqual([(await job(second)).refusal, await notices(first)], ['generation_mismatch', []], String(found));
+  }
+
+  // 첫 답의 결과 모름 쪽을 기한 뒤 정리 박자가 blocked로 닫는 동안, 둘째 답은 발송 중이라 열려 있다가 거절된다.
+  const closed = await setup();
+  closed.discord.next = 'fail';
+  await closed.sender.step();
+  await raiseExecutionGeneration(closed.d, 4, closed.clock.t);
+  closed.clock.t += 60_000;
+  await drain(closed);
+  await closed.sender.sweep();
+  const sending = await another(closed, b04('둘째 답'), 4);
+  closed.clock.t = closed.queued.expiresAt - 1_000;
+  const send = closed.discord.wire.bind(closed.discord);
+  closed.discord.wire = async (method, path, body) => {
+    closed.clock.t = closed.queued.expiresAt;
+    await closed.sender.sweep();
+    closed.discord.next = 'reject';
+    return send(method, path, body);
+  };
+  await closed.sender.step();
+  assert.deepEqual([(await job(closed)).refusal, (await pageRows(closed)).map(p => p.state), (await job(sending)).refusal, await notices(closed)],
+    ['generation_mismatch', ['blocked'], 'discord_rejected', []]);
+
+  // 첫 답은 앞쪽만 나갔고, 그때 열려 있던 둘째 답이 이어서 거절된다.
+  for (const [bytes, refusal, text] of [[Buffer.from('{"v":1,"text":""}'), 'reply_malformed', PARTIAL_NOTICE], [RISKY, 'public_check', SECRET_NOTICE]] as const) {
+    const first = await setup({ bytes: LONG });
+    const wire = first.discord.wire.bind(first.discord);
+    first.discord.wire = async (method, path, body) => {
+      if (first.discord.messages.length === 1) first.discord.next = 'reject';
+      return wire(method, path, body);
+    };
+    first.clock.t += 1;
+    const second = await another(first, bytes);
+    await first.sender.step();
+    assert.deepEqual([(await job(first)).refusal, (await job(second)).state, await notices(first)], ['front_reply_partial', 'open', []]);
+    await drain(first);
+    assert.deepEqual([(await job(second)).refusal, (await notices(first)).map(n => n.content)], [refusal, [text]]);
   }
 });
 
