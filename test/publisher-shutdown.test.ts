@@ -144,6 +144,9 @@ class QuietRest implements DiscordApi {
   }
 }
 for (const scenario of ['cancel_confirmed', 'cancel_hangs'] as const) test(`S2 진입점 stop()은 전체 기한 안에 끝남(${scenario})`, async () => {
+  // 진입점의 Gateway는 IDENTIFY 예약 시각(업무 시계)까지 남은 시간을 실제 시계로 잰다. 두 시계가 어긋나면 그 차이만큼 연결이 미뤄지거나
+  // 전송 창을 놓쳐 작업이 시작되지 않으므로, 작업을 실제 시각에 맞춰 넣고 진입점에는 now를 넘기지 않는다.
+  f = await fixture(database.db, { start: Date.now() - DEFAULTS.debounceMs });
   await queued();
   const gw = new FakeGateway(); gw.options.identifyIntervalMs = 250; await gw.start();
   let executed!: () => void; const execution = new Promise<void>(resolve => { executed = resolve; });
@@ -174,7 +177,7 @@ for (const scenario of ['cancel_confirmed', 'cancel_hangs'] as const) test(`S2 �
   const stopTimeoutMs = 1500;
   // 다시 켠 첫 기동의 종결(restart-prep.ts)을 이미 마친 DB의 기동이다. 그렇지 않으면 대기 중인 작업이 기동 때 취소되어 실행되지 않는다.
   await database.db.query(`INSERT INTO controls VALUES ($1,'{}'::jsonb)`, [RESTART_SETTLED_KEY]);
-  const publisher = await startPublisher(config, { db: database.db, now: f.now, send, discord: new QuietRest(), gatewayUrl: async () => ({ url: gw.url }),
+  const publisher = await startPublisher(config, { db: database.db, send, discord: new QuietRest(), gatewayUrl: async () => ({ url: gw.url }),
     allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: '/nonexistent', caFile: null },
     ports: { app: 0, alerts: 0 }, idleMs: 20, identifySpacingMs: 250, registerDelaysMs: [0], heartbeatEveryMs: 60_000,
     stopTimeoutMs, drainMs: 300, log: () => {} });
