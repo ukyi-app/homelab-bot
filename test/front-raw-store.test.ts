@@ -1626,12 +1626,14 @@ test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스�
   assert.ok(edges.some(edge => edge.from === 'main.ts'));
   const key = (edge: { from: string; to: string }) => `${edge.from}>${edge.to}`;
   const outside = [...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && !NEW_MODULES.includes(edge.from)).map(key))].sort();
-  assert.deepEqual(outside, ['config.ts>front-raw-config.ts', 'front-olive-desk.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-config.ts'].sort());
+  assert.deepEqual(outside, ['config.ts>front-raw-config.ts', 'front-context.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-config.ts'].sort());
   // 새 모듈 셋 안에서 허용한 간선은 보관소 → 설정과 봇 밖 정리 작업 → 진입 모듈·보관소·설정뿐이다.
   assert.deepEqual([...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && NEW_MODULES.includes(edge.from)).map(edge => `${edge.from} -> ${edge.to}`))].sort(), [
     'front-raw-purge-main.ts -> front-raw-purge.ts', 'front-raw-purge.ts -> front-raw-config.ts', 'front-raw-purge.ts -> front-raw-store.ts',
     'front-raw-store.ts -> front-raw-config.ts',
   ]);
+  // 조각을 붙여 입력 바이트를 만드는 모듈은 접수대만 가져온다: 링크가 꺼지면 이 길로도 입력 바이트를 만들지 않는다.
+  assert.deepEqual([...new Set(edges.filter(edge => edge.to === 'front-context.ts').map(edge => edge.from))], ['front-olive-desk.ts']);
   // 접수대를 값으로 가져오는 곳은 조립(main.ts) 하나이고, 말 입구는 타입만 가져온다.
   const deskImporters = [...new Set(edges.filter(edge => edge.to === 'front-olive-desk.ts').map(edge => edge.from))].sort();
   assert.deepEqual(deskImporters, ['front-intake.ts', 'main.ts']);

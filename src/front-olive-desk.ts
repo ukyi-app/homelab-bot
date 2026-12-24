@@ -2,8 +2,10 @@
 // 말 입구는 지금의 고정 안내 그대로다.
 // 하는 것: 받은 말의 원문을 원문 보관소에 넣고 입력 행(033)을 배정하기, 취소 행을 적기, 보관소 정리 타이머와 준비 판정, 링크를 깨우기.
 // 감독에 싣고 결과를 적는 일은 링크(olive-link-input.ts)가 한다. 이 모듈은 감독의 답을 기다리지 않는다(Gateway 이벤트 차례를 막지 않게).
+import { contextBytes, gatherContext } from './front-context.js';
+import type { ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
-import { FrontRawBytesError, frontRawBytes } from './front-raw-bytes.js';
+import { FrontRawBytesError } from './front-raw-bytes.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
@@ -79,13 +81,16 @@ export class FrontOliveDesk {
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.
   // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 행을 넣지 못했으면 방금 만든 원문을 잊는다.
   // scope는 말 입구가 권한 검사를 마친 대화 범위 그대로다(033 행에 네 칸으로 남는다).
-  async submit(message: Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number }): Promise<SubmitResult> {
+  // context는 quoted 앞에 붙일 자료를 읽는 쪽이다(front-context.ts). 이미 배정한 메시지와 지금 받을 수 없는 메시지에는 부르지 않는다.
+  async submit(message: Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
+    context?: readonly ContextSource[] }): Promise<SubmitResult> {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }
     if (!this.store || !this.#ready || !this.#link?.agreed()) { this.#counts.unavailable++; return 'unavailable'; }
+    const pieces = message.context?.length ? await gatherContext(message.context, this.log) : [];
     let bytes: Buffer;
-    try { bytes = frontRawBytes({ request: message.request, quoted: message.quoted }); }
+    try { bytes = contextBytes({ request: message.request, quoted: message.quoted }, pieces, this.log); }
     catch (error) {
       this.#counts.unavailable++;
       this.log('front_input_refused', { reason: error instanceof FrontRawBytesError ? error.reason : 'unknown' });
