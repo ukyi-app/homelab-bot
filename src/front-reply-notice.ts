@@ -61,13 +61,19 @@ export async function noticeRefusal(tx: Database, store: NoticeStore, job: { job
   // 원장을 읽지 못했으면 넣어 두고 발송 시작 기준점의 판정에 맡긴다.
   const ledger = await readStopLedger(tx);
   if (ledger.state !== 'unreadable' && !intakeOpen(ledger)) return;
-  // 열린 다른 답은 곧 나가거나 거절되며, 거절되면 그때 이 함수가 다시 불린다.
-  if ((await tx.query("SELECT 1 FROM front_output_jobs WHERE input_job_id = $1 AND job_id <> $2 AND (state = 'open' OR outcome = 'posted') LIMIT 1",
-    [job.inputJobId, job.jobId])).rows.length) return;
+  // 열린 다른 답은 곧 나가거나 거절되며, 거절되면 그때 이 함수가 다시 불린다. 거절된 다른 답도 나갔는지 모르는 쪽이 있거나 쪽이 모두
+  // 보이면(거절 뒤 표식으로 찾은 쪽) 내지 않는다. 결과 모름 쪽은 기한 뒤 blocked로 닫혀, 찾지 못했다는 marker_not_found로만 가려진다.
+  const others = (await tx.query<{ silent: boolean; sent: boolean }>("SELECT o.state = 'open' OR o.outcome = 'posted' OR o.refusal = 'front_reply_unresolved'"
+    + " OR COALESCE(bool_or(p.state IN ('sending','unknown') OR p.pause_reason = 'marker_not_found' AND p.state = 'blocked') OR bool_and(p.state = 'sent'), false) AS silent,"
+    + " COALESCE(bool_or(p.state = 'sent'), false) AS sent FROM front_output_jobs o LEFT JOIN front_reply_pages p ON p.job_id = o.job_id"
+    + ' WHERE o.input_job_id = $1 AND o.job_id <> $2 GROUP BY o.job_id', [job.inputJobId, job.jobId])).rows;
+  if (others.some(other => other.silent)) return;
   const pages = (await tx.query<{ state: string }>('SELECT DISTINCT state FROM front_reply_pages WHERE job_id = $1', [job.jobId])).rows.map(row => row.state);
   // 거절 뒤에도 sending·unknown으로 남은 쪽은 이미 Discord에 닿았을 수 있다(front_reply_unresolved와 같은 까닭).
   if (pages.includes('sending') || pages.includes('unknown')) return;
+  // 다른 답의 앞쪽이 보이면 "보내지 못했어요"는 틀린다. 비밀 안내는 이번 답에 대한 말이라 그대로 맞다.
+  const partial = pages.includes('sent') || (notice === 'undelivered' && others.some(other => other.sent));
   await store.enqueue({ key: `${STOP_GATED_KEY}${input.messageId}`, actor: input.actorId, scope: inputScope(input), revision: REVISION_AT_SEND,
-    payload: { kind: 'message', channel: input.channelId, content: REPLY_NOTICE_TEXT[pages.includes('sent') ? 'partial' : notice],
+    payload: { kind: 'message', channel: input.channelId, content: REPLY_NOTICE_TEXT[partial ? 'partial' : notice],
       classification: 'safe_summary', replyTo: input.messageId } }, tx);
 }
