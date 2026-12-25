@@ -46,12 +46,34 @@ CREATE TABLE IF NOT EXISTS alert_diagnosis_names (
   FOREIGN KEY (korea_day, seq) REFERENCES alert_diagnoses (korea_day, seq)
 );
 
+-- 진단에 실은 경보의 대상. 같은 이름과 대상을 1시간 안에 다시 진단하지 않으려고 본다. 대상은 경보 라벨에서 좁은 꼴만 받아
+-- src/alert-diagnosis.ts의 targetOf가 만든 열쇠이고, 대상 라벨이 없으면 빈 글이다. 올리브나 Discord로 나가지 않는다.
+-- post_key는 그 경보의 글이다(alert_diagnoses.post_key와 같은 꼴). 함께 실은 경보는 스레드가 서로 달라, 보내지 못한 것을 저마다의 스레드에 알리는 데 쓴다.
+CREATE TABLE IF NOT EXISTS alert_diagnosis_targets (
+  korea_day integer NOT NULL,
+  seq integer NOT NULL,
+  name text NOT NULL CHECK (name ~ '^[A-Za-z][A-Za-z0-9_]{0,99}$'),
+  target text NOT NULL CHECK (char_length(target) <= 2000),
+  post_key text NOT NULL,
+  PRIMARY KEY (korea_day, seq, name, target),
+  FOREIGN KEY (korea_day, seq) REFERENCES alert_diagnoses (korea_day, seq)
+);
+
 -- Alertmanager 묶음마다 마지막 알림에서 울리고 있던 심각 경보. 묶음이 울림인 채 그 안의 경보 하나가 풀렸다 다시 울린 것을 알아본다.
 -- notified는 그 알림을 받은 뒤의 incidents.count다. 지금 값과 다르면 그 사이 적지 못한 알림이 있으므로 이 행을 믿지 않는다.
 CREATE TABLE IF NOT EXISTS alert_firing (
   group_key text PRIMARY KEY,
   notified bigint NOT NULL,
   firing jsonb NOT NULL CHECK (jsonb_typeof(firing) = 'array')
+);
+
+-- 진단하지 않은 까닭을 그 경보의 스레드에 알릴 일. 경보 글이 나가야 스레드를 알 수 있어 여기 적어 두고, 발송함에 넣는 트랜잭션에서 지운다.
+-- 스레드마다 한 번, 하루 한 번은 발송함의 idempotency_key가 지킨다(src/alert-diagnosis-notice.ts).
+CREATE TABLE IF NOT EXISTS alert_diagnosis_notices (
+  post_key text NOT NULL,
+  reason text NOT NULL CHECK (reason ~ '^[a-z_]{1,32}$'),
+  created_at bigint NOT NULL CHECK (created_at >= 0),
+  PRIMARY KEY (post_key, reason)
 );
 
 -- 자동 진단은 관리자의 말이 아니므로 감독 입력의 출처를 alert로 적는다(olive-control/v2 input_submit의 source).

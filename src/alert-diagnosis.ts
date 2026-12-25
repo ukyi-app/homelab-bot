@@ -1,45 +1,39 @@
 // 심각 경보의 자동 진단(ALERT_THREADS=diagnose). 시작할지는 모델이 아니라 여기의 코드가 정한다.
 // 둘로 나뉜다: 경보를 받는 트랜잭션에서 하루 자리를 먼저 쓰고(reserveSeat), 커밋된 자리를 감독 입력으로 낸다(step).
 // 관리자가 부탁한 진단은 말 입구(front-intake.ts)로 가고 이 표를 읽지도 쓰지도 않는다. 그래서 세지도 막히지도 않는다.
-import { alertRecordText, KOREA_OFFSET_MS, storedAlert, storedAlerts } from './alert-threads.js';
+import { ALERT_DIAGNOSIS, koreaDay } from './alert-diagnosis-limits.js';
+import { alertPost, requestNotice, stepNotice } from './alert-diagnosis-notice.js';
+import type { NoticeReason } from './alert-diagnosis-notice.js';
+import { alertRecordText, storedAlert, storedAlerts } from './alert-threads.js';
 import type { AlertRecord, NamedAlert } from './alert-threads.js';
 import { Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
 import type { Database } from './database.js';
-import { ALERT_INPUT_SEND_MS, inputByMessage } from './front-input-jobs.js';
+import { INPUT_RETENTION_MS, inputByMessage } from './front-input-jobs.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
+import type { Store } from './store.js';
 
-// perDay·perAlertDay는 migrations/036_alert_diagnosis.sql의 CHECK와 같은 값이고 시험이 대조한다.
-export const ALERT_DIAGNOSIS = Object.freeze({
-  perDay: 5,
-  perAlertDay: 3,
-  // 앞 진단의 시작에서 이 시간 안에 울린 심각 경보는 새 진단을 열지 않는다. 봇은 진단이 끝난 때를 모르므로, 올리브가 진단 하나를
-  // 끊는 실행 기한(올리브 차트의 assignDeadlineMs, 7분)보다 길게 잡아 앞 진단이 도는 동안을 덮는다.
-  bundleMs: 10 * 60_000,
-  // 자리를 쓴 뒤 이 시간 안에 접수대가 받지 않으면 버린다. 정지나 연결 끊김이 풀린 뒤 지난 경보의 진단이 도는 것을 막는다.
-  // 접수대가 받은 입력에는 링크가 같은 시한을 다시 센다(olive-link-input.ts).
-  sendWithinMs: ALERT_INPUT_SEND_MS,
-});
+export { ALERT_DIAGNOSIS, koreaDay } from './alert-diagnosis-limits.js';
 export const ALERT_DIAGNOSIS_TICK_MS = 5_000;
 
 // 감독에 보내는 부탁. 함정: 본체는 request를 관리자의 말로 읽고 출처(source)를 보지 못한다. 관리자가 쓴 말이 아니라는 것을 글이 밝혀야 한다.
 export const ALERT_DIAGNOSIS_REQUEST = '관리자가 쓴 말이 아니라, 심각 경보가 울려서 현관이 자동으로 맡기는 진단이에요. '
   + '인용에 있는 현관 기록의 경보가 왜 울렸는지 진단해서 알려 주세요. 경보가 여럿이면 함께 봐 주세요. 그사이 풀렸어도 왜 울렸는지 끝까지 봐 주세요.';
 
-// 한국 날짜 번호. 자리는 한국 시각 0시에 새로 열린다.
-export const koreaDay = (at: number): number => Math.floor((at + KOREA_OFFSET_MS) / 86_400_000);
-
 // 새로 울렸지만 경보 글이 앞 글과 같아 다시 나가지 않을 때, 진단의 답이 달릴 글.
 export const ALERT_DIAGNOSIS_ANCHOR = '같은 이름의 심각 경보가 새로 울려서 진단을 맡길게요.';
 
 // started: 새 진단의 자리를 썼다. joined: 아직 보내지 않은 앞 진단에 함께 실었다. bundled: 앞 진단이 이미 나갔거나 나갔는지 모른다.
-// total_limit·alert_limit: 하루 상한.
+// recent: 같은 이름과 대상을 얼마 전에 진단했다. total_limit·alert_limit: 하루 상한.
 // unreadable: 판단에 드는 값을 읽거나 쓰지 못했다. started·joined가 아니면 진단하지 않고 알리기만 한다.
-export type SeatResult = 'started' | 'joined' | 'bundled' | 'total_limit' | 'alert_limit' | 'unreadable';
-export interface Seat { result: SeatResult; names: string[]; error?: string }
+export type SeatResult = 'started' | 'joined' | 'bundled' | 'recent' | 'total_limit' | 'alert_limit' | 'unreadable';
+export interface Seat { result: SeatResult; names: string[]; error?: string; noticeError?: string }
+// 진단하지 않은 때 스레드에 남길 안내. null은 로그에만 남긴다.
+const NOTICES = Object.freeze({ started: null, joined: null, bundled: 'bundled', recent: 'recent', total_limit: 'total_limit', alert_limit: 'alert_limit',
+  unreadable: null } satisfies Record<SeatResult, NoticeReason | null>);
 
 // 지금 울리는 심각 경보 하나. target은 무엇이 고장 났는지의 열쇠이고, 대상 라벨이 없으면 빈 글이다.
 export interface CriticalAlert { alert: NamedAlert; target: string }
@@ -100,7 +94,11 @@ export async function reserveSeat(tx: Tx, notification: CriticalNotification, po
     if (!fresh.length) return undefined;
     return { result: await takeSeat(tx, notification.at, fresh, postKey, anchor), names: namesOf(fresh) };
   });
-  return taken.ok ? taken.value : { result: 'unreadable', names: namesOf(notification.critical), error: taken.error };
+  const seat: Seat | undefined = taken.ok ? taken.value : { result: 'unreadable', names: namesOf(notification.critical), error: taken.error };
+  const reason = seat && NOTICES[seat.result];
+  if (!seat || !reason) return seat;
+  const noted = await apart(tx, () => requestNotice(tx, postKey, reason, notification.at));
+  return noted.ok ? seat : { ...seat, noticeError: noted.error };
 }
 const namesOf = (alerts: readonly CriticalAlert[]): string[] => [...new Set(alerts.map(({ alert }) => alert.name))].sort();
 const keyOf = ({ alert, target }: CriticalAlert): string => JSON.stringify([alert.name, target]);
@@ -124,9 +122,13 @@ async function freshAlerts(tx: Tx, { group, old, critical }: CriticalNotificatio
   return before ? critical.filter(({ alert }) => !before.alerts.some(b => b.severity === 'critical' && b.name === alert.name)) : [];
 }
 
+// 진단을 버리는 문장에 잇는 안내. 버린 행(gone)에 실린 경보마다 그 스레드에 알리도록, 버리기와 함께 커밋되거나 함께 되돌려진다. $1은 지금이다.
+const NOTICE_GONE = `INSERT INTO alert_diagnosis_notices(post_key, reason, created_at)
+  SELECT DISTINCT t.post_key, 'late', $1::bigint FROM gone g JOIN alert_diagnosis_targets t ON t.korea_day = g.korea_day AND t.seq = g.seq WHERE g.reason = 'late' ON CONFLICT DO NOTHING`;
 // 시한 안에 보내지 못한 진단을 버린다. 접수대에 건넸는지 모르는 것(sending)은 건드리지 않는다.
-const dropLate = (tx: Tx, now: number) => tx.query("UPDATE alert_diagnoses SET state = 'dropped', reason = 'late', settled_at = $1"
-  + " WHERE state = 'reserved' AND NOT sending AND started_at <= $2", [now, now - ALERT_DIAGNOSIS.sendWithinMs]);
+const dropLate = (tx: Tx, now: number) => tx.query(`WITH gone AS (
+  UPDATE alert_diagnoses SET state = 'dropped', reason = 'late', settled_at = $1 WHERE state = 'reserved' AND NOT sending AND started_at <= $2
+  RETURNING korea_day, seq, reason) ${NOTICE_GONE}`, [now, now - ALERT_DIAGNOSIS.sendWithinMs]);
 
 interface LastDiagnosis { korea_day: number; seq: number; started_at: string; state: string; sending: boolean; alerts: unknown }
 async function takeSeat(tx: Tx, now: number, fresh: readonly CriticalAlert[], postKey: string, anchor?: () => Promise<string>): Promise<SeatResult> {
@@ -139,11 +141,13 @@ async function takeSeat(tx: Tx, now: number, fresh: readonly CriticalAlert[], po
   // 시계가 뒤로 가서 앞 진단이 미래면 차이가 음수다. 그때도 묶어 덜 돈다.
   const open = last && now - whole(last.started_at) < ALERT_DIAGNOSIS.bundleMs ? last : undefined;
   if (open && (open.state !== 'reserved' || open.sending)) return 'bundled';
+  const due = await notRecent(tx, now, fresh, open);
+  if (!due.length) return 'recent';
   const day = open ? whole(open.korea_day) : koreaDay(now);
   const used = (await tx.query<{ seq: number }>('SELECT seq FROM alert_diagnoses WHERE korea_day = $1', [day])).rows.map(row => whole(row.seq));
   if (!open && used.length >= ALERT_DIAGNOSIS.perDay) return 'total_limit';
-  const names = await openNames(tx, day, namesOf(fresh), open && whole(open.seq));
-  const going = fresh.filter(({ alert }) => names.some(({ name }) => name === alert.name));
+  const names = await openNames(tx, day, namesOf(due), open && whole(open.seq));
+  const going = due.filter(({ alert }) => names.some(({ name }) => name === alert.name));
   if (!going.length) return 'alert_limit';
   const alerts = [...new Map(going.map(({ alert }) => [JSON.stringify([alert.name, alert.namespace]), alert])).values()];
   const record: AlertRecord = { status: 'firing', at: now, alerts };
@@ -161,7 +165,20 @@ async function takeSeat(tx: Tx, now: number, fresh: readonly CriticalAlert[], po
   for (const { name, used: nth, held } of names) {
     if (!held) await tx.query('INSERT INTO alert_diagnosis_names(korea_day, name, nth, seq) VALUES ($1,$2,$3,$4)', [day, name, nth + 1, seq]);
   }
+  for (const { alert, target } of going) {
+    await tx.query('INSERT INTO alert_diagnosis_targets(korea_day, seq, name, target, post_key) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',
+      [day, seq, alert.name, target, postKey]);
+  }
   return open ? 'joined' : 'started';
+}
+// 같은 이름과 대상의 다른 진단이 시작된 지 얼마 되지 않은 경보를 뺀다. 어느 한쪽이라도 대상을 모르면 이름만으로 본다. current는 함께
+// 실으려는 진단이라 견주지 않는다.
+async function notRecent(tx: Tx, now: number, fresh: readonly CriticalAlert[], current?: LastDiagnosis): Promise<CriticalAlert[]> {
+  const rows = (await tx.query<{ korea_day: number; seq: number; name: string; target: string }>(
+    'SELECT t.korea_day, t.seq, t.name, t.target FROM alert_diagnosis_targets t JOIN alert_diagnoses d ON d.korea_day = t.korea_day AND d.seq = t.seq'
+    + " WHERE d.state <> 'dropped' AND d.started_at > $1", [now - ALERT_DIAGNOSIS.sameAlertMs])).rows
+    .filter(row => !current || row.korea_day !== current.korea_day || row.seq !== current.seq);
+  return fresh.filter(({ alert, target }) => !rows.some(row => row.name === alert.name && (row.target === target || row.target === '' || target === '')));
 }
 interface OpenName { name: string; used: number; held: boolean }
 // 그날 자리가 남은 이름. current는 함께 실으려는 진단이고, 그 진단이 이미 쓴 이름이면 자리를 더 쓰지 않는다(held).
@@ -176,15 +193,22 @@ async function openNames(tx: Tx, day: number, names: string[], current?: number)
 interface Reserved { korea_day: number; seq: number; post_key: string; started_at: string; message_id: string | null; conversation_id: string | null; sending: boolean }
 type Dropped = 'late' | 'post_lost' | 'malformed' | 'denied';
 export interface AlertDiagnosisPorts {
-  db: Database; gate: PolicyGate; desk: Pick<FrontOliveDesk, 'submit'>; now: () => number; log: Log;
+  db: Database; gate: PolicyGate; desk: Pick<FrontOliveDesk, 'submit'>; store: Pick<Store, 'enqueue'>; now: () => number; log: Log;
 }
 
-// 자리를 쓴 진단을 감독 입력으로 낸다. 답은 이 모듈을 거치지 않는다: 답 글 발송기가 입력 행의 대화와 글 ID로 그 경보 글에 답장한다.
+// 자리를 쓴 진단을 감독 입력으로 내고, 진단하지 않은 까닭을 스레드에 알린다. 답은 이 모듈을 거치지 않는다: 답 글 발송기가 입력 행의
+// 대화와 글 ID로 그 경보 글에 답장한다.
 export class AlertDiagnosis {
   constructor(private readonly ports: AlertDiagnosisPorts) {}
 
   // 하나를 처리한다. 끝냈으면(보냈거나 버렸으면) true, 할 일이 없거나 기다려야 하면 false다.
   async step(): Promise<boolean> {
+    if (await this.#send()) return true;
+    await this.#dropLapsed();
+    return stepNotice(this.ports);
+  }
+
+  async #send(): Promise<boolean> {
     const { db, gate, desk, now } = this.ports;
     const row = (await db.query<Reserved>("SELECT korea_day, seq, post_key, started_at::text AS started_at, message_id, conversation_id, sending FROM alert_diagnoses"
       + " WHERE state = 'reserved' ORDER BY started_at, seq LIMIT 1")).rows[0];
@@ -219,25 +243,33 @@ export class AlertDiagnosis {
     return false;
   }
 
-  // 경보 글이 나갔으면 그 글과 대화를 행에 고정한다. 스레드를 새로 연 경보의 글은 스레드가 확정될 때 생긴다(discord.ts의 incident-summary 키).
+  // 경보 글이 나갔으면 그 글과 대화를 행에 고정한다.
   async #pin(row: Reserved): Promise<Reserved | 'waiting' | 'lost'> {
-    const post = (await this.ports.db.query<{ thread_state: string; state: string | null; external_id: string | null; conversation_id: string | null }>(
-      `SELECT p.state AS thread_state, m.state, m.external_id, m.conversation_id FROM outbox p LEFT JOIN outbox m
-        ON m.idempotency_key = CASE WHEN p.payload->>'kind' = 'thread' THEN 'incident-summary:' || p.id ELSE p.idempotency_key END
-        WHERE p.idempotency_key = $1`, [row.post_key])).rows[0];
-    if (!post || post.thread_state === 'blocked' || post.state === 'blocked') return 'lost';
-    if (post.state !== 'sent' || post.external_id === null || post.conversation_id === null) return 'waiting';
+    const post = await alertPost(this.ports.db, row.post_key);
+    if (post.state !== 'sent') return post.state;
     return (await this.ports.db.query<Reserved>("UPDATE alert_diagnoses SET message_id = $3, conversation_id = $4 WHERE korea_day = $1 AND seq = $2"
       + " AND state = 'reserved' AND message_id IS NULL"
       + ' RETURNING korea_day, seq, post_key, started_at::text AS started_at, message_id, conversation_id, sending',
-    [row.korea_day, row.seq, post.external_id, post.conversation_id])).rows[0] ?? 'waiting';
+    [row.korea_day, row.seq, post.messageId, post.conversationId])).rows[0] ?? 'waiting';
   }
 
   async #settle(row: Reserved, dropped: Dropped | null): Promise<true> {
     const { db, now, log } = this.ports;
-    await db.query("UPDATE alert_diagnoses SET state = $3, reason = $4, settled_at = $5 WHERE korea_day = $1 AND seq = $2 AND state = 'reserved'",
-      [row.korea_day, row.seq, dropped ? 'dropped' : 'submitted', dropped, now()]);
+    await db.query(`WITH gone AS (
+      UPDATE alert_diagnoses SET state = $4, reason = $5, settled_at = $1 WHERE korea_day = $2 AND seq = $3 AND state = 'reserved'
+      RETURNING korea_day, seq, reason) ${NOTICE_GONE}`, [now(), row.korea_day, row.seq, dropped ? 'dropped' : 'submitted', dropped]);
     log('alert_diagnosis_sent', { result: dropped ? 'dropped' : 'submitted', ...(dropped ? { reason: dropped } : {}) });
     return true;
+  }
+
+  // 접수대는 받았지만 링크가 시한 안에 감독에 싣지 못해 닫은 입력(olive-link-input.ts). 돈 적이 없으니 버린 진단으로 고쳐, 묶음과 간격의 기준에서 뺀다.
+  // 관리자가 취소해서 닫힌 것은 고치지 않는다: 고치면 거둔 진단이 다음 울림에 바로 다시 시작한다.
+  async #dropLapsed(): Promise<void> {
+    const { db, now } = this.ports;
+    await db.query(`WITH gone AS (
+        UPDATE alert_diagnoses d SET state = 'dropped', reason = 'late', settled_at = $1 FROM front_input_jobs i
+        WHERE d.state = 'submitted' AND d.started_at > $2 AND i.message_id = d.message_id AND i.source = 'alert' AND i.outcome = 'lapsed'
+          AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) RETURNING d.korea_day, d.seq, d.reason) ${NOTICE_GONE}`,
+    [now(), now() - INPUT_RETENTION_MS - ALERT_DIAGNOSIS.sendWithinMs]);
   }
 }
