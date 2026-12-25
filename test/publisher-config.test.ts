@@ -53,11 +53,22 @@ test('T17 REVIEW_ENABLED: 없으면 꺼짐, true·false만 받음, 켜졌는데 
   assert.deepEqual(problems(publisherEnv({ REVIEW_ENABLED: 'true', GITHUB_REVIEW_APP_ID: 'not-a-number', GITHUB_REVIEW_APP_PRIVATE_KEY: app.GITHUB_REVIEW_APP_PRIVATE_KEY })), ['GITHUB_REVIEW_APP_ID(invalid)']);
 });
 
-test('경보 스레드 스위치: 없음·off는 꺼짐, post는 켜짐이고, 아직 없는 diagnose와 그 밖의 값은 기동을 거절한다', () => {
-  assert.equal(loadPublisherConfig(publisherEnv(), 1).alertThreads, false);
-  assert.equal(loadPublisherConfig(publisherEnv({ ALERT_THREADS: 'off' }), 1).alertThreads, false);
-  assert.equal(loadPublisherConfig(publisherEnv({ ALERT_THREADS: 'post' }), 1).alertThreads, true);
-  assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: 'diagnose' })), ['ALERT_THREADS(diagnose_not_implemented)']);
+test('경보 스레드 스위치: 없음·off는 꺼짐, post는 스레드까지, diagnose는 자동 진단까지이고, 그 밖의 값은 기동을 거절한다', () => {
+  const link = { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm', OLIVE_LINK_SUPERVISOR_HOST: 'supervisor.olive-system.svc', OLIVE_LINK_SUPERVISOR_PORT: '8443',
+    OLIVE_LINK_SUPERVISOR_NAMESPACE: 'olive-system', OLIVE_LINK_SUPERVISOR_DNS_NAME: 'supervisor.olive-system.svc', OLIVE_LINK_FRONT_DOOR_NAMESPACE: 'app-homelab-bot',
+    OLIVE_LINK_POLICY_REVISION: 'fixture-1', OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt', OLIVE_LINK_TLS_KEY_FILE: '/t/key',
+    OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' };
+  const raw = { FRONT_RAW_DIR: '/raw/main', FRONT_RAW_COPY_DIR: '/raw/copy' };
+  const mode = (env: Record<string, string>) => { const c = loadPublisherConfig(publisherEnv(env), 1); return [c.alertThreads, c.alertDiagnose]; };
+  assert.deepEqual(mode({}), [false, false]);
+  assert.deepEqual(mode({ ALERT_THREADS: 'off', ...link, ...raw }), [false, false]);
+  assert.deepEqual(mode({ ALERT_THREADS: 'post', ...link, ...raw }), [true, false]);
+  assert.deepEqual(mode({ ALERT_THREADS: 'diagnose', ...link, ...raw }), [true, true]);
+  // 진단을 보낼 길이 없는데 켜면 뜨지 않는다. 링크 값이 틀린 것이 까닭이면 그 까닭만 낸다.
+  const requires = 'ALERT_THREADS(diagnose requires OLIVE_LINK, FRONT_RAW_DIR, FRONT_RAW_COPY_DIR)';
+  assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: 'diagnose' })), [requires]);
+  assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: 'diagnose', ...link })), [requires]);
+  assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: 'diagnose', ...link, ...raw, OLIVE_LINK_SUPERVISOR_PORT: 'x' })), ['OLIVE_LINK_SUPERVISOR_PORT(invalid)']);
   for (const value of ['', 'on', 'true', 'POST', ' post']) assert.deepEqual(problems(publisherEnv({ ALERT_THREADS: value })), ['ALERT_THREADS(invalid)'], value);
 });
 

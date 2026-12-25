@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Server } from 'node:http';
 import pg from 'pg';
+import { ALERT_DIAGNOSIS_TICK_MS, AlertDiagnosis } from './alert-diagnosis.js';
 import { alertContext } from './alert-threads.js';
 import { AlertIngress } from './alerts.js';
 import { presenceOf, showAway } from './away.js';
@@ -228,7 +229,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const store = new Store(deps.db, now, config.colleagueEnabled === true);
   // 현관 → 감독 v2 연결. 꺼져 있으면 키·인증서 파일을 열지 않고 링크·타이머를 만들지 않는다. 켰는데 재료가 틀리면 다른 자원을 열기 전에 기동을 거절한다.
   log('olive_link', { mode: config.oliveLink ? 'on' : 'off' });
-  log('alert_threads', { mode: config.alertThreads ? 'post' : 'off' });
+  log('alert_threads', { mode: config.alertDiagnose ? 'diagnose' : config.alertThreads ? 'post' : 'off' });
   // 링크는 기동 때 재료를 읽은 이 함수로 주기마다 다시 읽는다(D-231). 꺼져 있으면 아무도 부르지 않는다.
   const readOliveFile = deps.oliveLink?.readFile ?? ((path: string) => readFileSync(path, 'utf8'));
   // 감독 접수대(말 → 감독 입력·취소, 원문 보관소와 정리 타이머). 링크를 켰을 때만 만든다. 보관소 설정이 없으면 보관소 없이 만들어
@@ -303,7 +304,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     : { state: 'closed', reason: precondition.reason });
   const github = new GitHubIngress(config.githubWebhookSecret, store, reviewPolicy, review?.queue ?? new ReviewQueue(store, closedReader),
     review?.reader ?? closedReader);
-  const servers = receivers(health, new AlertIngress(store, gate, config.alertThreads === true, log), { github: githubWebhook(github) });
+  const servers = receivers(health, new AlertIngress(store, gate, config.alertThreads === true, log, config.alertDiagnose === true), { github: githubWebhook(github) });
   // 객체는 만들기만 한다(I/O 없음). 수신 판정은 요청마다 복원 울타리·서명·현재 owner 권한을 본다.
   const external = config.externalTask ? (() => {
     const { environment, restoreEpoch } = config.externalTask;
@@ -741,6 +742,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
+    // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036 두 표를 읽지 않는다).
+    if (config.alertDiagnose && desk) {
+      const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, now, log });
+      loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
+    }
     health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics());
     oliveLink.start();
     desk?.start();

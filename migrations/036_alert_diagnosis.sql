@@ -1,0 +1,51 @@
+BEGIN;
+-- 심각 경보의 자동 진단(ALERT_THREADS=diagnose)이 하루에 쓰는 자리.
+-- 자리는 경보 알림을 저장하는 트랜잭션에서 먼저 쓰고, 감독에 보내는 것은 그 커밋 뒤다. 보내지 못해도 자리를 돌려주지 않는다:
+-- 돌려주면 실패가 되풀이될 때 하루 상한이 사라진다. 그래서 행을 지우거나 비우면 그날의 상한이 다시 열린다.
+-- 상한 5와 3은 src/alert-diagnosis.ts의 ALERT_DIAGNOSIS와 같은 값이고 시험이 대조한다. 코드가 틀려도 여기의 키와 CHECK가 넘는 자리를 거절한다.
+-- 스위치가 diagnose가 아닌 배치에서는 아무도 쓰지 않는다(빈 표).
+
+-- 진단 하나가 한 행이다. korea_day는 1970-01-01부터 센 한국 날짜 번호(한국은 서머타임이 없어 늘 UTC+9)이고, 시작 때와 어긋난 날짜에 세지 못하게
+-- CHECK가 둘을 묶는다.
+CREATE TABLE IF NOT EXISTS alert_diagnoses (
+  korea_day integer NOT NULL,
+  seq integer NOT NULL CHECK (seq BETWEEN 1 AND 5),
+  -- 이 진단을 연 경보 글의 outbox idempotency_key. 스레드를 새로 여는 중이면 스레드 행의 키다.
+  post_key text NOT NULL,
+  -- 함께 진단할 경보(src/alert-threads.ts의 AlertRecord 배열). 이름, 심각도, 네임스페이스, 받은 때뿐이고 설명과 주소는 없다.
+  alerts jsonb NOT NULL CHECK (jsonb_typeof(alerts) = 'array'),
+  started_at bigint NOT NULL CHECK (started_at >= 0),
+  state text NOT NULL CHECK (state IN ('reserved','submitted','dropped')),
+  -- 보내지 않고 끝낸 까닭.
+  reason text CHECK (reason ~ '^[a-z_]{1,32}$'),
+  -- 감독 입력이 달릴 Discord 글과 그 대화. 보내기 전에 고정해, 보내다 죽어도 다시 뜬 봇이 같은 글로 이어 가게 한다(입력 표의 message_id가
+  -- UNIQUE라 입력은 하나다). 고정한 뒤에는 alerts를 바꾸지 않는다.
+  message_id text UNIQUE CHECK (message_id ~ '^[0-9A-Za-z_-]{1,64}$'),
+  conversation_id text,
+  settled_at bigint CHECK (settled_at >= 0),
+  PRIMARY KEY (korea_day, seq),
+  CHECK (korea_day = (started_at + 32400000) / 86400000),
+  CHECK ((state = 'reserved') = (settled_at IS NULL)),
+  CHECK ((state = 'dropped') = (reason IS NOT NULL)),
+  CHECK ((message_id IS NULL) = (conversation_id IS NULL)),
+  CHECK (state <> 'submitted' OR message_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS alert_diagnoses_started ON alert_diagnoses (started_at);
+
+-- 경보 이름 하나가 그날 쓴 자리. 한 진단에 이름이 여럿이면 이름마다 한 행이다.
+CREATE TABLE IF NOT EXISTS alert_diagnosis_names (
+  korea_day integer NOT NULL,
+  name text NOT NULL CHECK (name ~ '^[A-Za-z][A-Za-z0-9_]{0,99}$'),
+  nth integer NOT NULL CHECK (nth BETWEEN 1 AND 3),
+  seq integer NOT NULL,
+  PRIMARY KEY (korea_day, name, nth),
+  UNIQUE (korea_day, seq, name),
+  FOREIGN KEY (korea_day, seq) REFERENCES alert_diagnoses (korea_day, seq)
+);
+
+-- 자동 진단은 관리자의 말이 아니므로 감독 입력의 출처를 alert로 적는다(olive-control/v2 input_submit의 source).
+ALTER TABLE front_input_jobs DROP CONSTRAINT IF EXISTS front_input_jobs_source_check;
+ALTER TABLE front_input_jobs ADD CONSTRAINT front_input_jobs_source_check CHECK (source IN ('admin','alert'));
+
+INSERT INTO schema_migrations VALUES (36) ON CONFLICT DO NOTHING;
+COMMIT;

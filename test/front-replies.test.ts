@@ -16,6 +16,7 @@ import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, se
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
 import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES } from '../src/front-replies.js';
 import { startPublisher } from '../src/main.js';
+import type { Publisher } from '../src/main.js';
 import { digestOf } from '../src/olive-control-canonical.js';
 import { freshIds, seal } from '../src/olive-control.js';
 import { encodeFrame, FrameDecoder } from '../src/olive-framing.js';
@@ -94,8 +95,8 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
-    assert.deepEqual(await migrate(d), [34, 35]);
-    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 3);
+    assert.deepEqual(await migrate(d), [34, 35, 36]);
+    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 5);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
     await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
@@ -663,7 +664,7 @@ const ON_ENV = { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm', OLIVE_LINK_SUPE
   OLIVE_LINK_POLICY_REVISION: POLICY, OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt', OLIVE_LINK_TLS_KEY_FILE: '/t/key',
   OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' };
 
-async function boot(config: PublisherConfig, files: Record<string, string> = {}) {
+async function boot(config: PublisherConfig, files: Record<string, string> = {}, during?: (publisher: Publisher) => Promise<void>) {
   const d = await db();
   const seen: string[] = [];
   const spy: Database = { query: (sql, params) => { seen.push(sql); return d.db.query(sql, params); },
@@ -680,6 +681,7 @@ async function boot(config: PublisherConfig, files: Record<string, string> = {})
     serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000, log: event => { logs.push({ event }); },
     oliveLink: { timers, periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { calls.connect++; throw new Error('no supervisor in this test'); },
       readFile: path => files[path]! } });
+  await during?.(publisher);
   await settle(150);
   const metrics = await (await fetch(`http://127.0.0.1:${publisher.ports.app}/metrics`)).text();
   await publisher.stop();
@@ -710,6 +712,25 @@ test('꺼짐(env 없음·명시적 off): 출력 장부를 만들지 않아 034 �
   assert.ok(seen.some(sql => /front_reply_pages/.test(sql)));
   assert.match(metrics, /homelab_bot_olive_reply_posted_total 0\n/);
   assert.match(metrics, /homelab_bot_olive_link_output_lookup_total\{result="unknown"\} 0\n/);
+});
+
+test('경보 스위치의 조립: diagnose에서만 심각 경보가 자동 진단의 자리를 쓰고 보내기 박자가 036 표를 읽는다. post는 그 표를 읽지도 쓰지도 않는다', async () => {
+  const pki = makePki();
+  const leaf = pki.frontDoor();
+  const files = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': pem(generateKeyPairSync('ed25519').privateKey, 'pkcs8'),
+    '/v/sup': pem(generateKeyPairSync('ed25519').publicKey, 'spki') };
+  const { oliveLink } = loadPublisherConfig({ ...BASE_ENV, ...ON_ENV }, Date.now());
+  const alert = JSON.stringify({ groupKey: 'g', status: 'firing', alerts: [{ fingerprint: 'f', status: 'firing', labels: { alertname: 'AdGuardDown', severity: 'critical' } }] });
+  for (const alertDiagnose of [false, true]) {
+    const { d, seen } = await boot(publisherConfig({ oliveLink, alertThreads: true, alertDiagnose }), files, async publisher => {
+      assert.equal((await fetch(`http://127.0.0.1:${publisher.ports.alerts}/alerts`, { method: 'POST', body: alert })).status, 202);
+    });
+    assert.equal(await count(d.db, 'outbox'), 1);
+    assert.equal(await count(d.db, 'alert_diagnoses'), alertDiagnose ? 1 : 0);
+    assert.equal(seen.some(sql => /alert_diagnos/.test(sql)), alertDiagnose);
+    // 자리를 쓰는 쪽은 'reserved' 행을 고르지 않는다. 이 질의는 보내기 박자의 것이다.
+    assert.equal(seen.some(sql => /FROM alert_diagnoses WHERE state = 'reserved'/.test(sql)), alertDiagnose);
+  }
 });
 
 // ---- 정적
@@ -759,7 +780,7 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
   await withRealPg(async pool => {
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 35);
+    assert.equal((await migrate(a)).at(-1), 36);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const queued = await input(a);
     const ra = new FrontReplies({ db: a, now: () => NOW + 1_000, log: () => {} });
@@ -783,7 +804,7 @@ test('실제 PostgreSQL: 034 쪽 행 상태 기계(429 꼴 되돌림 포함)·�
   const { Postgres } = await import('../src/database.js');
   await withRealPg(async pool => {
     const a = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 35);
+    assert.equal((await migrate(a)).at(-1), 36);
     await openRefusalRejected(a);
     await pageMachine(a);
     await rateLimitedRetry(a);

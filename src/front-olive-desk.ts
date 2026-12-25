@@ -5,6 +5,7 @@
 import { contextBytes, gatherContext } from './front-context.js';
 import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
+import type { InputSource } from './front-input-jobs.js';
 import { FrontRawBytesError } from './front-raw-bytes.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
@@ -91,9 +92,10 @@ export class FrontOliveDesk {
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.
   // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 행을 넣지 못했으면 방금 만든 원문을 잊는다.
   // scope는 말 입구가 권한 검사를 마친 대화 범위 그대로다(033 행에 네 칸으로 남는다).
+  // source는 관리자의 말이 아닐 때만 준다(front-input-jobs.ts).
   // context는 새 말에 붙일 자료를 읽는 쪽이다(front-context.ts). 이미 배정한 메시지와 지금 받을 수 없는 메시지에는 부르지 않는다.
   async submit(message: Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
-    context?: readonly ContextSource[] }): Promise<SubmitResult> {
+    source?: InputSource; context?: readonly ContextSource[] }): Promise<SubmitResult> {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }
@@ -127,7 +129,7 @@ export class FrontOliveDesk {
     let inserted: boolean;
     try {
       inserted = await insertInput(this.db, { messageId: message.messageId, scope: message.scope, actorId: message.actorId,
-        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration,
+        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration, source: message.source,
         context: kept.flatMap(piece => piece.from ?? []) }, arrivedAt);
     } catch (error) {
       // 질의가 던져도 서버에서는 커밋됐을 수 있다(커밋 응답 전에 연결이 끊김). 다시 읽어 이 참조를 쓰는 행이 없다고 확인될 때만 잊는다.

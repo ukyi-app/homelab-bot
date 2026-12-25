@@ -10,7 +10,7 @@ import { RESTORE_EPOCH } from './external-task-links.js';
 import { ENVIRONMENT_ID } from './external-task-receiver.js';
 import { oliveLinkConfig } from './olive-link-config.js';
 import type { OliveLinkSettings } from './olive-link-config.js';
-import { frontRawConfig } from './front-raw-config.js';
+import { FRONT_RAW_KEYS, frontRawConfig } from './front-raw-config.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 
 // 게시 서버 env. 비밀은 Infisical /apps/homelab-bot/ → 공유 차트 secretKeyRef, 주소는 차트 values env.
@@ -29,7 +29,7 @@ export const TASK_KEYS = Object.freeze(['TASK_LANE_ENABLED', 'TASK_WORKER_URL'] 
 export const EXTERNAL_TASK_KEYS = Object.freeze(['EXTERNAL_TASK_EVENTS_ENABLED', 'EXTERNAL_TASK_ENVIRONMENT', 'EXTERNAL_TASK_RESTORE_EPOCH'] as const);
 // 변경 PR(T19). 스위치가 true가 아니면 App 키를 읽지도 않는다. 켰는데 키가 없으면 CHANGE만 닫고, 있는데 틀리면 기동하지 않는다.
 export const CHANGE_KEYS = Object.freeze(['CHANGE_PR_ENABLED', 'GITHUB_WRITER_APP_ID', 'GITHUB_WRITER_APP_PRIVATE_KEY'] as const);
-// 경보 스레드(비밀 아님, env). 없거나 off면 끈다. post는 이름을 실은 글과 스레드까지다.
+// 경보 스레드(비밀 아님, env). 없거나 off면 끈다. post는 이름을 실은 글과 스레드까지, diagnose는 거기에 심각 경보의 자동 진단을 더한다.
 export const ALERT_THREADS_KEY = 'ALERT_THREADS';
 // 원장 PVC 마운트(계약 v1 /var/lib/homelab-bot/ledger)가 들어갈 수 있는 곳. 그 밖 경로는 컨테이너 쓰기 층이라 재시작에 사라진다.
 export const LEDGER_ROOT = '/var/lib/homelab-bot/';
@@ -55,8 +55,10 @@ export interface PublisherConfig {
   externalTask?: { environment: string; restoreEpoch?: string } | null;
   // null(또는 없음)이면 스위치가 꺼진 것이다. writer 객체·명령·루프를 만들지 않는다. writerApp이 null이면 켰는데 키가 부족한 것이고 CHANGE만 닫힌다.
   changePr?: { writerApp: { appId: string; privateKey: KeyObject } | null } | null;
-  // 경보 스레드 스위치(ALERT_THREADS=post). 없으면 꺼짐이다.
+  // 경보 스레드 스위치(ALERT_THREADS=post·diagnose). 없으면 꺼짐이다.
   alertThreads?: boolean;
+  // 심각 경보의 자동 진단(ALERT_THREADS=diagnose). 켜지면 alertThreads도 켜져 있고 oliveLink와 frontRaw가 있다.
+  alertDiagnose?: boolean;
   // 동료 기능 스위치. 런타임 정책 colleagueEnabled에서 기동 때 한 번 읽는다. 말로 실행하는 기능과 '/' 이름 없는 고정 문구는 이 값만 본다.
   // 시험이 PublisherConfig를 직접 만드는 곳이 있어 선택 칸이고, 없으면 꺼짐이다.
   colleagueEnabled?: boolean;
@@ -120,16 +122,21 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const taskLane = taskLaneConfig(env, problems);
   const externalTask = externalTaskConfig(env, problems);
   const changePr = changePrConfig(env, problems);
-  const alertThreads = alertThreadsSwitch(env, problems);
+  const { alertThreads, alertDiagnose } = alertThreadsSwitch(env, problems);
+  const linkProblems = problems.length;
   const oliveLink = oliveLinkConfig(env, problems);
   // 보관소 키는 링크가 켜졌을 때만 읽는다(꺼짐·잘못 켠 스위치에서는 읽지 않는다).
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
   const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
+  // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
+  if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
+    problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
+  }
   if (problems.length || !policy || !workerKey) throw new ConfigError(problems.length ? problems : ['unknown']);
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
-    workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads,
+    workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
@@ -148,13 +155,10 @@ function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig[
   if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
   return raw === '2' ? 2 : undefined;
 }
-// diagnose(심각 경보를 묻지 않아도 진단)는 정해 둔 이름이지만 이 봇에 그 길이 없다. post로 낮춰 받으면 진단이 도는 줄 알게 되므로 기동을 거절한다.
-function alertThreadsSwitch(env: Env, problems: string[]): boolean {
+function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
   const raw = env[ALERT_THREADS_KEY];
-  if (raw === undefined || raw === 'off') return false;
-  if (raw === 'post') return true;
-  problems.push(`${ALERT_THREADS_KEY}(${raw === 'diagnose' ? 'diagnose_not_implemented' : 'invalid'})`);
-  return false;
+  if (raw !== undefined && raw !== 'off' && raw !== 'post' && raw !== 'diagnose') problems.push(`${ALERT_THREADS_KEY}(invalid)`);
+  return { alertThreads: raw === 'post' || raw === 'diagnose', alertDiagnose: raw === 'diagnose' };
 }
 function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;
