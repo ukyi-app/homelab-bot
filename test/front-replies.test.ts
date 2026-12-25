@@ -96,7 +96,7 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
     assert.deepEqual(await migrate(d), [34, 35, 36]);
-    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 8);
+    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 9);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
     await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));

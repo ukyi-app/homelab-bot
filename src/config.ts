@@ -8,6 +8,7 @@ import { PORTS } from './http.js';
 import { validTime, validZone } from './briefing.js';
 import { RESTORE_EPOCH } from './external-task-links.js';
 import { ENVIRONMENT_ID } from './external-task-receiver.js';
+import { ALERT_THREADS_KEY, alertThreadsMode } from './alert-switch.js';
 import { oliveLinkConfig } from './olive-link-config.js';
 import type { OliveLinkSettings } from './olive-link-config.js';
 import { FRONT_RAW_KEYS, frontRawConfig } from './front-raw-config.js';
@@ -29,8 +30,6 @@ export const TASK_KEYS = Object.freeze(['TASK_LANE_ENABLED', 'TASK_WORKER_URL'] 
 export const EXTERNAL_TASK_KEYS = Object.freeze(['EXTERNAL_TASK_EVENTS_ENABLED', 'EXTERNAL_TASK_ENVIRONMENT', 'EXTERNAL_TASK_RESTORE_EPOCH'] as const);
 // 변경 PR(T19). 스위치가 true가 아니면 App 키를 읽지도 않는다. 켰는데 키가 없으면 CHANGE만 닫고, 있는데 틀리면 기동하지 않는다.
 export const CHANGE_KEYS = Object.freeze(['CHANGE_PR_ENABLED', 'GITHUB_WRITER_APP_ID', 'GITHUB_WRITER_APP_PRIVATE_KEY'] as const);
-// 경보 스레드(비밀 아님, env). 없거나 off면 끈다. post는 이름을 실은 글과 스레드까지, diagnose는 거기에 심각 경보의 자동 진단을 더한다.
-export const ALERT_THREADS_KEY = 'ALERT_THREADS';
 // 원장 PVC 마운트(계약 v1 /var/lib/homelab-bot/ledger)가 들어갈 수 있는 곳. 그 밖 경로는 컨테이너 쓰기 층이라 재시작에 사라진다.
 export const LEDGER_ROOT = '/var/lib/homelab-bot/';
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -156,9 +155,9 @@ function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig[
   return raw === '2' ? 2 : undefined;
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
-  const raw = env[ALERT_THREADS_KEY];
-  if (raw !== undefined && raw !== 'off' && raw !== 'post' && raw !== 'diagnose') problems.push(`${ALERT_THREADS_KEY}(invalid)`);
-  return { alertThreads: raw === 'post' || raw === 'diagnose', alertDiagnose: raw === 'diagnose' };
+  const mode = alertThreadsMode(env);
+  if (!mode) problems.push(`${ALERT_THREADS_KEY}(invalid)`);
+  return { alertThreads: mode === 'post' || mode === 'diagnose', alertDiagnose: mode === 'diagnose' };
 }
 function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;

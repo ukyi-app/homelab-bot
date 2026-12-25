@@ -76,6 +76,16 @@ CREATE TABLE IF NOT EXISTS alert_diagnosis_notices (
   PRIMARY KEY (post_key, reason)
 );
 
+-- 자동 진단을 언제까지 꺼 두는가. 행이 없거나 until_at이 지났으면 켜져 있다. 끝나는 시각이 없는 끔은 적을 수 없다.
+-- 상한 24시간은 src/alert-diagnosis-pause.ts의 ALERT_DIAGNOSIS_PAUSE와 같은 값이고 시험이 대조한다.
+CREATE TABLE IF NOT EXISTS alert_diagnosis_pause (
+  id integer PRIMARY KEY CHECK (id = 1),
+  until_at bigint NOT NULL,
+  set_at bigint NOT NULL CHECK (set_at >= 0),
+  actor text NOT NULL,
+  CHECK (until_at > set_at AND until_at <= set_at + 86400000)
+);
+
 -- 자동 진단은 관리자의 말이 아니므로 감독 입력의 출처를 alert로 적는다(olive-control/v2 input_submit의 source).
 ALTER TABLE front_input_jobs DROP CONSTRAINT IF EXISTS front_input_jobs_source_check;
 ALTER TABLE front_input_jobs ADD CONSTRAINT front_input_jobs_source_check CHECK (source IN ('admin','alert'));

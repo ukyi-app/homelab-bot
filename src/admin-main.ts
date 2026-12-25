@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { ADMIN_EXIT, ADMIN_SCHEMA, AdminUsage, parseAdminArgs, runAdmin } from './admin.js';
 import type { AdminCommand, AdminPorts, AdminReport } from './admin.js';
+import { ALERT_THREADS_KEY, alertThreadsMode } from './alert-switch.js';
 import { ClaudeTaskBridge } from './claude-task-bridge.js';
 import { ConfigError, databasePoolConfig, loadPublisherConfig } from './config.js';
 import type { Clock } from './contracts.js';
@@ -17,8 +18,8 @@ import { PolicyTaskPlans } from './task-policy.js';
 
 // 관리 기능 진입점. `homelab bot`이 게시 서버 파드에서 `node dist/src/admin-main.js <명령> [ID]`로 부른다(셸을 거치지 않는다).
 // 비상 정지·해제·상태 보기·멈춘 작업 재개는 게시 서버 env 중 DATABASE_URL만 쓴다. 정책을 읽지 못하는 때에도 비상 정지가 되어야 해서다.
-// 차단과 unknown 해제만 그 동작일 때 정책·작업자 설정을 더 읽는다(adminPorts). olive-stop은 현관 링크 스위치(OLIVE_LINK·OLIVE_LINK_ENVIRONMENT)만
-// 더 읽는다. Discord·모델 자격은 읽지 않는다.
+// 차단과 unknown 해제만 그 동작일 때 정책·작업자 설정을 더 읽는다(adminPorts). olive-stop은 현관 링크 스위치(OLIVE_LINK·OLIVE_LINK_ENVIRONMENT)만,
+// auto-diagnosis는 경보 스위치(ALERT_THREADS)만 더 읽는다. Discord·모델 자격은 읽지 않는다.
 // stdout에는 결과 JSON 한 줄만 낸다. 오류 원문은 주소·값을 담을 수 있어 stderr에 오류 이름·코드만 남긴다.
 export type AdminOpen = (command: AdminCommand) => Promise<{ store: Store; close: () => Promise<void>; ports?: AdminPorts }>;
 // jsonLog는 stdout에 쓰므로 여기서는 쓰지 않는다. 호출자는 stdout 첫 줄을 결과로 읽는다.
@@ -35,6 +36,11 @@ export function adminPorts(command: AdminCommand, env: Readonly<Record<string, s
     const decided = oliveLinkSwitch(env);
     if (decided.problems.length) throw new ConfigError(decided.problems);
     return decided.on ? { oliveLink: true } : {};
+  }
+  if (command.name === 'auto-diagnosis') {
+    const alertThreads = alertThreadsMode(env);
+    if (!alertThreads) throw new ConfigError([`${ALERT_THREADS_KEY}(invalid)`]);
+    return { alertThreads };
   }
   if (command.name === 'block') return { gate: PolicyGate.fixed(loadRuntimePolicy(env.RUNTIME_POLICIES ?? '', now()), store.db, now) };
   if (command.name !== 'release') return {};

@@ -556,6 +556,51 @@ test('관리 진입점 실행: 사용법 오류는 DB를 열지 않고 64, 결�
   assert.equal(lines.some(line => line.includes('fixture-secret')), false);
 });
 
+test('자동 진단 끄기: 보기·끄기·켜기가 배포 스위치의 값, 꺼짐, 다시 켜지는 시각을 돌려주고 감사에 행위자 cli를 남긴다', async () => {
+  const run = (...argv: string[]) => runAdmin(f.store, parseAdminArgs(['auto-diagnosis', ...argv]), { alertThreads: 'post' });
+  const at = (ms: number) => new Date(Math.floor((f.now() + ms) / 1000) * 1000).toISOString().replace('.000Z', 'Z');
+  const on = { mode: 'post', paused: false, until: null };
+  assert.deepEqual(await run('status'), { code: 0, report: { schema: 'homelab-bot-admin/v1', command: 'auto-diagnosis status', result: 'diagnosis_status', diagnosis: on } });
+  assert.deepEqual((await run('on')).report, { schema: 'homelab-bot-admin/v1', command: 'auto-diagnosis on', result: 'diagnosis_not_paused', diagnosis: on });
+  const off = { mode: 'post', paused: true, until: at(4 * 3_600_000) };
+  assert.deepEqual((await run('off')).report, { schema: 'homelab-bot-admin/v1', command: 'auto-diagnosis off', result: 'diagnosis_paused', diagnosis: off });
+  assert.deepEqual((await run('status')).report.diagnosis, off);
+  // 다시 끄면 시각을 새로 정한다. 짧아질 수도 있다.
+  assert.equal((await run('off', '30m')).report.diagnosis!.until, at(30 * 60_000));
+  assert.deepEqual([(await run('on')).report.result, (await run('status')).report.diagnosis], ['diagnosis_resumed', on]);
+  await run('off', '1m');
+  f.advance(60_000);
+  assert.deepEqual((await run('status')).report.diagnosis, on);
+  assert.equal((await run('on')).report.result, 'diagnosis_not_paused');
+  assert.deepEqual((await audits()).map(row => [row.subject, row.detail.actor]), [['on'], ['off'], ['off'], ['on'], ['off'], ['on']].map(([action]) => [`auto-diagnosis ${action}`, ADMIN_ACTOR]));
+});
+
+test('자동 진단 끄기: 기간은 분·시간 꼴이고 24시간까지다. 틀리면 DB를 열지 않고 64다', async () => {
+  assert.deepEqual(['24h', '1440m', '1m', '90m'].map(value => (parseAdminArgs(['auto-diagnosis', 'off', value]) as { durationMs: number }).durationMs / 60_000), [1440, 1440, 1, 90]);
+  assert.equal((parseAdminArgs(['auto-diagnosis', 'off']) as { durationMs: number }).durationMs, 4 * 3_600_000);
+  const lines: string[] = [];
+  const open = async () => { throw new Error('opened'); };
+  for (const argv of [[], ['pause'], ['on', '1h'], ['status', '1h'], ['off', '25h'], ['off', '1441m'], ['off', '0h'], ['off', '-1h'], ['off', '4'], ['off', '4 h'], ['off', '1.5h'], ['off', '2d'], ['off', ''], ['off', '4h', 'x']]) {
+    assert.equal(await executeAdmin(['auto-diagnosis', ...argv], open, line => lines.push(line)), 64, argv.join(' '));
+  }
+  assert.deepEqual(new Set(lines), new Set(['{"schema":"homelab-bot-admin/v1","command":"","result":"usage"}']));
+});
+
+test('자동 진단 끄기: 스위치는 게시 서버와 같은 env로 읽고, 값을 읽지 못하면 보기는 unreadable이다. 끄기와 켜기는 망가진 값도 새로 적는다', async () => {
+  const lines: string[] = [];
+  const open = (env: Record<string, string>) => async (command: AdminCommand) => ({ store: f.store, close: async () => {}, ports: adminPorts(command, env, f.store, f.now) });
+  const run = async (env: Record<string, string>, ...argv: string[]) => { const code = await executeAdmin(['auto-diagnosis', ...argv], open(env), line => lines.push(line)); return [code, JSON.parse(lines.at(-1)!).result, JSON.parse(lines.at(-1)!).diagnosis?.mode]; };
+  assert.deepEqual(await run({}, 'status'), [0, 'diagnosis_status', 'off']);
+  assert.deepEqual(await run({ ALERT_THREADS: 'diagnose' }, 'off'), [0, 'diagnosis_paused', 'diagnose']);
+  assert.deepEqual(await run({ ALERT_THREADS: 'on' }, 'status'), [1, 'failed', undefined]);
+  await database.pg.exec('ALTER TABLE alert_diagnosis_pause DROP CONSTRAINT alert_diagnosis_pause_check; UPDATE alert_diagnosis_pause SET until_at = -1');
+  try {
+    assert.deepEqual(await run({}, 'status'), [1, 'unreadable', undefined]);
+    assert.deepEqual(await run({}, 'off'), [0, 'diagnosis_paused', 'off']);
+    assert.deepEqual(await run({}, 'status'), [0, 'diagnosis_status', 'off']);
+  } finally { await database.pg.exec('DELETE FROM alert_diagnosis_pause; ALTER TABLE alert_diagnosis_pause ADD CONSTRAINT alert_diagnosis_pause_check CHECK (until_at > set_at AND until_at <= set_at + 86400000)'); }
+});
+
 const runtimePolicies = JSON.stringify({ revision: 'fixture-env-v1', owner: 'fixture-owner', guild: 'fixture-guild',
   conversationChannel: 'fixture-chat', notificationChannel: 'fixture-notifications', dmEnabled: null, services: [] });
 

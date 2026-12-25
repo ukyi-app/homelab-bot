@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { PGlite } from '@electric-sql/pglite';
+import { ADMIN_ACTOR, parseAdminArgs, runAdmin } from '../src/admin.js';
 import { ALERT_DIAGNOSIS, ALERT_DIAGNOSIS_ANCHOR, ALERT_DIAGNOSIS_REQUEST, AlertDiagnosis, koreaDay, targetOf } from '../src/alert-diagnosis.js';
 import { ALERT_DIAGNOSIS_NOTICE, NOTICE_WITHIN_MS } from '../src/alert-diagnosis-notice.js';
+import { ALERT_DIAGNOSIS_PAUSE, pauseDiagnosis, pausedUntil } from '../src/alert-diagnosis-pause.js';
 import { AlertIngress } from '../src/alerts.js';
 import { DiscordRejected } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
@@ -18,7 +20,7 @@ import { commitRelease, commitStop, prepareRelease, prepareStop } from '../src/s
 import { Store } from '../src/store.js';
 import { fixture, localDatabase } from './helpers.js';
 
-// 심각 경보의 자동 진단(ALERT_THREADS=diagnose): 새 울림, 하루 자리, 묶음과 간격, 제외, 보내기와 재시작, 진단하지 않은 까닭의 안내.
+// 심각 경보의 자동 진단(ALERT_THREADS=diagnose): 새 울림, 하루 자리, 묶음과 간격, 제외, 보내기와 재시작, 진단하지 않은 까닭의 안내, 잠시 끄기.
 // 보는 것은 감독 입력 표에 생긴 행과 원문 보관소에 넣은 바이트다. 감독과의 전송은 olive-link 시험이 본다.
 
 const NOTIFY = 'fixture-notifications';
@@ -462,7 +464,7 @@ test('스레드를 만드는 중에 같은 묶음의 다른 심각 경보가 울
 // 안쪽 트랜잭션에서 sql을 담은 질의만 서버 오류로 만든다. 트랜잭션도 실제처럼 중단된다.
 const failing = (db: Database, sql: string): Database => ({ query: (text, params) => db.query(text, params),
   transaction: (fn, deadline) => db.transaction(tx => fn({ transaction: tx.transaction, query: (text, params) => tx.query(text.includes(sql) ? 'SELECT 1/0' : text, text.includes(sql) ? [] : params) }), deadline) });
-for (const [label, sql] of [['앞 글의 경보', "SELECT payload->'alert' AS alert FROM events"], ['마지막에 울리던 경보', 'FROM alert_firing'],
+for (const [label, sql] of [['앞 글의 경보', "SELECT payload->'alert' AS alert FROM events"], ['마지막에 울리던 경보', 'FROM alert_firing'], ['끔 값', 'FROM alert_diagnosis_pause'],
   ['앞 진단의 대상', 'FROM alert_diagnosis_targets']] as const) test(`새로 울렸는지 정하는 조회(${label})가 실패해도 경보 알림은 나가고 진단만 하지 않는다`, async () => {
   const h = await setup();
   await new AlertIngress(h.now().store, h.f.gate, true, () => {}, false).receive(group('NodeFilesystemAlmostFull', { severity: 'warning' }));
@@ -706,6 +708,50 @@ test('안내를 적지 못해도 경보 알림은 나가고, 늦어서 틀린 �
   h.f.advance(NOTICE_WITHIN_MS);
   await h.now().pump();
   assert.deepEqual([h.notices(), await h.rows('SELECT * FROM alert_diagnosis_notices')], [[], []]);
+});
+
+// ---- 잠시 끄기
+
+const admin = (h: Awaited<ReturnType<typeof setup>>, ...argv: string[]) => runAdmin(h.now().store, parseAdminArgs(['auto-diagnosis', ...argv]), { alertThreads: 'diagnose' });
+test('잠시 끄기: 꺼진 동안의 심각 경보는 알리기만 하고 로그에만 남으며, 시각이 지나면 저절로 켜진다. 꺼진 동안 울린 경보를 뒤늦게 진단하지 않는다', async () => {
+  const h = await setup();
+  const off = await admin(h, 'off', '30m');
+  assert.deepEqual([off.code, off.report.result, off.report.diagnosis], [0, 'diagnosis_paused', { mode: 'diagnose', paused: true, until: '2026-12-24T13:00:00Z' }]);
+  await h.alert('AdGuardDown');
+  h.f.advance(30 * MINUTE - 1);
+  await h.alert('CloudflaredTunnelDown');
+  assert.deepEqual([h.results(), await h.seats(), h.notices(), h.lines().length], [['paused', 'paused'], [], [], 2]);
+  // 관리자의 부탁은 꺼진 동안에도 받는다.
+  assert.equal((await h.say(h.f.rest.threads[0]!.id, '봐 줘')).outcome, 'submitted');
+  h.f.advance(1);
+  await h.alert('AdGuardDown');
+  assert.deepEqual(await h.seats(), []);
+  await h.alert('PGBackupStale');
+  assert.equal(automatic(await h.inputs()), 1);
+});
+
+test('잠시 끄기: 이미 접수된 진단은 거두지 않고, 자리만 쓰고 아직 보내지 않은 진단은 보내지 않는다', async () => {
+  const h = await setup();
+  await h.alert('AdGuardDown');
+  h.f.advance(APART);
+  await h.now().ingress.receive(group('CloudflaredTunnelDown'));
+  await admin(h, 'off');
+  await h.now().pump();
+  assert.deepEqual((await h.seats()).map(seat => [seat.state, seat.reason]), [['submitted', null], ['dropped', 'paused']]);
+  assert.deepEqual([automatic(await h.inputs()), h.notices(), (await h.rows("SELECT state FROM front_input_jobs")).length], [1, [], 1]);
+  assert.equal((await admin(h, 'on')).report.result, 'diagnosis_resumed');
+  await h.alert('PGBackupStale');
+  assert.equal(automatic(await h.inputs()), 2);
+});
+
+test('이관 036의 끔 상한은 코드와 같고, 끝나는 시각이 없거나 24시간을 넘는 끔은 DB가 거절한다', async () => {
+  assert.deepEqual([ALERT_DIAGNOSIS_PAUSE.defaultMs, ALERT_DIAGNOSIS_PAUSE.maxMs], [4 * HOUR, DAY]);
+  assert.match(readFileSync('migrations/036_alert_diagnosis.sql', 'utf8'), new RegExp(`until_at <= set_at \\+ ${ALERT_DIAGNOSIS_PAUSE.maxMs}\\)`));
+  const h = await setup();
+  await assert.rejects(pauseDiagnosis(h.db, DAY + 1000, START, ADMIN_ACTOR), /check constraint/);
+  await assert.rejects(h.db.query("INSERT INTO alert_diagnosis_pause VALUES (1,NULL,1,'cli')"), /not-null/);
+  await pauseDiagnosis(h.db, DAY, START, ADMIN_ACTOR);
+  assert.deepEqual([await pausedUntil(h.db, START + DAY - 1), await pausedUntil(h.db, START + DAY)], [START + DAY, null]);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다. PGlite는 연결이 하나라 진짜 경합을 만들지 못한다.

@@ -791,7 +791,7 @@ function migrationDatabase(pg: PGlite): Database {
 // 기존 표가 바뀌지 않았는지만 본다. 옛 표에 더한 칸은 아래 RETENTION_COLUMNS·C19_COLUMNS로 따로 확인한다.
 const NEW_TABLES = ['proposals', 'model_pauses', 'model_limit_state', 'model_accounts', 'front_stop_ledger', 'front_link_jobs',
   'front_input_jobs', 'front_input_cancels', 'front_execution_generation', 'front_output_jobs', 'front_reply_pages', 'front_input_context',
-  'alert_diagnoses', 'alert_diagnosis_names', 'alert_firing', 'alert_diagnosis_targets', 'alert_diagnosis_notices'];
+  'alert_diagnoses', 'alert_diagnosis_names', 'alert_firing', 'alert_diagnosis_targets', 'alert_diagnosis_notices', 'alert_diagnosis_pause'];
 const OLD_TABLES = `table_schema='public' AND table_name NOT LIKE 'change\\_%' AND table_name <> 'schema_migrations'
   AND table_name NOT IN (${NEW_TABLES.map(t => `'${t}'`).join(',')})`;
 // 019(T27)·020(T31) 원문 보존은 옛 표에 NULL 허용 칸과 그 digest CHECK만 더한다. 아래 비교에서 빼고 따로 확인한다.

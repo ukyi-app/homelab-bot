@@ -4,6 +4,7 @@
 import { ALERT_DIAGNOSIS, koreaDay } from './alert-diagnosis-limits.js';
 import { alertPost, requestNotice, stepNotice } from './alert-diagnosis-notice.js';
 import type { NoticeReason } from './alert-diagnosis-notice.js';
+import { pausedUntil } from './alert-diagnosis-pause.js';
 import { alertRecordText, storedAlert, storedAlerts } from './alert-threads.js';
 import type { AlertRecord, NamedAlert } from './alert-threads.js';
 import { Denied } from './contracts.js';
@@ -27,13 +28,13 @@ export const ALERT_DIAGNOSIS_REQUEST = '관리자가 쓴 말이 아니라, 심�
 export const ALERT_DIAGNOSIS_ANCHOR = '같은 이름의 심각 경보가 새로 울려서 진단을 맡길게요.';
 
 // started: 새 진단의 자리를 썼다. joined: 아직 보내지 않은 앞 진단에 함께 실었다. bundled: 앞 진단이 이미 나갔거나 나갔는지 모른다.
-// recent: 같은 이름과 대상을 얼마 전에 진단했다. total_limit·alert_limit: 하루 상한.
+// recent: 같은 이름과 대상을 얼마 전에 진단했다. total_limit·alert_limit: 하루 상한. paused: 관리자가 잠시 껐다.
 // unreadable: 판단에 드는 값을 읽거나 쓰지 못했다. started·joined가 아니면 진단하지 않고 알리기만 한다.
-export type SeatResult = 'started' | 'joined' | 'bundled' | 'recent' | 'total_limit' | 'alert_limit' | 'unreadable';
+export type SeatResult = 'started' | 'joined' | 'bundled' | 'recent' | 'total_limit' | 'alert_limit' | 'paused' | 'unreadable';
 export interface Seat { result: SeatResult; names: string[]; error?: string; noticeError?: string }
 // 진단하지 않은 때 스레드에 남길 안내. null은 로그에만 남긴다.
 const NOTICES = Object.freeze({ started: null, joined: null, bundled: 'bundled', recent: 'recent', total_limit: 'total_limit', alert_limit: 'alert_limit',
-  unreadable: null } satisfies Record<SeatResult, NoticeReason | null>);
+  paused: null, unreadable: null } satisfies Record<SeatResult, NoticeReason | null>);
 
 // 지금 울리는 심각 경보 하나. target은 무엇이 고장 났는지의 열쇠이고, 대상 라벨이 없으면 빈 글이다.
 export interface CriticalAlert { alert: NamedAlert; target: string }
@@ -132,6 +133,7 @@ const dropLate = (tx: Tx, now: number) => tx.query(`WITH gone AS (
 
 interface LastDiagnosis { korea_day: number; seq: number; started_at: string; state: string; sending: boolean; alerts: unknown }
 async function takeSeat(tx: Tx, now: number, fresh: readonly CriticalAlert[], postKey: string, anchor?: () => Promise<string>): Promise<SeatResult> {
+  if (await pausedUntil(tx, now) !== null) return 'paused';
   // 시한이 지난 진단이 아직 남아 있으면 거기에 싣거나 묶지 않는다. 다음 박자에 버려질 것이라 이 경보까지 함께 사라진다.
   await dropLate(tx, now);
   // 버린 진단은 돈 것이 아니라 묶음의 기준이 되지 않는다. 그 자리는 아래에서 그대로 센다.
@@ -191,7 +193,7 @@ async function openNames(tx: Tx, day: number, names: string[], current?: number)
 }
 
 interface Reserved { korea_day: number; seq: number; post_key: string; started_at: string; message_id: string | null; conversation_id: string | null; sending: boolean }
-type Dropped = 'late' | 'post_lost' | 'malformed' | 'denied';
+type Dropped = 'late' | 'post_lost' | 'malformed' | 'denied' | 'paused';
 export interface AlertDiagnosisPorts {
   db: Database; gate: PolicyGate; desk: Pick<FrontOliveDesk, 'submit'>; store: Pick<Store, 'enqueue'>; now: () => number; log: Log;
 }
@@ -216,6 +218,7 @@ export class AlertDiagnosis {
     // 입력을 넣고 표시하기 전에 죽었다. 시한보다 먼저 본다: 이미 나간 진단을 버렸다고 적으면 안 된다.
     if (row.message_id !== null && await inputByMessage(db, row.message_id)) return this.#settle(row, null);
     if (now() - whole(row.started_at) >= ALERT_DIAGNOSIS.sendWithinMs) return this.#settle(row, 'late');
+    if (await pausedUntil(db, now()) !== null) return this.#settle(row, 'paused');
     const pinned = row.message_id === null ? await this.#pin(row) : row;
     if (pinned === 'waiting') return false;
     if (pinned === 'lost') return this.#settle(row, 'post_lost');
