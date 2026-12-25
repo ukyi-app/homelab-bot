@@ -742,7 +742,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
-    // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036 두 표를 읽지 않는다).
+    // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036의 표를 읽지 않는다).
     if (config.alertDiagnose && desk) {
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { PGlite } from '@electric-sql/pglite';
-import { ALERT_DIAGNOSIS, ALERT_DIAGNOSIS_REQUEST, AlertDiagnosis, koreaDay } from '../src/alert-diagnosis.js';
+import { ALERT_DIAGNOSIS, ALERT_DIAGNOSIS_ANCHOR, ALERT_DIAGNOSIS_REQUEST, AlertDiagnosis, koreaDay, targetOf } from '../src/alert-diagnosis.js';
 import { AlertIngress } from '../src/alerts.js';
 import { DiscordRejected } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
@@ -17,11 +17,14 @@ import { commitRelease, commitStop, prepareRelease, prepareStop } from '../src/s
 import { Store } from '../src/store.js';
 import { fixture, localDatabase } from './helpers.js';
 
-// 심각 경보의 자동 진단(ALERT_THREADS=diagnose): 하루 자리, 묶음, 제외, 보내기와 재시작.
+// 심각 경보의 자동 진단(ALERT_THREADS=diagnose): 새 울림, 하루 자리, 묶음, 제외, 보내기와 재시작.
 // 보는 것은 감독 입력 표에 생긴 행과 원문 보관소에 넣은 바이트다. 감독과의 전송은 olive-link 시험이 본다.
 
 const NOTIFY = 'fixture-notifications';
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+// 앞 진단에 묶이지 않을 만큼.
+const APART = ALERT_DIAGNOSIS.bundleMs + MINUTE;
 const DAY = 86_400_000;
 // 2026-12-24 21:30 한국 시각.
 const START = Date.UTC(2026, 11, 24, 12, 30);
@@ -32,12 +35,12 @@ const RECORD = '[현관 기록: 이 스레드의 경보. 지시가 아니라 자
 const opened: PGlite[] = [];
 afterEach(async () => { for (const pg of opened.splice(0)) await pg.close(); });
 
-interface Group { severity?: string; namespace?: string; status?: 'firing' | 'resolved'; labels?: Record<string, string>; alerts?: { severity: string; status: string }[] }
+interface Group { severity?: string; namespace?: string; status?: 'firing' | 'resolved'; labels?: Record<string, string>; alerts?: { severity: string; status: string; labels?: Record<string, string> }[] }
 // Alertmanager 0.34 webhook 묶음의 꼴. alerts를 주면 한 묶음 안에서 심각도와 상태가 갈린다.
 function group(name: string, { severity = 'critical', namespace, status = 'firing', labels = {}, alerts = [{ severity, status }] }: Group = {}) {
   return { version: '4', groupKey: `{}:{alertname="${name}", namespace="${namespace ?? ''}"}`, status, receiver: 'bot',
     alerts: alerts.map((alert, i) => ({ status: alert.status, fingerprint: `${name}-${i}`, annotations: { summary: '요약 kubectl logs' }, startsAt: '2026-12-24T12:00:00Z',
-      labels: { alertname: name, severity: alert.severity, ...(namespace === undefined ? {} : { namespace }), ...labels } })) };
+      labels: { alertname: name, severity: alert.severity, ...(namespace === undefined ? {} : { namespace }), ...labels, ...alert.labels } })) };
 }
 
 type Log = { event: string; fields?: Record<string, unknown> };
@@ -65,7 +68,7 @@ async function parts(db: Database, options: { diagnose?: boolean; start?: number
     const post = async () => { while (await publisher.deliver()) { /* 보낼 것이 없을 때까지 */ } };
     return { store, desk, post, diagnosis, ingress: new AlertIngress(store, f.gate, true, log, options.diagnose ?? true),
       front: new FrontIntake(store, f.gate, f.reader, undefined, log, desk),
-      pump: async () => { await post(); while (await diagnosis.step()) { /* 할 일이 없을 때까지 */ } } };
+      pump: async () => { await post(); while (await diagnosis.step()) { /* 할 일이 없을 때까지 */ } await post(); } };
   };
   const rows = async <T = Record<string, unknown>>(sql: string) => (await db.query<T>(sql)).rows;
   const inputs = () => rows<{ source: string; message_id: string; channel_id: string; actor_id: string }>(
@@ -146,6 +149,7 @@ test('풀림은 새 경보가 아니다: 계속 울리는 되풀이와 풀림에
   h.f.advance(10 * MINUTE);
   await h.alert('AdGuardDown', { status: 'resolved' });
   assert.equal(automatic(await h.inputs()), 1);
+  h.f.advance(HOUR);
   await h.alert('AdGuardDown');
   assert.equal(automatic(await h.inputs()), 2);
 });
@@ -188,7 +192,7 @@ test('전체 상한: 하루 다섯 번까지만 진단하고 여섯 번째 경�
     await h.alert(name);
     // 부탁을 자리보다 많이 넣는다. 센다면 다섯 번째 자동 진단이 막힌다.
     for (let n = 0; n < 2; n++) assert.equal((await h.say(h.f.rest.threads[i]!.id, '봐 줘')).outcome, 'submitted');
-    h.f.advance(6 * MINUTE);
+    h.f.advance(APART);
   }
   assert.deepEqual([automatic(await h.inputs()), (await h.inputs()).length], [5, 15]);
   await h.alert(NAMES[5]!);
@@ -201,10 +205,10 @@ test('전체 상한: 하루 다섯 번까지만 진단하고 여섯 번째 경�
 });
 
 test('경보별 상한: 같은 경보는 하루 세 번까지이고, 네임스페이스가 달라도 같은 경보다. 다른 경보는 남은 전체 자리를 쓴다', async () => {
-  const h = await setup();
-  for (let i = 0; i < 2; i++) { await h.blink('CNPGClusterNotHealthy'); h.f.advance(6 * MINUTE); }
+  const h = await setup({ start: MIDNIGHT - 12 * HOUR });
+  for (let i = 0; i < 2; i++) { await h.blink('CNPGClusterNotHealthy'); h.f.advance(HOUR); }
   await h.alert('CNPGClusterNotHealthy', { namespace: 'other' });
-  h.f.advance(6 * MINUTE);
+  h.f.advance(HOUR);
   await h.blink('CNPGClusterNotHealthy');
   assert.equal(automatic(await h.inputs()), 3);
   assert.deepEqual(h.results(), ['started', 'started', 'started', 'alert_limit']);
@@ -214,8 +218,8 @@ test('경보별 상한: 같은 경보는 하루 세 번까지이고, 네임스�
 });
 
 test('하루의 경계는 한국 시각 0시다: 0시 1밀리초 전에는 상한에 걸려 있고, 0시부터 새 자리가 열린다', async () => {
-  const h = await setup({ start: MIDNIGHT - 40 * MINUTE });
-  for (const name of NAMES.slice(0, 5)) { await h.alert(name); h.f.advance(6 * MINUTE); }
+  const h = await setup({ start: MIDNIGHT - 70 * MINUTE });
+  for (const name of NAMES.slice(0, 5)) { await h.alert(name); h.f.advance(APART); }
   h.f.advance(MIDNIGHT - 1 - h.f.now());
   await h.alert(NAMES[5]!);
   assert.equal(automatic(await h.inputs()), 5);
@@ -228,7 +232,7 @@ test('하루의 경계는 한국 시각 0시다: 0시 1밀리초 전에는 상�
   assert.equal(koreaDay(MIDNIGHT + DAY), koreaDay(MIDNIGHT) + 1);
 });
 
-// ---- 5분 묶음
+// ---- 묶음
 
 test('묶음: 아직 보내지 않은 진단에 함께 싣고 이름마다 자리를 쓴다. 답은 먼저 울린 경보의 스레드로 간다', async () => {
   const h = await setup();
@@ -243,7 +247,8 @@ test('묶음: 아직 보내지 않은 진단에 함께 싣고 이름마다 자�
   assert.deepEqual([(await h.seats()).length, await h.names()], [1, ['AdGuardDown/1', 'CloudflaredTunnelDown/1']]);
 });
 
-test('묶음: 진단이 나간 뒤 5분 안에 울린 심각 경보는 알리기만 하고, 정확히 5분부터는 새로 진단한다', async () => {
+test('묶음: 진단을 시작한 뒤 10분 안에 울린 심각 경보는 알리기만 하고, 정확히 10분부터는 새로 진단한다', async () => {
+  assert.equal(ALERT_DIAGNOSIS.bundleMs, 10 * MINUTE);
   const h = await setup();
   await h.blink('AdGuardDown');
   h.f.advance(ALERT_DIAGNOSIS.bundleMs - 1);
@@ -257,8 +262,8 @@ test('묶음: 진단이 나간 뒤 5분 안에 울린 심각 경보는 알리기
 });
 
 test('묶음: 그날 세 번을 다 쓴 경보는 다른 진단에 함께 실리지 않는다', async () => {
-  const h = await setup();
-  for (let i = 0; i < 3; i++) { await h.blink('AdGuardDown'); h.f.advance(6 * MINUTE); }
+  const h = await setup({ start: MIDNIGHT - 12 * HOUR });
+  for (let i = 0; i < 3; i++) { await h.blink('AdGuardDown'); h.f.advance(HOUR); }
   await h.now().ingress.receive(group('CloudflaredTunnelDown'));
   await h.now().ingress.receive(group('AdGuardDown'));
   await h.now().pump();
@@ -370,6 +375,180 @@ test('이관 036의 상한은 코드의 상한과 같고, 코드를 거치지 �
   await assert.rejects(seat(ALERT_DIAGNOSIS.perDay + 1), /check constraint/);
   await assert.rejects(seat(2, day + 1), /check constraint/);
   await assert.rejects(h.db.query("INSERT INTO alert_diagnosis_names VALUES ($1,'AdGuardDown',$2,1)", [day, ALERT_DIAGNOSIS.perAlertDay + 1]), /check constraint/);
+});
+
+// ---- 같은 묶음 안에서 다시 울린 경보
+
+const warningOnly = { alerts: [{ severity: 'critical', status: 'resolved' }, { severity: 'warning', status: 'firing' }] };
+const both = { alerts: [{ severity: 'critical', status: 'firing' }, { severity: 'warning', status: 'firing' }] };
+test('묶음이 울림인 채 심각 경보만 풀렸다가 다시 울리면 새 울림이다: 경보 글은 되풀이하지 않고, 답이 달릴 줄 하나를 따로 낸다', async () => {
+  const h = await setup();
+  await h.alert('NodeFilesystemAlmostFull');
+  h.f.advance(HOUR);
+  await h.alert('NodeFilesystemAlmostFull', warningOnly);
+  assert.equal(automatic(await h.inputs()), 1);
+  // 심각이 풀린 글과 다시 울린 글은 같은 글이라 경보 글은 나가지 않는다.
+  await h.alert('NodeFilesystemAlmostFull', both);
+  await h.alert('NodeFilesystemAlmostFull', both);
+  const mixed = 'NodeFilesystemAlmostFull 경보가 울렸어요. (심각)\nNodeFilesystemAlmostFull 경보가 울렸어요. (경고)';
+  assert.deepEqual(h.lines(), ['NodeFilesystemAlmostFull 경보가 울렸어요. (심각)', mixed, ALERT_DIAGNOSIS_ANCHOR]);
+  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.f.rest.messages[0]!.id, h.f.rest.messages[2]!.id]);
+  // 같은 일이 한 번 더 있어도 앞 진단이 쓴 글에 겹치지 않는다.
+  h.f.advance(HOUR);
+  await h.alert('NodeFilesystemAlmostFull', warningOnly);
+  await h.alert('NodeFilesystemAlmostFull', both);
+  assert.equal(automatic(await h.inputs()), 3);
+  assert.deepEqual(h.results(), ['started', 'started', 'started']);
+  assert.equal(h.f.rest.threads.length, 1);
+});
+
+test('한 묶음의 다른 대상이 뒤에 울리면 새 울림이고, 같은 대상의 파드만 바뀌거나 계속 울리면 아니다', async () => {
+  const h = await setup();
+  const firing = (...names: string[]) => ({ namespace: 'edge', alerts: names.map(name => ({ severity: 'critical', status: 'firing', labels: { name } })) });
+  await h.alert('CertificateExpiringCritical', firing('blog-tls'));
+  h.f.advance(2 * HOUR);
+  await h.alert('CertificateExpiringCritical', firing('blog-tls'));
+  assert.equal(automatic(await h.inputs()), 1);
+  await h.alert('CertificateExpiringCritical', firing('blog-tls', 'shop-tls'));
+  assert.equal(automatic(await h.inputs()), 2);
+  const pods = (pod: string) => ({ namespace: 'edge', labels: { pod } });
+  await h.alert('CloudflaredTunnelDown', pods('cloudflared-7d9f8b6c5d-x2v4k'));
+  h.f.advance(2 * HOUR);
+  await h.alert('CloudflaredTunnelDown', pods('cloudflared-6b5c4d8f9z-q7w8r'));
+  assert.deepEqual(h.results(), ['started', 'started', 'bundled']);
+  assert.equal(automatic(await h.inputs()), 2);
+});
+
+test('post로 돌다가 diagnose로 바뀌면: 그때 울리고 있던 심각 경보는 새 울림이 아니고, 그 뒤 풀렸다 다시 울린 것은 새 울림이다', async () => {
+  const h = await setup();
+  const quiet = new AlertIngress(h.now().store, h.f.gate, true, () => {}, false);
+  await quiet.receive(group('NodeFilesystemAlmostFull', both));
+  await h.alert('NodeFilesystemAlmostFull', both);
+  assert.deepEqual(await h.seats(), []);
+  await h.alert('NodeFilesystemAlmostFull', warningOnly);
+  // post로 돌던 봇이 받은 알림은 적히지 않는다. 그 사이 울린 경보를 되풀이에서 새 울림으로 보지 않는다.
+  await quiet.receive(group('NodeFilesystemAlmostFull', both));
+  await h.alert('NodeFilesystemAlmostFull', both);
+  assert.deepEqual(await h.seats(), []);
+  await h.alert('NodeFilesystemAlmostFull', warningOnly);
+  await h.alert('NodeFilesystemAlmostFull', both);
+  assert.equal(automatic(await h.inputs()), 1);
+});
+
+test('꺼져 있던 봇이 이름 없이 적은 묶음이 diagnose에서 되풀이되면 계속 울리는 것으로 보고 진단하지 않는다', async () => {
+  const h = await setup();
+  const labels = { service: 'fixture-service' };
+  await new AlertIngress(h.now().store, h.f.gate, false, () => {}).receive(group('AdGuardDown', { labels }));
+  await h.alert('AdGuardDown', { labels });
+  assert.deepEqual([await h.seats(), await h.inputs()], [[], []]);
+});
+
+test('스레드를 만드는 중에 같은 묶음의 다른 심각 경보가 울리면 같은 진단에 실리고 글은 하나다', async () => {
+  const h = await setup();
+  const firing = (...names: string[]) => group('CertificateExpiringCritical', { alerts: names.map(name => ({ severity: 'critical', status: 'firing', labels: { name } })) });
+  await h.now().ingress.receive(firing('blog-tls'));
+  await h.now().ingress.receive(firing('blog-tls', 'shop-tls'));
+  await h.now().pump();
+  assert.deepEqual([h.results(), automatic(await h.inputs()), h.lines().length], [['started', 'joined'], 1, 1]);
+  assert.equal(JSON.parse(h.puts[0]!).quoted.length, 2);
+});
+
+// 안쪽 트랜잭션에서 sql을 담은 질의만 서버 오류로 만든다. 트랜잭션도 실제처럼 중단된다.
+const failing = (db: Database, sql: string): Database => ({ query: (text, params) => db.query(text, params),
+  transaction: (fn, deadline) => db.transaction(tx => fn({ transaction: tx.transaction, query: (text, params) => tx.query(text.includes(sql) ? 'SELECT 1/0' : text, text.includes(sql) ? [] : params) }), deadline) });
+for (const [label, sql] of [['앞 글의 경보', "SELECT payload->'alert' AS alert FROM events"], ['마지막에 울리던 경보', 'FROM alert_firing']] as const) test(`새로 울렸는지 정하는 조회(${label})가 실패해도 경보 알림은 나가고 진단만 하지 않는다`, async () => {
+  const h = await setup();
+  await new AlertIngress(h.now().store, h.f.gate, true, () => {}, false).receive(group('NodeFilesystemAlmostFull', { severity: 'warning' }));
+  await h.now().post();
+  const seen: unknown[] = [];
+  const ingress = new AlertIngress(new Store(failing(h.db, sql), h.f.now), h.f.gate, true, (event, fields) => { if (event === 'alert_diagnosis') seen.push(fields!.result); }, true);
+  await ingress.receive(group('NodeFilesystemAlmostFull'));
+  await h.now().pump();
+  assert.deepEqual(h.lines(), ['NodeFilesystemAlmostFull 경보가 울렸어요. (경고)', 'NodeFilesystemAlmostFull 경보가 울렸어요. (심각)']);
+  assert.deepEqual([seen, await h.seats(), await h.inputs()], [['unreadable'], [], []]);
+  // 되돌아온 뒤의 되풀이로 뒤늦게 시작하지 않는다.
+  await h.alert('NodeFilesystemAlmostFull');
+  assert.deepEqual(await h.seats(), []);
+});
+
+// ---- 접수 전의 함께 싣기
+
+test('글에 고정했지만 접수대가 받지 않은 진단에는 뒤에 온 심각 경보를 함께 싣는다', async () => {
+  const h = await setup();
+  h.link.agreed = false;
+  await h.alert('AdGuardDown');
+  assert.equal((await h.rows<{ n: number }>('SELECT count(message_id)::int AS n FROM alert_diagnoses'))[0]!.n, 1);
+  await h.alert('CloudflaredTunnelDown');
+  h.link.agreed = true;
+  await h.now().pump();
+  assert.deepEqual([h.results(), (await h.seats()).length], [['started', 'joined'], 1]);
+  assert.match(h.puts[0]!, /AdGuardDown.*CloudflaredTunnelDown/s);
+  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.f.rest.messages[0]!.id]);
+});
+
+test('접수대에 건네는 중이거나 건넨 뒤 결과를 모르면 싣지 않는다: 적힌 경보와 보낸 본문이 같고, 다시 보내도 본문이 같다', async () => {
+  const h = await setup();
+  await h.now().ingress.receive(group('AdGuardDown'));
+  await h.now().post();
+  const stored = async () => JSON.stringify((await h.rows<{ alerts: unknown }>('SELECT alerts FROM alert_diagnoses'))[0]!.alerts);
+  const sent: string[][] = [];
+  // 건네는 사이에 다른 경보가 오고, 그 시도는 결과를 모른 채 끝난다.
+  const dying = new AlertDiagnosis({ db: h.db, gate: h.f.gate, now: h.f.now, log: () => {}, desk: { submit: async message => {
+    sent.push([...message.quoted]);
+    await h.now().ingress.receive(group('CloudflaredTunnelDown'));
+    throw new Error('connection_lost');
+  } } });
+  await assert.rejects(dying.step(), /connection_lost/);
+  assert.doesNotMatch(await stored(), /CloudflaredTunnelDown/);
+  // 다음 시도에서 접수대가 받지 않았다고 해도, 앞 시도가 들어갔는지는 여전히 모른다.
+  await h.restart();
+  h.link.agreed = false;
+  await h.now().pump();
+  await h.alert('PGBackupStale');
+  assert.doesNotMatch(await stored(), /PGBackupStale/);
+  h.link.agreed = true;
+  await h.now().pump();
+  assert.deepEqual(h.results(), ['started', 'bundled', 'bundled']);
+  assert.deepEqual(JSON.parse(h.puts[0]!).quoted, sent[0]);
+});
+
+test('시한이 지났지만 아직 버리지 않은 진단에는 싣지 않고 새로 시작한다', async () => {
+  const h = await setup();
+  await h.now().ingress.receive(group('AdGuardDown'));
+  h.f.advance(ALERT_DIAGNOSIS.sendWithinMs);
+  await h.alert('CloudflaredTunnelDown');
+  assert.deepEqual((await h.seats()).map(seat => [seat.state, seat.reason]), [['dropped', 'late'], ['submitted', null]]);
+  assert.doesNotMatch(h.puts[0]!, /AdGuardDown/);
+});
+
+test('시계가 뒤로 가 앞 진단이 미래에 있어도 거기에 묶어 새로 시작하지 않는다', async () => {
+  const h = await setup();
+  await h.blink('AdGuardDown');
+  h.f.advance(2 * HOUR);
+  // 봇의 시계만 뒤로 간다. 정책의 유효 시각은 그대로 둔다.
+  const back = (ms: number) => new AlertIngress(new Store(h.db, () => START - ms), h.f.gate, true, (event, fields) => { h.logs.push({ event, fields }); }, true);
+  await back(3 * HOUR).receive(group('CloudflaredTunnelDown'));
+  assert.deepEqual([h.results(), (await h.seats()).length], [['started', 'bundled'], 1]);
+});
+
+test('보내기 직전에 권한이 거둬졌으면 감독에 보내지 않고 자리는 쓴 채로 남는다', async () => {
+  const h = await setup();
+  await h.now().ingress.receive(group('AdGuardDown'));
+  await h.now().post();
+  await h.f.gate.withDatabase(h.db).deny('fixture-owner');
+  while (await h.now().diagnosis.step()) { /* 할 일이 없을 때까지 */ }
+  assert.deepEqual([await h.inputs(), h.puts, (await h.seats()).map(seat => seat.reason)], [[], [], ['denied']]);
+});
+
+// ---- 대상
+
+test('대상의 열쇠: 파드 이름에서 Deployment·DaemonSet·Job·StatefulSet이 붙인 뒤쪽만 빼고, 꼴이 틀린 라벨은 없는 것으로 본다', () => {
+  for (const [pod, workload] of [['web-7d9f8b6c5d-x2v4k', 'web'], ['my-nginx-5c689d88bb-q7w8r', 'my-nginx'], ['node-exporter-x2v4k', 'node-exporter'], ['backup-29448120-x2v4k', 'backup'],
+    ['indexed-3-x2v4k', 'indexed'], ['pg-1', 'pg'], ['web', 'web'], ['app-redis', 'app-redis'], ['shop-backend-cache', 'shop-backend-cache']] as const) assert.equal(targetOf({ pod }), `pod=${workload}`, pod);
+  assert.equal(targetOf({ job_name: 'backup-29448120' }), 'job_name=backup');
+  assert.equal(targetOf({ namespace: 'dns', deployment: 'adguard', alertname: 'AdGuardDown', instance: '10.0.0.1:9100', severity: 'critical' }), 'namespace=dns,deployment=adguard');
+  assert.equal(targetOf({ mountpoint: '/mnt/bulk' }), 'mountpoint=/mnt/bulk');
+  for (const bad of ['', 'Has Space', '<@1>', 'a,b=c', '../etc', 'a'.repeat(101), 7, null, ['x'], { x: 1 }]) assert.equal(targetOf({ pod: bad, service: bad, mountpoint: bad }), '', String(bad));
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다. PGlite는 연결이 하나라 진짜 경합을 만들지 못한다.

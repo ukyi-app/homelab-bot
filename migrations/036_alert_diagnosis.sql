@@ -1,5 +1,5 @@
 BEGIN;
--- 심각 경보의 자동 진단(ALERT_THREADS=diagnose)이 하루에 쓰는 자리.
+-- 심각 경보의 자동 진단(ALERT_THREADS=diagnose)이 하루에 쓰는 자리와, 그 판단에 드는 값.
 -- 자리는 경보 알림을 저장하는 트랜잭션에서 먼저 쓰고, 감독에 보내는 것은 그 커밋 뒤다. 보내지 못해도 자리를 돌려주지 않는다:
 -- 돌려주면 실패가 되풀이될 때 하루 상한이 사라진다. 그래서 행을 지우거나 비우면 그날의 상한이 다시 열린다.
 -- 상한 5와 3은 src/alert-diagnosis.ts의 ALERT_DIAGNOSIS와 같은 값이고 시험이 대조한다. 코드가 틀려도 여기의 키와 CHECK가 넘는 자리를 거절한다.
@@ -19,15 +19,18 @@ CREATE TABLE IF NOT EXISTS alert_diagnoses (
   -- 보내지 않고 끝낸 까닭.
   reason text CHECK (reason ~ '^[a-z_]{1,32}$'),
   -- 감독 입력이 달릴 Discord 글과 그 대화. 보내기 전에 고정해, 보내다 죽어도 다시 뜬 봇이 같은 글로 이어 가게 한다(입력 표의 message_id가
-  -- UNIQUE라 입력은 하나다). 고정한 뒤에는 alerts를 바꾸지 않는다.
+  -- UNIQUE라 입력은 하나다).
   message_id text UNIQUE CHECK (message_id ~ '^[0-9A-Za-z_-]{1,64}$'),
   conversation_id text,
+  -- 접수대에 건네는 중이거나, 건넨 뒤 받았는지 모른다. 참인 동안 alerts를 바꾸지 않는다: 보낸 본문과 이 행이 갈라진다.
+  sending boolean NOT NULL DEFAULT false,
   settled_at bigint CHECK (settled_at >= 0),
   PRIMARY KEY (korea_day, seq),
   CHECK (korea_day = (started_at + 32400000) / 86400000),
   CHECK ((state = 'reserved') = (settled_at IS NULL)),
   CHECK ((state = 'dropped') = (reason IS NOT NULL)),
   CHECK ((message_id IS NULL) = (conversation_id IS NULL)),
+  CHECK (NOT sending OR message_id IS NOT NULL),
   CHECK (state <> 'submitted' OR message_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS alert_diagnoses_started ON alert_diagnoses (started_at);
@@ -41,6 +44,14 @@ CREATE TABLE IF NOT EXISTS alert_diagnosis_names (
   PRIMARY KEY (korea_day, name, nth),
   UNIQUE (korea_day, seq, name),
   FOREIGN KEY (korea_day, seq) REFERENCES alert_diagnoses (korea_day, seq)
+);
+
+-- Alertmanager 묶음마다 마지막 알림에서 울리고 있던 심각 경보. 묶음이 울림인 채 그 안의 경보 하나가 풀렸다 다시 울린 것을 알아본다.
+-- notified는 그 알림을 받은 뒤의 incidents.count다. 지금 값과 다르면 그 사이 적지 못한 알림이 있으므로 이 행을 믿지 않는다.
+CREATE TABLE IF NOT EXISTS alert_firing (
+  group_key text PRIMARY KEY,
+  notified bigint NOT NULL,
+  firing jsonb NOT NULL CHECK (jsonb_typeof(firing) = 'array')
 );
 
 -- 자동 진단은 관리자의 말이 아니므로 감독 입력의 출처를 alert로 적는다(olive-control/v2 input_submit의 source).

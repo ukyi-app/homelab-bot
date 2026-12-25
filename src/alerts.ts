@@ -4,11 +4,10 @@ import type { PolicyGate } from './policy.js';
 import type { Store } from './store.js';
 import { DEFAULTS, Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { reserveSeat } from './alert-diagnosis.js';
-import type { Seat } from './alert-diagnosis.js';
-import { alertLines, pickNamedAlerts, storedAlert } from './alert-threads.js';
-import type { AlertRecord, NamedAlert } from './alert-threads.js';
-import type { Database } from './database.js';
+import { ALERT_DIAGNOSIS_ANCHOR, reserveSeat, targetOf } from './alert-diagnosis.js';
+import type { CriticalAlert, Seat } from './alert-diagnosis.js';
+import { alertLines, pickNamedAlerts } from './alert-threads.js';
+import type { AlertRecord } from './alert-threads.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
 
@@ -17,7 +16,8 @@ const AlertSchema = z.object({
   // 묶음의 status는 하나라도 울리면 firing이다. 경보마다의 status는 자동 진단만 본다.
   alerts: z.array(z.object({ fingerprint: z.string().max(100), status: z.unknown().optional(),
     // 이름·네임스페이스·olive_self의 꼴은 고르는 쪽(alert-threads.ts)이 본다. 여기서 거절하면 스위치가 꺼진 봇도 그 묶음을 400으로 돌려준다.
-    labels: z.object({ service: z.string().max(100).optional(), severity: z.string().max(100).optional(),
+    // 그 밖의 라벨은 자동 진단이 대상을 가를 때만 읽는다(alert-diagnosis.ts targetOf). 어디에도 그대로 적지 않는다.
+    labels: z.looseObject({ service: z.string().max(100).optional(), severity: z.string().max(100).optional(),
       alertname: z.unknown().optional(), namespace: z.unknown().optional(), olive_self: z.unknown().optional() }),
   })).min(1).max(100),
 });
@@ -50,8 +50,9 @@ export class AlertIngress {
       named ? content : supported.map(a => JSON.stringify([a.fingerprint, a.labels.service])).sort()])).digest('hex');
     const record: AlertRecord | undefined = named && { status: alert.status, at: this.store.now(), alerts: named.alerts };
     // 이 알림에서 지금 울리고 있는 심각 경보. 묶음이 울림이어도 그 안의 어떤 경보는 이미 풀렸을 수 있다.
-    const critical = this.diagnose && named && alert.status === 'firing'
-      ? pickNamedAlerts(alert.alerts.filter(a => a.status !== 'resolved').map(a => a.labels), () => {}).alerts.filter(a => a.severity === 'critical') : [];
+    const critical: CriticalAlert[] | undefined = this.diagnose && named && alert.status === 'firing'
+      ? alert.alerts.filter(a => a.status !== 'resolved').flatMap(a => pickNamedAlerts([a.labels], () => {}).alerts
+        .filter(picked => picked.severity === 'critical').map(picked => ({ alert: picked, target: targetOf(a.labels) }))) : undefined;
     let seat: Seat | undefined;
     const payload = JSON.stringify({ command: 'alert', group: key, text: content, services, ...(record ? { alert: record } : {}) });
     await this.store.db.transaction(async tx => {
@@ -69,7 +70,20 @@ export class AlertIngress {
         AND o.payload->>'kind'='thread' AND o.state IN ('pending','sending','unknown')
         ORDER BY e.event_order DESC LIMIT 1`, [key])).rows[0];
       await tx.query('UPDATE incidents SET status=$2,fingerprint=$3,count=count+1,updated_at=$4 WHERE group_key=$1', [key, alert.status, fingerprint, this.store.now()]);
-      if (old.fingerprint === fingerprint && (pendingThread || (previous && previous.state !== 'blocked'))) return;
+      const notification = critical && { group: key, at: record!.at, old, critical };
+      if (old.fingerprint === fingerprint && (pendingThread || (previous && previous.state !== 'blocked'))) {
+        // 글이 앞 글과 같아도 그 안의 심각 경보 하나가 풀렸다 다시 울렸을 수 있다. 앞 글에는 이미 다른 진단의 답이 달렸을 수 있어 답이 달릴 글을 따로 낸다.
+        // 스레드를 만드는 중이면 곧 나갈 첫 글이 그 자리다.
+        if (notification) seat = await reserveSeat(tx, notification, pendingThread?.idempotency_key ?? old.delivery_key!, pendingThread || !old.conversation_id ? undefined : async () => {
+          const { scope: threadScope, owner_id } = (await tx.query<{ scope: Scope; owner_id: string }>('SELECT * FROM conversations WHERE id=$1', [old.conversation_id])).rows[0]!;
+          if (owner_id !== p.owner) throw new Denied();
+          const anchorKey = `alert-diagnosis:${key}:${old.count + 1}`;
+          await this.store.enqueue({ key: anchorKey, actor: p.owner, scope: threadScope, conversation: old.conversation_id!, revision: p.revision, services,
+            payload: { kind: 'message', channel: threadScope.channel, content: ALERT_DIAGNOSIS_ANCHOR, classification: 'safe_summary' } }, tx);
+          return anchorKey;
+        });
+        return;
+      }
       // 관리자가 스레드를 지우면 그리로 가는 글은 계속 막힌다. 앞 글이 막혔으면 새 스레드를 연다.
       // 함정: conversation_id는 새 스레드가 확정될 때까지 지워진 스레드를 가리킨다. 만드는 중이면 그 값을 쓰지 않고 만드는 글에 합친다.
       const thread = named && (pendingThread || previous?.state === 'blocked') ? null : old.conversation_id;
@@ -79,8 +93,7 @@ export class AlertIngress {
       if (Number(pending.count) >= DEFAULTS.maxQueue) throw new Error('alert_queue_full');
       const deliveryKey = thread ? `alert:${key}:${fingerprint}:${old.count + 1}` : pendingThread ? pendingThread.idempotency_key : `incident:${key}:${old.count + 1}`;
       // 앞 글의 경보와 견주므로 아래에서 그 기록을 바꾸기 전에 한다. 자리를 쓰지 못해도 알림은 그대로 나간다.
-      const fresh = critical.length ? await this.freshAlerts(tx, key, old, critical) : [];
-      if (fresh.length) seat = await reserveSeat(tx, deliveryKey, { status: 'firing', at: record!.at, alerts: fresh });
+      if (notification) seat = await reserveSeat(tx, notification, deliveryKey);
       if (thread) {
         const conversation = (await tx.query<{ scope: Scope; owner_id: string }>('SELECT * FROM conversations WHERE id=$1', [thread])).rows[0]!;
         if (conversation.owner_id !== p.owner) throw new Denied();
@@ -111,14 +124,5 @@ export class AlertIngress {
     });
     // 커밋된 자리만 적는다.
     if (seat) this.log('alert_diagnosis', { ...seat });
-  }
-  // 새로 울린 경보만. 앞 알림이 울림이었으면 그때의 심각 경보는 계속 울리는 것이다(지운 스레드를 다시 열 때도 그렇다).
-  // 앞 알림의 이름을 모르면 모두 계속 울리는 것으로 보고 진단하지 않는다.
-  private async freshAlerts(tx: Pick<Database, 'query'>, key: string, old: { status: string; count: number }, critical: NamedAlert[]): Promise<NamedAlert[]> {
-    if (old.count === 0 || old.status !== 'firing') return critical;
-    const row = (await tx.query<{ alert: unknown }>(`SELECT payload->'alert' AS alert FROM events
-      WHERE payload->>'command'='alert' AND payload->>'group'=$1 ORDER BY event_order DESC LIMIT 1`, [key])).rows[0];
-    const before = storedAlert(row?.alert);
-    return before ? critical.filter(a => !before.alerts.some(b => b.severity === 'critical' && b.name === a.name)) : [];
   }
 }

@@ -49,8 +49,8 @@ test('migration 032 031까지 있는 DB: 032만 더하고 표 하나만 늘며 �
     const tables = await tableCount(db);
     assert.deepEqual(await migrate(db), [32, 33, 34, 35, 36]);
     assert.deepEqual(await snapshot(), before);
-    // 032의 작업 표 하나, 033의 표 셋, 034의 표 둘, 035의 표 하나, 036의 표 둘.
-    assert.equal(await tableCount(db), tables + 9);
+    // 032의 작업 표 하나, 033의 표 셋, 034의 표 둘, 035의 표 하나, 036의 표 셋.
+    assert.equal(await tableCount(db), tables + 10);
     assert.deepEqual(await readStopLedger(db), { state: 'recorded', generation: 1, phase: 'stopped' });
     // 외래 키가 없다.
     assert.equal((await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid='front_link_jobs'::regclass AND contype='f'", [])).rows[0]!.n, 0);

@@ -4,7 +4,7 @@
 // 정지 따라잡기(olive-link-stop.ts)와 달리 원장 표 잠금을 쥐지 않는다: 입력은 감독에 주는 권위 답이 아니고, 감독이 받는 순간 자기 접수·정지 세대로
 // 다시 거른다(intake_closed·generation_mismatch). 싣기 직전에 원장을 다시 읽어 접수가 열렸고 세대가 본문과 같을 때만 싣는다.
 import { CLOCK_SKEW_MS } from './olive-control-limits.js';
-import { cancelBody, inputBody, inputById, inputWithdrawn, knownExecutionGeneration, openCancels, openInputs, raiseExecutionGeneration, raiseSent, settleJob } from './front-input-jobs.js';
+import { ALERT_INPUT_SEND_MS, cancelBody, inputBody, inputById, inputWithdrawn, knownExecutionGeneration, openCancels, openInputs, raiseExecutionGeneration, raiseSent, settleJob } from './front-input-jobs.js';
 import type { CancelJob, InputJob, InputTable } from './front-input-jobs.js';
 import { LINK_ENVELOPE_TTL_MS } from './front-link-jobs.js';
 import type { Database } from './database.js';
@@ -98,15 +98,16 @@ export class InputFollower {
     const now = this.deps.now();
     const ledger = await readStopLedger(this.deps.db);
     const generation = openGeneration(ledger);
-    const sendable = now < job.expiresAt && job.expiresAt - now > INPUT_SEND_MARGIN_MS;
+    const sendable = now < job.expiresAt && job.expiresAt - now > INPUT_SEND_MARGIN_MS
+      && (job.source !== 'alert' || now - job.receivedAt < ALERT_INPUT_SEND_MS);
     // 취소가 적힌 입력은 감독에 새로 넣지 않는다(관리자가 거둔 부탁). 실은 적이 있으면 묻기만 하고, 감독이 큐에 넣었다고 답하면
     // 그 뒤 취소가 실린다. 감독이 모르면 봉투 시한이 지난 뒤 lapsed로 끝낸다.
     const withdrawn = await inputWithdrawn(this.deps.db, job.jobId);
-    // 같은 본문을 실을 수 있는 동안: 취소가 없고, 원장이 열렸고, 세대가 본문과 같고, 원문 만료까지 전송 여유가 남았다.
+    // 같은 본문을 실을 수 있는 동안: 취소가 없고, 원장이 열렸고, 세대가 본문과 같고, 원문 만료까지 전송 여유가 남았고, 자동 진단이면 그 시한 안이다.
     if (!withdrawn && generation === job.stopGeneration && sendable && !this.#sent.has(job.jobId)) {
       return this.#send('front_input_jobs', job.jobId, 'input_submit', inputBody(job), job.requestDigest, outcome => outcome === 'queued' || outcome === 'refused', job);
     }
-    // 한 번도 싣지 않았는데 다시는 같은 본문을 싣지 않는다(취소가 적혔거나 세대가 바뀌었거나 원문이 여유 안으로 들어왔다): 감독은 그 작업을 모른다.
+    // 한 번도 싣지 않았는데 다시는 같은 본문을 싣지 않는다(취소가 적혔거나 세대가 바뀌었거나 원문이 여유 안으로 들어왔거나 자동 진단의 시한이 지났다): 감독은 그 작업을 모른다.
     const stale = withdrawn || (generation !== null && generation !== job.stopGeneration) || !sendable;
     if (job.lastExpiresAt === null) {
       if (stale) return this.#settle('front_input_jobs', job.jobId, 'lapsed', job);

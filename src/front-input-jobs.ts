@@ -12,6 +12,8 @@ type Db = Pick<Database, 'query'>;
 
 // 원문 보관소의 보존 기한과 같은 값(받은 때 + 정확히 168시간). 033의 CHECK와 같고, 시험이 보관소 상수와 같은지 본다.
 export const INPUT_RETENTION_MS = 168 * 3_600_000;
+// 출처가 alert인 입력을 받은 뒤 감독에 처음 실어도 되는 시간. 링크가 오래 끊겼다 이어진 뒤 지난 경보의 진단이 도는 것을 막는다.
+export const ALERT_INPUT_SEND_MS = 5 * 60_000;
 // admin은 관리자의 말, alert는 현관이 스스로 맡긴 경보 진단이다(alert-diagnosis.ts).
 export type InputSource = typeof INPUT_SOURCES[number];
 export type InputOutcome = 'queued' | 'refused' | 'lapsed';

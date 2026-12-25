@@ -13,7 +13,7 @@ import type { EventInput, Scope } from '../src/contracts.js';
 import { FRONT_TEXT, FrontIntake, cancelRequest } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskTimers, FrontRawPort } from '../src/front-olive-desk.js';
-import { INPUT_RETENTION_MS, cancelBody, inputBody, inputByMessage, inputScope, insertCancel, insertInput, knownExecutionGeneration, openCancels, openInputs } from '../src/front-input-jobs.js';
+import { ALERT_INPUT_SEND_MS, INPUT_RETENTION_MS, cancelBody, inputBody, inputByMessage, inputScope, insertCancel, insertInput, knownExecutionGeneration, openCancels, openInputs } from '../src/front-input-jobs.js';
 import { LINK_ENVELOPE_TTL_MS } from '../src/front-link-jobs.js';
 import { CLOCK_SKEW_MS } from '../src/olive-control-limits.js';
 import { PolicyGate } from '../src/policy.js';
@@ -478,6 +478,31 @@ test('따라잡기: 취소는 감독이 입력을 queued로 확정한 뒤에만 
   assert.deepEqual(await stateOf(d, 'front_input_jobs', job.jobId), { state: 'confirmed', outcome: 'queued' });
   assert.deepEqual(await stateOf(d, 'front_input_cancels', cancel!.jobId), { state: 'confirmed', outcome: 'cancelled' });
   assert.deepEqual(f.forgets, []);
+});
+
+test('따라잡기: 자동 진단(alert)의 입력은 받은 뒤 5분이 지나면 싣지 않고 lapsed로 끝내 원문을 잊고, 관리자의 입력은 그대로 싣는다. 실은 적이 있으면 묻고 큐에 든 답을 따른다', async () => {
+  const { db: d } = await db();
+  const at = 1_800_000_000_000;
+  const alertInput = async (messageId: string) => {
+    await insertInput(d, { messageId, scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt: at, stopGeneration: 0, source: 'alert' }, at);
+    return (await inputByMessage(d, messageId))!;
+  };
+  const fresh = await alertInput('6201');
+  const just = await follower(d, confirmed('queued'), { t: at + ALERT_INPUT_SEND_MS - 1 });
+  await just.drive();
+  assert.deepEqual(just.sent.map(s => s.action), ['input_submit']);
+  assert.equal((await stateOf(d, 'front_input_jobs', fresh.jobId))!.outcome, 'queued');
+  // 답을 잃은 채 끊겼다. 시한 뒤에 다시 이어지면 같은 본문을 싣지 않고 묻는다.
+  const asked = await alertInput('6202');
+  await (await follower(d, () => null, { t: at })).drive();
+  const old = await alertInput('6203');
+  const mine = await seed(d, '6204', at);
+  const late = await follower(d, confirmed('queued'), { t: at + ALERT_INPUT_SEND_MS });
+  await late.drive();
+  assert.deepEqual(late.sent.map(s => [s.action, s.body.job_id]).sort(), [['input_submit', mine.jobId], ['job_lookup', asked.jobId]]);
+  assert.deepEqual([(await stateOf(d, 'front_input_jobs', asked.jobId))!.outcome, (await stateOf(d, 'front_input_jobs', old.jobId))!.outcome, (await stateOf(d, 'front_input_jobs', mine.jobId))!.outcome],
+    ['queued', 'lapsed', 'queued']);
+  assert.deepEqual(late.forgets, [old.sourceRef]);
 });
 
 test('따라잡기: 한 번도 싣지 않은 입력에 취소가 적히면 싣지 않고 lapsed로 끝내고 원문을 잊으며, 취소도 싣지 않고 not_found다', async () => {
