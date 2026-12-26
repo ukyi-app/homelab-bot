@@ -263,7 +263,7 @@ export class ChangePublisher {
     if (!baseCommit || baseCommit.treeSha !== generation.baseTree) return block('base_tree_mismatch');
     if (!leaves) return block('base_tree_incomplete');
 
-    const inspected = inspectCandidate({ base: { sha: generation.baseTree, complete: leaves.complete, leaves: leaves.leaves }, manifest, files: artifact.files, policies: [repoRules.policy, briefRules.policy] });
+    const inspected = inspectCandidate({ repository: policy.fullName, base: { sha: generation.baseTree, complete: leaves.complete, leaves: leaves.leaves }, manifest, files: artifact.files, policies: [repoRules.policy, briefRules.policy] });
     if (!inspected.ok) return block(inspected.reason);
     // 경로·파일 바이트도 이 change의 금지 값(change ID와 앞 8자)으로 본다. 영수증은 이 검사를 지난 바이트만 덮는다.
     const scanned = scanPublicPayload({ paths: inspected.plan.changedPaths, files: artifact.files, publication, branch: generation.branch, marker }, { internalMarkers: [...policy.internalMarkers, ...changeMarkers(key)] });
@@ -689,7 +689,7 @@ export class ChangePublisher {
     } catch (error) { return this.deferredAmendment(this.code(error)); }
     if (!base || base.treeSha !== round.value.baseTree) return failed('base_tree_mismatch');
     if (!leaves) return failed('base_tree_incomplete');
-    const inspected = inspectCandidate({ base: { sha: round.value.baseTree, complete: leaves.complete, leaves: leaves.leaves }, manifest, files: artifact.value.files,
+    const inspected = inspectCandidate({ repository: policy.fullName, base: { sha: round.value.baseTree, complete: leaves.complete, leaves: leaves.leaves }, manifest, files: artifact.value.files,
       policies: [repoRules.policy, briefRules.policy] });
     if (!inspected.ok) return failed(inspected.reason);
     const marker = publicationMarker(key, generation.value.branch);

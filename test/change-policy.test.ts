@@ -54,10 +54,10 @@ const smokePolicy = (): CompiledPathPolicy => {
   assert.equal(compiled.ok, true);
   return (compiled as { ok: true; policy: CompiledPathPolicy }).policy;
 };
-function inspect(changes: Change[], options: { base?: BaseTreeSnapshot; policies?: CompiledPathPolicy[] } = {}) {
+function inspect(changes: Change[], options: { base?: BaseTreeSnapshot; policies?: CompiledPathPolicy[]; repository?: string } = {}) {
   const base = options.base ?? baseOf();
   const { manifest, files } = candidate(changes, base);
-  return inspectCandidate({ base, manifest, files, policies: options.policies ?? [smokePolicy()] });
+  return inspectCandidate({ repository: options.repository ?? 'fixture-org/fixture-repo', base, manifest, files, policies: options.policies ?? [smokePolicy()] });
 }
 const rejected = (result: ReturnType<typeof inspectCandidate>, reason: string) => {
   assert.equal(result.ok, false, `거부돼야 한다: ${reason}`);
@@ -153,7 +153,7 @@ test('T19 B3 정책: 비정규 경로를 거부한다', () => {
   for (const [path, reason] of Object.entries(problems)) assert.equal(pathProblem(path), reason, JSON.stringify(path));
   assert.equal(pathProblem('src/한글.ts'), null);
   rejected(inspect([{ path: 'src/／x.ts', kind: 'added' }]), 'path_noncanonical');
-  assert.equal(isProtectedPath('src/．github/x'), true, 'NFKC 뒤에 보호 이름이면 보호다');
+  assert.equal(isProtectedPath('src/．github/x', 'fixture-org/fixture-repo'), true, 'NFKC 뒤에 보호 이름이면 보호다');
 });
 
 test('T19 B3 정책: 대소문자·정규화 충돌과 파일·디렉터리 충돌을 거부한다', () => {
@@ -161,7 +161,7 @@ test('T19 B3 정책: 대소문자·정규화 충돌과 파일·디렉터리 충�
   const base = baseOf();
   const { manifest, files } = candidate([{ path: 'src/new.ts', kind: 'added' }], base);
   const conflicted = { ...manifest, entries: manifest.entries.map(entry => entry.path === 'src/new.ts' ? { ...entry, path: 'src/a.ts/x' } : entry).sort((a, b) => compare(a.path, b.path)) };
-  rejected(inspectCandidate({ base, manifest: conflicted, files, policies: [smokePolicy()] }), 'manifest_invalid');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: conflicted, files, policies: [smokePolicy()] }), 'manifest_invalid');
   const swap = inspect([{ path: 'src/a.ts', kind: 'deleted' }, { path: 'src/a.ts/x', kind: 'added' }]);
   assert.equal(swap.ok, true, '지운 파일 자리를 디렉터리로 바꾸는 변경은 받는다');
   // 접으면 파일이 다른 파일의 상위 디렉터리가 되는 경우다. 대소문자를 안 가리는 파일 시스템에는 함께 받을 수 없다.
@@ -177,7 +177,7 @@ test('T19 B3 정책: 대소문자·정규화 충돌과 파일·디렉터리 충�
   rejected(inspect([{ path: 'src/x/AGENTS.md', kind: 'deleted' }, { path: 'src/x', kind: 'added' }], { base: guarded }), 'protected_path');
   const hidden = candidate([{ path: 'src/new.ts', kind: 'added' }], guarded);
   const covering = { ...hidden.manifest, entries: hidden.manifest.entries.map(entry => entry.path === 'src/new.ts' ? { ...entry, path: 'src/x' } : entry).sort((a, b) => compare(a.path, b.path)) };
-  rejected(inspectCandidate({ base: guarded, manifest: covering, files: [], policies: [smokePolicy()] }), 'manifest_invalid');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base: guarded, manifest: covering, files: [], policies: [smokePolicy()] }), 'manifest_invalid');
 });
 
 test('T19 B3 정책: T0의 symlink·gitlink·특수 mode는 시작부터 닫힌다', () => {
@@ -185,7 +185,7 @@ test('T19 B3 정책: T0의 symlink·gitlink·특수 mode는 시작부터 닫힌�
     const leaves = [...baseLeaves(), { path: 'src/link', mode, blobSha: gitBlobSha(text('x')) }];
     const base: BaseTreeSnapshot = { sha: 'd'.repeat(40), complete: true, leaves };
     const { manifest, files } = candidate([{ path: 'src/a.ts', kind: 'modified' }], baseOf());
-    rejected(inspectCandidate({ base, manifest: { ...manifest, baseTree: base.sha }, files, policies: [smokePolicy()] }), 'base_special_mode');
+    rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: { ...manifest, baseTree: base.sha }, files, policies: [smokePolicy()] }), 'base_special_mode');
   }
 });
 
@@ -194,50 +194,92 @@ test('T19 B3 정책: 후보의 symlink·gitlink mode는 manifest에서 거부된
   for (const mode of ['120000', '160000']) {
     const { manifest, files } = candidate([{ path: 'src/new.ts', kind: 'added' }], base);
     const forged = { ...manifest, entries: manifest.entries.map(entry => entry.path === 'src/new.ts' ? { ...entry, mode: mode as '100644' } : entry) };
-    rejected(inspectCandidate({ base, manifest: forged, files, policies: [smokePolicy()] }), 'manifest_invalid');
+    rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: forged, files, policies: [smokePolicy()] }), 'manifest_invalid');
   }
 });
 
 test('T19 B3 정책: 잘린 tree와 입증되지 않는 tree는 닫힌다', () => {
   const { manifest, files } = candidate([{ path: 'src/a.ts', kind: 'modified' }]);
-  rejected(inspectCandidate({ base: { ...baseOf(), complete: false }, manifest, files, policies: [smokePolicy()] }), 'base_tree_incomplete');
-  rejected(inspectCandidate({ base: { ...baseOf(), leaves: baseLeaves().slice(1) }, manifest, files, policies: [smokePolicy()] }), 'base_tree_unproven');
-  rejected(inspectCandidate({ base: { ...baseOf(), sha: 'e'.repeat(40) }, manifest, files, policies: [smokePolicy()] }), 'base_tree_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base: { ...baseOf(), complete: false }, manifest, files, policies: [smokePolicy()] }), 'base_tree_incomplete');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base: { ...baseOf(), leaves: baseLeaves().slice(1) }, manifest, files, policies: [smokePolicy()] }), 'base_tree_unproven');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base: { ...baseOf(), sha: 'e'.repeat(40) }, manifest, files, policies: [smokePolicy()] }), 'base_tree_mismatch');
 });
 
 test('T19 B3 정책: manifest를 T0와 대조한다. 빠진 leaf를 삭제로 오인하지 않고 거짓 kind를 받지 않는다', () => {
   const base = baseOf();
   const { manifest, files } = candidate([{ path: 'src/a.ts', kind: 'modified' }], base);
   const without = (path: string) => manifest.entries.filter(entry => entry.path !== path);
-  rejected(inspectCandidate({ base, manifest: { ...manifest, entries: without('package.json') }, files, policies: [smokePolicy()] }), 'manifest_missing_base_leaf');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: { ...manifest, entries: without('package.json') }, files, policies: [smokePolicy()] }), 'manifest_missing_base_leaf');
   const edit = (path: string, patch: Partial<ArtifactManifest['entries'][number]>) => ({ ...manifest, entries: manifest.entries.map(entry => entry.path === path ? { ...entry, ...patch } : entry) });
   // 몰래 바꾼 파일을 unchanged로 신고한다. 보호 파일이어도 changed로 잡혀야 한다.
-  rejected(inspectCandidate({ base, manifest: edit('AGENTS.md', { blobSha: gitBlobSha(text('변조')) }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
-  rejected(inspectCandidate({ base, manifest: edit('AGENTS.md', { mode: '100755' }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
-  rejected(inspectCandidate({ base, manifest: edit('src/a.ts', { changeKind: 'added' }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
-  rejected(inspectCandidate({ base, manifest: edit('README.md', { changeKind: 'mode_changed' }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
-  rejected(inspectCandidate({ base, manifest: edit('README.md', { changeKind: 'deleted', blobSha: gitBlobSha(text('다른')) }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
-  rejected(inspectCandidate({ base, manifest: { ...manifest, resultTree: 'f'.repeat(40) }, files, policies: [smokePolicy()] }), 'result_tree_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: edit('AGENTS.md', { blobSha: gitBlobSha(text('변조')) }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: edit('AGENTS.md', { mode: '100755' }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: edit('src/a.ts', { changeKind: 'added' }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: edit('README.md', { changeKind: 'mode_changed' }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: edit('README.md', { changeKind: 'deleted', blobSha: gitBlobSha(text('다른')) }), files, policies: [smokePolicy()] }), 'manifest_base_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: { ...manifest, resultTree: 'f'.repeat(40) }, files, policies: [smokePolicy()] }), 'result_tree_mismatch');
 });
 
 test('T19 B3 정책: 바이트가 manifest와 다르거나 텍스트가 아니면 닫힌다', () => {
   const base = baseOf();
   const { manifest, files } = candidate([{ path: 'src/a.ts', kind: 'modified' }], base);
-  rejected(inspectCandidate({ base, manifest, files: [], policies: [smokePolicy()] }), 'file_missing');
-  rejected(inspectCandidate({ base, manifest, files: [{ path: 'src/a.ts', content: text('다른 내용') }], policies: [smokePolicy()] }), 'content_mismatch');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest, files: [], policies: [smokePolicy()] }), 'file_missing');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest, files: [{ path: 'src/a.ts', content: text('다른 내용') }], policies: [smokePolicy()] }), 'content_mismatch');
   const binary = Buffer.from([0x00, 0xff, 0x01]);
   const entries = manifest.entries.map(entry => entry.path === 'src/a.ts' ? { ...entry, blobSha: gitBlobSha(binary), sha256: sha256Hex(binary), size: binary.byteLength } : entry);
   const resultTree = gitTreeSha(entries.map(entry => ({ path: entry.path, mode: entry.mode, blobSha: entry.blobSha })));
-  rejected(inspectCandidate({ base, manifest: { ...manifest, entries, resultTree }, files: [{ path: 'src/a.ts', content: binary }], policies: [smokePolicy()] }), 'binary_content');
+  rejected(inspectCandidate({ repository: 'fixture-org/fixture-repo', base, manifest: { ...manifest, entries, resultTree }, files: [{ path: 'src/a.ts', content: binary }], policies: [smokePolicy()] }), 'binary_content');
 });
 
 test('T19 B3 정책: 작업 정책 prefix는 한 곳에서 컴파일하고 가장 좁게 내린다', () => {
-  assert.deepEqual(taskPathRules(smokePolicy()), {
+  assert.deepEqual(taskPathRules(smokePolicy(), 'fixture-org/fixture-repo'), {
     allowedPaths: ['src', 'tests', 'docs', 'README.md'],
     forbiddenPaths: COMMON_DENY_SUMMARY,
   });
   assert.ok(COMMON_DENY_SUMMARY.includes('.github'));
   assert.ok(COMMON_DENY_SUMMARY.includes('AGENTS.md'));
+  // 작성 모델도 저장소별 보호 디렉터리를 알고 시작한다. 모르면 게시에서 반드시 막힐 결과를 만든다.
+  assert.deepEqual(taskPathRules(smokePolicy(), HOMELAB).forbiddenPaths, [...COMMON_DENY_SUMMARY, ...HOMELAB_DIRS]);
+});
+
+// homelab에서 올리브의 한계를 정하는 자리다. 구현의 목록을 가져다 쓰면 줄이 빠져도 함께 줄어 통과하므로 여기 따로 적는다.
+const HOMELAB = 'ukyi-app/homelab';
+const HOMELAB_DIRS = ['platform/olive', 'platform/olive-o10m', 'platform/sandbox', 'platform/root', 'platform/bot-slot', 'platform/external-secrets',
+  'apps/homelab-bot', 'data/homelab-bot', 'infra', 'tools/ci', 'tools/deploy-merge'];
+const wide = (): CompiledPathPolicy[] => {
+  const compiled = compilePathPolicy(['platform/**', 'apps/**', 'data/**', 'infra/**', 'tools/**', 'docs/**', 'Infra/**', 'PLATFORM/**'], []);
+  assert.equal(compiled.ok, true);
+  return [(compiled as { ok: true; policy: CompiledPathPolicy }).policy];
+};
+for (const dir of HOMELAB_DIRS) {
+  test(`homelab 보호 경로: ${dir}/ 아래는 추가·수정·삭제·모드·이름 바꾸기 모두 거절한다`, () => {
+    const inside = `${dir}/values.yaml`;
+    const base = baseOf([...baseLeaves(), leaf(inside, 'a: 1\n'), leaf('docs/note.md', 'n\n')]);
+    const options = { base, policies: wide(), repository: HOMELAB };
+    rejected(inspect([{ path: `${dir}/deep/new.yaml`, kind: 'added' }], options), 'protected_path');
+    rejected(inspect([{ path: inside, kind: 'modified' }], options), 'protected_path');
+    rejected(inspect([{ path: inside, kind: 'deleted' }], options), 'protected_path');
+    rejected(inspect([{ path: inside, kind: 'mode_changed', mode: '100755' }], options), 'protected_path');
+    rejected(inspect([{ path: inside, kind: 'deleted' }, { path: 'docs/moved.yaml', kind: 'added', content: 'a: 1\n' }], options), 'protected_path');
+    rejected(inspect([{ path: 'docs/note.md', kind: 'deleted' }, { path: `${dir}/moved.md`, kind: 'added', content: 'n\n' }], options), 'protected_path');
+    // 허용 파일 뒤에 섞여도 전체를 거절한다.
+    rejected(inspect([{ path: 'docs/note.md', kind: 'modified' }, { path: inside, kind: 'modified' }], options), 'protected_path');
+  });
+}
+
+test('homelab 보호 경로: 대소문자·호환 문자·저장소 이름 표기로 비껴가지 못한다', () => {
+  for (const dir of HOMELAB_DIRS) {
+    for (const path of [`${dir.toUpperCase()}/x.yaml`, `${dir}/x.yaml`.replace(/[ao]/, letter => String.fromCharCode(letter.charCodeAt(0) + 0xfee0)), dir]) assert.equal(isProtectedPath(path, HOMELAB), true, path);
+    for (const repository of ['Ukyi-App/HomeLab', 'ukyi-app/homelab.git', 'ukyi-app/homelab.', ' ukyi-app/homelab ', null]) assert.equal(isProtectedPath(`${dir}/x.yaml`, repository), true, String(repository));
+  }
+});
+
+test('homelab 보호 경로: 이웃 경로와 다른 저장소의 같은 이름은 막지 않는다', () => {
+  for (const path of ['platform/olive-notes/x.yaml', 'platform/adguard/values.yaml', 'apps/ice-escape/values.yaml', 'tools/ci.md', 'tools/tf-github.sh', 'docs/infra/x.md', 'infrastructure/x']) {
+    assert.equal(isProtectedPath(path, HOMELAB), false, path);
+  }
+  for (const dir of HOMELAB_DIRS) for (const repository of ['ukyi-app/homelab-smoke', 'fixture-org/homelab']) assert.equal(isProtectedPath(`${dir}/x.yaml`, repository), false, `${repository} ${dir}`);
+  assert.equal(inspect([{ path: 'apps/ice-escape/values.yaml', kind: 'added' }], { policies: wide(), repository: HOMELAB }).ok, true);
 });
 
 const git = (cwd: string, args: string[], input?: string, env: NodeJS.ProcessEnv = {}) => execFileSync('git', args, {

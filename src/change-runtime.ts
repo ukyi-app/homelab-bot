@@ -130,7 +130,7 @@ export function changeRepositoryPolicies(gate: PolicyGate): ChangeRepositoryPoli
 export function changeTaskProject(policy: ChangeRepositoryPolicy, projectRevision: string) {
   const compiled = compilePathPolicy(policy.allowedPaths, policy.deniedPaths);
   if (!compiled.ok) throw new Error('policy_glob_invalid');
-  const rules = taskPathRules(compiled.policy);
+  const rules = taskPathRules(compiled.policy, policy.fullName);
   return { id: `change-${policy.repoId}`, revision: projectRevision, allowedPaths: rules.allowedPaths, forbiddenPaths: rules.forbiddenPaths, verifyCommands: [...policy.requiredCommands] };
 }
 

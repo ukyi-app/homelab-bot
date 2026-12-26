@@ -42,7 +42,7 @@ export function changeTaskPathsMatch(policy: Policy): boolean {
   return (policy.change?.repositories ?? []).every(repository => {
     const compiled = compilePathPolicy(repository.allowedPaths, repository.deniedPaths);
     if (!compiled.ok) return false;
-    const allowed = [...taskPathRules(compiled.policy).allowedPaths].sort();
+    const allowed = [...taskPathRules(compiled.policy, repository.fullName).allowedPaths].sort();
     return task.data.projects.filter(project => project.repository === repository.fullName)
       .every(project => JSON.stringify([...project.allowedPaths].sort()) === JSON.stringify(allowed));
   });

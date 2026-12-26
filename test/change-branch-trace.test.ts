@@ -39,6 +39,28 @@ const insertGeneration = (db: Database, id: string, generation: number, branch: 
   `INSERT INTO change_generations(change_id,generation,repo_id,base_branch,branch,base_commit,base_tree,policy_revision,created_at) VALUES ($1,$2,4242,'main',$3,$4,$4,'fixture-policy',1)`,
   [id, generation, branch, 'a'.repeat(40)]);
 
+// 처음 게시한 PR에 수정 차례를 하나 만들고 게시까지 민다. 결과와 그 차례가 보낸 쓰기를 돌려준다.
+async function publishRound(env: PublishEnv, db: Database, id: ChangeKey, change: FileChange) {
+  const pr = await env.publisher.publish(id);
+  if (pr.kind !== 'proposed') throw new Error(`처음 게시 실패: ${JSON.stringify(pr)}`);
+  ok(await env.store.requestAmendment({ ...id, eventId: newEvent(), actor: OWNER, pullNumber: pr.prNumber, head: pr.headSha,
+    materials: [], materialsDigest: 'e'.repeat(64), instruction: '확인', label: 'public' }));
+  const key = { ...id, round: ok(await env.store.startAmendment(id)).round };
+  const tree = env.github.commits.get(pr.headSha)!.tree;
+  ok(await env.store.pinAmendmentBase({ ...key, baseCommit: pr.headSha, baseTree: tree }));
+  const candidate = buildCandidate(env.github.leaves(tree), pr.headSha, tree, [change]);
+  ok(await env.store.recordAmendmentSnapshot({ ...key, ...candidate, transportBytes: 2048 }));
+  const bundle = ok(await env.store.startAmendmentVerification({ ...key, verifierRevision: 'fixture-verifier-1' }));
+  ok(await env.store.recordAmendmentVerification({ ...key, receipt: fixtureVerification({ bundle, runId: 'fixture-amend' }) }));
+  await insertChildJob(db, 'amendment-marker-review');
+  ok(await env.store.linkChildJob({ ...key, jobId: 'amendment-marker-review', role: 'review' }));
+  ok(await env.store.recordAmendmentReview({ ...key, receipt: fixtureReview({ bundle, jobId: 'amendment-marker-review' }) }));
+  const before = env.github.mutations().length;
+  const outcome = await env.publisher.publishAmendment(key, { pullOpen: async () => true });
+  const writes = env.github.mutations().slice(before).map(write => `${write.method} ${write.path}`);
+  return [outcome, writes] as const;
+}
+
 // 수정 차례(C27) 영수증도 change별 금지 값으로 검사한다. 수정 파일에 change ID 앞 8자가 있으면 영수증 없이 실패하고 blob·tree·commit·ref 어느 것도 보내지 않는다.
 // 이 검사가 빠지면 같은 입력이 committed와 쓰기 4회(blob·tree·commit·ref)가 된다.
 test('D-122 수정 차례: 수정 파일에 change ID 앞 8자가 있으면 failed(internal_marker), 쓰기 0', async () => {
@@ -46,24 +68,20 @@ test('D-122 수정 차례: 수정 파일에 change ID 앞 8자가 있으면 fail
   try {
     const env = await publishEnv(db);
     const id = await env.approve();
-    const pr = await env.publisher.publish(id);
-    if (pr.kind !== 'proposed') throw new Error(`처음 게시 실패: ${JSON.stringify(pr)}`);
-    ok(await env.store.requestAmendment({ ...id, eventId: newEvent(), actor: OWNER, pullNumber: pr.prNumber, head: pr.headSha,
-      materials: [], materialsDigest: 'e'.repeat(64), instruction: '확인', label: 'public' }));
-    const key = { ...id, round: ok(await env.store.startAmendment(id)).round };
-    const tree = env.github.commits.get(pr.headSha)!.tree;
-    ok(await env.store.pinAmendmentBase({ ...key, baseCommit: pr.headSha, baseTree: tree }));
-    const candidate = buildCandidate(env.github.leaves(tree), pr.headSha, tree, [{ path: 'src/fixture.ts', kind: 'added', content: `sample ${id.changeId.slice(0, 8)}` }]);
-    ok(await env.store.recordAmendmentSnapshot({ ...key, ...candidate, transportBytes: 2048 }));
-    const bundle = ok(await env.store.startAmendmentVerification({ ...key, verifierRevision: 'fixture-verifier-1' }));
-    ok(await env.store.recordAmendmentVerification({ ...key, receipt: fixtureVerification({ bundle, runId: 'fixture-amend' }) }));
-    await insertChildJob(db, 'amendment-marker-review');
-    ok(await env.store.linkChildJob({ ...key, jobId: 'amendment-marker-review', role: 'review' }));
-    ok(await env.store.recordAmendmentReview({ ...key, receipt: fixtureReview({ bundle, jobId: 'amendment-marker-review' }) }));
-    const before = env.github.mutations().length;
-    const outcome = await env.publisher.publishAmendment(key, { pullOpen: async () => true });
-    const writes = env.github.mutations().slice(before).map(write => `${write.method} ${write.path}`);
+    const [outcome, writes] = await publishRound(env, db, id, { path: 'src/fixture.ts', kind: 'added', content: `sample ${id.changeId.slice(0, 8)}` });
     assert.deepEqual([outcome, writes], [{ kind: 'failed', reason: 'internal_marker' }, []]);
+  } finally { await pg.close(); }
+});
+
+test('수정 차례: homelab의 보호 디렉터리를 바꾸면 failed(protected_path), 쓰기 0', async () => {
+  const { db, pg } = await localDatabase();
+  try {
+    const env = await publishEnv(db);
+    const allowedPaths = ['src/**', 'infra/**'];
+    env.github.repoFullName = 'ukyi-app/homelab';
+    env.policy.current = { ...env.policy.current!, fullName: 'ukyi-app/homelab', allowedPaths };
+    const id = await env.approve([{ path: 'src/a.ts', kind: 'modified' }], { brief: { allowedPaths } });
+    assert.deepEqual(await publishRound(env, db, id, { path: 'infra/github/rulesets.tf', kind: 'added' }), [{ kind: 'failed', reason: 'protected_path' }, []]);
   } finally { await pg.close(); }
 });
 

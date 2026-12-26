@@ -307,7 +307,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     async createBlobs(raw) {
       const parsed = input(BlobsInput, raw);
       if (!parsed) return notSent('input_invalid');
-      for (const file of parsed.files) if (isProtectedPath(file.path) || gitBlobSha(file.content) !== file.blobSha) return notSent('input_invalid');
+      for (const file of parsed.files) if (gitBlobSha(file.content) !== file.blobSha) return notSent('input_invalid');
       // 토큰 발급 전에 본다. 넘치면 일부만 공개되는 일이 없게 한 바이트도 보내지 않는다.
       if (parsed.files.reduce((sum, file) => sum + file.content.byteLength, 0) > ARTIFACT_LIMITS.changedContentBytes) return notSent('content_too_large');
       return withWriteAccess(raw.target, 'contents', async (repo, token) => {
@@ -328,12 +328,12 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
           shas.push(outcome.value);
         }
         return lost ?? { kind: 'confirmed', value: { shas } };
-      });
+      }, repo => parsed.files.some(file => isProtectedPath(file.path, repo.fullName)) ? 'input_invalid' : null);
     },
     async createTree(raw) {
       const parsed = input(TreeInput, raw);
       if (!parsed) return notSent('input_invalid');
-      if (new Set(parsed.entries.map(entry => entry.path)).size !== parsed.entries.length || parsed.entries.some(entry => isProtectedPath(entry.path))) return notSent('input_invalid');
+      if (new Set(parsed.entries.map(entry => entry.path)).size !== parsed.entries.length) return notSent('input_invalid');
       return withWriteAccess(raw.target, 'contents', async (repo, token) => {
         // type은 항상 blob이다. 임의 subtree·gitlink를 끼워 넣을 자리가 없다. base_tree가 없으면 기존 파일이 사라지므로 필수다.
         const body = { base_tree: parsed.baseTree, tree: parsed.entries.map(entry => ({ path: entry.path, mode: entry.mode, type: 'blob', sha: entry.blobSha })) };
@@ -341,7 +341,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
           const created = CreatedSha.safeParse(json);
           return created.success ? { kind: 'confirmed', value: { treeSha: created.data.sha } } : invalid;
         });
-      });
+      }, repo => parsed.entries.some(entry => isProtectedPath(entry.path, repo.fullName)) ? 'input_invalid' : null);
     },
     async createCommit(raw) {
       const parsed = input(CommitInput, raw);

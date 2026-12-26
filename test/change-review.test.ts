@@ -105,7 +105,7 @@ async function reviewing(options: { patch?: string; manifest?: ArtifactManifest;
 }
 type Input = Awaited<ReturnType<typeof reviewing>>;
 
-function harness(options: { reply?: () => Awaited<ReturnType<ChangeReviewerModel>>; client?: (worker: ChangeReviewWorker) => ChangeReviewWorkerClient; dir?: string; archive?: Record<string, string>; saveFails?: () => boolean } = {}) {
+function harness(options: { reply?: () => Awaited<ReturnType<ChangeReviewerModel>>; client?: (worker: ChangeReviewWorker) => ChangeReviewWorkerClient; dir?: string; archive?: Record<string, string>; saveFails?: () => boolean; repository?: string } = {}) {
   const inputs: ChangeReviewerInput[] = [];
   const reply = options.reply ?? (() => ({ status: 'succeeded' as const, output: OUTPUT }));
   const model: ChangeReviewerModel = async input => { inputs.push(structuredClone(input)); return structuredClone(reply()); };
@@ -118,7 +118,7 @@ function harness(options: { reply?: () => Awaited<ReturnType<ChangeReviewerModel
   const waits: string[] = [];
   const service = new ChangeReviewService({ store: f.store, changes, signer: f.signer, worker: options.client ? options.client(worker) : worker,
     findings: { save: async entry => { if (options.saveFails?.()) throw new Error('findings_store_down'); saved.push(structuredClone(entry)); } },
-    context: async () => ({ policyRevision: 'fixture-policy-1', repository: id => id === REPO_ID ? REPOSITORY : null, internalMarkers: ['fixture-internal-marker'] }),
+    context: async () => ({ policyRevision: 'fixture-policy-1', repository: id => id === REPO_ID ? options.repository ?? REPOSITORY : null, internalMarkers: ['fixture-internal-marker'] }),
     notifyWaiting: async (_job, reason) => { waits.push(reason); }, pollMs: 5 });
   const runtime = new ReviewRuntime(f.store, null as never, null as never, null as never, null as never, f.signer, 5, { changeReview: service });
   return { inputs, fetches, results, worker, service, runtime, saved, waits };
@@ -216,6 +216,17 @@ test('T19 B2 차단: 보호 경로 변경은 모델 답과 무관하게 P0 prote
   assert.deepEqual(receipt.risks, [{ priority: 'P0', category: 'protected_path', code: 'protected_path_changed' }]);
   // 후보가 바꾼 지침은 diff 안의 자료로만 남고 지침 자리는 base 것이다.
   assert.equal(h.inputs[0]!.trusted.guidelines, GUIDELINES);
+});
+
+test('자체 리뷰: homelab의 보호 디렉터리 변경은 그 저장소에서만 P0 protected_path다', async () => {
+  const path = 'infra/github/rulesets.tf';
+  const content = 'resource {}\n';
+  const patch = [`diff --git a/${path} b/${path}`, 'new file mode 100644', `index ${'0'.repeat(40)}..${git('new')}`, '--- /dev/null', `+++ b/${path}`, '@@ -0,0 +1 @@', `+${content.trimEnd()}`, ''].join('\n');
+  for (const [repository, risks] of [['ukyi-app/homelab', [{ priority: 'P0', category: 'protected_path', code: 'protected_path_changed' }]], [REPOSITORY, []]] as const) {
+    const h = harness({ repository, reply: () => ({ status: 'succeeded', output: { ...OUTPUT, reviewed_paths: [path] } }) });
+    const input = await reviewing({ patch, manifest: manifestFor(patch, [leaf('AGENTS.md', 'unchanged', GUIDELINES), leaf(path, 'added', content)]), files: [{ path, content: Buffer.from(content) }] });
+    assert.deepEqual((await runReview(h, input))!.risks, risks, repository);
+  }
 });
 
 test('T19 B2 incomplete: 변경 파일이 빠진 patch는 모델을 부르지 않고 blocked다', async () => {
@@ -388,7 +399,7 @@ test('T19 B2 receipt 묶음 불일치: 저장된 증거와 다른 묶음의 rece
   const input = await reviewing();
   await h.service.submit(portInput(input));
   const job = await jobOf(input.key);
-  const forge = (bundle: EvidenceBundle, output: ChangeReviewOutput) => decideReview({ jobId: job.id, sessionId: randomUUID(), bundle, changedPaths: ['src/app.ts', 'src/new.ts'], criteria: 1,
+  const forge = (bundle: EvidenceBundle, output: ChangeReviewOutput) => decideReview({ jobId: job.id, sessionId: randomUUID(), repository: REPOSITORY, bundle, changedPaths: ['src/app.ts', 'src/new.ts'], criteria: 1,
     required: [COMMAND], verifications: input.verifications, problems: [], output, internalMarkers: [] }).receipt;
   for (const bundle of [{ ...input.bundle, resultTree: git('other') }, { ...input.bundle, verifierRevision: 'other' }, { ...input.bundle, artifactDigest: hex('other') }]) {
     failure(await changes.recordReview({ ...input.key, receipt: forge(bundle, OUTPUT) }), 'bundle_mismatch');
@@ -437,7 +448,7 @@ test('T19 B2 patchProblems: 절단·위조·git 형식 경계', () => {
 });
 
 test('T19 B2 decideReview: 시험 receipt가 없거나 통과가 아니면 통과할 수 없다', () => {
-  const key = { jobId: randomUUID(), sessionId: randomUUID(), bundle: fixtureBundleFor(), changedPaths: ['src/app.ts', 'src/new.ts'], criteria: 1, internalMarkers: [] };
+  const key = { jobId: randomUUID(), sessionId: randomUUID(), repository: REPOSITORY, bundle: fixtureBundleFor(), changedPaths: ['src/app.ts', 'src/new.ts'], criteria: 1, internalMarkers: [] };
   const verification = (status: VerificationReceipt['status']) => fixtureVerification({ status, bundle: key.bundle, ...(status === 'failed' ? { exitCode: 1 } : status === 'not_run' ? { exitCode: null, logDigest: null } : status === 'timed_out' ? { exitCode: null, timedOut: true } : {}) });
   const missing = decideReview({ ...key, problems: [], output: OUTPUT, required: [COMMAND], verifications: [] });
   assert.equal(missing.receipt.coverage, 'incomplete');
@@ -455,6 +466,19 @@ test('T19 B2 decideReview: 시험 receipt가 없거나 통과가 아니면 통�
   ReviewReceiptSchema.parse(many.receipt);
   assert.equal(many.receipt.risks[0]!.priority, 'P0');
   assert.equal(many.receipt.verdict, 'blocked');
+});
+test('decideReview: 게시 전 검사와 같은 보호 경로를 P0로 낸다. 저장소를 모르면 넓게 본다', () => {
+  const verdict = (path: string, repository: string | null) => {
+    const bundle = fixtureBundleFor();
+    return decideReview({ jobId: randomUUID(), sessionId: randomUUID(), repository, bundle, changedPaths: [path], criteria: 1, required: [COMMAND], internalMarkers: [], problems: [],
+      verifications: [fixtureVerification({ bundle })], output: { ...OUTPUT, reviewed_paths: [path] } }).receipt;
+  };
+  for (const [path, repository] of [['.github/x.yaml', REPOSITORY], ['src/.env', REPOSITORY], ['src/.npmrc', REPOSITORY], ['src/．github/x', REPOSITORY], ['infra/github/main.tf', 'ukyi-app/homelab'], ['platform/olive/values.yaml', 'ukyi-app/homelab'], ['infra/github/main.tf', null]] as const) {
+    const receipt = verdict(path, repository);
+    assert.equal(receipt.verdict, 'blocked', path);
+    assert.deepEqual(receipt.risks, [{ priority: 'P0', category: 'protected_path', code: 'protected_path_changed' }], path);
+  }
+  assert.equal(verdict('infra/github/main.tf', REPOSITORY).verdict, 'pass');
 });
 function fixtureBundleFor(): EvidenceBundle {
   return { repoId: REPO_ID, generation: 1, baseCommit: git('b'), baseTree: git('t0'), resultTree: git('t1'), artifactDigest: artifactDigest(manifestFor(PATCH)), policyRevision: 'fixture-policy-1', verifierRevision: 'fixture-verifier-1' };
