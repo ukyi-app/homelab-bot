@@ -1,6 +1,6 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
-import { PlainLookup, LOOKUP_TEXT, plainLookup } from './plain-lookup.js';
+import { ALIVE_TEXT, PlainLookup, plainLookup } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
 import type { ReadAdapter } from './read.js';
@@ -20,14 +20,13 @@ export const FRONT_TEXT = Object.freeze({
   adminOnly: '그건 `homelab` CLI에서 해 주세요.',
   unavailable: '지금은 부탁을 받을 수 없어요.',
   stopped: '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.',
-  alive: LOOKUP_TEXT.alive,
   // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다.
   accepted: '부탁을 받았어요.',
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻).
   cancelled: '마지막 부탁의 취소를 적었어요.',
   nothingToCancel: '취소할 부탁이 없어요.',
 });
-type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel'>;
+type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 
 // 진행 중인 그 대화의 부탁을 거두는 말(discord.md §2: "취소"·"멈춰"·"아니"). 인용 밖 요청 글 전체가 이 낱말일 때만 맞는다:
 // "아니 그게 아니라 상태 알려줘"처럼 문장 속 "아니"는 새 부탁이다. 인용 안의 "아니"는 splitQuotes가 요청에서 뗀다.
@@ -157,12 +156,13 @@ export class FrontIntake {
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
   }
   // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).
-  // 살아 있는지는 외부 조회가 없어 기한과 상관없이 답한다.
+  // 살아 있는지는 외부 조회가 없어 기한과 상관없이 바로 답한다. 정지 원장은 부른 쪽이 먼저 봤다.
   private async answer(actor: string, scope: Scope, lookup: Lookup): Promise<LookupAnswer> {
+    if (!lookup.target) return { content: ALIVE_TEXT[this.olive?.intake() ?? 'off'], services: [] };
     const cutoff = this.cutoff;
-    if (!cutoff || !lookup.target) return this.lookups.answer(actor, scope, lookup);
+    if (!cutoff) return this.lookups.answer(actor, scope, lookup.target);
     if (cutoff.aborted) return { unanswered: 'stopping' };
-    const pending = this.lookups.answer(actor, scope, lookup);
+    const pending = this.lookups.answer(actor, scope, lookup.target);
     // 기한이 먼저 오면 이 조회의 실패를 받을 곳이 없다.
     pending.catch(() => {});
     let onAbort!: () => void;

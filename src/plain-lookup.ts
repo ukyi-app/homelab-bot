@@ -8,14 +8,15 @@ import type { ReadAdapter } from './read.js';
 // "진행 중 작업" 보기는 없다. 그 답은 현관 입력 기록과 감독 상태에서 읽어야 하고 그 길이 정해지기 전이다.
 
 export type LookupView = 'alive' | 'deployment';
-export interface Lookup { view: LookupView; target: { service: string; template: string } | null }
+export interface LookupTarget { service: string; template: string }
+export interface Lookup { view: LookupView; target: LookupTarget | null }
 
 // 대상 낱말: 올리브 자신을 가리키는 말만. 다른 서비스 이름이 오면 표 밖이다.
 const SELF = '(?:올리브|너|봇|homelab-bot)';
 const ASK = '(?:어때|어때요|알려 ?줘|알려 ?주세요|보여 ?줘|보여 ?주세요)';
 // 표의 표현은 정규화한 요청 전체와 맞아야 한다(앞뒤에 다른 말이 붙으면 표 밖).
 export const PLAIN_LOOKUPS = Object.freeze([
-  // 현관 자신의 상태. 이 답이 나가는 것 자체가 현관이 살아 있다는 뜻이라 조회하지 않는다.
+  // 현관이 이미 아는 상태로만 답한다(ALIVE_TEXT). 밖에 묻지 않으므로 조회 대상이 없다.
   { view: 'alive', target: null, pattern: new RegExp('^(?:(?:올리브|너) ?)?(?:지금 ?)?살아 ?있(?:어|어요|니|나|나요)$') },
   // 대상은 catalog.ts의 TEMPLATES에 있는 허용 템플릿이어야 한다(시험이 본다). 표시명이 요약의 출처 칸에 실린다.
   { view: 'deployment', target: Object.freeze({ service: 'homelab-bot', template: 'homelab-bot-deployment' }),
@@ -30,9 +31,15 @@ export function plainLookup(request: string): Lookup | undefined {
   return row && { view: row.view, target: row.target };
 }
 
-// 보기의 답 글. 감독 연결은 이 길에서 켜지 않으므로 살아 있는지는 현관 자신의 사실만 말한다(discord.md §1·§9의 고정 안내 꼴).
-export const LOOKUP_TEXT = Object.freeze({
-  alive: '살아 있어요. 본체는 아직 연결 전이라 부탁은 받을 수 없어요.',
+// 살아 있는지의 답 글. 상태는 부탁을 받는 접수대의 판정(front-olive-desk.ts의 DeskIntake) 그대로이고, off는 접수대가 없는 배치(링크 스위치 꺼짐)다.
+// 접수대에 상태가 늘면 여기 글이 없는 채로는 말 입구가 컴파일되지 않는다.
+// 현관은 올리브가 실제로 답을 만들 수 있는지(모델 로그인 등)를 모른다. 그래서 연결과 접수까지만 말한다.
+// disconnected는 끊김·붙는 중·정책 판이 다름을 함께 뜻해 어느 하나로 단정하지 않는다.
+export const ALIVE_TEXT = Object.freeze({
+  open: '올리브와 연결돼 있어요. 지금 부탁을 받을 수 있어요.',
+  disconnected: '글은 읽고 있지만 올리브와 연결이 준비되지 않아 지금은 부탁을 받을 수 없어요.',
+  unprepared: '올리브와 연결돼 있지만 부탁을 보관할 곳이 준비되지 않아 지금은 부탁을 받을 수 없어요.',
+  off: '글은 읽고 있지만 올리브와 연결하는 기능이 꺼져 있어 부탁을 받을 수 없어요.',
 });
 
 // unanswered: 조회 답 대신 입구의 고정 안내로 간다. refused는 정책이 그 서비스를 열지 않음, policy_unavailable은 입구 인가 뒤
@@ -43,10 +50,9 @@ export class PlainLookup {
   // 조회기는 정책이 그 서비스를 열지 않으면 Denied, 조회 뒤 정책을 다시 읽지 못하면 PolicyUnavailable을 던진다. 관리자 글은
   // 입구 검사를 이미 지났으므로 답 없이 버리지 않고 관측값을 버린 채 입구의 고정 안내로 보낸다. Gateway는 같은 이벤트를 다시 주지 않아
   // 여기서 던지면 그 물음에는 끝내 답이 없다. 고정 안내도 게시 직전에 정책을 다시 보므로 읽지 못하는 동안은 나가지 않는다.
-  async answer(actor: string, scope: Scope, lookup: Lookup): Promise<LookupAnswer> {
-    if (!lookup.target) return { content: LOOKUP_TEXT.alive, services: [] };
+  async answer(actor: string, scope: Scope, target: LookupTarget): Promise<LookupAnswer> {
     try {
-      const result = await this.reader.recent(actor, scope, lookup.target);
+      const result = await this.reader.recent(actor, scope, target);
       // 행의 자유 글(untrusted)은 요약에 싣지 않는다. 실린 값도 발송 직전에 공통 공개 검사를 다시 지난다.
       return { content: readSummary(result), services: result.status === 'unregistered' ? [] : [result.service] };
     } catch (error) {

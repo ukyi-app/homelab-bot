@@ -34,6 +34,8 @@ export const FRONT_RAW_PROBE_EVERY_MS = 60_000;
 const INPUT_FAULTS: ReadonlySet<string> = new Set(['too_large', 'empty', 'expired', 'expired_during_write', 'invalid_time']);
 
 export type SubmitResult = 'accepted' | 'unavailable';
+// 새 부탁을 지금 받을 수 있는가. disconnected: 링크가 인사를 마치고 정책까지 맞은 연결이 없다. unprepared: 원문 보관소가 없거나 준비되지 않았다.
+export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
 export type CancelResult = 'recorded' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
 
@@ -71,6 +73,12 @@ export class FrontOliveDesk {
 
   ready(): boolean { return this.#ready; }
 
+  // submit이 새 입력을 받는 조건이자 "살아 있어?"의 답이 쓰는 판정이다. 받을 수 있다고 답한 뒤 부탁이 거절되지 않게 둘이 함께 쓴다.
+  intake(): DeskIntake {
+    if (!this.#link?.agreed()) return 'disconnected';
+    return this.store && this.#ready ? 'open' : 'unprepared';
+  }
+
   // 원문 조회 응답기(front-source-responder.ts)가 읽을 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
   // 같은 보관소 인스턴스라 읽기는 쓰기·정리·잊기와 한 줄로 차례로 돈다.
   source(): Pick<FrontRawPort, 'read'> | null { return this.store && this.#ready ? this.store : null; }
@@ -83,7 +91,7 @@ export class FrontOliveDesk {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }
-    if (!this.store || !this.#ready || !this.#link?.agreed()) { this.#counts.unavailable++; return 'unavailable'; }
+    if (!this.store || this.intake() !== 'open') { this.#counts.unavailable++; return 'unavailable'; }
     let bytes: Buffer;
     try { bytes = frontRawBytes({ request: message.request, quoted: message.quoted }); }
     catch (error) {

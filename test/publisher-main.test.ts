@@ -13,7 +13,7 @@ import type { PublisherConfig } from '../src/config.js';
 import type { Database } from '../src/database.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FRONT_TEXT } from '../src/front-intake.js';
-import { LOOKUP_TEXT } from '../src/plain-lookup.js';
+import { ALIVE_TEXT } from '../src/plain-lookup.js';
 import { startPublisher } from '../src/main.js';
 import type { Publisher } from '../src/main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
@@ -497,7 +497,7 @@ for (const scenario of ['answered', 'cutoff'] as const) test(`O08 F8 진입점: 
   const rows = (await database.db.query<{ idempotency_key: string; payload: { content: string; replyTo?: string } }>(
     'SELECT idempotency_key,payload FROM outbox ORDER BY idempotency_key')).rows;
   assert.deepEqual(rows.map(row => [row.idempotency_key, row.payload.replyTo]), ids.map(id => [`front:${id}`, id]), `${elapsed}ms`);
-  assert.equal(rows[1]!.payload.content, LOOKUP_TEXT.alive);
+  assert.equal(rows[1]!.payload.content, ALIVE_TEXT.off);
   for (const row of [rows[0]!, rows[2]!]) {
     if (scenario === 'answered') assert.match(row.payload.content, /^대상: homelab-bot\n출처: 배포 상태\n[\s\S]*상태: healthy/, row.payload.content);
     else assert.equal(row.payload.content, FRONT_TEXT.unavailable);

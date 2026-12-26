@@ -19,6 +19,7 @@ import { CLOCK_SKEW_MS } from '../src/olive-control-limits.js';
 import { PolicyGate } from '../src/policy.js';
 import type { InputJob } from '../src/front-input-jobs.js';
 import { frontRawBytes } from '../src/front-raw-bytes.js';
+import { ALIVE_TEXT } from '../src/plain-lookup.js';
 import { FRONT_RAW_RETENTION_MS, FRONT_RAW_SEND_MARGIN_MS } from '../src/front-raw-store.js';
 import type { FrontRawPurge } from '../src/front-raw-store.js';
 import { digestOf } from '../src/olive-control-canonical.js';
@@ -213,6 +214,55 @@ test('입력 조건: 링크 인사·보관소 준비·보관소 설정·원장 �
   await r.stop('stop_prepared', 2); await r.stop('stopped', 2); await r.stop('release_prepared', 2); await r.stop('released', 2);
   await r.front.receive(say('다른 부탁'));
   assert.equal((await openInputs(r.d.db))![0]!.stopGeneration, 2);
+});
+
+test('살아 있어?: 상태마다 그때 아는 사실로 답하고, 받을 수 있다고 한 상태에서만 바로 뒤의 보통 부탁이 접수된다', async () => {
+  const release = async (h: Awaited<ReturnType<typeof intake>>) => { for (const phase of ['stop_prepared', 'stopped', 'release_prepared', 'released'] as const) await h.stop(phase); };
+  const cases: [string, Parameters<typeof intake>[0], ((h: Awaited<ReturnType<typeof intake>>) => Promise<unknown>) | undefined, string][] = [
+    ['연결됨', {}, undefined, '올리브와 연결돼 있어요. 지금 부탁을 받을 수 있어요.'],
+    ['정지가 풀림', {}, release, '올리브와 연결돼 있어요. 지금 부탁을 받을 수 있어요.'],
+    ['연결 안 됨', { agreed: false }, undefined, '글은 읽고 있지만 올리브와 연결이 준비되지 않아 지금은 부탁을 받을 수 없어요.'],
+    ['연결도 보관소도 안 됨', { agreed: false, ready: false }, undefined, '글은 읽고 있지만 올리브와 연결이 준비되지 않아 지금은 부탁을 받을 수 없어요.'],
+    ['보관소 준비 안 됨', { ready: false }, undefined, '올리브와 연결돼 있지만 부탁을 보관할 곳이 준비되지 않아 지금은 부탁을 받을 수 없어요.'],
+    ['보관소 설정 없음', { store: null }, undefined, '올리브와 연결돼 있지만 부탁을 보관할 곳이 준비되지 않아 지금은 부탁을 받을 수 없어요.'],
+    ['정지 중', {}, h => h.stop('stop_prepared'), '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.'],
+    ['정지 중이고 연결 안 됨', { agreed: false }, h => h.stop('stop_prepared'), '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.'],
+  ];
+  for (const [name, options, before, text] of cases) {
+    const h = await intake(options);
+    await before?.(h);
+    await h.front.receive(say('올리브 살아 있어?'));
+    assert.deepEqual(await h.outbox(), [text], name);
+    assert.deepEqual(await h.rows(), [], name);
+    assert.equal(h.store?.state.puts.length ?? 0, 0, name);
+    const { outcome } = await h.front.receive(say('배포 하나 봐 줘'));
+    assert.equal(outcome === 'submitted', text.endsWith('받을 수 있어요.'), name);
+  }
+  // 연결 기능이 꺼진 배치는 접수대 없이 조립한다.
+  const h = await intake();
+  const off = new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {});
+  await off.receive(say('올리브 살아 있어?'));
+  assert.deepEqual(await h.outbox(), ['글은 읽고 있지만 올리브와 연결하는 기능이 꺼져 있어 부탁을 받을 수 없어요.']);
+  assert.equal((await off.receive(say('배포 하나 봐 줘'))).outcome, 'unavailable');
+});
+
+test('살아 있어?: 같은 현관에서 연결이 끊기거나 원문 쓰기가 실패하면 다음 물음의 답이 따라 바뀐다', async () => {
+  const store = fakeStore();
+  const h = await intake({ store });
+  const ask = async () => {
+    const message = say('살아 있어?');
+    await h.front.receive(message);
+    return (await h.d.db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key=$1", [`front:${message.id}`])).rows[0]!.content;
+  };
+  assert.equal(await ask(), ALIVE_TEXT.open);
+  h.link.agreed = false;
+  assert.equal(await ask(), ALIVE_TEXT.disconnected);
+  h.link.agreed = true;
+  assert.equal(await ask(), ALIVE_TEXT.open);
+  const { FrontRawError } = await import('../src/front-raw-store.js');
+  store.port.put = async () => { throw new FrontRawError('no_space', 'write', 'copy', 'ENOSPC'); };
+  assert.equal((await h.front.receive(say('부탁 하나'))).outcome, 'unavailable');
+  assert.equal(await ask(), ALIVE_TEXT.unprepared);
 });
 
 test('같은 메시지: 다시 오면 같은 job_id·참조·digest·만료를 쓰고 원문을 다시 쓰지 않는다(링크가 끊긴 뒤라도)', async () => {
