@@ -163,6 +163,34 @@ export async function inputById(db: Db, jobId: string): Promise<InputJob | null 
   return all(rows, inputOf)?.[0] ?? null;
 }
 
+// 한 사람의 입력 가운데 현관이 아직 답을 끝내지 못한 것의 수. 글·참조·대화 ID는 고르지 않는다.
+// 끝난 것: 취소가 적힘, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
+// 함정: 감독이 답 없이 끝낸 입력은 현관에 알려 오지 않아 만료까지 waiting에 남고, 첫 답 뒤에 이어지는 일은 여기에 없다.
+export interface WaitingInputs {
+  // 관리자의 말. elsewhere·unconfirmed·arrived는 그 가운데 다른 대화의 것, 감독이 받았다는 확정이 없는 것, 답이 왔고 보내기가 끝나지 않은 것이다.
+  requests: number; elsewhere: number; unconfirmed: number; arrived: number;
+  // 가장 오래된 말을 실제로 받은 때. received_at은 붙인 앞말에 맞춰 당겨질 수 있어 created_at으로 본다.
+  oldestAt: number | null;
+  // 현관이 스스로 맡긴 경보 진단.
+  alerts: number;
+}
+export async function waitingInputs(db: Db, who: { actorId: string; channelId: string }, now: number): Promise<WaitingInputs> {
+  const row = (await db.query<Record<string, unknown>>("WITH answers AS (SELECT input_job_id, bool_or(state = 'open') AS open FROM front_output_jobs"
+    + " WHERE action = 'reply_candidate' AND purpose = 'answer' GROUP BY input_job_id),"
+    + ' waiting AS (SELECT i.source, i.channel_id, i.state, i.created_at, a.open IS TRUE AS arrived FROM front_input_jobs i LEFT JOIN answers a ON a.input_job_id = i.job_id'
+    + " WHERE i.actor_id = $1 AND i.expires_at > $3 AND (i.state = 'open' OR i.outcome = 'queued') AND a.open IS NOT FALSE"
+    + ' AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id))'
+    + " SELECT (count(*) FILTER (WHERE source = 'admin'))::text AS requests, (count(*) FILTER (WHERE source = 'admin' AND channel_id <> $2))::text AS elsewhere,"
+    + " (count(*) FILTER (WHERE source = 'admin' AND state = 'open' AND NOT arrived))::text AS unconfirmed,"
+    + " (count(*) FILTER (WHERE source = 'admin' AND arrived))::text AS arrived, (min(created_at) FILTER (WHERE source = 'admin'))::text AS oldest,"
+    + " (count(*) FILTER (WHERE source = 'alert'))::text AS alerts FROM waiting", [who.actorId, who.channelId, now])).rows[0];
+  const [requests, elsewhere, unconfirmed, arrived, alerts] = [row?.requests, row?.elsewhere, row?.unconfirmed, row?.arrived, row?.alerts].map(value => count(value, 0));
+  const oldestAt = count(row?.oldest, 0);
+  if (typeof requests !== 'number' || typeof elsewhere !== 'number' || typeof unconfirmed !== 'number' || typeof arrived !== 'number'
+    || typeof alerts !== 'number' || oldestAt === undefined || (oldestAt === null) !== (requests === 0)) throw new Error('waiting_inputs_malformed');
+  return { requests, elsewhere, unconfirmed, arrived, oldestAt, alerts };
+}
+
 // 취소가 가리키는 입력: 같은 대화(channel_id)·같은 사람의 가장 최근 입력 하나, 단 원문 만료 전인 것만.
 // 차례는 created_at이다: received_at은 붙인 앞말에 맞춰 과거로 당겨질 수 있어, 그 차례로 고르면 마지막이 아닌 부탁을 거둔다.
 // 만료는 하나를 고른 뒤에 본다: 당겨진 입력은 더 오래된 입력보다 먼저 만료될 수 있어, 만료로 먼저 거르면 옛 부탁으로 넘어간다.
