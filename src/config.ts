@@ -61,6 +61,8 @@ export interface PublisherConfig {
   // 현관 원문 보관소의 두 폴더. 링크를 켰을 때만 읽는다(꺼져 있으면 키를 읽지도 않는다). 켰는데 둘 다 없으면 null이고, 그때는
   // 입력 갈래만 닫힌다(정지·조회 확인은 그대로). 하나만 있거나 틀리면 기동을 거절한다(front-raw-config.ts).
   frontRaw?: FrontRawSettings | null;
+  // 새 입력에 같은 대화의 앞말을 붙이는 스위치. null(또는 없음)이면 꺼짐이다. 링크를 켰을 때만 읽는다. replies면 올리브의 답 글도 붙인다.
+  frontHistory?: { replies: boolean } | null;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -115,11 +117,23 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const oliveLink = oliveLinkConfig(env, problems);
   // 보관소 키는 링크가 켜졌을 때만 읽는다(꺼짐·잘못 켠 스위치에서는 읽지 않는다).
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
+  const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
   if (problems.length || !policy || !workerKey) throw new ConfigError(problems.length ? problems : ['unknown']);
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}) };
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}) };
+}
+// 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
+function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
+  const on = (key: 'FRONT_HISTORY' | 'FRONT_HISTORY_REPLIES'): boolean => {
+    const raw = env[key];
+    if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push(`${key}(invalid)`);
+    return raw === 'on';
+  };
+  const history = on('FRONT_HISTORY');
+  const replies = on('FRONT_HISTORY_REPLIES');
+  return history ? { replies } : null;
 }
 function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;

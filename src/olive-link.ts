@@ -555,6 +555,8 @@ export class OliveLink {
 
   // 접수대(front-olive-desk.ts)가 보는 면. 새 입력은 지금 연결이 인사를 마쳤고 정책이 같을 때만 배정한다.
   agreed(): boolean { return this.state() === 'agreed'; }
+  // 지금 연결이 인사를 마친 때. agreed가 아니면 null이다. 이보다 앞서 배정한 입력은 다른 연결의 것이다.
+  agreedSince(): number | null { return this.agreed() ? this.#conn?.agreedAt ?? null : null; }
 
   // 답 글 발송기가 보는 면. 지금 연결이 agreed일 때만 그 연결을 붙잡은 면을 주고, 아니면 null이다(연결이 없으면 묻지도 보내지도 않는다).
   replyChannel(): ReplyChannel | null {

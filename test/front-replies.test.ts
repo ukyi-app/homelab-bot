@@ -89,13 +89,13 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
   const pg = new PGlite();
   try {
     const files = (await readdir('migrations')).filter(n => n.endsWith('.sql')).sort();
-    assert.equal(files.at(-1), '034_front_output_jobs.sql');
+    assert.ok(files.includes('034_front_output_jobs.sql'));
     for (const file of files.filter(n => Number.parseInt(n.slice(0, 3), 10) <= 33)) await pg.exec(await readFile(`migrations/${file}`, 'utf8'));
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
-    assert.deepEqual(await migrate(d), [34]);
-    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 2);
+    assert.deepEqual(await migrate(d), [34, 35]);
+    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 3);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
     await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
@@ -759,7 +759,7 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
   await withRealPg(async pool => {
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 34);
+    assert.equal((await migrate(a)).at(-1), 35);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const queued = await input(a);
     const ra = new FrontReplies({ db: a, now: () => NOW + 1_000, log: () => {} });
@@ -783,7 +783,7 @@ test('실제 PostgreSQL: 034 쪽 행 상태 기계(429 꼴 되돌림 포함)·�
   const { Postgres } = await import('../src/database.js');
   await withRealPg(async pool => {
     const a = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 34);
+    assert.equal((await migrate(a)).at(-1), 35);
     await openRefusalRejected(a);
     await pageMachine(a);
     await rateLimitedRetry(a);

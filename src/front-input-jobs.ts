@@ -118,15 +118,23 @@ export async function inputByMessage(db: Db, messageId: string): Promise<InputJo
 }
 
 // 입력 하나를 배정한다. 같은 메시지 행이 이미 있으면 쓰지 않고 false다(두 처리가 겹쳐도 하나). 부른 쪽은 다시 읽어 실제 행을 쓴다.
+// now는 말을 실제로 받은 때다(created_at). receivedAt은 붙인 앞말에 맞춰 그보다 이를 수 있다.
+// context는 이 입력의 원문에 사본으로 든 앞 입력들이다(035). 입력 행과 한 문장이라 둘 다 커밋되거나 둘 다 없다.
 export async function insertInput(db: Db, spec: { messageId: string; scope: Scope; actorId: string; sourceRef: string; sourceDigest: string;
-  receivedAt: number; stopGeneration: number }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[] }, now: number, jobId: string = randomUUID()): Promise<boolean> {
   const expiresAt = spec.receivedAt + INPUT_RETENTION_MS;
   const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
-  const rows = (await db.query('INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,parent_id,scope_kind,actor_id,source,source_ref,source_digest,'
+  const insert = 'INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,parent_id,scope_kind,actor_id,source,source_ref,source_digest,'
     + "received_at,expires_at,stop_generation,request_digest,state,created_at) VALUES ($1,$2,$12,$3,$13,$14,$4,'admin',$5,$6,$7,$8,$9,$10,'open',$11)"
-    + ' ON CONFLICT (message_id) DO NOTHING RETURNING job_id',
-  [jobId, spec.messageId, spec.scope.channel, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
-    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind])).rows;
+    + ' ON CONFLICT (message_id) DO NOTHING RETURNING job_id';
+  const params: unknown[] = [jobId, spec.messageId, spec.scope.channel, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
+    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind];
+  const context = spec.context ?? [];
+  const rows = (await (context.length
+    ? db.query(`WITH ins AS (${insert}), ctx AS (INSERT INTO front_input_context(input_job_id, from_input_job_id, with_reply)`
+      + ' SELECT ins.job_id, origin.job_id, origin.with_reply FROM ins, unnest($15::text[], $16::boolean[]) AS origin(job_id, with_reply))'
+      + ' SELECT job_id FROM ins', [...params, context.map(origin => origin.inputJobId), context.map(origin => origin.withReply)])
+    : db.query(insert, params))).rows;
   return rows.length === 1;
 }
 
@@ -148,15 +156,18 @@ export async function inputById(db: Db, jobId: string): Promise<InputJob | null 
 }
 
 // 취소가 가리키는 입력: 같은 대화(channel_id)·같은 사람의 가장 최근 입력 하나, 단 원문 만료 전인 것만.
+// 차례는 created_at이다: received_at은 붙인 앞말에 맞춰 과거로 당겨질 수 있어, 그 차례로 고르면 마지막이 아닌 부탁을 거둔다.
+// 만료는 하나를 고른 뒤에 본다: 당겨진 입력은 더 오래된 입력보다 먼저 만료될 수 있어, 만료로 먼저 거르면 옛 부탁으로 넘어간다.
 // 그 입력이 이미 끝났으면(refused·lapsed) 취소할 것이 없다. 더 오래된 입력으로 넘어가지 않는다: "아니" 한 번이 관리자가 보지 않은
 // 옛 부탁을 거두지 않게, 취소는 늘 그 대화의 마지막 부탁 하나만 가리킨다.
 export type CancelTarget = { kind: 'none' } | { kind: 'cancelled'; cancel: CancelJob } | { kind: 'input'; input: InputJob };
 export async function cancelTarget(db: Db, scope: { channelId: string; actorId: string }, now: number): Promise<CancelTarget | null> {
-  const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE channel_id = $1 AND actor_id = $2 AND expires_at > $3`
-    + ' ORDER BY received_at DESC, created_at DESC, job_id DESC LIMIT 1', [scope.channelId, scope.actorId, now])).rows;
+  const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE channel_id = $1 AND actor_id = $2`
+    + ' ORDER BY created_at DESC, job_id DESC LIMIT 1', [scope.channelId, scope.actorId])).rows;
   if (rows.length === 0) return { kind: 'none' };
   const input = all(rows, inputOf)?.[0];
   if (!input) return null;
+  if (input.expiresAt <= now) return { kind: 'none' };
   const cancels = (await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE input_job_id = $1`, [input.jobId])).rows;
   if (cancels.length) {
     const cancel = all(cancels, cancelOf)?.[0];
