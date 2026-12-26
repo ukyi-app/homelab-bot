@@ -8,7 +8,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import { DiscordRejected, RateLimited } from '../src/contracts.js';
 import type { Scope } from '../src/contracts.js';
-import { appliedMigrations, migrate, MIGRATIONS, migrationVersion } from '../src/database.js';
+import { appliedMigrations, MIGRATIONS, migrationVersion } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
@@ -134,6 +134,14 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
     if (end !== 'open') await db.query("UPDATE front_output_jobs SET state='confirmed', outcome=$2, settled_at=$3 WHERE job_id=$1", [id, end, f.now()]);
     return posts;
   };
+  // 자동 진단의 입력 하나. 봇의 경보 글에 달리고 actor_id는 관리자이며, 감독이 큐에 넣었다고 확정한 상태다.
+  const diagnose = async () => {
+    const post = discord.post('fixture-chat', BOT, 'AdGuardDown 경보가 울렸어요. (심각)');
+    const sourceRef = `front-raw/${randomUUID()}`;
+    raw.set(sourceRef, Buffer.from('{}'));
+    await insertInput(db, { messageId: post.id, scope: chat, actorId: OWNER, sourceRef, sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0, source: 'alert' }, f.now());
+    await settleJob(db, 'front_input_jobs', (await job(post.id)).jobId, 'queued', f.now());
+  };
   const cancel = async () => receive(discord.post('fixture-chat', OWNER, `<@${BOT}> 취소`).id, `<@${BOT}> 취소`, chat);
   const origins = async () => (await db.query<{ input_job_id: string; from_input_job_id: string; with_reply: boolean }>('SELECT * FROM front_input_context')).rows;
   // 글이 남을 수 있는 모든 자리(보관소 바이트, 현관이 쓰는 표, 기록)를 한 글로 편다.
@@ -143,7 +151,7 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
     return JSON.stringify([puts, rows, logs]);
   };
   const historyLogs = () => logs.filter(l => l.event === 'front_history').map(l => l.fields);
-  return { db, pg, f, discord, raw, puts, logs, desk, link, port, front, say, job, reply, cancel, origins, everything, historyLogs, receive, advance: f.advance };
+  return { db, pg, f, discord, raw, puts, logs, desk, link, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
 }
 
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
@@ -601,6 +609,14 @@ test('상한: 최근 6쌍, 글 하나 800자, 합계 4,000자를 넘으면 오�
   assert.deepEqual(await wide.origins(), []);
 });
 
+test('자동 진단의 입력은 관리자의 말이 아니라 앞말의 자리를 쓰지 않는다', async () => {
+  const h = await open();
+  for (let i = 1; i <= 6; i++) { await h.say(`말 ${i}`); h.advance(MIN); }
+  await h.diagnose();
+  h.advance(HOUR);
+  assert.deepEqual((await h.say('새 말')).quoted, [[HEAD, NO_REPLIES, ...[1, 2, 3, 4, 5, 6].map(i => `관리자 01-15 17:0${i - 1}: 말 ${i}`)].join('\n')]);
+});
+
 test('한 쪽(100개) 밖의 말은 지운 글이 아니라 더 오래된 앞말로 적는다', async () => {
   const h = await open();
   await h.say('첫 말');
@@ -695,6 +711,7 @@ test('생략: 같은 세션이 이어진다고 볼 수 있을 때만 붙이지 �
     ['새 연결', h => { h.advance(MIN); h.link.since = h.f.now(); h.advance(MIN); }, true],
     ['연결 모름', h => { h.link.since = null; h.advance(MIN); }, true],
     ['앞 입력의 확정을 모름', async h => { h.advance(MIN); await h.say('열린 말', { queued: false }); h.advance(MIN); }, true],
+    ['자동 진단의 입력', async h => { h.advance(MIN); await h.diagnose(); h.advance(MIN); }, true],
     ['앞 입력을 취소함', async h => { h.advance(MIN); await h.say('취소할 말'); await h.cancel(); h.advance(MIN); }, true],
   ];
   for (const [name, act, attached] of cases) {
@@ -746,9 +763,9 @@ test('이관 035: 034까지 쓰던 DB에 표 하나만 더하고 기존 행을 �
   const [columns, before] = [await shape(), (await d.query('SELECT * FROM front_input_jobs')).rows];
   // 게시 서버의 기동 검사(main.ts)와 같은 대조: 035가 없으면 빠진 이관으로 드러난다.
   const missing = async () => { const applied = await appliedMigrations(d); return MIGRATIONS.map(migrationVersion).filter(v => !applied.has(v)); };
-  assert.deepEqual(await missing(), [35]);
-  assert.deepEqual(await migrate(d), [35]);
-  assert.deepEqual(await missing(), []);
+  assert.deepEqual(await missing(), [35, 36]);
+  await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
+  assert.deepEqual(await missing(), [36]);
   assert.deepEqual(await shape(), columns);
   assert.deepEqual((await d.query('SELECT * FROM front_input_jobs')).rows, before);
   // 옛 봇의 넣기 문장(출처 없음)은 그대로 된다.
