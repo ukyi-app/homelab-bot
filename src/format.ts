@@ -1,4 +1,5 @@
-const PAGE_SIZE = 1800;
+export const PAGE_SIZE = 1800;
+const HIGH_SURROGATE = /[\uD800-\uDBFF]/;
 // 버튼이 달린 글(버튼은 마지막 쪽에 붙는다)의 마지막 쪽 상한. 켜짐 때 저장한 글을 꺼진 게시 서버가 보내면 끝의 버튼 안내를
 // '/' 안내로 바꾸는데(discord.ts unbuttoned), 그 안내는 custom_id(100자 상한) 안의 ID를 싣고 최대 약 290자 길어진다.
 // 1500자면 바꾼 뒤에도 게시자의 본문 상한(1900자) 안이다. 시험(c17-publish-button)이 가장 긴 ID로 이 여유를 확인한다.
@@ -70,14 +71,17 @@ function textPages(content: string, size: number, tail = 0): string[] {
       // 앞쪽이 공백뿐이면 Discord가 빈 메시지로 거부하므로 그때와 줄바꿈이 없을 때만 글자 수로 자른다.
       const lineEnd = content.lastIndexOf('\n', end - 1) + 1;
       if (lineEnd > 0 && /\S/.test(content.slice(0, lineEnd))) end = lineEnd;
-      else if (/[\uD800-\uDBFF]/.test(content[end - 1]!)) end--;
+      else if (HIGH_SURROGATE.test(content[end - 1]!)) end--;
     }
     pages.push(content.slice(0, end)); content = content.slice(end);
   }
   return pages;
 }
 export function bounded(value: string, budget: number): string {
-  return value.length <= budget ? value : `${value.slice(0, budget - 20)}… (일부 생략)`;
+  if (value.length <= budget) return value;
+  const end = budget - 20;
+  // 반쪽 이모지는 PostgreSQL의 jsonb가 받지 않는다.
+  return `${value.slice(0, HIGH_SURROGATE.test(value[end - 1] ?? '') ? end - 1 : end)}… (일부 생략)`;
 }
 export function summaryItems(items: string[], budget: number): string {
   const included: string[] = [];
