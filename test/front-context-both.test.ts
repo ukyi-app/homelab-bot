@@ -14,6 +14,7 @@ import { inputByMessage, settleJob } from '../src/front-input-jobs.js';
 import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
+import type { FrontRawBytesVersion } from '../src/front-raw-bytes.js';
 import { replyDeliveryKey, replyMarker } from '../src/front-reply-sender.js';
 import { fixture, localDatabase, wireBody } from './helpers.js';
 
@@ -65,7 +66,7 @@ class FakeDiscord implements DiscordApi {
 }
 
 // 경보는 울림으로 시작해 스레드 하나가 열린 상태로 돌려준다. on은 말 입구에 넘기는 두 조각이다(main.ts의 조립과 같은 자리).
-async function open(start: string, on: { alert?: boolean; history?: boolean } = {}) {
+async function open(start: string, on: { alert?: boolean; history?: boolean } = {}, version?: FrontRawBytesVersion) {
   const { db, pg } = await localDatabase();
   opened.push(pg);
   const f = await fixture(db, { start: kst(start) });
@@ -93,7 +94,7 @@ async function open(start: string, on: { alert?: boolean; history?: boolean } = 
     forget: async ref => raw.delete(ref), metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };
-  const desk = new FrontOliveDesk(db, store, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
+  const desk = new FrontOliveDesk(db, store, f.now, log, { setInterval: () => 1, clearInterval: () => {} }, version);
   desk.attach({ agreed: () => true, kickInputs: () => {} });
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
@@ -163,6 +164,31 @@ test('경보 스레드에서 "봐 줘": 두 조각이 표본과 글자까지 같
   // 경보를 받은 때(21:30, 21:34)가 아니라 옮긴 말을 받은 때(21:31)로 당긴다.
   assert.equal(second.receivedAt, kst('12-24 21:31'));
   assert.deepEqual(await h.origins(), [{ input_job_id: second.job.jobId, from_input_job_id: first.job.jobId, with_reply: true }]);
+});
+
+test('입력의 판: 경보 줄은 판 1이면 quoted 앞, 판 2면 record에 들고, 앞말까지 붙은 바이트가 올리브와 함께 쓰는 표본과 같다', async () => {
+  const samples = (JSON.parse(readFileSync(new URL('../../test/fixtures/input-material/samples.json', import.meta.url), 'utf8')) as {
+    accept: { name: string; value: { request: string; quoted: string[] }; text: string }[] }).accept;
+  const line = '"' + FIRING.replace('\n', '\\n') + '"';
+  const cases: [FrontRawBytesVersion | undefined, string, string][] = [
+    [undefined, 'v1_record', '{"v":1,"request":"봐 줘","quoted":[' + line + ']}'],
+    [1, 'v1_record', '{"v":1,"request":"봐 줘","quoted":[' + line + ']}'],
+    [2, 'v2_record', '{"v":2,"request":"봐 줘","quoted":[],"record":[' + line + ']}'],
+  ];
+  for (const [version, name, alone] of cases) {
+    const h = await open('12-24 21:30', {}, version);
+    h.at('12-24 21:31');
+    const first = await h.say('봐 줘');
+    assert.equal(first.text, alone, String(version));
+    h.at('12-24 21:36');
+    await h.reply(first.job, '메모리 상한에 걸려 다시 시작됐어요.');
+    h.at('12-24 22:40');
+    const { value, text } = samples.find(one => one.name === name)!;
+    const second = await h.say(value.request + '\n> ' + value.quoted.at(-1));
+    assert.equal(second.text, text.replaceAll('ExampleAppDown', 'KubePodNotReady'), String(version));
+    assert.equal(second.receivedAt, first.receivedAt, String(version));
+    assert.equal((await h.origins()).length, 1, String(version));
+  }
 });
 
 test('7일 넘게 울리는 경보 스레드: 경보 줄은 그대로 붙고 만료를 당기지 않으며, 오래된 앞말만 빠진다', async () => {
