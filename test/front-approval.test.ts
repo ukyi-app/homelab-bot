@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -24,7 +24,8 @@ import { fixture, localDatabase } from './helpers.js';
 
 // 확인 카드의 승인: AC-24의 예, 이번 메시지의 ID로만, "취소"가 겹칠 때, 카드의 글, 꺼진 봇, 이관 038.
 const opened: PGlite[] = [];
-after(async () => { for (const pg of opened) await pg.close(); });
+// PGlite 하나가 수백 MB를 쥔다. 시험마다 닫고, 한 시험이 여럿을 차례로 쓰면 다 쓴 자리에서 close()로 먼저 닫는다.
+afterEach(async () => { for (const pg of opened.splice(0)) await pg.close(); });
 
 const HOUR = 3_600_000;
 const MIN = 60_000;
@@ -105,7 +106,8 @@ async function open(options: { approvals?: boolean } = {}) {
   const replies = async (id: string) => (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key = $1", [`front:${id}`])).rows.map(r => r.content);
   const cancels = async () => (await db.query<{ input_job_id: string }>('SELECT input_job_id FROM front_input_cancels')).rows.map(r => r.input_job_id);
   const stop = async (generation: number, ...phases: string[]) => { for (const phase of phases) await db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,'cli',$3)", [generation, phase, f.now()]); };
-  return { db, pg, f, hook, publisher, deliver, frontOf, spendWith, queries, removed, lookups, discord, logs, submitted, approvals, front, message, say, ask, card, spend, states, approved, replies, cancels, stop, advance: f.advance };
+  const close = async () => { opened.splice(opened.indexOf(pg), 1); await pg.close(); };
+  return { db, pg, close, f, hook, publisher, deliver, frontOf, spendWith, queries, removed, lookups, discord, logs, submitted, approvals, front, message, say, ask, card, spend, states, approved, replies, cancels, stop, advance: f.advance };
 }
 const word = (result: string) => ({ outcome: 'card', result });
 
@@ -139,6 +141,7 @@ test('25시간 뒤의 "올려"는 만료 안내만 받고, 경계는 정각부�
     await edge.card();
     edge.advance(ms);
     assert.deepEqual((await edge.say('올려')).outcome, word(result), String(ms));
+    await edge.close();
   }
 });
 
@@ -152,6 +155,7 @@ test('승인한 뒤 10분이 되면 승인은 사라진다', async () => {
     assert.equal(result.spent, spent, String(ms));
     if (!spent) assert.deepEqual(result, { spent: false, reason: 'lapsed' });
     assert.deepEqual(await h.states(), [spent ? 'spent' : 'closed']);
+    await h.close();
   }
 });
 
@@ -166,6 +170,7 @@ test('카드를 띄운 뒤 내용, 대상 브랜치, 보호 경로 가운데 하
     await before.db.transaction(tx => noteCandidate(tx, card));
     assert.deepEqual((await before.say('올려')).outcome, word('changed'), name);
     assert.equal(await before.approved(), 0, name);
+    await before.close();
 
     const later = await open();
     const other = await later.card();
@@ -173,6 +178,7 @@ test('카드를 띄운 뒤 내용, 대상 브랜치, 보호 경로 가운데 하
     assert.deepEqual(await later.spend({ ...other, ...change }), { spent: false, reason: 'changed' }, name);
     assert.deepEqual(await later.spend(other), { spent: false, reason: 'changed' }, name);
     assert.deepEqual(await later.states(), ['closed'], name);
+    await later.close();
   }
   const h = await open();
   const card = await h.card();
@@ -376,6 +382,7 @@ test('카드의 발송 상태마다: 보내는 중과 결과를 찾지 못해 �
     // 만료된 카드는 나갔는지 몰라도 승인될 수 없다. 보통 말을 막지 않는다.
     h.advance(24 * HOUR);
     assert.deepEqual((await h.say('올려')).outcome, plain, set);
+    await h.close();
   }
 });
 
@@ -425,6 +432,7 @@ test('꺼져 있을 때 무시한 "올려"는 다시 켠 뒤 같은 메시지로
     assert.deepEqual(await h.front().receive(input), IGNORED, String(lost));
     assert.equal(await h.approved(), 0);
     assert.equal((await h.spend(card)).spent, false);
+    await h.close();
   }
   const h = await open();
   const card = await h.card();
@@ -464,6 +472,7 @@ test('만료된 것을 한 번 본 카드는 시계가 되돌아가도 새로 �
     h.advance(-MIN);
     assert.deepEqual((await h.say('올려')).outcome, IGNORED, seenBy);
     assert.deepEqual(await h.states(), ['closed']);
+    await h.close();
   }
   // 다른 카드를 승인하면서 본 만료도 같다.
   const h = await open();
@@ -532,6 +541,7 @@ test('같은 "취소" 둘이 어느 질의 사이에서 겹쳐도 카드만 거�
       assert.deepEqual(await h.cancels(), [], `${reply} ${at}`);
       assert.deepEqual(await h.replies(input.id), [CARD_ANSWERS.declined]);
       assert.deepEqual(await h.states(), ['declined']);
+      await h.close();
     }
     assert.ok(met >= 3, String(met));
   }
@@ -551,6 +561,7 @@ test('답장 프레임에 참조 글의 사본이 없어도 ID로 카드를 알�
     await protocol.gateway('MESSAGE_CREATE', frame(card.id), h.front());
     assert.deepEqual(await h.states(), [state], text);
     assert.deepEqual(await h.cancels(), [], text);
+    await h.close();
   }
 });
 
@@ -602,12 +613,14 @@ test('카드를 띄운 뒤 부탁이 끝나거나 만료되면 승인도 소비�
     await input(waiting, set);
     assert.deepEqual((await waiting.say('올려')).outcome, word(reason), set);
     assert.deepEqual(await waiting.states(), [end ?? 'waiting'], set);
+    await waiting.close();
     const approved = await open();
     const card = await approved.card();
     await approved.say('올려');
     await input(approved, set);
     assert.deepEqual(await approved.spend(card), { spent: false, reason }, set);
     assert.deepEqual(await approved.states(), [end ?? 'approved'], set);
+    await approved.close();
   }
   const h = await open();
   const inputJobId = await h.ask();
@@ -644,12 +657,14 @@ test('판정한 뒤 상태를 바꾸기 직전에 커밋된 정지와 취소도 
     assert.deepEqual((await h.say('올려')).outcome, word(reason), `approve ${reason} ${at}`);
     assert.equal(waiting(), false);
     assert.deepEqual(await h.states(), ['closed']);
+    await h.close();
     const later = await open();
     const card = await later.card();
     await later.say('올려');
     arm(later, 'spent');
     assert.deepEqual(await later.spend(card), { spent: false, reason }, `spend ${reason} ${at}`);
     assert.deepEqual(await later.states(), ['closed']);
+    await later.close();
   }
 });
 
@@ -663,6 +678,7 @@ test('카드의 정지 조건은 접수가 열렸고 카드를 띄운 세대와 
     const ledger = await readStopLedger(h.db);
     const free = intakeOpen(ledger) && (ledger.state === 'recorded' ? ledger.generation : 0) === (from ? 1 : 0);
     assert.deepEqual((await h.say('올려')).outcome, word(free ? 'approved' : 'stopped'), `${from} ${to}`);
+    await h.close();
   }
 });
 
@@ -724,6 +740,7 @@ test('카드가 없을 때의 "취소"는 마지막 부탁을 취소한다(스�
     assert.deepEqual(outcome, { outcome: 'cancel', result: 'recorded', request: '취소', quoted: [] });
     assert.deepEqual(await h.replies(input.id), [FRONT_TEXT.cancelled]);
     assert.deepEqual(await h.cancels(), [job]);
+    await h.close();
   }
 });
 
