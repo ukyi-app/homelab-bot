@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ALERT_THREAD_TEXT } from '../src/alert-threads.js';
 import { ALERT_TEXT } from '../src/alerts.js';
 import { changeChildFailed, changeNextGeneration, changeRestart } from '../src/change-advice.js';
 import { CHANGE_TEXT, PUBLISH_TEXT } from '../src/change-commands.js';
@@ -37,6 +38,7 @@ const OBSERVATION = { state: 'observed' as const, reason: null, headSha: 'a'.rep
 const fixed = () => [...Object.values(DEPLOYMENT_TEXT.state), DEPLOYMENT_TEXT.scope, describeDeployment(OBSERVATION),
   REVIEW_NOTICE_TEXT.unpublished('ukyi-app/fixture', 7, 'c'.repeat(12)), REVIEW_NOTICE_TEXT.restricted('ukyi-app/fixture', 7),
   REVIEW_NOTICE_TEXT.summary('ukyi-app/fixture', 7, 'c'.repeat(12), false, 2, 1), ALERT_TEXT.relayed('firing', 2),
+  ...(['firing', 'resolved'] as const).map(status => ALERT_THREAD_TEXT.line({ name: 'AdGuardDown', severity: 'critical', namespace: 'app-fixture' }, status)),
   formatNotice({ executor: 'codex', connectionId: 'fixture-connection', summary: '턴 완료', occurredAt: 0, receivedAt: 1000 }),
   ...Object.values(PUBLISH_TEXT).map(text => typeof text === 'function' ? text('fixture-id') : text)];
 

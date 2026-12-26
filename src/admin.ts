@@ -2,8 +2,10 @@ import type { PolicyGate } from './policy.js';
 import type { Store } from './store.js';
 import type { ReleaseOutcome, TaskBridge } from './task-bridge.js';
 import type { ExecutionLaneClosedReason } from './task-contracts.js';
-import { ACCOUNT_METHODS, ACCOUNT_NAME, listAccounts, recordAccount, switchAccount } from './model-accounts.js';
+import { ACCOUNT_METHODS, ACCOUNT_NAME, isoSeconds, listAccounts, recordAccount, switchAccount } from './model-accounts.js';
 import type { AccountMethod, AccountView, PausedCounts } from './model-accounts.js';
+import { ALERT_DIAGNOSIS_PAUSE, pauseDiagnosis, pauseDuration, pausedUntil, resumeDiagnosis } from './alert-diagnosis-pause.js';
+import type { AlertThreadsMode } from './alert-switch.js';
 import { StopLedgerUnreadable, commitRelease, commitStop, lockStopLedger, prepareRelease, prepareStop, readStopLedger } from './stop-ledger.js';
 import { insertLinkJob, linkView, readLinkJobs, releaseAttemptToOpen } from './front-link-jobs.js';
 import type { LinkView } from './front-link-jobs.js';
@@ -34,22 +36,28 @@ export type AdminCommand =
   | { name: 'release'; job: string }
   | { name: 'account'; action: 'record' | 'use'; account: string; method: AccountMethod }
   | { name: 'account'; action: 'list' }
-  | { name: 'olive-stop'; action: 'on' | 'off' | 'status' };
+  | { name: 'olive-stop'; action: 'on' | 'off' | 'status' }
+  | { name: 'auto-diagnosis'; action: 'status' | 'on' }
+  | { name: 'auto-diagnosis'; action: 'off'; durationMs: number };
 
 export type AdminState = { emergency: boolean; paused: boolean; executionPending: boolean; taskLaneClosed: ExecutionLaneClosedReason | null };
 // homelab CLI(cli/src/core/podops.ts BOT_RESULTS)가 받는 이름과 같아야 한다. 이름을 더하면 그쪽 집합도 넓힌다.
 export type AdminResult = 'stopped' | 'already_stopped' | 'released' | 'not_stopped' | 'running_jobs' | 'status' | 'unsupported' | 'usage' | 'failed'
   | 'blocked' | 'already_blocked' | 'not_releasable' | 'resumed' | 'not_waiting' | 'emergency_stopped' | 'queue_full'
   | 'recorded' | 'accounts' | 'switched' | 'unknown_account'
-  | 'stop_status' | 'stop_pending' | 'unreadable' | 'release_pending';
+  | 'stop_status' | 'stop_pending' | 'unreadable' | 'release_pending'
+  | 'diagnosis_status' | 'diagnosis_paused' | 'diagnosis_resumed' | 'diagnosis_not_paused';
 // 계정 전환 뒤 해제의 결과. resumed는 다시 큐에 넣은 작업 수, waiting은 아직 모델 멈춤으로 기다리는 수,
 // held는 비상 정지로 해제를 못 했으면 그 이유, 아니면 null. 대기열 상한은 해제를 막지 않는다(Store.resumeWaiting).
 // 결과 이름 queue_full은 homelab CLI 집합과 맞추려고 AdminResult에 남아 있고 지금은 내지 않는다.
 export type AccountSwitch = { resumed: number; waiting: number; held: 'emergency_stopped' | null };
 // 현관 정지 원장의 지금 상태(olive-stop 명령만 싣는다). stopped는 감독에 답하는 권위 값과 같은 뜻이다(풀기 준비 중은 아직 정지).
 export type StopView = { state: 'absent' } | { state: 'recorded'; generation: number; phase: StopPhase; stopped: boolean };
+// 심각 경보 자동 진단의 지금 상태(auto-diagnosis 명령만 싣는다). mode는 배포 스위치 ALERT_THREADS의 값이고, diagnose가 아니면 끄지 않아도 돌지 않는다.
+// until은 저절로 다시 켜지는 시각(UTC, 초)이고, 꺼 두지 않았으면 null이다.
+export type DiagnosisView = { mode: AlertThreadsMode; paused: boolean; until: string | null };
 export type AdminReport = { schema: typeof ADMIN_SCHEMA; command: string; result: AdminResult; state?: AdminState;
-  accounts?: AccountView[]; paused?: PausedCounts; switch?: AccountSwitch; stop?: StopView; link?: LinkView };
+  accounts?: AccountView[]; paused?: PausedCounts; switch?: AccountSwitch; stop?: StopView; link?: LinkView; diagnosis?: DiagnosisView };
 
 export class AdminUsage extends Error {
   constructor() { super('admin_usage'); }
@@ -61,6 +69,11 @@ export function parseAdminArgs(argv: readonly string[]): AdminCommand {
   if (name === 'account') return parseAccount(argv.slice(1));
   if (name === 'olive-stop' && (a === 'on' || a === 'off' || a === 'status') && b === undefined && !rest.length) return { name, action: a };
   if (rest.length) throw new AdminUsage();
+  if (name === 'auto-diagnosis' && (a === 'status' || a === 'on') && b === undefined) return { name, action: a };
+  if (name === 'auto-diagnosis' && a === 'off') {
+    const durationMs = b === undefined ? ALERT_DIAGNOSIS_PAUSE.defaultMs : pauseDuration(b);
+    if (durationMs !== undefined) return { name, action: a, durationMs };
+  }
   if (name === 'emergency-stop' && a === undefined) return { name };
   if (name === 'status' && a === undefined) return { name };
   if (name === 'resume' && a === 'emergency-stop' && b === undefined) return { name, target: 'emergency-stop' };
@@ -79,7 +92,7 @@ function parseAccount([action, account, method, ...rest]: readonly string[]): Ad
 }
 
 const label = (command: AdminCommand) => command.name === 'resume' ? `resume ${command.target}`
-  : command.name === 'account' || command.name === 'olive-stop' ? `${command.name} ${command.action}` : command.name;
+  : command.name === 'account' || command.name === 'olive-stop' || command.name === 'auto-diagnosis' ? `${command.name} ${command.action}` : command.name;
 type ModelStatus = { paused: boolean; emergency: boolean; executionPending: boolean; taskLaneClosed: ExecutionLaneClosedReason | null };
 const stateOf = (status: ModelStatus): AdminState =>
   ({ emergency: status.emergency, paused: status.paused, executionPending: status.executionPending, taskLaneClosed: status.taskLaneClosed });
@@ -92,6 +105,8 @@ export interface AdminPorts {
   releasers?: readonly Pick<TaskBridge, 'adminRelease'>[];
   // 현관 링크 스위치가 켜졌는가(진입점이 게시 서버와 같은 env로 판정한다). 켜졌을 때만 olive-stop이 link 칸을 싣고 풀기를 감독 확인에 맡긴다.
   oliveLink?: boolean;
+  // 경보 스위치의 값(진입점이 게시 서버와 같은 env로 판정한다). auto-diagnosis만 쓴다.
+  alertThreads?: AlertThreadsMode;
 }
 // 소멸을 확인하지 못했거나 확인 사이 상태가 넘어갔으면 '/task-release'처럼 나중에 다시 시도할 일이다.
 const releaseResult = (outcome: ReleaseOutcome): AdminResult =>
@@ -99,6 +114,10 @@ const releaseResult = (outcome: ReleaseOutcome): AdminResult =>
 
 export async function runAdmin(store: Store, command: AdminCommand, ports: AdminPorts = {}): Promise<{ code: number; report: AdminReport }> {
   if (command.name === 'olive-stop') return ports.oliveLink === true ? runLinkedOliveStop(store, command.action) : runOliveStop(store, command.action);
+  if (command.name === 'auto-diagnosis') {
+    if (!ports.alertThreads) throw new Error('admin_alert_threads_unavailable');
+    return runAutoDiagnosis(store, command, ports.alertThreads);
+  }
   const report = (result: AdminResult, state?: AdminState): AdminReport => ({ schema: ADMIN_SCHEMA, command: label(command), result, ...(state ? { state } : {}) });
   const target = command.name === 'account' && command.action !== 'list' ? { account: command.account, method: command.method } : {};
   const audit = (s: Store, result: AdminResult) => s.audit('admin_command', label(command), { actor: ADMIN_ACTOR, result, ...target });
@@ -156,6 +175,28 @@ export async function runAdmin(store: Store, command: AdminCommand, ports: Admin
     const result = resumed.ok ? 'released' : 'running_jobs';
     await audit(s, result);
     return { code: resumed.ok ? ADMIN_EXIT.ok : ADMIN_EXIT.refused, report: report(result, stateOf(await status(s))) };
+  });
+}
+
+// 심각 경보 자동 진단의 보기·잠시 끄기·다시 켜기. 이미 접수된 진단은 거두지 않는다.
+// 결과: diagnosis_status·diagnosis_paused·diagnosis_resumed·diagnosis_not_paused(0), unreadable(1, 보기만: 값을 읽지 못함. 이때 봇도 진단하지 않는다).
+// 끄기와 켜기는 앞 값을 믿지 않고 새로 적으므로 읽지 못하는 값을 고치는 길이기도 하다.
+async function runAutoDiagnosis(store: Store, command: Extract<AdminCommand, { name: 'auto-diagnosis' }>, mode: AlertThreadsMode): Promise<{ code: number; report: AdminReport }> {
+  const answer = (result: AdminResult, until: number | null) => ({ code: ADMIN_EXIT.ok, report: { schema: ADMIN_SCHEMA, command: label(command), result,
+    diagnosis: { mode, paused: until !== null, until: until === null ? null : isoSeconds(until) } } satisfies AdminReport });
+  if (command.action === 'status') {
+    try { return answer('diagnosis_status', await pausedUntil(store.db, store.now())); }
+    catch { return { code: ADMIN_EXIT.failed, report: { schema: ADMIN_SCHEMA, command: label(command), result: 'unreadable' } }; }
+  }
+  return store.atomic(async s => {
+    if (command.action === 'off') {
+      const until = await pauseDiagnosis(s.db, command.durationMs, s.now(), ADMIN_ACTOR);
+      await s.audit('admin_command', label(command), { actor: ADMIN_ACTOR, result: 'diagnosis_paused', until: isoSeconds(until) });
+      return answer('diagnosis_paused', until);
+    }
+    const result = await resumeDiagnosis(s.db, s.now()) ? 'diagnosis_resumed' : 'diagnosis_not_paused';
+    await s.audit('admin_command', label(command), { actor: ADMIN_ACTOR, result });
+    return answer(result, null);
   });
 }
 

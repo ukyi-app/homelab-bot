@@ -131,13 +131,14 @@ afterEach(async () => { await publisher?.stop(); publisher = undefined; await gw
 
 const SECRET = 'fixture-webhook-secret-value';
 async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; ports?: { app: number; alerts: number }; db?: Database;
-  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number } = {}) {
+  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number; alertThreads?: boolean } = {}) {
   const config: PublisherConfig = {
     databaseUrl: 'postgresql://unused', discordToken: 'fixture-discord-token',
     policy: loadRuntimePolicy(JSON.stringify({ revision: 'fixture-v1', owner: OWNER, guild: GUILD, conversationChannel: CHAT,
       notificationChannel: NOTIFY, dmEnabled: false, services: ['homelab-bot'], review: REVIEW }), Date.now()),
     grafana: { url: auxBase, token: 'fixture-grafana-token' }, kubernetes: { url: auxBase }, workerUrl: `${auxBase}/`, healthchecksUrl: `${auxBase}/ping`,
     workerKey: generateKeyPairSync('ed25519').privateKey, githubWebhookSecret: SECRET,
+    ...(options.alertThreads === undefined ? {} : { alertThreads: options.alertThreads }),
   };
   publisher = await startPublisher(config, { db: options.db ?? database.db, now: options.now, discord: rest, gatewayUrl: options.gateway === false ? () => new Promise(() => {}) : async () => ({ url: gw.url }),
     allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: join(serviceAccountDir, 'token'), caFile: null },
@@ -200,6 +201,29 @@ test('T16b 진입점 8081: 경보 수신은 Discord 연결 전에도 저장, 그
   const rows = (await database.db.query<{ state: string; idempotency_key: string }>('SELECT state,idempotency_key FROM outbox')).rows;
   assert.equal(rows.length, 1); assert.equal(rows[0]!.state, 'pending'); assert.match(rows[0]!.idempotency_key, /^incident:/);
   assert.equal(gw.connections.length, 0); assert.equal(rest.calls.length, 0);
+});
+
+test('경보 스레드 진입점: 켜면 8081로 온 이름만 있는 경보가 이름 붙은 스레드로 나가고, 그 스레드에서 부르지 않고 쓴 말도 받는다. 끄면 버린다', async () => {
+  gw.options.userId = BOT;
+  const alert = JSON.stringify({ groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'f1', labels: { alertname: 'AdGuardDown', severity: 'critical' } }] });
+  const post = async (p: Publisher) => assert.equal((await fetch(`http://127.0.0.1:${p.ports.alerts}/alerts`, { method: 'POST', body: alert })).status, 202);
+  const off = await boot({ gateway: false });
+  await post(off);
+  assert.equal(await count('outbox'), 0);
+  await off.stop();
+  const on = await boot({ alertThreads: true });
+  await ready();
+  await post(on);
+  const posts = (path: RegExp) => rest.calls.filter(c => c.method === 'POST' && path.test(c.path));
+  await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 1);
+  const [thread] = posts(/\/threads$/);
+  assert.equal(thread!.path, `/channels/${NOTIFY}/threads`);
+  assert.match((thread!.body as { name: string }).name, /^AdGuardDown, 심각 homelab-/);
+  const [summary] = posts(/\/fixture-new-thread-\d+\/messages$/);
+  assert.match((summary!.body as { content: string }).content, /^AdGuardDown 경보가 울렸어요\. \(심각\)\n-# ref:/);
+  gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', { id: '9101', type: 0, channel_id: summary!.path.split('/')[2], guild_id: GUILD, author: { id: OWNER }, content: '봐 줘', mentions: [] });
+  await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 2);
+  assert.equal((posts(/\/messages$/).at(-1)!.body as { message_reference?: { message_id: string } }).message_reference?.message_id, '9101');
 });
 
 test('T16b 진입점(O08 F5): READY 뒤 guild·전역 명령을 모두 빈 목록으로 맞추고, 같으면 다시 쓰지 않음', async () => {

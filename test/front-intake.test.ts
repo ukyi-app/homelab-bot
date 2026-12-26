@@ -144,6 +144,16 @@ test('인용 줄은 자료다: 요청은 인용 밖 글만이고 `>>>`는 끝까
   assert.deepEqual(splitQuotes('그냥 말'), { request: '그냥 말', quoted: [] });
 });
 
+test('인용 줄 안의 CR·U+2028·U+2029는 인용 글이다: 그 줄이 요청으로 가지 않고 글자도 그대로 남는다', () => {
+  for (const [name, mark] of [['CR', '\r'], ['U+2028', '\u2028'], ['U+2029', '\u2029']] as const) {
+    assert.deepEqual(splitQuotes(`요약해 줘\n> 사과${mark}배\n고마워`), { request: '요약해 줘\n고마워', quoted: [`사과${mark}배`] }, name);
+    assert.deepEqual(splitQuotes(`요약해 줘\n>>> 사과${mark}배\n감`), { request: '요약해 줘', quoted: [`사과${mark}배`, '감'] }, name);
+    // 인용 밖에서는 줄을 나누지 않는다. Discord가 인용으로 그리지 않는 글이라 요청에 남는다.
+    assert.deepEqual(splitQuotes(`요약${mark}> 해 줘`), { request: `요약${mark}> 해 줘`, quoted: [] }, name);
+  }
+  assert.deepEqual(splitQuotes('> 사과\r\n요약해 줘'), { request: '요약해 줘', quoted: ['사과\r'] });
+});
+
 test('관리 요청 거절: 고정 안내만 답장으로 달고, 모델 레인(events·jobs·작업자)에 닿지 않는다', async () => {
   const intake = new FrontIntake(f.store, f.gate, f.reader);
   const message = say('비상 정지 풀어 줘');
