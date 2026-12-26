@@ -30,7 +30,7 @@ import type { DeletionLedger, LedgerStatus } from './deletion-ledger.js';
 import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
-import { FrontApprovals } from './front-approval.js';
+import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
@@ -415,9 +415,15 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       catch (error) { log('recovery_guard_failed', errorInfo(error)); await pause(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))); }
     }
   };
+  let leftCards = config.frontApproval !== true;
   const barrier = async () => {
     for (let attempt = 0; !stop.signal.aborted; attempt++) {
-      try { log('recovery_barrier', { conversations: await recovery.barrier() }); return; }
+      try {
+        // 꺼진 봇은 기동마다 한 번, 첫 말을 받기 전에 켜져 있을 때 남은 확인 카드를 닫는다. 열린 카드가 없으면 쓰는 행이 없다.
+        if (leftCards) { const closed = await closeLeftCards(deps.db, now()); leftCards = false; if (closed) log('front_approval_left_cards', { closed }); }
+        log('recovery_barrier', { conversations: await recovery.barrier() });
+        return;
+      }
       catch (error) { log('recovery_barrier_failed', errorInfo(error)); await pause(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))); }
     }
   };

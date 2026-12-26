@@ -3,7 +3,7 @@ BEGIN;
 -- 승인은 이 표의 행으로만 생긴다. 판정은 src/front-approval.ts의 judgeCardWord이고 여기의 CHECK와 트리거는 코드가 틀려도 시한과 한 번만 쓰기를 지키는 받침이다.
 -- 글, 파일 이름, 변경 제목은 두지 않는다. 카드 글은 발송함(outbox)에만 있고 다른 글과 같은 기한에 지워진다.
 -- 카드의 Discord 메시지 ID도 따로 두지 않는다: idempotency_key가 'approval-card:' || card_job_id인 발송함 행의 external_id다.
--- 스위치(FRONT_APPROVAL)가 꺼진 배치에서는 아무도 쓰지 않는다(빈 표).
+-- 스위치(FRONT_APPROVAL)가 꺼진 봇은 기동 때 남은 열린 카드를 닫기만 한다. 켠 적이 없으면 빈 표 그대로다.
 CREATE TABLE IF NOT EXISTS front_approval_cards (
   -- 감독의 approval_card_request job_id. 같은 부탁이 다시 와도 카드는 하나다.
   card_job_id text PRIMARY KEY CHECK (card_job_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
@@ -61,7 +61,8 @@ END $$;
 DROP TRIGGER IF EXISTS front_approval_cards_guard ON front_approval_cards;
 CREATE TRIGGER front_approval_cards_guard BEFORE UPDATE ON front_approval_cards FOR EACH ROW EXECUTE FUNCTION front_approval_cards_guard();
 
--- 카드에 대한 말로 처리한 메시지 하나가 한 행이다. Discord가 같은 메시지를 다시 주면 그사이 카드가 바뀌었어도 다시 판정하지 않는다.
+-- 열린 카드가 있을 때 온 카드의 낱말 하나가 한 행이다. Discord가 같은 메시지를 다시 주면 그사이 카드나 시계가 바뀌었어도 다시 판정하지 않는다.
+-- result가 plain이면 카드에 대한 말이 아니라고 보고 보통 말로 넘긴 것이다(부르지 않은 글이라 무시한 것 포함).
 CREATE TABLE IF NOT EXISTS front_approval_words (
   message_id text PRIMARY KEY CHECK (message_id ~ '^[0-9]{1,20}$'),
   card_job_id text REFERENCES front_approval_cards (card_job_id),

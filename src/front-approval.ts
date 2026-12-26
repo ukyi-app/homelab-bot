@@ -89,10 +89,12 @@ export type CardVerdict =
   | { kind: 'pass' }
   | { kind: 'approve'; card: ApprovalCard }
   | { kind: 'decline'; card: ApprovalCard }
-  // ended: 이번에 까닭을 알리고 닫을 카드. cards: which가 번호로 보일 카드.
-  | { kind: 'refuse'; reason: Refusal; card?: ApprovalCard; ended?: readonly ApprovalCard[]; cards?: readonly ApprovalCard[] };
+  // cards: which가 번호로 보일 카드.
+  | { kind: 'refuse'; reason: Refusal; card?: ApprovalCard; cards?: readonly ApprovalCard[] };
 
 const isOpen = (card: ApprovalCard) => card.state === 'waiting' || card.state === 'approved';
+// 열려 있지만 다시는 쓸 수 없는 카드.
+const isDead = (card: ApprovalCard) => isOpen(card) && card.block !== null && card.block !== 'unverified';
 const PASS: CardVerdict = { kind: 'pass' };
 
 export function judgeCardWord(input: { message: ApprovalMessage; adminId: string; cards: readonly ApprovalCard[] }): CardVerdict {
@@ -102,12 +104,11 @@ export function judgeCardWord(input: { message: ApprovalMessage; adminId: string
   const cards = input.cards.filter(card => card.channelId === message.channelId);
   // 카드보다 먼저 쓴 글(늦게 온 재전달 등)은 그 카드를 보고 쓴 말이 아니다. Discord ID는 쓴 차례대로 커진다.
   const seen = cards.filter(card => card.messageId !== null && BigInt(card.messageId) < BigInt(message.id));
-  const alive = (card: ApprovalCard) => isOpen(card) && (card.block === null || card.block === 'unverified');
+  const alive = (card: ApprovalCard) => isOpen(card) && !isDead(card);
   // 거절은 일을 줄이기만 해서 정지 원장을 읽지 못해도, 승인한 뒤 아직 게시가 쓰지 않은 카드에도 받는다.
   const usable = (card: ApprovalCard) => word === 'decline' ? alive(card) : card.state === 'waiting' && card.block === null;
   const open = seen.filter(usable);
-  // 나갔는지 모르는 카드가 있으면 어느 카드에 한 말인지 정하지 않는다. 카드에 대한 말이 아니라고 넘기면, 발송이 나중에 확정된 뒤 다시 온 같은
-  // 메시지가 그때 처음 승인된다.
+  // 나갔는지 모르는 카드가 있으면 어느 카드에 한 말인지 정하지 않는다.
   const unclear = cards.some(card => card.unclear && alive(card));
   const lost: CardVerdict = { kind: 'refuse', reason: 'unverified' };
 
@@ -118,18 +119,18 @@ export function judgeCardWord(input: { message: ApprovalMessage; adminId: string
     // 다른 글에 단 "취소"는 카드에 대한 말이 아니다.
     if (!card) return word === 'approve' && (open.length || unclear) ? { kind: 'refuse', reason: 'elsewhere' } : PASS;
     if (!isOpen(card)) return { kind: 'refuse', reason: 'settled', card };
-    if (!usable(card)) return card.block ? { kind: 'refuse', reason: card.block, card, ended: [card] } : { kind: 'refuse', reason: 'already', card };
+    if (!usable(card)) return { kind: 'refuse', reason: card.block ?? 'already', card };
     return message.edited ? { kind: 'refuse', reason: 'edited', card } : { kind: word, card };
   }
-  if (unclear) return lost;
+  // 잠시 확인하지 못하는 카드도 관리자에게는 보인다. 빼고 세면 남은 카드가 하나뿐인 것처럼 승인된다.
+  if (unclear || (word === 'approve' && seen.some(card => card.state === 'waiting' && card.block === 'unverified'))) return lost;
   if (word === 'near') return open.length ? { kind: 'refuse', reason: 'near' } : PASS;
   if (open.length === 0) {
     if (word === 'decline') return PASS;
     const approved = seen.find(card => card.state === 'approved' && card.block === null);
     if (approved) return { kind: 'refuse', reason: 'already', card: approved };
-    const ended = seen.filter(isOpen);
-    const last = ended.at(-1);
-    return last ? { kind: 'refuse', reason: last.block!, card: last, ended } : PASS;
+    const last = seen.filter(isOpen).at(-1);
+    return last ? { kind: 'refuse', reason: last.block!, card: last } : PASS;
   }
   if (message.edited) return { kind: 'refuse', reason: 'edited' };
   return open.length === 1 ? { kind: word, card: open[0]! } : { kind: 'refuse', reason: 'which', cards: open };
@@ -177,8 +178,13 @@ async function stopNow(db: Db): Promise<{ open: boolean; generation: number } | 
   if (ledger.state === 'unreadable') return null;
   return { open: intakeOpen(ledger), generation: ledger.state === 'recorded' ? ledger.generation : 0 };
 }
-async function closeCard(db: Db, cardJobId: string, reason: string, now: number): Promise<void> {
+async function closeCard(db: Db, cardJobId: string, reason: CardBlock | 'deleted', now: number): Promise<void> {
   await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = $2, settled_at = $3 WHERE card_job_id = $1 AND state IN ('waiting','approved')", [cardJobId, reason, now]);
+}
+
+// 꺼진 봇이 말을 받기 전에 부른다. 꺼진 봇은 카드의 낱말을 적지 않으므로, 그 글이 다시 켠 뒤 또 들어와도 승인할 카드가 없게 남은 카드를 닫는다.
+export async function closeLeftCards(db: Db, now: number): Promise<number> {
+  return (await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = 'switched_off', settled_at = $1 WHERE state IN ('waiting','approved') RETURNING card_job_id", [now])).rows.length;
 }
 
 // 카드 글이 아직 그 자리에 있는지 Discord에 물은 결과. 행을 잠근 채 묻지 않으려고 트랜잭션 앞에서 만들고 안에서 대조한다.
@@ -307,41 +313,48 @@ export class FrontApprovals {
     return card?.state === 'approved' ? this.#look(card) : null;
   }
 
-  // 관리자의 메시지 하나. 카드에 대한 말이면 판정과 답 글을 함께 적고 결과를 돌려준다. 아니면 null이고 아무것도 적지 않는다.
+  // 관리자의 메시지 하나. 카드에 대한 말이면 판정과 답 글을 함께 적고 결과를 돌려준다. 아니면 null이고 부른 쪽이 보통 말로 다룬다.
+  // 승인은 처음 온 글로만 한다: 열린 카드가 있을 때 온 카드의 낱말은 보통 말로 넘긴 것도 적고, 같은 ID는 카드나 시계가 바뀌어도 다시 가르지 않는다.
   // 권한과 대화 범위는 부른 쪽(말 입구)이 먼저 본다. 읽기·쓰기 실패는 던진다: "올려"가 새 부탁으로 넘어가지 않게 한다.
   async receive(input: EventInput, policy: Pick<Policy, 'owner' | 'revision'>): Promise<string | null> {
     const message = approvalMessage(input);
     if (!cardWord(message.content)) return null;
     const { db } = this.ports;
-    const prior = await this.#recorded(db, message.id);
-    if (prior) return prior;
-    // 이미 보통 말로 처리한 메시지는 그 뒤에 카드가 생기거나 확정됐어도 다시 가르지 않는다.
-    if (await handledAsPlain(db, message.id)) return null;
     const ledger = (await readStopLedger(db)).state !== 'unreadable';
-    const judge = async (from: Db) => judgeCardWord({ message, adminId: policy.owner, cards: await readCards(from, HEARD, heardParams(message), this.ports.now(), ledger) });
-    const first = await judge(db);
-    if (first.kind === 'pass') return null;
+    const read = (from: Db) => readCards(from, HEARD, heardParams(message), this.ports.now(), ledger);
+    const judge = (cards: readonly ApprovalCard[]) => judgeCardWord({ message, adminId: policy.owner, cards });
+    const cards = await read(db);
+    const first = judge(cards);
+    // 카드를 읽은 뒤에 묻는다. 먼저 물으면, 그사이 같은 메시지의 다른 처리가 카드를 끝냈을 때 카드가 없는 줄 알고 보통 말로 넘긴다.
+    const prior = await handledAs(db, message.id);
+    if (prior) return prior === PLAIN ? null : prior;
+    // 이 글이 나중에 승인할 카드가 없다. 뒤에 뜨는 카드는 글의 ID가 더 크다.
+    if (!cards.length) return null;
     // Discord를 부르는 동안 행을 잠그지 않는다. 그 뒤 잠그고 처음부터 다시 판정해, 그사이 바뀐 카드를 승인하지 않는다.
     const seen = first.kind === 'approve' ? await this.#look(first.card) : null;
     const result = await db.transaction(async tx => {
       // 잠금을 기다린 문장은 다른 표를 기다리기 전의 모습으로 읽는다. 그래서 잠그기와 읽기를 나눈다.
       await tx.query("SELECT 1 FROM front_approval_cards WHERE channel_id = $1 AND actor_id = $2 AND state IN ('waiting','approved') ORDER BY created_at, card_job_id FOR UPDATE",
         [message.channelId, message.authorId]);
-      const done = await this.#apply(tx, await judge(tx), seen, message);
+      const held = await read(tx);
+      const verdict = judge(held);
+      // 끝난 카드는 처음 본 때에 닫는다. 봇의 시계가 되돌아가도 살아나지 않는다.
+      for (const card of held) if (isDead(card)) await closeCard(tx, card.cardJobId, card.block!, this.ports.now());
+      const done = first.kind === 'pass' && verdict.kind === 'pass' ? { result: PLAIN, cardJobId: null, content: null } : await this.#apply(tx, verdict, seen, message);
       const added = (await tx.query('INSERT INTO front_approval_words(message_id,card_job_id,result,created_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING message_id',
         [message.id, done.cardJobId, done.result, this.ports.now()])).rows.length === 1;
       // 다른 처리가 같은 메시지를 먼저 끝냈다. 이번 것은 모두 되돌린다.
       if (!added) throw new RepeatedMessage();
-      await this.ports.store.enqueue({ key: `front:${message.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
+      if (done.content !== null) await this.ports.store.enqueue({ key: `front:${message.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
         payload: { kind: 'message', channel: message.channelId, content: done.content, classification: 'safe_summary', replyTo: message.id } }, tx as Database);
       return done.result;
     }).catch(async (error: unknown) => {
-      const done = error instanceof RepeatedMessage ? await this.#recorded(db, message.id) : null;
+      const done = error instanceof RepeatedMessage ? await handledAs(db, message.id) : null;
       if (!done) throw error;
       return done;
     });
     this.ports.log('front_approval_word', { result });
-    return result;
+    return result === PLAIN ? null : result;
   }
 
   async #apply(tx: Db, verdict: CardVerdict, seen: CardSeen | null, message: ApprovalMessage): Promise<{ result: string; cardJobId: string | null; content: string }> {
@@ -356,7 +369,6 @@ export class FrontApprovals {
       const done = await advance(tx, verdict.card, seen, this.ports.now, { state: 'approved', messageId: message.id });
       return answer(done.moved ? 'approved' : done.reason, verdict.card);
     }
-    for (const card of verdict.ended ?? []) if (card.block && card.block !== 'unverified') await closeCard(tx, card.cardJobId, card.block, this.ports.now());
     if (verdict.reason === 'which') return { result: 'which', cardJobId: null, content: whichCard(verdict.cards ?? []) };
     return answer(verdict.reason, verdict.card);
   }
@@ -370,13 +382,13 @@ export class FrontApprovals {
       return null;
     }
   }
-  async #recorded(db: Db, messageId: string): Promise<string | null> {
-    return (await db.query<{ result: string }>('SELECT result FROM front_approval_words WHERE message_id = $1', [messageId])).rows[0]?.result ?? null;
-  }
 }
-// 말 입구는 부른 메시지마다 답 글(front:<ID>)을 넣는다. 답을 넣기 전에 끊긴 것은 입력과 취소의 행으로 안다.
-async function handledAsPlain(db: Db, messageId: string): Promise<boolean> {
-  return (await db.query("SELECT 1 WHERE EXISTS (SELECT 1 FROM outbox WHERE idempotency_key = 'front:' || $1::text)"
-    + ' OR EXISTS (SELECT 1 FROM front_input_jobs WHERE message_id = $1) OR EXISTS (SELECT 1 FROM front_input_cancels WHERE message_id = $1)', [messageId])).rows.length > 0;
+// 카드에 대한 말이 아니라고 보고 보통 말로 넘긴 글의 기록.
+const PLAIN = 'plain';
+// 이 메시지를 처음에 어떻게 다뤘는가. 처음이면 null이다. 카드의 판정과 그 답 글은 함께 커밋되므로 한 문장으로 읽고 판정을 앞세운다: 나눠 읽으면 답 글만 보고
+// 보통 말로 잘못 안다. 스위치가 꺼져 있을 때 받은 글은 판정 행이 없어 답 글(front:<ID>)로, 답을 넣기 전에 끊긴 것은 입력과 취소의 행으로 안다.
+async function handledAs(db: Db, messageId: string): Promise<string | null> {
+  return (await db.query<{ result: string | null }>("SELECT COALESCE((SELECT result FROM front_approval_words WHERE message_id = $1), CASE WHEN EXISTS (SELECT 1 FROM outbox WHERE idempotency_key = 'front:' || $1::text)"
+    + ` OR EXISTS (SELECT 1 FROM front_input_jobs WHERE message_id = $1) OR EXISTS (SELECT 1 FROM front_input_cancels WHERE message_id = $1) THEN '${PLAIN}' END) AS result`, [messageId])).rows[0]?.result ?? null;
 }
 class RepeatedMessage extends Error { constructor() { super('approval_message_repeated'); } }
