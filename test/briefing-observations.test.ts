@@ -189,6 +189,29 @@ test('멈춘 예약 작업: 마지막 회차의 Job이 실패했으면 실패로
   }
 });
 
+test('Kubernetes 읽기: 206이나 다음 쪽이 있는 응답은 하루 글에서만 읽지 못한 것이고, 같은 연결의 다른 조회는 그대로 읽음', async () => {
+  const deployment = { metadata: { name: 'fixture', namespace: 'app-a', generation: 1 }, spec: { replicas: 1 },
+    status: { observedGeneration: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } };
+  const run = job('a', NOW - HOUR, complete(NOW - HOUR + 1000, NOW - HOUR + 2000));
+  const bodies: Record<string, unknown> = { [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: healthyBackups(), [JOBS_PATH]: { items: [run] },
+    [CRONJOBS_PATH]: { items: [cronjob('a', { lastScheduleTime: iso(NOW - HOUR) })] }, '/apis/apps/v1/namespaces/app-a/deployments/fixture': deployment };
+  let partial: string | undefined, init: ResponseInit = {};
+  const kubernetes = kubernetesTransport({ base: 'http://kubernetes.fixture', tokenFile: 'token', caFile: null, applications: [], readText: async () => 'fixture-sa-token',
+    send: async url => { const path = String(url).slice('http://kubernetes.fixture'.length); return Response.json(bodies[path], path === partial ? init : {}); } });
+  const [backups, crons] = briefingSources({ kubernetes }, now);
+  assert.deepEqual([(await backups!.read()).status, (await crons!.read()).status], ['ok', 'ok']);
+  for (init of [{ status: 206 }, { headers: { link: '<https://kubernetes.fixture/page2>; rel="next"' } }]) {
+    for (const [source, path] of [[backups, CLUSTER_PATH], [backups, BACKUPS_PATH], [crons, CRONJOBS_PATH], [crons, JOBS_PATH]] as const) {
+      partial = path; await assert.rejects(source!.read(), /read_incomplete/, path);
+    }
+    partial = '/apis/apps/v1/namespaces/app-a/deployments/fixture';
+    const bytes = await kubernetes.query({ datasource: 'kubernetes', namespace: 'app-a', query: 'deployment/fixture', from: NOW - HOUR, to: NOW, limit: 10, maxBytes: 4096,
+      timeoutMs: 5000, signal: AbortSignal.timeout(5000) });
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(bytes)), { observedAt: NOW, rows: [{ status: 'healthy', value: 1 }] });
+    assert.deepEqual(await kubernetes.get(partial, AbortSignal.timeout(5000)), deployment);
+  }
+});
+
 // concurrencyPolicy Allow면 새 회차마다 lastScheduleTime이 갱신된다. 예약 시각이 아니라
 // active가 가리키는 개별 Job의 시작 시각으로 장기 실행을 본다.
 test('[T20 B5 fix] Allow 동시 실행: 새 회차가 예약돼도 오래 실행 중인 옛 Job을 장기 실행으로 잡음', async () => {

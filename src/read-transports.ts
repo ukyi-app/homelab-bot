@@ -165,7 +165,8 @@ export const SERVICE_ACCOUNT = Object.freeze({
 // Kubernetes API GET(D8·D9: in-cluster SA bot-reader). 읽기 transport와 브리핑 관측(src/briefing-observations.ts)이 같은
 // 연결 풀을 쓴다. path는 호출하는 쪽이 고정 모양으로만 만든다(사용자 입력을 넣지 않는다).
 // 토큰은 kubelet이 갈아 끼우므로 요청마다 다시 읽는다. CA는 처음 쓸 때 읽어 연결 풀을 만든다.
-export interface KubernetesClient { get(path: string, signal: AbortSignal): Promise<unknown>; close(): Promise<void> }
+// whole은 응답이 전부인지 가르는 검사다. 주지 않으면 성공 응답을 그대로 읽는다.
+export interface KubernetesClient { get(path: string, signal: AbortSignal, whole?: (response: Response) => boolean): Promise<unknown>; close(): Promise<void> }
 export function kubernetesClient(options: { base: string; tokenFile: string; caFile: string | null; send?: typeof fetch;
   readText?: (path: string) => Promise<string> }): KubernetesClient {
   const send = options.send ?? fetch;
@@ -175,11 +176,11 @@ export function kubernetesClient(options: { base: string; tokenFile: string; caF
   const agent = () => dispatcher ??= options.caFile === null ? Promise.resolve(undefined)
     : readText(options.caFile).then(ca => new Agent({ connect: { ca } })).catch(error => { dispatcher = undefined; throw error; });
   return {
-    async get(path, signal) {
+    async get(path, signal, whole) {
       const token = (await readText(options.tokenFile)).trim();
       if (!token || /\s/.test(token)) throw new Error('service_account_token');
       return call(send, `${base}${path}`, { method: 'GET', signal, dispatcher: await agent(),
-        headers: { authorization: bearer(token), accept: 'application/json' } });
+        headers: { authorization: bearer(token), accept: 'application/json' } }, whole);
     },
     async close() { const current = await dispatcher?.catch(() => undefined); await current?.close().catch(() => {}); },
   };

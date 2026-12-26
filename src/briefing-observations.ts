@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Observation, ObservationSource } from './briefing.js';
 import type { Clock } from './contracts.js';
 import type { KubernetesClient, SeriesReader } from './read-transports.js';
-import { pastTime, wholeList } from './whole-reading.js';
+import { pastTime, wholeList, wholeResponse } from './whole-reading.js';
 
 // 일일 브리핑의 실제 관측 원본. 봇 SA(ClusterRole homelab-readonly)와 /read의 Grafana 자격으로 읽히는 것만 연결한다.
 // - 백업: CNPG Cluster 조건과 Backup CR(postgresql.cnpg.io clusters·backups get/list).
@@ -63,6 +63,10 @@ type CronJob = z.infer<typeof CronJob>;
 type Job = z.infer<typeof Job>;
 // CronJob 컨트롤러가 Job에 다는 예약 시각(RFC3339). 없으면 컨트롤러의 이름 규칙 <CronJob>-<예약 시각 분>으로 연결한다.
 const SCHEDULED_AT = 'batch.kubernetes.io/cronjob-scheduled-timestamp';
+
+type Kubernetes = Pick<KubernetesClient, 'get'>;
+// 이 파일의 Kubernetes 읽기는 모두 이 함수를 지난다. 같은 연결을 쓰는 다른 조회는 부분 응답을 가르지 않는다.
+const readWhole = (kubernetes: Kubernetes, path: string, signal: AbortSignal) => kubernetes.get(path, signal, wholeResponse);
 
 // 문제와 확인하지 못한 것이 함께 있으면 둘 다 세게 alsoUnsure를 남긴다.
 const verdict = (observedAt: number, problems: readonly string[], unsure: readonly string[], note?: string): Observation => ({ observedAt,
@@ -132,7 +136,7 @@ function restoreSentences(check: RestoreCheck, observedAt: number): { problems: 
 }
 
 // CNPG 백업. 성공은 phase completed의 stoppedAt만 센다. Cluster 조건으로 WAL 아카이브와 마지막 백업 결과를 함께 본다.
-export function backupSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clock,
+export function backupSource(kubernetes: Kubernetes, now: Clock,
   target: { namespace: string; cluster: string }): ObservationSource {
   const { namespace, cluster } = target;
   if (!k8sName.test(namespace) || !k8sName.test(cluster)) throw new Error('invalid_backup_target');
@@ -140,8 +144,8 @@ export function backupSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clo
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
     const [rawCluster, rawBackups] = await Promise.all([
-      kubernetes.get(`/apis/postgresql.cnpg.io/v1/namespaces/${namespace}/clusters/${cluster}`, signal),
-      kubernetes.get(`/apis/postgresql.cnpg.io/v1/namespaces/${namespace}/backups?labelSelector=${encodeURIComponent(`cnpg.io/cluster=${cluster}`)}`, signal),
+      readWhole(kubernetes, `/apis/postgresql.cnpg.io/v1/namespaces/${namespace}/clusters/${cluster}`, signal),
+      readWhole(kubernetes, `/apis/postgresql.cnpg.io/v1/namespaces/${namespace}/backups?labelSelector=${encodeURIComponent(`cnpg.io/cluster=${cluster}`)}`, signal),
     ]);
     // 읽는 동안 끝난 백업의 시각은 observedAt보다 늦다. 미래인지는 읽은 뒤의 시각으로 본다.
     const readAt = now();
@@ -220,18 +224,18 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
 
 // CronJob 전체(클러스터 범위 list)와, 판정에 필요한 namespace의 Job 목록. 마지막 회차의 결과와 실행 중 Job의 시작 시각을 본다.
 // 한계: cron 식을 해석하지 않아 컨트롤러가 회차를 건너뛴 것은 여기서 못 잡는다(homelab 경보 몫).
-export function scheduledJobSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clock): ObservationSource {
+export function scheduledJobSource(kubernetes: Kubernetes, now: Clock): ObservationSource {
   return { id: 'scheduled_job:cronjobs', label: '예약 작업', kind: 'scheduled_job', async read(): Promise<Observation> {
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
-    const crons = wholeList(CronJob).parse(await kubernetes.get('/apis/batch/v1/cronjobs', signal)).items;
+    const crons = wholeList(CronJob).parse(await readWhole(kubernetes, '/apis/batch/v1/cronjobs', signal)).items;
     // 목록이 비어도 질의가 성공했으면 "없다"는 관측이다. 백업 예약(CNPG ScheduledBackup)은 CronJob이 아니라 백업 항목에서 본다.
     // Job은 판정에 쓰는 namespace만 읽는다(클러스터 전체 Job 목록은 응답 상한에 걸리기 쉽다). 경로에 넣기 전에 이름 모양을 검사한다.
     const namespaces = [...new Set(crons.filter(c => c.status?.active?.length || c.status?.lastScheduleTime !== undefined)
       .map(c => c.metadata.namespace))];
     if (namespaces.some(ns => !k8sName.test(ns))) throw new Error('unexpected_object');
     const jobs = new Map(await Promise.all(namespaces.map(async ns => [ns,
-      wholeList(Job).parse(await kubernetes.get(`/apis/batch/v1/namespaces/${ns}/jobs`, signal)).items
+      wholeList(Job).parse(await readWhole(kubernetes, `/apis/batch/v1/namespaces/${ns}/jobs`, signal)).items
         .filter(j => j.metadata.namespace === ns)] as const)));
     const readAt = now();
     const by = new Map<CronVerdict, number>();
@@ -287,7 +291,7 @@ export function certificateSource(metrics: CertificateMetrics, now: Clock): Obse
 // 진입점이 BriefingScheduler에 넣는 관측 원본. kubernetes는 읽기 transport와 같은 연결(kubernetesTransport 반환값)을 쓴다.
 // certificates는 /read와 같은 Grafana 자격의 엄격한 읽기(grafanaSeries)와 메트릭 datasource uid다. 없으면 인증서 원본을 만들지 않는다
 // (글이 인증서를 확인하지 못했다고 적음).
-export function briefingSources(transports: { kubernetes: Pick<KubernetesClient, 'get'>; certificates?: CertificateMetrics | undefined },
+export function briefingSources(transports: { kubernetes: Kubernetes; certificates?: CertificateMetrics | undefined },
   now: Clock): ObservationSource[] {
   return [...BACKUP_CLUSTERS.map(target => backupSource(transports.kubernetes, now, target)),
     ...(transports.certificates ? [certificateSource(transports.certificates, now)] : []),
