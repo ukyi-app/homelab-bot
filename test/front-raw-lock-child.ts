@@ -1,6 +1,7 @@
 // front-raw-purge.test.ts의 자식 프로세스. 원문 보관소(store <주> <사본>) 또는 폴더 하나(dir <경로>)의 잠금을 쥐고
 // "holding …" 한 줄을 쓴 뒤, 부모가 끝내거나 stdin을 닫을 때까지 기다린다.
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -12,7 +13,8 @@ let held: FrontRawStore | FileHandle | undefined;
 process.stdin.on('end', () => { void held; process.exit(0); });
 process.stdin.resume();
 if (mode === 'store' && first && second) {
-  const store = new FrontRawStore({ dir: first, copyDir: second, sameDevice: () => false, log: () => {} });
+  const store = new FrontRawStore({ dir: first, copyDir: second, sameDevice: () => false,
+    uptime: () => ({ boot: randomUUID(), ms: 2 ** 52 }), log: () => {} });
   held = store;
   const result = await store.purgeExpired();
   process.stdout.write(`holding ${JSON.stringify(result)}\n`);

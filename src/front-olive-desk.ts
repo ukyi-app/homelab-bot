@@ -44,7 +44,7 @@ export type CancelResult = 'recorded' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
 
 export class FrontOliveDesk {
-  // 마지막 정리가 두 폴더를 끝까지 보고 남은 일 없이 끝났는가. 아니면 입력 갈래만 닫는다(정지·조회 확인은 링크가 계속한다).
+  // 마지막 정리가 두 폴더를 끝까지 봤고, 남은 일이 없거나 보관소가 일부러 남긴 것뿐인가(FrontRawPurge.usable). 아니면 입력 갈래만 닫는다(정지·조회 확인은 링크가 계속한다).
   #ready = false;
   #purging: Promise<void> | null = null;
   #lastPurgeAt = -Infinity;
@@ -185,7 +185,7 @@ export class FrontOliveDesk {
   }
 
   // 준비되지 않았으면 매번, 준비됐으면 정리 주기마다 정리를 돈다. 정리 결과가 준비 판정이다: 두 폴더의 표식·소유·권한·장치를 모두 확인하고
-  // 끝까지 훑어 남은 일이 없을 때만 준비다(같은 장치·표식 없음·여유 공간 없음은 모두 준비가 아니다). 정리는 한 번에 하나만 돈다.
+  // 끝까지 훑어 남은 일이 없거나 일부러 남긴 것뿐일 때만 준비다(같은 장치·표식 없음·여유 공간 없음은 모두 준비가 아니다). 정리는 한 번에 하나만 돈다.
   async #probe(): Promise<void> {
     if (this.#stopped || !this.store || this.#purging) return;
     if (this.#ready && this.now() - this.#lastPurgeAt < FRONT_RAW_PURGE_EVERY_MS) return;
@@ -195,7 +195,7 @@ export class FrontOliveDesk {
       try { result = await store.purgeExpired(); }
       catch (error) { this.#alert('purge', error); }
       this.#lastPurgeAt = this.now();
-      const ready = result?.complete === true;
+      const ready = result?.complete === true || result?.usable === true;
       if (result && result.purged) this.log('front_raw_purged', { purged: result.purged });
       if (result && !result.complete) this.log('front_raw_alert', { op: 'purge', reason: 'incomplete', overdue: result.overdue, unreadable: result.unreadable });
       if (ready !== this.#ready) this.log('front_raw_ready', { ready });

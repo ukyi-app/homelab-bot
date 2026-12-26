@@ -7,7 +7,7 @@ import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, rename, rm, unlink, 
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_RETENTION_MS, FrontRawError, FrontRawStore } from '../src/front-raw-store.js';
+import { FRONT_RAW_ANCHOR_FILE, FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_RETENTION_MS, FrontRawError, FrontRawStore } from '../src/front-raw-store.js';
 import type { FrontRawDir, FrontRawIo, FrontRawRecord } from '../src/front-raw-store.js';
 
 // 단일 장애 전수 주입. 대표 상태마다 공개 연산 하나를 돌리며, 그 연산의 k번째 파일 시스템 호출(경로 호출과 핸들의 stat·read·write·sync·close)을
@@ -32,7 +32,7 @@ import type { FrontRawDir, FrontRawIo, FrontRawRecord } from '../src/front-raw-s
 //    뒤의 장치 비교가 "다름"일 때만 있다. 같은 장치이거나 한쪽 표식을 읽지 못해 비교하지 못한 연산은 시도 0회다.
 // I5 성공한 연산 바로 뒤 같은 인스턴스에 그 연산의 끝 표본보다 1ms 이른 시계를 주면 clock_regressed다.
 // 장애 없는 실행은 시험 자료로 정한 기준 결과를 낸다: 사유, 원문 바이트(또는 null)·참조·잊기 반환값·정리 완료 여부와 삭제 수, 연산 뒤
-// 두 폴더에 남은 이름(정리는 하한까지 만료된 파일을 지우고 나머지를 남긴다). 지나치게 닫는 구현과 아무것도 하지 않는 구현을 함께 잡는다.
+// 두 폴더에 남은 이름(정리는 완료할 수 있을 때만 만료된 파일을 지우고 나머지를 남긴다). 지나치게 닫는 구현과 아무것도 하지 않는 구현을 함께 잡는다.
 // 내구 하한은 이 시험의 I/O 층이 따로 센다: 하한 파일 내용이 fsync되고(임시 파일이면 닫기까지 성공한 뒤 rename) 그 폴더의 디렉터리 fsync가
 // 성공해야 내구다. 실행 시간 때문에 실제 fsync는 부르지 않는다.
 
@@ -103,7 +103,9 @@ async function folder(path: string, role: FrontRawDir, markerAt: string): Promis
   await writeFile(join(path, FRONT_RAW_MARKER_FILE), markerText(role, markerAt), { mode: 0o600 });
 }
 const nameOf = (path: string) => path.split('/').pop()!;
-const META = new Set([FRONT_RAW_MARKER_FILE, FRONT_RAW_CLOCK_FILE, `${FRONT_RAW_CLOCK_FILE}.tmp`]);
+const META = new Set([FRONT_RAW_MARKER_FILE, ...[FRONT_RAW_CLOCK_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_ANCHOR_FILE].flatMap(name => [name, `${name}.tmp`])]);
+// 커널 가동 시간의 가짜. 부를 때마다 새 부팅에 아주 긴 가동 시간이라 어느 시계도 의심하지 않는다. 시계 확인 자체는 front-raw-safety 시험이 본다.
+const anyClock = () => ({ boot: randomUUID(), ms: 2 ** 52 });
 
 // 실제 파일 시스템 위의 호출 계수·장애 주입·내구 하한 모형. active인 동안(검사 대상 연산)만 세고 바꾸며, I/O와 시계 표본을 한 순서로 적는다.
 class Rig {
@@ -278,7 +280,7 @@ function expected(state: State, op: Op, samples: number[]): Expected {
   const has = state.files.length > 0;
   if (op === 'close') return { reason: 'ok' };
   if (op === 'forget') return state.same ? { reason: 'same_device' } : { reason: 'ok', value: has };
-  if (op === 'purge') return { reason: 'ok', value: !state.same && !markerLate };
+  if (op === 'purge') return { reason: 'ok', value: !state.same && !markerLate && !floorAhead };
   if (state.same) return { reason: 'same_device' };
   if (markerLate || floorAhead) return { reason: 'clock_regressed' };
   if (op === 'put') return { reason: 'ok', value: 'ref' };
@@ -308,7 +310,7 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
   const plainDevice = state.same ? () => true : sameInode;
   // 장치 판정 기록은 이 실행의 I/O 층을 쓰는 보관소에만 단다(표식 읽기도 그 층에서만 보인다).
   const make = (now: () => number = rig.now, io: FrontRawIo | undefined = rig.io) =>
-    new FrontRawStore({ dir: paths.primary, copyDir: paths.copy, now, io, sameDevice: io === rig.io ? rig.device(plainDevice) : plainDevice, log: () => {} });
+    new FrontRawStore({ dir: paths.primary, copyDir: paths.copy, now, io, sameDevice: io === rig.io ? rig.device(plainDevice) : plainDevice, uptime: anyClock, log: () => {} });
   const listing = async () => {
     const names: Record<FrontRawDir, string[]> = { primary: [], copy: [] };
     for (const role of ROLES) names[role] = (await readdir(paths[role])).filter(name => !META.has(name)).sort();
@@ -488,8 +490,8 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
       const gone = new Set<string>();
       if (op === 'forget') gone.add(target);
       if (op === 'purge' && outcome.ok) {
-        const trusted = !state.same && samples[0]! >= markerTime ? samples[0]! : -Infinity;
-        const cut = Math.max(-Infinity, ...state.floors.flatMap(floor => floor === null ? [] : [floor]), trusted);
+        // 장치·표식·하한과 시계가 모두 맞을 때만 지운다. 하나라도 어긋나면 기한이 지난 것도 남긴다.
+        const cut = want.value === true ? samples[0]! : -Infinity;
         for (const [name, expiresAt] of kept) if (expiresAt <= cut) gone.add(name);
         // 반환한 삭제 수는 두 폴더에서 기대한 삭제의 합이다.
         const purged = ROLES.reduce((sum, role) => sum + namesBefore[role].filter(name => gone.has(name)).length, 0);
@@ -542,7 +544,7 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
         await folder(late.primary, 'primary', LATE_MARKER_AT);
         await folder(late.copy, 'copy', LATE_MARKER_AT);
         for (const [dir, copyDir] of [[paths.primary, late.copy], [late.primary, paths.copy]] as const) {
-          const other = new FrontRawStore({ dir, copyDir, now: () => seen - 1, sameDevice: sameInode, log: () => {} });
+          const other = new FrontRawStore({ dir, copyDir, now: () => seen - 1, sameDevice: sameInode, uptime: anyClock, log: () => {} });
           opened.push(other);
           await settle(() => other.purgeExpired());
           await settle(() => other.close());
