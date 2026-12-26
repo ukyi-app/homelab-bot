@@ -1938,6 +1938,8 @@ requested → admitted → authoring → snapshot_ready → verifying → review
 
 writer의 `PATCH git/refs`는 위의 변경 브랜치 fast-forward 한 줄뿐이고(C26) 강제 갱신은 없다. `PATCH pulls`는 없다. 병합·`/merges`·dispatch·update-branch·GraphQL·리뷰 API·DELETE도 없다. PR 리뷰 읽기와 안내 리뷰 게시는 writer가 아니라 리뷰 App(`github-review-io.ts`)이 한다(§6 리뷰 행). `github-app.ts`의 리뷰 allowlist와 writer는 `TokenResponse`·`grantedExactly`만 공유한다.
 
+**쓰지 않는 저장소.** 목록과 이름 비교는 `src/blocked-repositories.ts` 한 곳에 있다. writer는 토큰 발급·쓰기·읽기 앞의 `resolve`에서 `repository_denied`로 끝내고, 변경 저장소 정책도 없는 것으로 답해 접수에서 닫는다. 리뷰 App은 자동 리뷰와 안내 리뷰 게시를 막고, 말로 한 리뷰 요청은 PR을 읽기 전에 거절한다. 읽기는 막지 않는다. 정책이 그 저장소를 허용해도 막는다. 함정: 이름으로 비교하므로 저장소 이름을 바꾸면 목록에 새 이름을 더해야 한다.
+
 **토큰.** contents `{contents:'write'}`, PR `{contents:'read',pull_requests:'write'}` 두 종류다. 캐시 키는 change ID·generation·저장소·설치·scope이고 closure 안에만 있다. 만료 5분 전부터 새로 받는다. 쓰기 토큰은 첫 쓰기 때 발급하므로 공개 검사가 끝나기 전에는 존재하지 않는다. mutation은 401이어도 다시 보내지 않는다.
 
 **선행 읽기는 자격이 없다.** `preflight`는 토큰 경로에 닿지 못하는 익명 GET이다. 그래서 "모든 공개 검사 뒤 토큰 발급"이 구조로 지켜진다. 함정 셋: 대상이 공개 저장소여야 하고(비공개면 404로 닫힌다), 익명 호출 한도가 IP당 시간 60회이며(넘으면 공개 효과 없이 미룬다), 익명 응답은 짧게 캐시될 수 있다. 캐시 때문에 첫 blob 전 base 대조는 방금 움직인 base를 놓칠 수 있고, 그 경우에도 ref 전·PR 전후의 PR 토큰 읽기가 잡는다.

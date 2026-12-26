@@ -5,6 +5,7 @@ import {
 import type { ChangeTarget, ChangeWriterPort, WriterOutcome, WriterPullSnapshot } from './change-contracts.js';
 import { REUSABLE_USES } from './change-ci-policy.js';
 import type { CiContentReader } from './change-ci-policy.js';
+import { isWriteBlocked } from './blocked-repositories.js';
 import { isProtectedPath } from './change-policy.js';
 import type { ChangeRepositoryPolicy } from './change-policy.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
@@ -217,7 +218,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
   const resolve = async (repoId: number): Promise<WriterRepository | { denied: string }> => {
     try {
       const repo = await repositories(repoId);
-      return usableRepository(repo, repoId) ? repo : { denied: 'repository_denied' };
+      // 토큰 발급·쓰기·읽기가 모두 이 함수를 먼저 지난다. 그래서 막는 저장소로는 요청이 하나도 나가지 않는다.
+      return usableRepository(repo, repoId) && !isWriteBlocked(repo.fullName) ? repo : { denied: 'repository_denied' };
     } catch (error) { return { denied: error instanceof Denied ? 'repository_denied' : 'policy_unavailable' }; }
   };
   const isDenied = (value: WriterRepository | { denied: string }): value is { denied: string } => 'denied' in value;

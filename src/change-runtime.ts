@@ -7,6 +7,7 @@ import { noteLine, scanPublicText } from './change-publication.js';
 import { ChangeReviewFailed, ChangeReviewRejected, selfFixable } from './change-review.js';
 import type { AmendmentKey, ChangeArtifactPort, ChangeDeploymentPort, ChangeKey, ChangeNote, ChangePhase, EvidenceKey, ReviewMaterial, VerificationReceipt, ChangeTarget, ChangeVerificationPort, DeploymentObservation, MergeReading, ProvenanceLabel, ReviewReceipt, TerminalChangePhase } from './change-contracts.js';
 import { DEPLOYMENT_POLL, DeploymentTargetError, deploymentPollStep, describeDeployment } from './change-deployment.js';
+import { isWriteBlocked } from './blocked-repositories.js';
 import { compilePathPolicy, taskPathRules } from './change-policy.js';
 import type { ChangeRepositoryPolicy } from './change-policy.js';
 import { discussionMaterials, parseChangeRequest, PUBLISH_TEXT, publishButton } from './change-commands.js';
@@ -120,7 +121,8 @@ export function changeRepositoryPolicies(gate: PolicyGate): ChangeRepositoryPoli
   return async repoId => {
     const policy = await gate.current();
     const repository = policy.change?.repositories.find(item => item.repoId === repoId);
-    return repository ? { ...repository, revision: policy.revision } : null;
+    // writer의 거절은 읽기 실패로 보여 게시가 끝없이 미뤄진다. 정책이 없는 저장소로 답해 접수에서 닫는다.
+    return repository && !isWriteBlocked(repository.fullName) ? { ...repository, revision: policy.revision } : null;
   };
 }
 

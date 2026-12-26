@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
+import { isWriteBlocked } from './blocked-repositories.js';
 import { DEFAULTS, Denied, PolicyUnavailable, WorkerRejected } from './contracts.js';
 import type { Job, Scope } from './contracts.js';
 import { CHAT_TASK_TEXT as T } from './chat-task-text.js';
@@ -420,6 +421,8 @@ export class ReviewRequests implements ReviewRequestPort {
     const refused = (reason: ReviewRequestRefusal) => ({ outcome: 'refused', reason }) as const;
     if (repository.split('/')[0]!.toLowerCase() !== REVIEW_REQUEST_ORGANIZATION) return refused('outside_organization');
     if (!REPO_NAME.test(repository)) return refused('not_found');
+    // 게시에서 반드시 거절되는 저장소다. PR을 읽고 모델을 돌리기 전에 답한다.
+    if (isWriteBlocked(repository)) return refused('write_blocked');
     let context: ReviewContext;
     try { context = await this.policy.current(); } catch (error) {
       if (error instanceof PolicyUnavailable) return refused('unavailable');

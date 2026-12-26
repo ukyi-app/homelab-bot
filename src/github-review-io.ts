@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isWriteBlocked } from './blocked-repositories.js';
 import type { WriterOutcome } from './change-contracts.js';
 import { DEFAULTS, Denied, PolicyUnavailable } from './contracts.js';
 import { GitHubApi, GitHubAppAuth, GitHubTokenError, TokenResponse, appJwt, assertAllowed, grantedExactly } from './github-app.js';
@@ -179,6 +180,11 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
   const api = new GitHubApi(options.send ?? fetch, now);
   const auth = new GitHubAppAuth(options.app, api, now);
   const { repositories } = options;
+  // 글을 남기는 길(자동 리뷰·안내 리뷰)만 쓴다. 읽기는 repositories를 그대로 쓴다.
+  const writable: RepositoryLookup = async fullName => {
+    if (isWriteBlocked(fullName)) throw new Denied();
+    return repositories(fullName);
+  };
   const readFrom = (repo: BoundRepository, suffix: string): Promise<unknown> => {
     const path = `/repos/${repo.fullName}${suffix}`;
     assertAllowed('GET', path);
@@ -263,7 +269,7 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
     // 정책에서 빠진 저장소는 보내지 않고 막는다(403, 재시도 없음).
     let repo: BoundRepository;
     try {
-      repo = await repositories(target[1]!);
+      repo = await writable(target[1]!);
     } catch (error) {
       if (error instanceof PolicyUnavailable) throw new GitHubError(429, NOT_SENT_RETRY_MS);
       if (error instanceof Denied) throw new GitHubError(403, 0);
@@ -354,7 +360,7 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
         assertAllowed('POST', write.path);
       } catch { return notSent('input_invalid'); }
       let repo: BoundRepository;
-      try { repo = await repositories(repository); }
+      try { repo = await writable(repository); }
       catch (error) {
         if (error instanceof Denied) return notSent('repository_denied');
         if (error instanceof PolicyUnavailable) return notSent('policy_unavailable');
