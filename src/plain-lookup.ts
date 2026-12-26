@@ -48,10 +48,15 @@ export const ALIVE_TEXT = Object.freeze({
 
 const RECEIVED_AT = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const STATUS_UNREADABLE = '지금은 기록을 읽지 못했어요. 잠시 뒤에 다시 물어봐 주세요.';
-// "지금 뭐 하고 있어?"의 답 글. 현관의 기록에는 올리브가 무엇을 어디까지 했는지가 없고, 답 없이 끝난 부탁도 남아 있다(waitingInputs의 함정).
+type Ended = NonNullable<WaitingInputs['ended']>;
+const endedAt = ({ requests, oldestAt, newestAt }: Ended) =>
+  requests === 1 ? RECEIVED_AT.format(oldestAt) : `${RECEIVED_AT.format(oldestAt)}부터 ${RECEIVED_AT.format(newestAt)} 사이`;
+const endedElsewhere = ({ requests, elsewhere }: Ended) =>
+  elsewhere === 0 ? '' : ` ${requests === 1 ? '이 부탁은' : `그중 ${elsewhere}개는`} 다른 대화에서 맡기신 거예요.`;
+// "지금 뭐 하고 있어?"의 답 글. 현관의 기록에는 올리브가 무엇을 어디까지 했는지가 없고, 답 없이 끝난 것이 확실해지기 전의 부탁도 기다리는 것에 든다(waitingInputs의 함정).
 // 그래서 "하고 있다"가 아니라 "답을 기다리거나 보내는 중"으로만 말한다. 이미 답이 나간 부탁도 다음 답이 열려 있으면 여기 들어 "답이 없다"고는 하지 않는다. 기다리는 것이 없어도 올리브가 쉰다는 뜻은 아니다: 첫 답을 낸 뒤 조사를 잇기도 한다.
 export function statusText(waiting: WaitingInputs): string {
-  const { requests, elsewhere, unconfirmed, arrived, oldestAt, alerts } = waiting;
+  const { requests, elsewhere, unconfirmed, arrived, oldestAt, ended, alerts } = waiting;
   const part = (n: number) => requests === 1 ? '이 부탁은' : `그중 ${n}개는`;
   return [
     ...(oldestAt === null ? ['제 기록으로는 지금 답을 기다리는 부탁이 없어요. 이미 답한 부탁을 올리브가 이어서 하고 있는지는 여기서 알 수 없어요.']
@@ -60,6 +65,8 @@ export function statusText(waiting: WaitingInputs): string {
     ...(unconfirmed ? [`${part(unconfirmed)} 올리브가 받았는지 아직 확인되지 않았어요.`] : []),
     ...(arrived ? [`${part(arrived)} 답이 도착했고 보내는 일이 아직 끝나지 않았어요.`] : []),
     ...(alerts ? [`경보가 와서 맡긴 진단 가운데 답을 기다리거나 답을 보내는 중인 것이 ${alerts}개 있어요.`] : []),
+    // 할 일이 있는 문장이라 맨 끝에 둔다. 그사이 다시 맡겼는지는 현관이 모른다.
+    ...(ended ? [`답하지 못하고 끝난 부탁이 ${ended.requests}개 있어요. ${endedAt(ended)}에 들어왔어요.${endedElsewhere(ended)} 아직 필요하면 다시 말씀해 주세요.`] : []),
   ].join(' ');
 }
 
