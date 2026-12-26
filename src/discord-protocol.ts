@@ -33,7 +33,7 @@ const MessageSchema = z.object({ id: z.string(), channel_id: z.string(), guild_i
   // 답장 참조는 ID와 작성자만 읽는다. 본문은 Discord가 준 사본이 아니라 outbox의 게시 확정 본문을 쓴다(ARCHITECTURE §13).
   referenced_message: z.object({ id: z.string(), author: z.object({ id: z.string() }) }).nullable().optional(),
   // 관리자 요청인지 가르는 칸(requestFrame). 값은 읽기만 하고 본문 사본(message_snapshots의 message)은 쓰지 않는다.
-  type: z.number().optional(), message_reference: z.object({ type: z.number().optional() }).nullable().optional(),
+  type: z.number().optional(), message_reference: z.object({ type: z.number().optional(), message_id: z.string().optional() }).nullable().optional(),
   message_snapshots: z.array(z.unknown()).nullable().optional(),
   // 고친 적이 없으면 null이다. 있는지만 본다.
   edited_timestamp: z.unknown().optional() });
