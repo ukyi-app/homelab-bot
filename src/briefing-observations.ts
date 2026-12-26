@@ -23,6 +23,8 @@ export const BACKUP_STALE_MS = 26 * 3_600_000;
 export const JOB_RUNNING_LIMIT_MS = 24 * 3_600_000;
 // 운영 공유 CNPG 클러스터(homelab platform/cnpg/cluster). 바뀌면 여기와 봇 RBAC 범위를 함께 본다.
 export const BACKUP_CLUSTERS: readonly { namespace: string; cluster: string }[] = Object.freeze([{ namespace: 'database', cluster: 'pg' }]);
+// 아직 끝나지 않은 백업의 단계(CNPG BackupPhase). 결과는 Cluster의 LastBackupSucceeded가 말한다. 이 밖의 단계와 빈 단계는 결과를 모르는 것이다.
+const UNFINISHED_BACKUP: readonly (string | undefined)[] = ['pending', 'started', 'running', 'finalizing', 'walArchivingFailing'];
 const DAY = 86_400_000;
 // homelab vmalert 인증서 경보의 warning 기준(만료 7일 미만)과 같다. 갱신은 만료 15일 전이라 7일이면 갱신이 8일 넘게 실패한 것이다.
 export const CERT_EXPIRY_WARN_MS = 7 * DAY;
@@ -99,7 +101,9 @@ function restoreRecord(raw: unknown, expect: 'pass' | undefined, uid: string | u
   try { json = JSON.parse(raw); } catch { return { issue: 'format' }; }
   const parsed = RestoreRecord.safeParse(json);
   if (!parsed.success || (expect !== undefined && parsed.data.result !== expect)) return { issue: 'format' };
-  if (uid === undefined || parsed.data.cluster !== uid) return { issue: 'cluster' };
+  // 지금 Cluster의 uid를 모르면 다른 데이터베이스의 기록인지도 모른다. 기록이 없다고 말하지 않는다.
+  if (uid === undefined) return { issue: 'format' };
+  if (parsed.data.cluster !== uid) return { issue: 'cluster' };
   if (parsed.data.at > observedAt) return { issue: 'future' };
   return { result: parsed.data.result, at: parsed.data.at };
 }
@@ -115,7 +119,9 @@ export function restoreCheck(annotations: unknown, uid: string | undefined, obse
     const failedAt = last && 'at' in last && last.result === 'fail' && (passAt === null || last.at > passAt) ? last.at : null;
     const age = passAt === null ? 0 : observedAt - passAt;
     const staleDays = passAt !== null && age > RESTORE_STALE_MS ? Math.floor(age / DAY) : null;
-    const issues = [pass, last].flatMap(record => record && 'issue' in record ? [record.issue] : []);
+    // 통과하면 두 키를 함께 쓴다. 마지막 시도가 통과인데 통과 기록이 없으면 기록이 빠진 것이다.
+    const passLost = passAt === null && last !== undefined && 'at' in last && last.result === 'pass';
+    const issues: RestoreIssue[] = [...[pass, last].flatMap(record => record && 'issue' in record ? [record.issue] : []), ...(passLost ? ['format' as const] : [])];
     const issue = issues.find(found => found !== 'cluster') ?? issues[0] ?? null;
     const status = failedAt !== null || staleDays !== null ? 'problem' : passAt !== null ? 'verified' : 'unknown';
     return { status, passAt, failedAt, staleDays, issue };
@@ -164,12 +170,16 @@ export function backupSource(kubernetes: Kubernetes, now: Clock,
     else if (age === undefined) problems.push('완료된 백업이 없어요.');
     else if (age > BACKUP_STALE_MS) problems.push(`마지막으로 성공한 백업이 ${hours(age)}이에요(기준 ${BACKUP_STALE_MS / 3_600_000}시간).`);
     // 가장 최근에 시작한 백업이 실패했으면 그 뒤 성공이 없다는 뜻이다. 진행 중은 문제로 보지 않는다(다음 글에서 다시 본다).
-    const started = (b: z.infer<typeof Backup>) => b.status?.startedAt ?? b.metadata.creationTimestamp ?? 0;
-    const latest = backups.reduce<z.infer<typeof Backup> | undefined>((a, b) => !a || started(b) > started(a) ? b : a, undefined);
+    const started = (b: z.infer<typeof Backup>) => b.status?.startedAt ?? b.metadata.creationTimestamp;
+    const latest = backups.reduce<z.infer<typeof Backup> | undefined>((a, b) => !a || (started(b) ?? 0) > (started(a) ?? 0) ? b : a, undefined);
     const phase = latest?.status?.phase;
     const succeeded = condition('LastBackupSucceeded');
     if (succeeded === 'False' || phase === 'failed') problems.push('가장 최근 백업이 실패했어요.');
-    else if (succeeded !== undefined && succeeded !== 'True') unsure.push('가장 최근 백업의 결과는 확인하지 못했어요.');
+    else {
+      // 시작한 때를 모르는 기록이 하나라도 있으면 그것이 가장 최근일 수 있다.
+      const known = backups.every(b => pastTime(started(b), readAt)) && (phase === 'completed' || (UNFINISHED_BACKUP.includes(phase) && succeeded === 'True'));
+      if ((latest && !known) || (succeeded !== undefined && succeeded !== 'True')) unsure.push('가장 최근 백업의 결과는 확인하지 못했어요.');
+    }
     if (archiving === 'False' || phase === 'walArchivingFailing') problems.push('백업 뒤에 바뀐 내용을 보관하지 못하고 있어요.');
     const restore = restoreSentences(restoreCheck(state.metadata.annotations, state.metadata.uid, observedAt), observedAt);
     // 되살리기만 문제면 백업 자체는 정상이라는 말을 남긴다. 빼면 백업이 실패한 것처럼 읽힌다.

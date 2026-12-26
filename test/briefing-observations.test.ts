@@ -225,6 +225,22 @@ test('예약 작업: 실행 중 목록에 없는 마지막 Job에 끝났다는 �
   }
 });
 
+test('백업: 가장 최근 백업의 시작 시각이나 단계를 읽지 못하면 앞선 성공으로 정상이라고 하지 않음', async () => {
+  const archiving = { type: 'ContinuousArchiving', status: 'True' };
+  const read = async (latest: Record<string, unknown>, conditions?: { type: string; status: string }[]) => {
+    const value = await readBackup({ [CLUSTER_PATH]: cluster(conditions), [BACKUPS_PATH]: { items: [...healthyBackups().items, latest] } });
+    return [value.status, value.summary];
+  };
+  const spec = { cluster: { name: 'pg' } }, metadata = { name: 'b2', namespace: 'database', creationTimestamp: iso(NOW - HOUR) };
+  const UNSURE = ['unsure', '가장 최근 백업의 결과는 확인하지 못했어요.'];
+  assert.deepEqual(await read({ metadata: { name: 'b2', namespace: 'database' }, spec, status: { phase: 'failed' } }), UNSURE);
+  assert.deepEqual(await read({ metadata, spec }), UNSURE);
+  assert.deepEqual(await read({ metadata, spec, status: { phase: 'unheard-of' } }), UNSURE);
+  assert.deepEqual(await read(backup('b2', 'running', NOW - HOUR), [archiving]), UNSURE);
+  // 결과가 백업 기록에 있으면 Cluster 조건이 없어도 안다.
+  assert.deepEqual(await read(backup('b2', 'completed', NOW - HOUR, NOW - HOUR + 1000), [archiving]), ['ok', '']);
+});
+
 test('Kubernetes 읽기: 206이나 다음 쪽이 있는 응답은 하루 글에서만 읽지 못한 것이고, 같은 연결의 다른 조회는 그대로 읽음', async () => {
   const deployment = { metadata: { name: 'fixture', namespace: 'app-a', generation: 1 }, spec: { replicas: 1 },
     status: { observedGeneration: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } };
@@ -583,7 +599,9 @@ test('[T24] 복원 검증 기록 오류(JSON·스키마·uid 불일치·미래 �
   // 지웠다 다시 만든 Cluster(uid 다름)나 uid를 모르는 Cluster의 기록은 믿지 않는다.
   assert.deepEqual(issue(records(pass), 'uid-other'), ['unknown', null, 'cluster']);
   const unknownUid = restoreCheck(records(pass), undefined, NOW);
-  assert.deepEqual([unknownUid.status, unknownUid.passAt, unknownUid.issue], ['unknown', null, 'cluster']);
+  assert.deepEqual([unknownUid.status, unknownUid.passAt, unknownUid.issue], ['unknown', null, 'format']);
+  // 마지막 시도가 통과인데 통과 기록이 빠졌으면 기록이 없는 것이 아니다.
+  assert.deepEqual(issue(records(undefined, pass)), ['unknown', null, 'format']);
   assert.deepEqual(issue(records(record('pass', NOW + 60_000))), ['unknown', null, 'future']);
   // 통과가 유효하고 last만 틀리면 통과는 그대로 두고 사유를 남긴다. 틀린 last를 실패로 치지 않는다.
   assert.deepEqual(issue(records(pass, '{bad')), ['verified', NOW - DAY, 'format']);
