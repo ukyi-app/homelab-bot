@@ -6,7 +6,7 @@ import type { EventInput, Scope } from '../src/contracts.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FRONT_TEXT, FrontIntake, mentionCall } from '../src/front-intake.js';
-import { PLAIN_LOOKUPS } from '../src/plain-lookup.js';
+import { ALIVE_TEXT, PLAIN_LOOKUPS } from '../src/plain-lookup.js';
 import { ReadAdapter } from '../src/read.js';
 import type { QueryTemplate } from '../src/read.js';
 import type { WorkerRequest } from '../src/worker.js';
@@ -73,8 +73,7 @@ test('표의 보기는 살아 있는지·배포 상태 둘뿐이고, 배포 상�
   assert.ok(SERVICES.some(s => s.id === template.service && s.namespace === template.namespace));
 });
 
-test('살아 있는지: 표의 표현마다 현관 자신의 고정 답을 답장으로 달고, 조회·모델 호출은 0번이다', async () => {
-  assert.equal(FRONT_TEXT.alive, '살아 있어요. 본체는 아직 연결 전이라 부탁은 받을 수 없어요.');
+test('살아 있는지: 표의 표현마다 현관이 아는 상태(여기서는 연결 기능 꺼짐)의 고정 답을 답장으로 달고, 조회·모델 호출은 0번이다', async () => {
   const intake = new FrontIntake(f.store, f.gate, reader());
   for (const [index, text] of ALIVE.entries()) {
     const message = say(text);
@@ -83,7 +82,7 @@ test('살아 있는지: 표의 표현마다 현관 자신의 고정 답을 답�
     const sent = f.rest.messages.at(-1)!;
     assert.equal(f.rest.messages.length, index + 1, text);
     // 게시자가 끝에 붙이는 발송 표식 줄(-# ref:…) 앞이 답 전체다.
-    assert.equal(sent.body.content.split('\n')[0], FRONT_TEXT.alive, text);
+    assert.equal(sent.body.content.split('\n')[0], ALIVE_TEXT.off, text);
     assert.deepEqual(sent.body.message_reference, { message_id: message.id, fail_if_not_exists: false });
     assert.equal(executes, 0, text);
   }
