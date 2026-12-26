@@ -309,3 +309,13 @@ export async function readCiSnapshot(reader: CiContentReader, target: ChangeTarg
   }
   return { files, workflows, reusable };
 }
+// 게시하는 길이 첫 쓰기 전에 부르는 판정. 다시 해도 같은 거절은 값으로, 다시 하면 될 수 있는 읽기 실패는 던져서 준다.
+export async function judgeCi(reader: CiContentReader, target: ChangeTarget, leaves: readonly { path: string; mode: string; blobSha: string }[], policy: CiPolicy): Promise<CiResult> {
+  let snapshot: CiSnapshot | null;
+  try { snapshot = await readCiSnapshot(reader, target, leaves, policy); }
+  catch (error) {
+    if (error instanceof Error && error.message === 'ci_workflow_mode') return { ok: false, reason: 'ci_workflow_mode' };
+    throw error;
+  }
+  return snapshot ? evaluateCi(snapshot, policy) : { ok: false, reason: 'ci_unreadable' };
+}

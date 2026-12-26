@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { CHANGE_AMENDMENT, ChangeBriefSchema, CommandIdSchema, EvidenceBundleSchema, GenerationSchema, PublicMetadataSchema, ProvenanceLabelSchema, REVIEW_RISK_CATEGORIES, ChangeIdSchema, changeIdPrefix, labelAllowsAuthorInput, parseChangeBranch, propagateLabel } from './change-contracts.js';
-import type { AmendmentKey, ArtifactFile, ChangeBrief, ChangeKey, ChangeNote, EvidenceBundle, ProvenanceLabel, PublicMetadata } from './change-contracts.js';
+import type { AmendmentKey, ArtifactFile, ChangeBrief, ChangeKey, ChangeNote, EvidenceBundle, ProvenanceLabel, PublicMetadata, WriterPullSnapshot } from './change-contracts.js';
 import { CHANGE_NOTE_LIMITS, ChangeNoteSchema } from './task-contracts.js';
 import type { Database } from './database.js';
 import type { PublicScan } from './outbound.js';
@@ -202,6 +202,12 @@ export function renderGuidance(input: GuidanceInput, scan: ScanPolicy & { identi
   if (reason) return { ok: false, reason };
   return { ok: true, body, comments, outside };
 }
+
+// ---- PR 대조 ----
+
+// 이 PR이 봇이 검사해 올린 바로 그 커밋을 싣고 있는가. 브랜치 이름과 작성자가 같아도 커밋이 다르면 검사하지 않은 내용이 들어 있다.
+export const pullCarries = (pull: WriterPullSnapshot, expected: { repoId: number; authorId: number; headBranch: string; headSha: string }): boolean =>
+  pull.repoId === expected.repoId && pull.authorId === expected.authorId && pull.headBranch === expected.headBranch && pull.headSha === expected.headSha;
 
 // ---- 공개 payload 검사 ----
 
