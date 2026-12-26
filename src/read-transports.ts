@@ -30,7 +30,7 @@ async function limited(response: Response, limit = RESPONSE_LIMIT_BYTES): Promis
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
-async function call(send: typeof fetch, url: string, init: RequestInit & { dispatcher?: Agent }): Promise<unknown> {
+export async function call(send: typeof fetch, url: string, init: RequestInit & { dispatcher?: Agent }): Promise<unknown> {
   const response = await send(url, { ...init, redirect: 'error' });
   if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error(`read_http_${response.status}`); }
   return limited(response);
@@ -106,6 +106,34 @@ export function grafanaTransport(options: { base: string; token: string; datasou
     const shown = lines.slice(0, Math.max(0, request.limit - 1));
     return encodeObservation(request.to, [{ value: shown.length }, ...shown.map(line => ({ text: line }))], request);
   } };
+}
+
+// 라벨이 필요한 메트릭 instant 질의. 위 transport의 응답은 저장·게시되는 관측이라 라벨을 버리지만, 여기서는 부르는 쪽이 아는 라벨만 골라 쓴다.
+const SeriesFrame = z.object({
+  schema: z.object({ fields: z.array(z.object({ type: z.string().optional(), labels: z.record(z.string(), z.string()).nullish() })) }),
+  data: z.object({ values: z.array(z.array(z.unknown())) }),
+});
+const SeriesResponse = z.object({ results: z.object({ A: z.object({ status: z.number().optional(), error: z.string().optional(),
+  frames: z.array(SeriesFrame).optional() }) }) });
+export interface Series { labels: Record<string, string>; value: number }
+export type SeriesReader = (request: { datasource: string; query: string; from: number; to: number; signal: AbortSignal }) => Promise<Series[]>;
+export function grafanaSeries(options: { base: string; token: string; send?: typeof fetch }): SeriesReader {
+  const send = options.send ?? fetch;
+  const base = options.base.replace(/\/$/, '');
+  return async ({ datasource, query, from, to, signal }) => {
+    const { A } = SeriesResponse.parse(await call(send, `${base}/api/ds/query`, { method: 'POST', signal,
+      headers: { authorization: bearer(options.token), 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ from: String(from), to: String(to), queries: [{ refId: 'A', datasource: { uid: datasource }, expr: query,
+        instant: true, range: false, format: 'time_series' }] }) })).results;
+    if (A.error || (A.status !== undefined && A.status >= 400)) throw new Error('grafana_query_failed');
+    return (A.frames ?? []).flatMap(frame => frame.schema.fields.flatMap((field, index) => {
+      const values = frame.data.values[index] ?? [];
+      if (field.type !== 'number' || !values.length) return [];
+      const value = values.at(-1);
+      if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('unexpected_metric');
+      return [{ labels: field.labels ?? {}, value }];
+    }));
+  };
 }
 
 const Workload = z.object({ metadata: z.object({ name: z.string(), namespace: z.string(), generation: z.number().int().optional() }),

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, rm } from 'node:fs/promises';
-import { BRIEFING_TEXT } from '../src/briefing.js';
+import { BRIEFING_TEXT } from '../src/daily-note.js';
 import { COMMAND_DEFINITIONS, MEMORY_COMMANDS, MEMORY_COMMAND_DEFINITIONS, commandDefinitions } from '../src/commands.js';
 import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';

@@ -61,6 +61,27 @@ test('T20 기동 [원장 꺼짐] MEMORY_LEDGER_DIR이 없으면 원장·기억·
   assert.equal((await database.db.query('SELECT 1 FROM deletion_ledger_generation')).rows.length, 0);
 });
 
+test('T20 기동 [하루 글 꺼짐] BRIEFING_TIME이 없으면 원장이 켜져 있어도 PR·경보·관측을 읽지 않고 글도 회차도 만들지 않음', async () => {
+  const trace = new Trace();
+  await pendingAlert(database.db);
+  const { dir } = await ledgerDir();
+  const urls: string[] = [];
+  let observed = 0;
+  const { publisher, rest } = await start(trace, { dir, probe: probeAt(dir, trace), deps: {
+    send: async url => { urls.push(String(url)); throw new Error('fixture_offline'); },
+    observations: [{ id: 'fixture', label: '백업', kind: 'backup', read: async () => { observed++; throw new Error('unused'); } }] } });
+  await waitFor(() => rest.sent.length === 1);
+  // tick 주기(100ms)를 여러 번 지나도 그대로다.
+  await sleep(400);
+  assert.equal(observed, 0);
+  assert.deepEqual(urls.filter(url => url.includes('api.github.com') || url.includes('/api/ds/query')), []);
+  for (const table of ['schedules', 'briefing_runs', 'briefing_copies', 'briefing_observations']) {
+    assert.equal((await database.db.query(`SELECT 1 FROM ${table}`)).rows.length, 0, table);
+  }
+  assert.equal(rest.sent.length, 1);
+  assert.equal(await metric(publisher, 'homelab_bot_briefing_enabled'), 0);
+});
+
 test('T20 기동 [장벽 순서] 원장 열기 → 재적용 → ensure → 첫 tick이 끝나기 전에는 게시자가 아무것도 보내지 않고, 지난 회차 브리핑은 첫 tick이 막음', async () => {
   const trace = new Trace();
   const time = briefingTime();
@@ -86,7 +107,7 @@ test('T20 기동 [장벽 순서] 원장 열기 → 재적용 → ensure → 첫 
   await sleep(300);
   assert.equal(rest.sent.length, 2);
   assert.equal(rest.sent.filter(s => s.content.includes('fixture-alert')).length, 1);
-  assert.equal(rest.sent.filter(s => s.content.includes('■')).length, 1, '브리핑은 오늘 회차 하나만');
+  assert.equal(rest.sent.filter(s => s.content.includes('→ ')).length, 1, '브리핑은 오늘 회차 하나만');
   const runs = (await database.db.query<{ state: string; reason: string | null }>('SELECT state,reason FROM briefing_runs ORDER BY slot_at')).rows;
   assert.deepEqual(runs.map(r => [r.state, r.reason]), [['missed', 'superseded_by_later_slot'], ['enqueued', null]]);
   assert.deepEqual(await ledgerState(publisher), ['ready']);
@@ -102,10 +123,9 @@ test('T20 기동 [원장 열기 실패] 표식이 없으면(missing) 기억은 �
   const { dir, marker } = await ledgerDir({ marker: false });
   const probe = probeAt(dir, trace);
   const { publisher, rest } = await start(trace, { dir, probe, briefing: time });
-  // 기억이 든 사본은 막고, 그 회차는 기억 없이 다시 작성돼(revision r1) 나간다. 기억 칸은 미확인이다.
+  // 기억이 든 사본은 막고, 그 회차는 기억 없이 다시 작성돼(revision r1) 나간다.
   await waitFor(() => rest.sent.length === 2);
   assert.equal(rest.sent.filter(s => s.content.includes('fixture-alert')).length, 1);
-  assert.match(rest.sent.find(s => s.content.includes('■'))!.content, /삭제 원장 재적용 전이라 조회하지 않음 · 미확인/);
   assert.deepEqual(await outboxState(database.db, `${withMemory}:r1`), ['sent']);
   const closed = trace.events.find(e => e.name === 'memory_closed')!;
   assert.deepEqual([closed.detail?.reason, closed.detail?.stage], ['deletion_ledger_missing', 'open']);

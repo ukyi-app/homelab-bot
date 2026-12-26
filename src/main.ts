@@ -8,8 +8,10 @@ import { alertContext } from './alert-threads.js';
 import { AlertIngress } from './alerts.js';
 import { presenceOf, showAway } from './away.js';
 import { BriefingScheduler } from './briefing.js';
-import type { ObservationSource } from './briefing.js';
+import type { BriefingSources, ObservationSource } from './briefing.js';
+import { alertSource } from './briefing-alerts.js';
 import { briefingSources } from './briefing-observations.js';
+import { pullSources } from './briefing-pulls.js';
 import { ARGOCD_APPLICATIONS, GRAFANA_DATASOURCES, SERVICES, TEMPLATES } from './catalog.js';
 import { ClaudeTaskBridge } from './claude-task-bridge.js';
 import { assembleChange, assembleChangeReview, changeCommandHandler, changePrecondition, guardedTaskCommands, workerRouteAnswers } from './change-assembly.js';
@@ -63,7 +65,7 @@ import type { OliveLinkPorts } from './olive-link.js';
 import { loadOliveLinkMaterial } from './olive-link-config.js';
 import { PolicyGate } from './policy.js';
 import { ReadAdapter } from './read.js';
-import { SERVICE_ACCOUNT, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
+import { SERVICE_ACCOUNT, grafanaSeries, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
 import { repositoryBaseReader } from './repository-base.js';
 import { githubReviewIO, policyRepositories } from './github-review-io.js';
 import type { GitHubAppCredentials } from './github-app.js';
@@ -329,12 +331,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     // 인증서는 /read와 같은 Grafana transport·자격·메트릭 datasource를 쓴다. 설정이 비면 인증서 원본을 만들지 않는다.
     const metrics = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
     const certificates = config.grafana.url && config.grafana.token && metrics ? { transport: grafana, datasource: metrics } : undefined;
-    const observations: ObservationSource[] = deps.observations
-      ?? briefingSources({ kubernetes, certificates }, now, config.briefing?.timezone);
-    const briefing = new BriefingScheduler(store, gate, memory, observations,
-      { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null, colleague: config.colleagueEnabled === true },
-      { gate: () => taskGate.open ? { open: true, routed: taskIntake.routed, intakeOpen: taskIntake.open } : taskGate,
-        ...(external ? { externalConnections: () => external.links.activeCount() } : {}) });
+    const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, certificates }, now), pulls: pullSources(send),
+      alerts: certificates && alertSource({ series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource: certificates.datasource }) };
+    const briefing = new BriefingScheduler(store, gate, sources,
+      { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
   })() : undefined;
   let briefingEnabled = false;
