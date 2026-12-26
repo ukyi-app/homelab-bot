@@ -140,6 +140,8 @@ export class BriefingScheduler {
     return { blocked: blocked.size, started: started.size };
   }
   async tick(): Promise<BriefingOutcome> {
+    // 예약 행은 DB를 같이 쓰는 봇이 함께 본다. 시각이 없는 봇이 다른 봇의 회차를 자기 원본으로 닫지 않게 한다.
+    if (!validTime(this.config.time) || !validZone(this.config.timezone)) return 'idle';
     const claim = await this.claim();
     return claim ? this.compose(claim) : 'idle';
   }

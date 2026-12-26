@@ -142,6 +142,19 @@ test('하루 글: 줄마다 다섯 개까지 적고 나머지는 수로, 글 배
   assert.deepEqual([long.check, long.text], [1, '→ 밤사이: 서버 디스크 부족 경보가 밤새 울리고 있어요.']);
 });
 
+test('하루 글: 시각이 없거나 틀린 봇은 같은 DB의 다른 봇이 켜 둔 회차를 읽지도 닫지도 않음', async () => {
+  const off = fine(), on = fine();
+  on.pulls.homelab = [{ number: 1, title: '열린 PR', openedAt: SLOT }];
+  const bad: BriefingConfig[] = [{ time: null, timezone: null }, { time: '25:00', timezone: ZONE }, { time: '08:50', timezone: 'Mars/Base' }];
+  const idle = [];
+  for (const config of bad) idle.push(await start(off, config));
+  const enabled = await start(on);
+  at(SLOT);
+  for (const scheduler of idle) assert.equal(await scheduler.tick(), 'idle');
+  assert.deepEqual([off.reads, await runs()], [0, []]);
+  assert.equal(await enabled.tick(), 'enqueued');
+});
+
 // --- 밤사이 경보 원본 ---
 const FROM = SLOT - BRIEFING.nightMs;
 const sample = (alertname: string, severity: string, edge: 'first' | 'last', ts: number): Series => ({ labels: { alertname, severity, edge }, value: ts / 1000 });
