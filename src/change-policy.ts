@@ -57,21 +57,24 @@ const PROTECTED_NAMES = new Set(['agents.md', 'claude.md', 'codeowners', '.gitmo
   '.npmrc', '.pypirc', '.netrc', '.git-credentials', '.dockercfg', 'credentials', 'credentials.json', 'auth.json', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'kubeconfig']);
 const PROTECTED_NAME_PATTERNS = [/^\.gitleaks/, /^\.env(\.|$)/, /\.(pem|key|p12|pfx|jks|keystore)$/, /^service-account.*\.json$/, /^secrets?\.ya?ml$/];
 const fold = (path: string) => path.normalize('NFKC').toLowerCase();
-// 저장소마다 더하는 보호 디렉터리다(소문자, 그 아래 전부). homelab은 올리브의 한계를 정하는 선언이 앱 선언과 한 저장소에 있어 디렉터리로 가른다.
+// 저장소마다 더하는 보호 경로다(소문자, 뿌리 기준). 디렉터리면 그 아래 전부, 파일이면 그 파일이다.
+// homelab은 올리브의 한계를 정하는 선언이 앱 선언과 한 저장소에 있어 경로로 가른다.
 // platform/root는 올리브 값이 다른 구성 요소의 값과 한 파일에 섞여 있어 디렉터리째 막는다.
-const REPOSITORY_PROTECTED_DIRS: ReadonlyMap<string, readonly string[]> = new Map([
+// 함정: 이름을 적은 경로만 막는다. homelab에 올리브의 한계를 정하는 폴더나 뿌리 설정 파일이 새로 생기면 여기에 더해야 한다.
+const REPOSITORY_PROTECTED_PATHS: ReadonlyMap<string, readonly string[]> = new Map([
   ['ukyi-app/homelab', Object.freeze([
-    'platform/olive', 'platform/olive-o10m', 'platform/sandbox', 'platform/root', 'platform/bot-slot', 'platform/external-secrets',
-    'apps/homelab-bot', 'data/homelab-bot', 'infra', 'tools/ci', 'tools/deploy-merge',
+    ...['olive', 'olive-o10m', 'sandbox', 'root', 'bot-slot', 'external-secrets', 'charts', 'argocd', 'appsets', 'namespaces', 'observability'].map(name => `platform/${name}`),
+    'apps/homelab-bot', 'data/homelab-bot', 'infra', 'host', 'tools', 'cli',
+    'package.json', 'bun.lock', 'bunfig.toml', 'renovate.json', '.tool-versions', '.gitignore',
   ])],
 ]);
 // 저장소를 모르면(null) 모든 저장소의 목록으로 본다. 모른다는 이유로 좁아지지 않는다.
-const repositoryDirs = (repository: string | null): readonly string[] =>
-  repository === null ? [...REPOSITORY_PROTECTED_DIRS.values()].flat() : REPOSITORY_PROTECTED_DIRS.get(repositoryKey(repository)) ?? [];
+const repositoryPaths = (repository: string | null): readonly string[] =>
+  repository === null ? [...REPOSITORY_PROTECTED_PATHS.values()].flat() : REPOSITORY_PROTECTED_PATHS.get(repositoryKey(repository)) ?? [];
 // 게시 전 검사, writer, 자체 리뷰가 모두 이 함수로 판정한다. repository를 필수로 받아 저장소 목록을 빠뜨린 호출이 컴파일되지 않게 한다.
 export function isProtectedPath(path: string, repository: string | null): boolean {
   const folded = fold(path);
-  return isCommonProtected(path) || repositoryDirs(repository).some(dir => folded === dir || folded.startsWith(`${dir}/`));
+  return isCommonProtected(path) || repositoryPaths(repository).some(item => folded === item || folded.startsWith(`${item}/`));
 }
 function isCommonProtected(path: string): boolean {
   const segments = fold(path).split('/');
@@ -128,7 +131,7 @@ export const pathAllowed = (policy: CompiledPathPolicy, path: string): boolean =
 // task 계약의 allowedPaths·forbiddenPaths로 내린다. 게시 서버의 최종 검사가 원래 의미로 다시 본다.
 export function taskPathRules(policy: CompiledPathPolicy, repository: string): { allowedPaths: string[]; forbiddenPaths: string[] } {
   return { allowedPaths: policy.allowed.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix),
-    forbiddenPaths: [...policy.denied.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix), ...COMMON_DENY_SUMMARY, ...repositoryDirs(repository)] };
+    forbiddenPaths: [...policy.denied.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix), ...COMMON_DENY_SUMMARY, ...repositoryPaths(repository)] };
 }
 
 // RUNTIME_POLICIES의 change.repositories 한 항목이다. B5가 policy.ts에서 이 스키마로 읽는다.

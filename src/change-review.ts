@@ -433,7 +433,7 @@ export function selfFixable(receipt: ReviewReceipt): boolean {
 }
 // 모델 지적 없이 코드가 정한 P0·P1의 고정 설명이다. 모델 문장이 아니다.
 const CODE_FINDINGS: Readonly<Record<string, string>> = Object.freeze({
-  protected_path_changed: '보호 경로(.github, 지침·보안 설정 파일, 저장소별 보호 디렉터리)를 바꿨다',
+  protected_path_changed: '보호 경로(.github, 지침·보안 설정 파일, 저장소별 보호 경로)를 바꿨다',
   goal_not_met: '변경이 목표를 채우지 못했다',
   acceptance_not_met: '채우지 못한 인수 조건이 있다',
 });

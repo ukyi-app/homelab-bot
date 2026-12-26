@@ -26,7 +26,7 @@ test('C31 고치기 발견: P0·P1 모델 지적만 고르고, 모델 지적 없
   const found = blockingFindings(receipt, output([finding('P0', '빈 입력 예외'), finding('P2', '이름 모호')]));
   assert.deepEqual(found.map(item => [item.priority, item.code, item.title, item.location]), [
     ['P0', 'logic_error', '빈 입력 예외', { path: 'src/new.ts', line: 3 }],
-    ['P0', 'protected_path_changed', '보호 경로(.github, 지침·보안 설정 파일, 저장소별 보호 디렉터리)를 바꿨다', null],
+    ['P0', 'protected_path_changed', '보호 경로(.github, 지침·보안 설정 파일, 저장소별 보호 경로)를 바꿨다', null],
   ]);
   // 리뷰 원문이 보존 정리로 지워졌으면 코드 판정만 남는다.
   assert.deepEqual(blockingFindings(receipt, null).map(item => item.code), ['logic_error', 'protected_path_changed']);

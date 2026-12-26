@@ -1946,7 +1946,7 @@ writer의 `PATCH git/refs`는 위의 변경 브랜치 fast-forward 한 줄뿐이
 
 **정책 컴파일.** `compilePathPolicy`가 한 곳에서 glob을 컴파일한다. 받는 모양은 `디렉터리/**`(그 아래 전부, 디렉터리 자체는 아님)와 정확한 파일 경로 둘뿐이고, `*`·`?`·`{}`·`[]`·`!`, `**` 단독, 공통 거부와 겹치는 허용은 컴파일 실패다. 허용은 글자 그대로, 금지와 공통 거부는 NFKC·소문자로 접어 비교한다. 작업 정책은 prefix 비교라 뜻이 달라, `taskPathRules`가 `src/**`→`src`로 내리고 최종 판정은 게시 서버가 원래 의미로 다시 한다. 저장소 정책과 brief 규칙을 교차 적용한다.
 
-**보호 경로.** 게시 전 검사, writer, 자체 리뷰가 모두 `isProtectedPath` 하나로 판정한다. 어느 저장소에나 적용하는 공통 거부에 저장소별 보호 디렉터리(`REPOSITORY_PROTECTED_DIRS`)를 더한다. 저장소를 모르면 모든 저장소의 목록을 적용한다. 공통 거부와 겹치는 허용은 컴파일 실패지만, 저장소별 디렉터리와 겹치는 허용(`platform/**` 등)은 컴파일되고 그 안의 변경만 `protected_path`로 막힌다.
+**보호 경로.** 게시 전 검사, writer, 자체 리뷰가 모두 `isProtectedPath` 하나로 판정한다. 어느 저장소에나 적용하는 공통 거부에 저장소별 보호 경로(`REPOSITORY_PROTECTED_PATHS`, 디렉터리와 뿌리 파일)를 더한다. 목록에 이름을 적은 경로만 막으므로, 그 저장소에 새로 생긴 폴더는 목록에 더해야 보호된다. 저장소를 모르면 모든 저장소의 목록을 적용한다. 공통 거부와 겹치는 허용은 컴파일 실패지만, 저장소별 경로와 겹치는 허용(`platform/**` 등)은 컴파일되고 그 안의 변경만 `protected_path`로 막힌다.
 
 **첫 blob 전 검사 순서.** 정책·승인·artifact 대조(네트워크 없음) → base head = B → commit B의 tree = T0 → T0 잎 읽기 → `inspectCandidate` → `scanPublicPayload` → CI 판정 → 브랜치 head 대조. `inspectCandidate`는 T0 잎을 다시 해시해 빠진 잎이 없음을 입증하고, manifest의 kind를 T0와 대조하고, T1을 계산하고, 경로 비정규·충돌을 거부한 뒤 보호 경로와 허용 목록을 보고 바이트를 대조한다. 결과로 나온 계획으로만 blob·tree를 보낸다.
 

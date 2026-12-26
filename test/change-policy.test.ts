@@ -238,16 +238,17 @@ test('T19 B3 정책: 작업 정책 prefix는 한 곳에서 컴파일하고 가�
   });
   assert.ok(COMMON_DENY_SUMMARY.includes('.github'));
   assert.ok(COMMON_DENY_SUMMARY.includes('AGENTS.md'));
-  // 작성 모델도 저장소별 보호 디렉터리를 알고 시작한다. 모르면 게시에서 반드시 막힐 결과를 만든다.
-  assert.deepEqual(taskPathRules(smokePolicy(), HOMELAB).forbiddenPaths, [...COMMON_DENY_SUMMARY, ...HOMELAB_DIRS]);
+  // 작성 모델도 저장소별 보호 경로를 알고 시작한다. 모르면 게시에서 반드시 막힐 결과를 만든다.
+  assert.deepEqual([...taskPathRules(smokePolicy(), HOMELAB).forbiddenPaths].sort(), [...COMMON_DENY_SUMMARY, ...HOMELAB_DIRS, ...HOMELAB_FILES].sort());
 });
 
 // homelab에서 올리브의 한계를 정하는 자리다. 구현의 목록을 가져다 쓰면 줄이 빠져도 함께 줄어 통과하므로 여기 따로 적는다.
 const HOMELAB = 'ukyi-app/homelab';
 const HOMELAB_DIRS = ['platform/olive', 'platform/olive-o10m', 'platform/sandbox', 'platform/root', 'platform/bot-slot', 'platform/external-secrets',
-  'apps/homelab-bot', 'data/homelab-bot', 'infra', 'tools/ci', 'tools/deploy-merge'];
+  'platform/charts', 'platform/argocd', 'platform/appsets', 'platform/namespaces', 'platform/observability', 'apps/homelab-bot', 'data/homelab-bot', 'infra', 'host', 'tools', 'cli'];
+const HOMELAB_FILES = ['package.json', 'bun.lock', 'bunfig.toml', 'renovate.json', '.tool-versions', '.gitignore'];
 const wide = (): CompiledPathPolicy[] => {
-  const compiled = compilePathPolicy(['platform/**', 'apps/**', 'data/**', 'infra/**', 'tools/**', 'docs/**', 'Infra/**', 'PLATFORM/**'], []);
+  const compiled = compilePathPolicy(['platform/**', 'apps/**', 'data/**', 'infra/**', 'host/**', 'tools/**', 'cli/**', 'docs/**', 'Infra/**', 'PLATFORM/**', ...HOMELAB_FILES], []);
   assert.equal(compiled.ok, true);
   return [(compiled as { ok: true; policy: CompiledPathPolicy }).policy];
 };
@@ -267,15 +268,29 @@ for (const dir of HOMELAB_DIRS) {
   });
 }
 
+for (const path of HOMELAB_FILES) {
+  test(`homelab 보호 경로: 뿌리의 ${path}는 추가·수정·삭제·이름 바꾸기 모두 거절하고 다른 폴더의 같은 이름은 막지 않는다`, () => {
+    const without = [...baseLeaves().filter(item => item.path !== path), leaf('docs/note.md', 'n\n')];
+    const options = { base: baseOf([...without, leaf(path, 'a\n')]), policies: wide(), repository: HOMELAB };
+    rejected(inspect([{ path, kind: 'added' }], { ...options, base: baseOf(without) }), 'protected_path');
+    rejected(inspect([{ path, kind: 'modified' }], options), 'protected_path');
+    rejected(inspect([{ path, kind: 'deleted' }], options), 'protected_path');
+    rejected(inspect([{ path, kind: 'deleted' }, { path: 'docs/moved.txt', kind: 'added', content: 'a\n' }], options), 'protected_path');
+    assert.equal(isProtectedPath(path.toUpperCase(), HOMELAB), true);
+    assert.equal(isProtectedPath(path, 'ukyi-app/homelab-smoke'), false);
+    assert.equal(inspect([{ path: `apps/ice-escape/${path}`, kind: 'added' }], options).ok, true);
+  });
+}
+
 test('homelab 보호 경로: 대소문자·호환 문자·저장소 이름 표기로 비껴가지 못한다', () => {
   for (const dir of HOMELAB_DIRS) {
-    for (const path of [`${dir.toUpperCase()}/x.yaml`, `${dir}/x.yaml`.replace(/[ao]/, letter => String.fromCharCode(letter.charCodeAt(0) + 0xfee0)), dir]) assert.equal(isProtectedPath(path, HOMELAB), true, path);
+    for (const path of [`${dir.toUpperCase()}/x.yaml`, `${dir}/x.yaml`.replace(/[a-z]/, letter => String.fromCharCode(letter.charCodeAt(0) + 0xfee0)), dir]) assert.equal(isProtectedPath(path, HOMELAB), true, path);
     for (const repository of ['Ukyi-App/HomeLab', 'ukyi-app/homelab.git', 'ukyi-app/homelab.', ' ukyi-app/homelab ', null]) assert.equal(isProtectedPath(`${dir}/x.yaml`, repository), true, String(repository));
   }
 });
 
 test('homelab 보호 경로: 이웃 경로와 다른 저장소의 같은 이름은 막지 않는다', () => {
-  for (const path of ['platform/olive-notes/x.yaml', 'platform/adguard/values.yaml', 'apps/ice-escape/values.yaml', 'tools/ci.md', 'tools/tf-github.sh', 'docs/infra/x.md', 'infrastructure/x']) {
+  for (const path of ['platform/olive-notes/x.yaml', 'platform/adguard/values.yaml', 'platform/charts.md', 'apps/ice-escape/values.yaml', 'docs/infra/x.md', 'docs/tools/x.md', 'infrastructure/x', 'hosts/x', 'tools.md', 'client/x', 'package.json5', 'README.md']) {
     assert.equal(isProtectedPath(path, HOMELAB), false, path);
   }
   for (const dir of HOMELAB_DIRS) for (const repository of ['ukyi-app/homelab-smoke', 'fixture-org/homelab']) assert.equal(isProtectedPath(`${dir}/x.yaml`, repository), false, `${repository} ${dir}`);
