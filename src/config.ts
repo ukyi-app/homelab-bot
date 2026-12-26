@@ -70,6 +70,8 @@ export interface PublisherConfig {
   frontHistory?: { replies: boolean } | null;
   // 새 입력을 적는 판(front-raw-bytes.ts). 없으면 1이다. 올리브의 감독과 본체가 모두 판 2를 받은 뒤에만 켠다. 링크를 켰을 때만 읽는다.
   frontInputVersion?: 2;
+  // 확인 카드에 대한 말("올려", "취소")을 현관이 받는 스위치. 없으면 꺼짐이고 그 말은 보통 말이다. 링크를 켰을 때만 읽는다.
+  frontApproval?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -128,6 +130,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
   const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
+  const frontApproval = oliveLink ? frontApprovalConfig(env, problems) : undefined;
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -136,7 +139,8 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}) };
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}),
+    ...(frontApproval ? { frontApproval } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -153,6 +157,11 @@ function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig[
   const raw = env.FRONT_INPUT_VERSION;
   if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
   return raw === '2' ? 2 : undefined;
+}
+function frontApprovalConfig(env: Env, problems: string[]): PublisherConfig['frontApproval'] {
+  const raw = env.FRONT_APPROVAL;
+  if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_APPROVAL(invalid)');
+  return raw === 'on' ? true : undefined;
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
   const mode = alertThreadsMode(env);
