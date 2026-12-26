@@ -114,7 +114,7 @@ test('이관 034 칸 목록: 두 표의 칸이 정확히 이것뿐이다(답 글
   const columns = async (table: string) => (await d.query<{ c: string }>(`SELECT column_name AS c FROM information_schema.columns WHERE table_name='${table}' ORDER BY ordinal_position`)).rows.map(r => r.c);
   assert.deepEqual(await columns('front_output_jobs'), ['job_id', 'action', 'request_digest', 'input_job_id', 'candidate_digest', 'purpose', 'stop_generation',
     'execution_generation', 'received_at', 'deadline_at', 'page_count', 'next_attempt_at', 'attempts', 'retry_reason', 'retry_count', 'state', 'outcome', 'refusal',
-    'settled_at', 'publish_repo', 'pr_number']);
+    'settled_at', 'publish_repo', 'pr_number', 'run_id', 'lease_until', 'pull_started_at', 'head_sha']);
   assert.deepEqual(await columns('front_reply_pages'), ['job_id', 'page_index', 'delivery_key', 'page_digest', 'state', 'attempt', 'lease_token', 'lease_until',
     'dispatch_started', 'sent_digest', 'external_id', 'available_at', 'reconcile_after', 'pause_reason', 'pause_count', 'created_at']);
   // 글자를 담을 수 있는 칸은 모두 꼴 CHECK(낱말·16진·숫자·UUID)가 있다: 자유 글이 들어갈 칸이 없다.

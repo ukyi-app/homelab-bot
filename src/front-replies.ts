@@ -82,11 +82,11 @@ export class FrontReplies {
       const reply = action === 'reply_candidate';
       const addressed = reply || (publish && plan.state === 'open');
       const inserted = (await tx.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,'
-        + 'execution_generation,received_at,deadline_at,next_attempt_at,state,outcome,refusal,settled_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)'
+        + 'execution_generation,received_at,deadline_at,next_attempt_at,state,outcome,refusal,settled_at,run_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)'
         + ' ON CONFLICT (job_id) DO NOTHING RETURNING job_id',
       [job.job_id, action, job.request_digest, addressed ? body.input_job_id : null, addressed ? body.candidate_digest : null, reply ? body.purpose : null,
         body.stop_generation, body.execution_generation, now, plan.deadline, addressed ? now : null, plan.state,
-        plan.state === 'confirmed' ? plan.outcome : null, plan.state === 'confirmed' ? plan.refusal : null, plan.state === 'confirmed' ? now : null])).rows;
+        plan.state === 'confirmed' ? plan.outcome : null, plan.state === 'confirmed' ? plan.refusal : null, plan.state === 'confirmed' ? now : null, addressed && !reply ? body.run_id : null])).rows;
       if (inserted.length === 0) {
         // 다른 세션이 같은 job_id를 먼저 적었다. 그 행으로 같은 판정을 한다.
         const raced = await readRow(tx, job.job_id);
@@ -127,7 +127,8 @@ export class FrontReplies {
     const input = typeof body.input_job_id === 'string' ? await inputById(tx, body.input_job_id) : undefined;
     if (input === null) throw new Error('input_row_malformed');
     if (input === undefined) return { state: 'confirmed', outcome: 'not_posted', refusal: 'unknown_input', deadline: null };
-    return { state: 'open', deadline: Math.min(input.expiresAt, now + PUBLICATION_WINDOW_MS) };
+    // 원문의 만료로 당기지 않는다. 감독은 원문이 만료된 뒤에도 후보의 내용을 준다.
+    return { state: 'open', deadline: now + PUBLICATION_WINDOW_MS };
   }
 
   // 답 글을 열어 둘지, 받자마자 거절로 확정할지. 033의 그 입력을 같은 트랜잭션에서 읽는다(정지 원장 잠금은 잡지 않는다).
