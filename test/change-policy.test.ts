@@ -245,7 +245,8 @@ test('T19 B3 정책: 작업 정책 prefix는 한 곳에서 컴파일하고 가�
 // homelab에서 올리브의 한계를 정하는 자리다. 구현의 목록을 가져다 쓰면 줄이 빠져도 함께 줄어 통과하므로 여기 따로 적는다.
 const HOMELAB = 'ukyi-app/homelab';
 const HOMELAB_DIRS = ['platform/olive', 'platform/olive-o10m', 'platform/sandbox', 'platform/root', 'platform/bot-slot', 'platform/external-secrets',
-  'platform/charts', 'platform/argocd', 'platform/appsets', 'platform/namespaces', 'platform/observability', 'apps/homelab-bot', 'data/homelab-bot', 'infra', 'host', 'tools', 'cli'];
+  'platform/charts', 'platform/argocd', 'platform/appsets', 'platform/namespaces', 'platform/observability', 'platform/cnpg', 'platform/cloudflared', 'platform/tailscale',
+  'apps/homelab-bot', 'data/homelab-bot', 'infra', 'host', 'tools', 'cli'];
 const HOMELAB_FILES = ['package.json', 'bun.lock', 'bunfig.toml', 'renovate.json', '.tool-versions', '.gitignore'];
 const wide = (): CompiledPathPolicy[] => {
   const compiled = compilePathPolicy(['platform/**', 'apps/**', 'data/**', 'infra/**', 'host/**', 'tools/**', 'cli/**', 'docs/**', 'Infra/**', 'PLATFORM/**', ...HOMELAB_FILES], []);

@@ -63,7 +63,7 @@ const fold = (path: string) => path.normalize('NFKC').toLowerCase();
 // 함정: 이름을 적은 경로만 막는다. homelab에 올리브의 한계를 정하는 폴더나 뿌리 설정 파일이 새로 생기면 여기에 더해야 한다.
 const REPOSITORY_PROTECTED_PATHS: ReadonlyMap<string, readonly string[]> = new Map([
   ['ukyi-app/homelab', Object.freeze([
-    ...['olive', 'olive-o10m', 'sandbox', 'root', 'bot-slot', 'external-secrets', 'charts', 'argocd', 'appsets', 'namespaces', 'observability'].map(name => `platform/${name}`),
+    ...['olive', 'olive-o10m', 'sandbox', 'root', 'bot-slot', 'external-secrets', 'charts', 'argocd', 'appsets', 'namespaces', 'observability', 'cnpg', 'cloudflared', 'tailscale'].map(name => `platform/${name}`),
     'apps/homelab-bot', 'data/homelab-bot', 'infra', 'host', 'tools', 'cli',
     'package.json', 'bun.lock', 'bunfig.toml', 'renovate.json', '.tool-versions', '.gitignore',
   ])],
