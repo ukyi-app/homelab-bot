@@ -21,6 +21,7 @@ import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import { intakeOpen, readStopLedger } from '../src/stop-ledger.js';
 import { fixture, localDatabase } from './helpers.js';
+import { Trace, boot, breakable, publisherConfig, waitFor } from './t20-harness.js';
 
 // 확인 카드의 승인: AC-24의 예, 이번 메시지의 ID로만, "취소"가 겹칠 때, 카드의 글, 꺼진 봇, 이관 038.
 const opened: PGlite[] = [];
@@ -417,7 +418,7 @@ test('이미 보통 부탁이나 취소로 처리한 메시지는 카드가 확�
 // ---- 처음 온 글로만 승인한다
 
 const IGNORED = { outcome: 'ignored' };
-// 끈 봇의 기동(main.ts의 barrier)이 하는 일이다. 진입점이 이것을 부르는지는 publisher-main.test.ts가 본다.
+// 끈 봇이 Discord에 붙기 전에 하는 일이다. 진입점이 이것을 부르는지는 publisher-main.test.ts가 본다.
 const switchOff = (h: Awaited<ReturnType<typeof open>>) => closeLeftCards(h.db, h.f.now());
 
 test('꺼져 있을 때 무시한 "올려"는 다시 켠 뒤 같은 메시지로 들어와도 승인되지 않고, 끄기 전의 승인도 쓰지 못한다', async () => {
@@ -443,6 +444,31 @@ test('꺼져 있을 때 무시한 "올려"는 다시 켠 뒤 같은 메시지로
   const next = await h.card({ files: ['infra/b.tf'] });
   assert.deepEqual((await h.say('올려')).outcome, word('approved'));
   assert.equal((await h.spend(next)).spent, true);
+});
+
+test('남은 카드를 닫지 못하고 종료된 끈 봇은 Discord에 붙지 않는다. 그사이 쓴 "올려"는 다시 켠 뒤에도 승인되지 않는다', async () => {
+  const h = await open();
+  await h.card();
+  const input = h.message('올려');
+  const broken = breakable(h.db, sql => sql.includes("'switched_off'"), () => new Error('fixture_db_down'));
+  const off = await boot(broken.db, publisherConfig(), new Trace(), { discord: { request: async (_method, path) =>
+    path === '/channels/fixture-thread' ? { id: 'fixture-thread', type: 11, guild_id: GUILD, parent_id: 'fixture-chat' } : [] } });
+  let delivered = false;
+  try {
+    await waitFor(() => broken.state.hits === 1);
+    // 다음 시도(1초 뒤)보다 짧게 기다려, 붙는 봇이면 붙을 틈을 준다.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    if (off.gw.connections.length) {
+      off.gw.dispatch(off.gw.latest, 2, 'MESSAGE_CREATE', { id: input.id, channel_id: 'fixture-thread', guild_id: GUILD, author: { id: OWNER }, type: 0, content: '올려', edited_timestamp: null, mentions: [] });
+      delivered = true;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } finally { await off.close(); }
+  assert.deepEqual(await h.states(), ['waiting']);
+  // 다시 오는 글은 끈 봇이 한 번 받은 글뿐이다. 붙지 않은 봇에는 온 적이 없다.
+  if (delivered) await h.front().receive(input);
+  assert.equal(await h.approved(), 0);
+  assert.equal(off.gw.connections.length, 0);
 });
 
 test('나갔는지 모르는 카드가 만료돼 무시한 "올려"는, 발송이 확정되고 봇의 시계가 되돌아간 뒤 다시 와도 승인되지 않는다', async () => {

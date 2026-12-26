@@ -228,7 +228,7 @@ test('경보 스레드 진입점: 켜면 8081로 온 이름만 있는 경보가 
   assert.equal((posts(/\/messages$/).at(-1)!.body as { message_reference?: { message_id: string } }).message_reference?.message_id, '9101');
 });
 
-test('확인 카드 진입점: 끈 봇은 첫 말을 받기 전에 남은 카드를 닫고 실패하면 다시 한다. 켠 봇은 카드를 그대로 둔다', async () => {
+test('확인 카드 진입점: 끈 봇은 남은 카드를 닫은 뒤에만 Discord에 붙고 실패하면 다시 한다. 남은 카드가 없으면 질의 한 번 뒤 붙는다. 켠 봇은 카드를 그대로 둔다', async () => {
   const job = '00000000-0000-4000-8000-0000000000a1';
   await insertInput(database.db, { messageId: '1', scope: { kind: 'channel', guild: GUILD, channel: CHAT, parent: null }, actorId: OWNER, sourceRef: `front-raw/${job}`,
     sourceDigest: 'a'.repeat(64), receivedAt: 1, stopGeneration: 0 }, 1, job);
@@ -240,15 +240,33 @@ test('확인 카드 진입점: 끈 봇은 첫 말을 받기 전에 남은 카드
   assert.deepEqual(await card(), [{ state: 'waiting', closed_reason: null }]);
   await on.stop();
   rest.calls.length = 0;
-  const asked: string[] = [];
+  const before = gw.connections.length;
+  // 카드 표에 닿은 질의마다, 그 질의가 끝난 때까지 새로 붙은 연결의 수.
+  const asked: number[] = [];
   const db: Database = { transaction: database.db.transaction.bind(database.db), query: async (sql, params) => {
-    if (sql.includes('front_approval_cards')) { asked.push(sql); if (asked.length === 1) throw new Error('fixture_db_down'); }
+    if (!sql.includes('front_approval_cards')) return database.db.query(sql, params);
+    const failed = asked.length === 0;
+    // 닫기와 나란히 붙는 봇이면 그사이 붙는다.
+    await new Promise(resolve => setTimeout(resolve, 200));
+    asked.push(gw.connections.length - before);
+    if (failed) throw new Error('fixture_db_down');
     return database.db.query(sql, params);
   } };
-  await boot({ db });
+  const off = await boot({ db });
+  assert.ok(await waitFor(async () => asked.length === 1));
+  // 닫기를 다시 하는 동안에도 기동은 끝나 있고 준비 상태다.
+  assert.equal((await app(off, '/readyz')).status, 200);
   await ready();
   assert.deepEqual(await card(), [{ state: 'closed', closed_reason: 'switched_off' }]);
+  assert.deepEqual(asked, [0, 0]);
+  await off.stop();
+  rest.calls.length = 0;
+  asked.splice(0, asked.length, 0);
+  const connections = gw.connections.length;
+  await boot({ db });
+  await ready();
   assert.equal(asked.length, 2);
+  assert.equal(gw.connections.length, connections + 1);
 });
 
 test('T16b 진입점(O08 F5): READY 뒤 guild·전역 명령을 모두 빈 목록으로 맞추고, 같으면 다시 쓰지 않음', async () => {
