@@ -166,7 +166,11 @@ const failed = (code: string): Step => code === 'repository_denied' ? refuse('re
 
 // 지금 다루는 행. step은 한 번에 하나만 돈다.
 interface Active {
-  job: OpenJob; channel: ReplyChannel; renewedAt: number;
+  job: OpenJob; channel: ReplyChannel;
+  // 선점을 마지막으로 늘린 때. 지금 선점의 만료는 이 시각에서 LEASE_MS 뒤거나, 쓰기 직전의 허가가 늘렸으면 그보다 늦다.
+  renewedAt: number;
+  // 같은 일의 다른 후보가 만든 PR 가운데 닫힌 것을 읽어 확인한 번호.
+  closed: number[];
   input?: InputJob;
   // 다음 쓰기가 PR 요청이다. 그 확인이 시작을 함께 적는다.
   pull?: { repo: number; headSha: string; approval?: ApprovalCandidate };
@@ -212,7 +216,7 @@ export class FrontPublisher {
       if (job.startedAt !== null) step = await this.#locate(job, job.startedAt);
       else if (now >= job.deadlineAt) step = await this.#expire(job);
       else {
-        this.#active = { job, channel: channel!, renewedAt: now };
+        this.#active = { job, channel: channel!, renewedAt: now, closed: [] };
         step = await this.#attempt(this.#active);
       }
     } catch (error) {
@@ -240,14 +244,16 @@ export class FrontPublisher {
       + ' AND ((next_attempt_at <= $1::bigint AND ($3::boolean OR pull_started_at IS NOT NULL)) OR (deadline_at <= $1::bigint AND pull_started_at IS NULL))'
       + ` ORDER BY next_attempt_at, received_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING ${COLUMNS}`, [now, now + LEASE_MS, linked])).rows.map(jobOf)[0];
   }
-  // 조각이나 PR을 여럿 읽는 사이에 부른다. 이미 만료된 선점은 되살리지 않는다: 그사이 다른 행이 차례를 얻어 PR을 만들었을 수 있다.
+  // 조각이나 PR을 여럿 읽는 사이에 부른다. 만료된 선점은 잃은 것으로 본다: 그사이 다른 행이 차례를 얻어 PR을 만들었을 수 있다.
+  // UPDATE의 조건은 DB를 기다리기 전의 시각이라 기다리는 동안 끝난 선점도 늘린다. 그래서 늘린 뒤의 시각을 앞 만료와 다시 견준다.
   async #renewed(active: Active): Promise<boolean> {
     const now = this.ports.now();
+    const expires = active.renewedAt + LEASE_MS;
     if (now - active.renewedAt < RENEW_MS) return true;
     const rows = (await this.ports.db.query("UPDATE front_output_jobs SET lease_until = $3::bigint WHERE job_id = $1 AND state = 'open' AND attempts = $2 AND lease_until > $4::bigint RETURNING job_id",
       [active.job.jobId, active.job.attempt, now + LEASE_MS, now])).rows;
     active.renewedAt = now;
-    return rows.length === 1;
+    return rows.length === 1 && this.ports.now() < expires;
   }
   // 같은 지문이거나 같은 일인 다른 행이 PR을 만들고 있는가. 차례를 얻은 시도가 살아 있거나, 시작한 요청의 결과를 아직 모르는 행이다.
   // 저장소마다 하나인 잠금 아래에서 본다: 두 행이 서로를 못 본 채 둘 다 차례를 얻지 못하게 한다.
@@ -256,6 +262,12 @@ export class FrontPublisher {
     return (await tx.query(`SELECT 1 FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id WHERE o.action = 'publication_candidate' AND o.state = 'open'`
       + ` AND o.publish_repo = $1 AND o.job_id <> $2 AND (o.pull_started_at IS NOT NULL OR o.lease_until > $3::bigint) AND (o.candidate_digest = $4 OR ${SAME_WORK(5)}) LIMIT 1`,
     [repo, job.jobId, now, job.digest, input.channelId, input.jobId])).rows.length > 0;
+  }
+  // 차례를 얻은 뒤 같은 지문이나 같은 일의 다른 행이 PR을 확정했는가. 차례를 얻고 나서 찾아본 PR에는 없던 것이다.
+  async #settledSince(tx: Database, { job, closed }: Active, input: InputJob, repo: number): Promise<boolean> {
+    return (await tx.query("SELECT 1 FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id WHERE o.action = 'publication_candidate' AND o.publish_repo = $1"
+      + ` AND o.pr_number IS NOT NULL AND o.pr_number <> ALL($2::int[]) AND (o.candidate_digest = $3 OR ${SAME_WORK(4)}) LIMIT 1`,
+    [repo, closed, job.digest, input.channelId, input.jobId])).rows.length > 0;
   }
   // 이 뒤로는 기존 PR 찾기와 만들기를 이 행만 한다. 미루면 선점과 함께 차례도 놓는다.
   async #takeTurn(active: Active, input: InputJob, repo: number): Promise<Step | null> {
@@ -398,7 +410,8 @@ export class FrontPublisher {
   }
   // 선점, 기한, 입력, 정지와 두 세대, 연결을 한 트랜잭션에서 보고 선점을 늘린다. PR 요청이면 같은 트랜잭션에서 시작을 적는다.
   // 함정: 이 COMMIT과 실제 전송 사이에 온 취소와 정지는 시작보다 뒤의 일이다. 요청은 나가고, 결과는 찾아서 알린다.
-  async #permit({ job, channel, input, pull }: Active): Promise<Step | null> {
+  async #permit(active: Active): Promise<Step | null> {
+    const { job, channel, input, pull } = active;
     const { db, approval } = this.ports;
     const seen = pull?.approval ? await approval!.look(pull.approval) : null;
     let until = job.deadlineAt;
@@ -416,6 +429,8 @@ export class FrontPublisher {
       if (!pull) return null;
       // 시계가 다른 봇이 이 선점을 먼저 지난 것으로 보고 차례를 가져갔을 수 있다.
       if (await this.#rival(tx, job, input!, pull.repo, now)) return defer('thread_busy');
+      // 순서를 바꾸면 안 된다: 번호를 먼저 보면 두 조회 사이에 확정된 행이 양쪽에서 빠진다.
+      if (await this.#settledSince(tx, active, input!, pull.repo)) return defer('thread_busy');
       if (pull.approval) {
         const spent = await approval!.spend(tx, pull.approval, seen);
         if (!spent.spent) return refuse('protected_path', { detail: spent.reason });
@@ -522,6 +537,7 @@ export class FrontPublisher {
     // 읽기 토큰은 target마다 따로 받으므로 다른 후보의 PR도 지금 후보의 토큰으로 읽는다.
     for (const { number } of rows) {
       if ((await this.#recordedPull(targetOf(job.digest, repo), number)).state === 'open') return refuse('duplicate_pull', { pull: { repo, number } });
+      active.closed.push(number);
       if (!await this.#renewed(active)) return LOST;
     }
     return null;

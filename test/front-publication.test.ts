@@ -127,11 +127,11 @@ async function setup(options: { policy?: Partial<ChangeRepositoryPolicy>; publis
   const now = () => { github.clock = clock.t; return clock.t; };
   const store = new Store(db, now);
   const ledger = new FrontReplies({ db, now, log, publish: options.publish ?? true });
-  // before·after: GitHub 요청의 앞과 뒤. transaction: 게시기의 트랜잭션이 시작되기 직전.
-  const hook: { before?: (method: string, path: string) => Promise<void>; after?: (method: string, path: string) => Promise<void>; transaction?: () => Promise<void> } = {};
-  const publisherDb: Pick<Database, 'query' | 'transaction'> = { query: (sql, params) => db.query(sql, params), transaction: async (fn, deadline) => { await hook.transaction?.(); return db.transaction(fn, deadline); } };
+  // before·after: GitHub 요청의 앞과 뒤. transaction: 게시기의 트랜잭션이 시작되기 직전. query: 게시기의 트랜잭션 밖 질의가 DB에 닿기 직전.
+  const hook: { before?: (method: string, path: string) => Promise<void>; after?: (method: string, path: string) => Promise<void>; transaction?: () => Promise<void>; query?: (sql: string) => Promise<void> } = {};
+  const publisherDb: Pick<Database, 'query' | 'transaction'> = { query: async (sql, params) => { await hook.query?.(sql); return db.query(sql, params); }, transaction: async (fn, deadline) => { await hook.transaction?.(); return db.transaction(fn, deadline); } };
   const send: typeof fetch = async (input, init) => { const at = [init?.method ?? 'GET', new URL(String(input)).pathname] as const; await hook.before?.(...at); const response = await github.send(input, init); await hook.after?.(...at); return response; };
-  const publisher = () => new FrontPublisher({ db: publisherDb, link: { replyChannel: () => link.up ? channelOf(link.id) : null }, gate: PolicyGate.fixed(policy, db, now), store, app: { appId: '12345', privateKey: FAKE_APP_KEY }, now, log, send,
+  const publisher = (time: () => number = now) => new FrontPublisher({ db: publisherDb, link: { replyChannel: () => link.up ? channelOf(link.id) : null }, gate: PolicyGate.fixed(policy, db, now), store, app: { appId: '12345', privateKey: FAKE_APP_KEY }, now: time, log, send,
     approval: options.approval, repositories: new Map([[REPO.id, REPO.fullName]]) });
   // 부를 때마다 새로 만들어 재시작 뒤처럼 메모리가 비어 있게 한다. 다른 게시기의 요청 도중에 부르면 겹쳐 뜬 다른 봇이다.
   const step = () => publisher().step();
@@ -612,6 +612,42 @@ test('overlap-thread: 같은 스레드의 두 후보와 같은 지문의 두 부
   const b = await s.ask(bundleOf(s.base, [CHANGES[0]!]));
   await s.step();
   assert.deepEqual([(await s.row(a.job.job_id)).started, (await s.row(b.job.job_id)).retry_reason, s.github.count(PULL_MADE)], [true, 'thread_busy', 1]);
+});
+
+test('overlap-revived: 선점이 끝난 사이 다른 행이 PR을 만들고 확정했으면, 앞 시도는 선점을 늘릴 수 있었어도 PR을 더 요청하지 않는다', async () => {
+  // 갱신이 DB를 기다리는 동안 선점이 끝난 봇과, 시계가 2초 뒤져 끝난 줄 모르는 봇. 앞은 갱신에서, 뒤는 PR 요청의 허가에서 멈춘다.
+  for (const [slow, reason] of [[false, 'claim_lost'], [true, 'thread_busy']] as const) for (const same of [true, false]) {
+    const name = `${reason} ${same ? '같은 지문' : '같은 스레드의 다른 후보'}`;
+    const s = await setup();
+    const a = await s.ask(bundleOf(s.base, CHANGES));
+    s.clock.t += 1;
+    const b = same ? await s.ask(bundleOf(s.base, CHANGES), { ...THREAD, channel: 'fixture-other' }) : await s.ask(bundleOf(s.base, [CHANGES[0]!]));
+    let behind = 0;
+    // 다른 봇은 앞 선점이 끝나기 1초 전에 다른 행을 고르고, 끝난 뒤 차례를 얻어 확정까지 마친다.
+    const overtake = async () => {
+      interrupt(s, 'before', /^GET .*\/compare\//, async () => { s.clock.t += 2_000; behind = slow ? 2_000 : 0; });
+      assert.equal(await s.step(), true, name);
+      assert.equal((await s.row(b.job.job_id)).outcome, 'posted', name);
+      // 같은 지문이면 열린 PR이 있는 동안에는 GitHub이 둘째를 거절하므로 닫아야 둘째가 생길 수 있다.
+      if (same) s.github.pulls[0]!.state = 'closed';
+    };
+    // 차례를 얻은 뒤의 첫 PR 조회다.
+    interrupt(s, 'before', /^GET .*\/pulls$/, async () => {
+      if (!slow) s.clock.t += 119_000;
+      else interrupt(s, 'before', BRANCH_READ, async () => { s.clock.t += 119_000; await overtake(); });
+    });
+    let held = false;
+    s.hook.query = async sql => { if (slow || held || !sql.startsWith('UPDATE front_output_jobs SET lease_until')) return; held = true; await overtake(); };
+    await s.publisher(() => s.clock.t - behind).step();
+    const { number } = s.github.pulls[0]!;
+    assert.deepEqual([held, s.github.pulls.length, s.github.count(PULL_MADE)], [!slow, 1, 1], name);
+    assert.deepEqual([(await s.row(a.job.job_id)).state, (await s.row(a.job.job_id)).retry_reason], ['open', reason], name);
+    s.clock.t += 60_000;
+    await s.step();
+    const row = await s.row(a.job.job_id);
+    assert.deepEqual([row.refusal, row.pr_number, s.github.pulls.length], same ? [null, number, 1] : ['duplicate_pull', null, 1], name);
+    await opened.pop()!.pg.close();
+  }
 });
 
 test('같은 스레드의 열린 PR은 오래된 것까지 찾는다', async () => {
