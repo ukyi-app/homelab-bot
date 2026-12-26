@@ -17,18 +17,7 @@ import { ReadAdapter } from '../src/read.js';
 import type { QueryTemplate, Service } from '../src/read.js';
 import { Runtime } from '../src/runtime.js';
 
-export async function localDatabase(path?: string): Promise<{ db: Database; pg: PGlite }> {
-  const pg = new PGlite(path);
-  const db: Database = {
-    query: async <T>(sql: string, params: unknown[] = []) => pg.query<T>(sql, params),
-    transaction: (fn, deadline) => pg.transaction(async tx => {
-      const result = await fn({ query: (sql, params = []) => tx.query(sql, params),
-        transaction: () => { throw new Error('nested'); } });
-      if (deadline) remaining(deadline);
-      if (deadline?.commitIf && !deadline.commitIf()) throw new CommitWithdrawn();
-      return result;
-    }),
-  };
+async function migrate(pg: PGlite): Promise<void> {
   await pg.exec(await readFile('migrations/001_foundation.sql', 'utf8'));
   await pg.exec(await readFile('migrations/002_denial_revision.sql', 'utf8'));
   await pg.exec(await readFile('migrations/003_recovery_controls.sql', 'utf8'));
@@ -64,6 +53,25 @@ export async function localDatabase(path?: string): Promise<{ db: Database; pg: 
   await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
   await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
   await pg.exec(await readFile('migrations/036_alert_diagnosis.sql', 'utf8'));
+}
+// PGlite는 새 DB마다 initdb를 돌려 CPU를 1초 넘게 쓴다. 파일(프로세스)마다 첫 DB만 그렇게 만들고 이관까지 마친 폴더를 떠 두었다가
+// 다음 DB부터 복사본으로 연다. 이관이 세션에만 남기는 설정(SET)은 복사본에 없다. path를 주면 다시 열기를 보는 시험이라 그대로 만든다.
+let image: Promise<Blob> | undefined;
+export async function localDatabase(path?: string): Promise<{ db: Database; pg: PGlite }> {
+  const first = path === undefined && image === undefined;
+  const pg = path !== undefined || first ? new PGlite(path) : new PGlite({ loadDataDir: await image! });
+  if (first) await (image = migrate(pg).then(() => pg.dumpDataDir('none')));
+  else if (path !== undefined) await migrate(pg);
+  const db: Database = {
+    query: async <T>(sql: string, params: unknown[] = []) => pg.query<T>(sql, params),
+    transaction: (fn, deadline) => pg.transaction(async tx => {
+      const result = await fn({ query: (sql, params = []) => tx.query(sql, params),
+        transaction: () => { throw new Error('nested'); } });
+      if (deadline) remaining(deadline);
+      if (deadline?.commitIf && !deadline.commitIf()) throw new CommitWithdrawn();
+      return result;
+    }),
+  };
   return { db, pg };
 }
 export const thread: Scope = { guild: 'fixture-guild', channel: 'fixture-thread', parent: 'fixture-chat', kind: 'thread' };
