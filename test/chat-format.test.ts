@@ -4,7 +4,7 @@ import { chatReplyContent } from '../src/chat-format.js';
 import { DEFAULTS } from '../src/contracts.js';
 import type { ChatReply } from '../src/contracts.js';
 import { markedContent } from '../src/discord.js';
-import { messagePages, summaryItems } from '../src/format.js';
+import { bounded, messagePages, summaryItems } from '../src/format.js';
 import { readSummary } from '../src/read.js';
 import type { WorkerResultV2 } from '../src/worker.js';
 import { event, fixture, localDatabase } from './helpers.js';
@@ -108,6 +108,12 @@ test('게시 경로: 내부 표식을 알 수 없으면(리뷰 정책 형식 오
   f.setRun(async () => replied('평범한 답이에요.'));
   assert.equal(await ask('9004'), WITHHELD);
   assert.equal((await rows('results'))[0]!.result.withheld, 'policy_unavailable');
+});
+
+// 작업자의 응답과 여러 레인의 글이 이 함수의 결과를 그대로 싣는다. 이모지를 가르지 않는 자르기는 하루 글의 clip이 맡는다.
+test('bounded는 상한에서 20을 뺀 자리에서 글자 단위로 자르고 이모지의 반쪽도 그대로 둔다', () => {
+  assert.equal(bounded(`${'a'.repeat(479)}😀${'z'.repeat(25)}`, 500), `${'a'.repeat(479)}\ud83d… (일부 생략)`);
+  assert.equal(bounded('a'.repeat(500), 500), 'a'.repeat(500));
 });
 
 test('게시 경로: 제안(proposal)은 저장·게시하지 않는다', async () => {

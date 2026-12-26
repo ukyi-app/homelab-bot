@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { BRIEFING_TEXT, alertPart, checkedPart, dailyNote, deliveryPart, pullPart } from './daily-note.js';
+import { BRIEFING_TEXT, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart } from './daily-note.js';
 import type { Checked, NightAlerts, OpenPull, PullReading } from './daily-note.js';
 import type { Database } from './database.js';
-import { bounded } from './format.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { assembledRisk } from './public-check.js';
 import type { Store } from './store.js';
@@ -314,7 +313,7 @@ export class BriefingScheduler {
         RETURNING last_ok_at`, [source.id, observation?.observedAt ?? null, now, observation?.status ?? 'unavailable'])).rows[0]?.last_ok_at;
       const lastReadAt = last == null ? null : Number(last);
       if (!observation || now - observation.observedAt > BRIEFING.freshMs) checked.push({ label: source.label, state: 'unread', text: '', lastReadAt });
-      else checked.push({ label: source.label, state: observation.status, text: bounded(observation.summary.replace(/\s+/g, ' ').trim(), 400),
+      else checked.push({ label: source.label, state: observation.status, text: clip(observation.summary.replace(/\s+/g, ' ').trim(), 400),
         alsoUnsure: observation.alsoUnsure, note: observation.note, lastReadAt });
     }
     return [...checked, ...Object.entries(OBSERVED).filter(([kind]) => !observations.some(source => source.kind === kind))

@@ -46,13 +46,15 @@ function listed(title: string, summary: (count: number) => string, items: readon
     ...(shown && items.length > shown ? [`- 그 밖에 ${items.length - shown}개`] : []), ...tail].join('\n');
 }
 
+// bounded는 이모지를 반으로 가를 수 있고, 남은 반쪽은 PostgreSQL의 jsonb가 받지 않아 글 전체가 저장되지 않는다.
+export const clip = (value: string, budget: number): string => bounded(value, budget).replace(/\p{Cs}/gu, '');
 export interface OpenPull { number: number; title: string; openedAt: number }
 export interface PullReading { repository: string; pulls: OpenPull[] | null }
 // 제목은 저장소에 PR을 올린 누구나 쓸 수 있는 글이다. 공개 검사에 걸리면 싣지 않고, 꾸밈과 링크로 읽히지 않게 푼다.
 function pullTitle(title: string, policy: Policy): string {
   const plain = title.replace(/[\p{C}\s]+/gu, ' ').trim();
   if (!plain || freeTextRisk(plain, policy) !== null) return '';
-  return `(${bounded(plain, 80).replace(/[\\*_~`|<>[\]]/g, mark => `\\${mark}`).replace(/:\/\//g, ':// ')})`;
+  return `(${clip(plain, 80).replace(/[\\*_~`|<>[\]]/g, mark => `\\${mark}`).replace(/:\/\//g, ':// ')})`;
 }
 export function pullPart(readings: readonly PullReading[], policy: Policy, now: number, zone: string, shown = SHOWN): NotePart {
   const unread = readings.filter(reading => !reading.pulls).map(reading => reading.repository);
