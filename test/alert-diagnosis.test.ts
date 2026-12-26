@@ -785,7 +785,7 @@ test('실제 PostgreSQL: 봇 둘이 같은 경보와 다른 경보를 동시에 
   try {
     await admin.query(`CREATE DATABASE ${name}`);
     const a = await parts(pool());
-    assert.equal((await migrate(a.db)).at(-1), 36);
+    assert.equal((await migrate(a.db)).at(-1), 37);
     const one = await a.bot();
     const other = new AlertIngress(new Store(pool(), a.f.now), a.f.gate, true, () => {}, true);
     for (let round = 0; round < 12; round++) {
