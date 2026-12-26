@@ -6,11 +6,16 @@ import type { Scope } from './contracts.js';
 import type { Database } from './database.js';
 import { digestOf } from './olive-control-canonical.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
+import { INPUT_SOURCES } from './olive-control-inputs.js';
 
 type Db = Pick<Database, 'query'>;
 
 // 원문 보관소의 보존 기한과 같은 값(받은 때 + 정확히 168시간). 033의 CHECK와 같고, 시험이 보관소 상수와 같은지 본다.
 export const INPUT_RETENTION_MS = 168 * 3_600_000;
+// 출처가 alert인 입력을 받은 뒤 감독에 처음 실어도 되는 시간. 링크가 오래 끊겼다 이어진 뒤 지난 경보의 진단이 도는 것을 막는다.
+export const ALERT_INPUT_SEND_MS = 5 * 60_000;
+// admin은 관리자의 말, alert는 현관이 스스로 맡긴 경보 진단이다(alert-diagnosis.ts).
+export type InputSource = typeof INPUT_SOURCES[number];
 export type InputOutcome = 'queued' | 'refused' | 'lapsed';
 export type CancelOutcome = 'cancelled' | 'not_found';
 
@@ -22,6 +27,7 @@ export interface InputJob {
   parentId: string | null;
   scopeKind: Scope['kind'];
   actorId: string;
+  source: InputSource;
   sourceRef: string;
   sourceDigest: string;
   receivedAt: number;
@@ -45,8 +51,8 @@ export interface CancelJob {
 }
 
 // 효과 본문. 첫 배정 때 굳고 재전달은 같은 본문이라 같은 request_digest다. 원문은 싣지 않는다(참조·digest·만료만).
-export function inputBody(job: Pick<InputJob, 'jobId' | 'stopGeneration' | 'sourceRef' | 'sourceDigest' | 'expiresAt'>): Record<string, unknown> {
-  return { job_id: job.jobId, stop_generation: job.stopGeneration, source: 'admin',
+export function inputBody(job: Pick<InputJob, 'jobId' | 'stopGeneration' | 'source' | 'sourceRef' | 'sourceDigest' | 'expiresAt'>): Record<string, unknown> {
+  return { job_id: job.jobId, stop_generation: job.stopGeneration, source: job.source,
     source_ref: { ref: job.sourceRef, digest: job.sourceDigest, expires_at: job.expiresAt } };
 }
 export const cancelBody = (job: Pick<CancelJob, 'jobId' | 'inputJobId'>): Record<string, unknown> =>
@@ -70,11 +76,12 @@ function inputOf(row: Record<string, unknown>): InputJob | undefined {
   const jobId = text(row.job_id, UUID4); const messageId = text(row.message_id, ID); const channelId = text(row.channel_id, ID);
   const guildId = row.guild_id === null ? null : text(row.guild_id, ID); const parentId = row.parent_id === null ? null : text(row.parent_id, ID);
   const scopeKind = row.scope_kind === 'thread' || row.scope_kind === 'channel' || row.scope_kind === 'dm' ? row.scope_kind : undefined;
+  const source = INPUT_SOURCES.find(name => name === row.source);
   const actorId = text(row.actor_id, ID); const sourceRef = text(row.source_ref, REF); const sourceDigest = text(row.source_digest, DIGEST);
   const requestDigest = text(row.request_digest, DIGEST);
   const receivedAt = count(row.received_at, 0); const expiresAt = count(row.expires_at, 0); const stopGeneration = count(row.stop_generation, 0);
   const lastExpiresAt = count(row.last_expires_at, 0); const createdAt = count(row.created_at, 0);
-  if (!jobId || !messageId || !channelId || !actorId || !sourceRef || !sourceDigest || !requestDigest) return undefined;
+  if (!jobId || !messageId || !channelId || !actorId || !source || !sourceRef || !sourceDigest || !requestDigest) return undefined;
   if (guildId === undefined || parentId === undefined || !scopeKind || (scopeKind === 'dm') !== (guildId === null)
     || (scopeKind === 'thread') !== (parentId !== null)) return undefined;
   if (typeof receivedAt !== 'number' || typeof expiresAt !== 'number' || typeof stopGeneration !== 'number' || lastExpiresAt === undefined
@@ -82,7 +89,7 @@ function inputOf(row: Record<string, unknown>): InputJob | undefined {
   if (row.state !== 'open' && row.state !== 'confirmed') return undefined;
   const outcome = row.outcome === null ? null : row.outcome === 'queued' || row.outcome === 'refused' || row.outcome === 'lapsed' ? row.outcome : undefined;
   if (outcome === undefined || (outcome === null) !== (row.state === 'open')) return undefined;
-  return { jobId, messageId, guildId, channelId, parentId, scopeKind, actorId, sourceRef, sourceDigest, receivedAt, expiresAt, stopGeneration, requestDigest,
+  return { jobId, messageId, guildId, channelId, parentId, scopeKind, actorId, source, sourceRef, sourceDigest, receivedAt, expiresAt, stopGeneration, requestDigest,
     state: row.state, outcome, lastExpiresAt, createdAt };
 }
 function cancelOf(row: Record<string, unknown>): CancelJob | undefined {
@@ -100,7 +107,7 @@ function all<T>(rows: Record<string, unknown>[], of: (row: Record<string, unknow
   return out.every((row): row is T => row !== undefined) ? out : null;
 }
 
-const INPUT_SELECT = 'SELECT job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source_ref, source_digest, received_at::text AS received_at,'
+const INPUT_SELECT = 'SELECT job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source, source_ref, source_digest, received_at::text AS received_at,'
   + ' expires_at::text AS expires_at, stop_generation::text AS stop_generation, request_digest, state, outcome,'
   + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at FROM front_input_jobs';
 const CANCEL_SELECT = 'SELECT job_id, input_job_id, message_id, request_digest, state, outcome, last_expires_at::text AS last_expires_at,'
@@ -121,18 +128,19 @@ export async function inputByMessage(db: Db, messageId: string): Promise<InputJo
 // now는 말을 실제로 받은 때다(created_at). receivedAt은 붙인 앞말에 맞춰 그보다 이를 수 있다.
 // context는 이 입력의 원문에 사본으로 든 앞 입력들이다(035). 입력 행과 한 문장이라 둘 다 커밋되거나 둘 다 없다.
 export async function insertInput(db: Db, spec: { messageId: string; scope: Scope; actorId: string; sourceRef: string; sourceDigest: string;
-  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[] }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[]; source?: InputSource }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  const source = spec.source ?? 'admin';
   const expiresAt = spec.receivedAt + INPUT_RETENTION_MS;
-  const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
+  const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, source, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
   const insert = 'INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,parent_id,scope_kind,actor_id,source,source_ref,source_digest,'
-    + "received_at,expires_at,stop_generation,request_digest,state,created_at) VALUES ($1,$2,$12,$3,$13,$14,$4,'admin',$5,$6,$7,$8,$9,$10,'open',$11)"
+    + "received_at,expires_at,stop_generation,request_digest,state,created_at) VALUES ($1,$2,$12,$3,$13,$14,$4,$15,$5,$6,$7,$8,$9,$10,'open',$11)"
     + ' ON CONFLICT (message_id) DO NOTHING RETURNING job_id';
   const params: unknown[] = [jobId, spec.messageId, spec.scope.channel, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
-    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind];
+    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind, source];
   const context = spec.context ?? [];
   const rows = (await (context.length
     ? db.query(`WITH ins AS (${insert}), ctx AS (INSERT INTO front_input_context(input_job_id, from_input_job_id, with_reply)`
-      + ' SELECT ins.job_id, origin.job_id, origin.with_reply FROM ins, unnest($15::text[], $16::boolean[]) AS origin(job_id, with_reply))'
+      + ' SELECT ins.job_id, origin.job_id, origin.with_reply FROM ins, unnest($16::text[], $17::boolean[]) AS origin(job_id, with_reply))'
       + ' SELECT job_id FROM ins', [...params, context.map(origin => origin.inputJobId), context.map(origin => origin.withReply)])
     : db.query(insert, params))).rows;
   return rows.length === 1;

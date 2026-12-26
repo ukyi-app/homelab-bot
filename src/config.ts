@@ -8,9 +8,10 @@ import { PORTS } from './http.js';
 import { validTime, validZone } from './briefing.js';
 import { RESTORE_EPOCH } from './external-task-links.js';
 import { ENVIRONMENT_ID } from './external-task-receiver.js';
+import { ALERT_THREADS_KEY, alertThreadsMode } from './alert-switch.js';
 import { oliveLinkConfig } from './olive-link-config.js';
 import type { OliveLinkSettings } from './olive-link-config.js';
-import { frontRawConfig } from './front-raw-config.js';
+import { FRONT_RAW_KEYS, frontRawConfig } from './front-raw-config.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 
 // 게시 서버 env. 비밀은 Infisical /apps/homelab-bot/ → 공유 차트 secretKeyRef, 주소는 차트 values env.
@@ -53,6 +54,10 @@ export interface PublisherConfig {
   externalTask?: { environment: string; restoreEpoch?: string } | null;
   // null(또는 없음)이면 스위치가 꺼진 것이다. writer 객체·명령·루프를 만들지 않는다. writerApp이 null이면 켰는데 키가 부족한 것이고 CHANGE만 닫힌다.
   changePr?: { writerApp: { appId: string; privateKey: KeyObject } | null } | null;
+  // 경보 스레드 스위치(ALERT_THREADS=post·diagnose). 없으면 꺼짐이다.
+  alertThreads?: boolean;
+  // 심각 경보의 자동 진단(ALERT_THREADS=diagnose). 켜지면 alertThreads도 켜져 있고 oliveLink와 frontRaw가 있다.
+  alertDiagnose?: boolean;
   // 동료 기능 스위치. 런타임 정책 colleagueEnabled에서 기동 때 한 번 읽는다. 말로 실행하는 기능과 '/' 이름 없는 고정 문구는 이 값만 본다.
   // 시험이 PublisherConfig를 직접 만드는 곳이 있어 선택 칸이고, 없으면 꺼짐이다.
   colleagueEnabled?: boolean;
@@ -63,6 +68,8 @@ export interface PublisherConfig {
   frontRaw?: FrontRawSettings | null;
   // 새 입력에 같은 대화의 앞말을 붙이는 스위치. null(또는 없음)이면 꺼짐이다. 링크를 켰을 때만 읽는다. replies면 올리브의 답 글도 붙인다.
   frontHistory?: { replies: boolean } | null;
+  // 새 입력을 적는 판(front-raw-bytes.ts). 없으면 1이다. 올리브의 감독과 본체가 모두 판 2를 받은 뒤에만 켠다. 링크를 켰을 때만 읽는다.
+  frontInputVersion?: 2;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -114,15 +121,22 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const taskLane = taskLaneConfig(env, problems);
   const externalTask = externalTaskConfig(env, problems);
   const changePr = changePrConfig(env, problems);
+  const { alertThreads, alertDiagnose } = alertThreadsSwitch(env, problems);
+  const linkProblems = problems.length;
   const oliveLink = oliveLinkConfig(env, problems);
   // 보관소 키는 링크가 켜졌을 때만 읽는다(꺼짐·잘못 켠 스위치에서는 읽지 않는다).
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
+  const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
+  // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
+  if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
+    problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
+  }
   if (problems.length || !policy || !workerKey) throw new ConfigError(problems.length ? problems : ['unknown']);
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
-    workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}) };
+    workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -134,6 +148,16 @@ function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['fron
   const history = on('FRONT_HISTORY');
   const replies = on('FRONT_HISTORY_REPLIES');
   return history ? { replies } : null;
+}
+function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig['frontInputVersion'] {
+  const raw = env.FRONT_INPUT_VERSION;
+  if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
+  return raw === '2' ? 2 : undefined;
+}
+function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
+  const mode = alertThreadsMode(env);
+  if (!mode) problems.push(`${ALERT_THREADS_KEY}(invalid)`);
+  return { alertThreads: mode === 'post' || mode === 'diagnose', alertDiagnose: mode === 'diagnose' };
 }
 function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;
