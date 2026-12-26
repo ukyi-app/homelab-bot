@@ -93,7 +93,7 @@ test('하루 글: 읽지 못한 것은 정상으로도 없음으로도 세지 �
   const cases: [(world: World) => void, string][] = [
     [world => { world.pulls.homelab = broken; }, '→ 기다리는 PR: homelab 저장소의 PR은 확인하지 못했어요.'],
     [world => { world.night = broken; }, '→ 밤사이: 밤사이 경보는 확인하지 못했어요.'],
-    [world => { world.observed.certificate = broken; }, '→ 살펴본 것: 인증서는 확인하지 못했어요. 백업과 예약 작업은 정상이에요.'],
+    [world => { world.observed.certificate = broken; }, '→ 살펴본 것: 인증서는 확인하지 못했어요. 마지막으로 읽은 때는 1월 17일 08:50이에요. 백업과 예약 작업은 정상이에요.'],
   ];
   for (const [index, [breakOne, line]] of cases.entries()) {
     const world = fine(); breakOne(world);
@@ -102,6 +102,8 @@ test('하루 글: 읽지 못한 것은 정상으로도 없음으로도 세지 �
     const content = (await notes()).at(-1)!;
     assert.ok(content.startsWith('**확인된 할 일은 없지만, 확인하지 못한 것이 1개 있어요.**\n\n'), content);
     assert.ok(content.split('\n\n').includes(line), content);
+    // 보내 두지 않으면 다음 날 글에 "보내지 못했어요"가 붙는다.
+    while (await f.publisher.deliver());
   }
 });
 

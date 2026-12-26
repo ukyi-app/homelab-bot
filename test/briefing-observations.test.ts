@@ -271,8 +271,11 @@ async function daily(sources: (now: () => number) => ReturnType<typeof briefingS
     const outcome = await scheduler.tick();
     if (outcome === 'quiet') return null;
     assert.equal(outcome, 'enqueued');
-    return (await database.db.query<{ payload: { content: string } }>(
-      "SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%' ORDER BY created_at DESC,page_index LIMIT 1")).rows[0]!.payload.content;
+    const { content } = (await database.db.query<{ payload: { content: string } }>(
+      "SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%' ORDER BY created_at DESC,page_index LIMIT 1")).rows[0]!.payload;
+    // 보내 두지 않으면 다음 날 글에 "보내지 못했어요"가 붙는다.
+    while (await f.publisher.deliver());
+    return content;
   } };
 }
 
