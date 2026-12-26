@@ -56,11 +56,13 @@ async function migrate(pg: PGlite): Promise<void> {
 }
 // PGlite는 새 DB마다 initdb를 돌려 CPU를 1초 넘게 쓴다. 파일(프로세스)마다 첫 DB만 그렇게 만들고 이관까지 마친 폴더를 떠 두었다가
 // 다음 DB부터 복사본으로 연다. 이관이 세션에만 남기는 설정(SET)은 복사본에 없다. path를 주면 다시 열기를 보는 시험이라 그대로 만든다.
+// 켜진 DB를 뜬 폴더라 복사본은 열 때마다 충돌 복구를 거치고, 그때 켜진 진행 기록 타이머(기본 10초 반복)를 PGlite가 끄지 않는다.
+// 그대로 두면 닫지 않은 복사본 하나가 파일 프로세스를 끝없이 붙잡으므로 뜨기 전에 0(끔)으로 적어 둔다.
 let image: Promise<Blob> | undefined;
 export async function localDatabase(path?: string): Promise<{ db: Database; pg: PGlite }> {
   const first = path === undefined && image === undefined;
   const pg = path !== undefined || first ? new PGlite(path) : new PGlite({ loadDataDir: await image! });
-  if (first) await (image = migrate(pg).then(() => pg.dumpDataDir('none')));
+  if (first) await (image = migrate(pg).then(() => pg.exec('ALTER SYSTEM SET log_startup_progress_interval = 0')).then(() => pg.dumpDataDir('none')));
   else if (path !== undefined) await migrate(pg);
   const db: Database = {
     query: async <T>(sql: string, params: unknown[] = []) => pg.query<T>(sql, params),
