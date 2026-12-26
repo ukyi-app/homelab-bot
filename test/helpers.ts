@@ -53,6 +53,7 @@ async function migrate(pg: PGlite): Promise<void> {
   await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
   await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
   await pg.exec(await readFile('migrations/036_alert_diagnosis.sql', 'utf8'));
+  await pg.exec(await readFile('migrations/038_front_approval.sql', 'utf8'));
 }
 // PGlite는 새 DB마다 initdb를 돌려 CPU를 1초 넘게 쓴다. 파일(프로세스)마다 첫 DB만 그렇게 만들고 이관까지 마친 폴더를 떠 두었다가
 // 다음 DB부터 복사본으로 연다. 이관이 세션에만 남기는 설정(SET)은 복사본에 없다. path를 주면 다시 열기를 보는 시험이라 그대로 만든다.
