@@ -40,7 +40,7 @@ const ROUTES: readonly RegExp[] = Object.freeze([
   `GET ${REPO}`, String.raw`GET ${REPO}/compare/${SHA}\.\.\.${BRANCH}\?per_page=1`,
   `GET ${REPO}/git/ref/heads/${BRANCH}`, `GET ${REPO}/git/commits/${SHA}`, `GET ${REPO}/git/blobs/${SHA}`,
   `GET ${REPO}/git/trees/${SHA}`, String.raw`GET ${REPO}/git/trees/${SHA}\?recursive=1`,
-  String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}&base=${BRANCH}&per_page=100`,
+  String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}(?:&base=${BRANCH})?&per_page=100`, `GET ${REPO}/pulls/[1-9][0-9]{0,9}`,
   String.raw`GET ${REPO}/contents/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\?ref=${SEGMENT}`,
 ].map(rule => new RegExp(`^${rule}$`)));
 export function writerRouteAllowed(method: string, path: string): boolean {
@@ -147,6 +147,8 @@ export interface GitHubWriterPort extends ChangeWriterPort {
   fastForwardBranch(input: { target: ChangeTarget; branch: string; expectedHead: string; sha: string }): Promise<WriterOutcome<{ ref: string; sha: string }>>;
   // 기본 브랜치의 이름과, 그 커밋이 기본 브랜치의 조상(또는 끝)인지. 커밋이 없거나 이력이 이어지지 않으면 거짓이다.
   readDefaultBranch(input: { target: ChangeTarget; commit: string }): Promise<{ branch: string; contains: boolean }>;
+  // 번호를 아는 PR 하나. 대상 브랜치나 머리 브랜치가 바뀌었어도 찾는다.
+  readPull(input: { target: ChangeTarget; number: number }): Promise<WriterPullSnapshot | null>;
 }
 // receipts는 받은 책 그대로다. 게시자에 같은 책을 넘기는 자리(change-assembly)가 이 값을 쓴다.
 export interface GitHubWriterIO { writer: GitHubWriterPort; preflight: ChangePreflightPort; receipts: PublicReceipts }
@@ -551,14 +553,23 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     findPulls: async ({ target, headBranch, baseBranch }) => {
       if (!readsBranch(target, headBranch)) throw readFailure('read_input_invalid');
       const repo = await signed.repoFor(target);
-      if (!repo.baseBranches.includes(baseBranch) || !safeBranchPath(baseBranch)) throw readFailure('read_input_invalid');
+      if (baseBranch !== undefined && (!repo.baseBranches.includes(baseBranch) || !safeBranchPath(baseBranch))) throw readFailure('read_input_invalid');
       const owner = repo.fullName.split('/')[0]!;
-      const raw = await signed.fetchJson(target, repo, `/pulls?state=all&head=${owner}:${headBranch}&base=${baseBranch}&per_page=${PULL_PAGE}`, LIMIT.large);
+      const raw = await signed.fetchJson(target, repo, `/pulls?state=all&head=${owner}:${headBranch}${baseBranch === undefined ? '' : `&base=${baseBranch}`}&per_page=${PULL_PAGE}`, LIMIT.large);
       if (raw === null) throw readFailure('read_http_404');
       const rows = signed.parseRead(z.array(PullRow), raw);
       // 한 쪽이 가득 차면 뒤에 더 있을 수 있어 "일치 한 건"을 입증할 수 없다.
       if (rows.length >= PULL_PAGE) throw readFailure('pull_list_incomplete');
-      return rows.filter(row => row.head.ref === headBranch && row.base.ref === baseBranch && row.head.repo?.id === repo.id && row.base.repo.id === repo.id).map(snapshot);
+      return rows.filter(row => row.head.ref === headBranch && (baseBranch === undefined || row.base.ref === baseBranch) && row.head.repo?.id === repo.id && row.base.repo.id === repo.id).map(snapshot);
+    },
+    readPull: async ({ target, number }) => {
+      if (!Number.isSafeInteger(number) || number < 1) throw readFailure('read_input_invalid');
+      const repo = await signed.repoFor(target);
+      const raw = await signed.fetchJson(target, repo, `/pulls/${number}`, LIMIT.pull);
+      if (raw === null) return null;
+      const row = signed.parseRead(PullRow, raw);
+      if (row.number !== number || row.base.repo.id !== repo.id) throw readFailure('read_response_invalid');
+      return snapshot(row);
     },
   };
   const preflight: ChangePreflightPort = {

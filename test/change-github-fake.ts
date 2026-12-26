@@ -214,10 +214,15 @@ export class FakeGitHub {
       if (!base) return json({ message: 'Not Found' }, 404);
       return json({ status: head === compare[1] ? 'identical' : base === compare[1] ? 'ahead' : 'diverged', merge_base_commit: { sha: base }, commits: [], files: [] });
     }
-    const list = /^\/pulls\?state=all&head=([^&]+)&base=([^&]+)&per_page=100$/.exec(rest);
+    const single = /^\/pulls\/([0-9]+)$/.exec(rest);
+    if (single) {
+      const pull = this.pulls.find(item => item.number === Number(single[1]));
+      return pull ? json(pull) : new Response('{}', { status: 404 });
+    }
+    const list = /^\/pulls\?state=all&head=([^&]+)(?:&base=([^&]+))?&per_page=100$/.exec(rest);
     if (list) {
       const branch = list[1]!.slice(list[1]!.indexOf(':') + 1);
-      return json(this.pulls.filter(pull => pull.head.ref === branch && pull.base.ref === list[2]));
+      return json(this.pulls.filter(pull => pull.head.ref === branch && (list[2] === undefined || pull.base.ref === list[2])));
     }
     return new Response('{}', { status: 404 });
   }

@@ -520,7 +520,8 @@ export interface ChangeWriterPort {
   readBlobExists(input: { target: ChangeTarget; sha: string }): Promise<boolean>;
   // truncated 응답을 쓰지 않는다. 끝까지 읽지 못하면 complete=false이고 호출자가 차단한다. 없으면 null이다.
   readTreeLeaves(input: { target: ChangeTarget; sha: string }): Promise<{ complete: boolean; leaves: { path: string; mode: string; blobSha: string }[] } | null>;
-  findPulls(input: { target: ChangeTarget; headBranch: string; baseBranch: string }): Promise<WriterPullSnapshot[]>;
+  // baseBranch가 없으면 대상 브랜치를 가리지 않는다. 사람이 PR의 대상을 바꿨어도 찾아야 할 때 쓴다.
+  findPulls(input: { target: ChangeTarget; headBranch: string; baseBranch?: string }): Promise<WriterPullSnapshot[]>;
 }
 // B4. 사람이 병합한 뒤의 읽기 전용 경로다. writer와 다른 자격을 쓴다.
 export type MergeReading = { state: 'open' } | { state: 'closed_unmerged' } | { state: 'merged'; prNumber: number; headSha: string; mergeCommit: string };
