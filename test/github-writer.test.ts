@@ -64,6 +64,7 @@ test('T19 B3 writer: 허용 route 표가 정확하다', () => {
     ['GET', `${R}/git/trees/${sha('a')}`], ['GET', `${R}/git/trees/${sha('a')}?recursive=1`], ['GET', `${R}/pulls?state=all&head=fixture-org:${BRANCH}&base=main&per_page=100`],
     ['GET', '/repos/fixture-org/fixture-platform/contents/.github/workflows/app-build.yaml?ref=app-build-v1.0.1'],
     ['PATCH', `${R}/git/refs/heads/${BRANCH}`],
+    ['GET', R], ['GET', `${R}/compare/${'a'.repeat(40)}...main?per_page=1`],
     // 옛 꼴 브랜치는 읽기 경로로 계속 찾는다.
     ['GET', `${R}/git/ref/heads/${LEGACY_BRANCH}`], ['GET', `${R}/pulls?state=all&head=fixture-org:${LEGACY_BRANCH}&base=main&per_page=100`],
   ] as const) assert.equal(writerRouteAllowed(method, path), true, `${method} ${path}`);
@@ -85,6 +86,7 @@ test('T19 B3 writer: D-24 거부 사례는 route 표에 없다(encoded·method �
     ['POST', `${R}/git/blobs?x=1`], ['POST', `${R}/git/blobs#x`], ['POST', `/repos/../fixture-org/x/git/blobs`], ['POST', `/repos/fixture-org/../git/blobs`],
     ['GET', `${R}/git/ref/heads/..%2Fmain`], ['GET', `${R}/git/ref/tags/v1`], ['GET', `${R}/git/refs/heads/main`], ['GET', `${R}/git/matching-refs/heads/bot`],
     ['GET', `${R}/pulls?state=open`], ['GET', `${R}/pulls?state=all&head=x:y&base=main&per_page=100&page=2`], ['GET', `${R}/pulls`], ['GET', `${R}/contents/src/a.ts?ref=main`],
+    ['PATCH', R], ['DELETE', R], ['GET', `${R}/compare/main...${'a'.repeat(40)}?per_page=1`], ['GET', `${R}/compare/${'a'.repeat(40)}...main`], ['GET', `${R}/compare/${'a'.repeat(40)}...x:main?per_page=1`],
     ['HEAD', `${R}/git/blobs`], ['OPTIONS', `${R}/git/blobs`], ['post', `${R}/git/blobs`], ['POST', `${R}/git/refs/heads/${BRANCH}`], ['POST', '/app/installations/abc/access_tokens'], ['POST', '/installation/token'],
     // GraphQL은 병합·auto-merge 뮤테이션의 통로라 경로 자체가 없다.
     ['GET', '/graphql'], ['POST', '/graphql/'], ['POST', '/GRAPHQL'], ['POST', '/api/graphql'], ['POST', '/graphql?query=mutation'], ['POST', `${R}/graphql`],
@@ -169,7 +171,7 @@ test('T19 B3 writer: 코드 구조. fetch는 closure 한 곳이고 범용 API가
   assert.equal((source.match(/\bfetch\(/g) ?? []).length, 0);
   assert.equal((source.match(/globalThis|require\(|node:https|node:http/g) ?? []).length, 0);
   const s = setup();
-  assert.deepEqual(Object.keys(s.writer).sort(), ['createBlobs', 'createCommit', 'createPull', 'createRef', 'createTree', 'fastForwardBranch', 'findPulls', 'readBlobExists', 'readBranchHead', 'readCommit', 'readTreeLeaves']);
+  assert.deepEqual(Object.keys(s.writer).sort(), ['createBlobs', 'createCommit', 'createPull', 'createRef', 'createTree', 'fastForwardBranch', 'findPulls', 'readBlobExists', 'readBranchHead', 'readCommit', 'readDefaultBranch', 'readTreeLeaves']);
   assert.deepEqual(Object.keys(s.preflight).sort(), ['readBlobText', 'readBranchHead', 'readCommit', 'readPinnedWorkflow', 'readTreeLeaves']);
   for (const [method, path] of [['POST', '/repos/o/r/git/blobs'], ['POST', '/repos/o/r/git/refs'], ['POST', '/repos/o/r/pulls'], ['GET', '/repos/o/r/git/ref/heads/main']] as const) {
     assert.throws(() => assertAllowed(method, path), Denied, '리뷰 allowlist에 writer API가 없다');

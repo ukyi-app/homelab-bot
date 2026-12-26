@@ -45,6 +45,7 @@ export class FakeGitHub {
   truncated = new Set<string>();
   tokenOverride: ((body: { repository_ids: number[]; permissions: Record<string, string> }) => Response) | undefined;
   repoFullName = REPO.fullName;
+  defaultBranch = 'main';
   private tokens = new Map<string, Record<string, string>>();
   private nextNumber = 41;
 
@@ -107,7 +108,7 @@ export class FakeGitHub {
     if (mode === 'refused') throw error('ECONNREFUSED');
     if (mode === 'rate_limited') return new Response('{}', { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(this.clock / 1000) + 60) } });
     if (mode && typeof mode === 'object') return new Response('{}', { status: mode.status, headers: mode.headers ?? {} });
-    if (sent.path.includes('/git/') || sent.path.includes('/pulls') || sent.path.includes('/contents/') || sent.path.includes('/app/')) {
+    if (sent.path.includes('/git/') || sent.path.includes('/pulls') || sent.path.includes('/contents/') || sent.path.includes('/app/') || sent.path.includes('/compare/') || sent.path === `/repos/${this.repoFullName}`) {
       const response = this.route(sent);
       if (mode === 'lose_response') throw error('ECONNRESET');
       if (mode === 'invalid_json') return new Response('<html>', { status: response.status });
@@ -140,6 +141,7 @@ export class FakeGitHub {
       if (text === undefined) return new Response('{}', { status: 404 });
       return json({ type: 'file', encoding: 'base64', sha: gitBlobSha(Buffer.from(text)), path: pinned[2], content: Buffer.from(text).toString('base64') });
     }
+    if (method === 'GET' && path === repo) return json({ id: REPO.id, full_name: this.repoFullName, default_branch: this.defaultBranch });
     if (!path.startsWith(`${repo}/`)) return new Response('{}', { status: 404 });
     const rest = path.slice(repo.length);
     if (method === 'POST') {
@@ -203,6 +205,14 @@ export class FakeGitHub {
         return json({ sha, truncated: false, tree: this.flatten(sha) });
       }
       return json({ sha, truncated: this.truncated.has(`${sha}:flat`), tree: this.trees.get(sha) });
+    }
+    const compare = /^\/compare\/([0-9a-f]{40})\.\.\.([^?]+)\?per_page=1$/.exec(rest);
+    if (compare) {
+      const head = this.refs.get(`heads/${compare[2]}`);
+      const base = this.commits.has(compare[1]!) && head ? [...this.commits.keys()].filter(sha => this.descends(compare[1]!, sha) && this.descends(head, sha)).find((sha, _, all) => all.every(other => this.descends(sha, other))) : undefined;
+      // 커밋이 없거나 두 이력에 공통 조상이 없으면 GitHub은 404로 답한다.
+      if (!base) return json({ message: 'Not Found' }, 404);
+      return json({ status: head === compare[1] ? 'identical' : base === compare[1] ? 'ahead' : 'diverged', merge_base_commit: { sha: base }, commits: [], files: [] });
     }
     const list = /^\/pulls\?state=all&head=([^&]+)&base=([^&]+)&per_page=100$/.exec(rest);
     if (list) {
