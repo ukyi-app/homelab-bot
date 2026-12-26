@@ -1,7 +1,7 @@
 # olive-control/v2 표본 사본
 
 - 원본 저장소: `ukyi-app/olive`
-- 원본 커밋: `8faa92f1a0d232bf6af7098d5d9585ee29d3bbcf`
+- 원본 커밋: `768bafd64eb29d9660ca7361b97b808e8d9986df`
 - 원본 경로: 서명 표본은 `contracts/fixtures/v2/frontdoor/accept/`, `contracts/fixtures/v2/frontdoor/reject/`, 비서명 바이트 벡터는
   `contracts/fixtures/v2/content/`
 - 파일은 바꾸지 않고 바이트 그대로 복사했다. 서명 표본 222개(통과 71, 거절 151)와 비서명 바이트 벡터 2개(B-F05, B-F04)를 따로 센다.
