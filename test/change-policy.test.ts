@@ -4,12 +4,16 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { repositoryPolicy } from './change-github-fake.js';
 import { artifactDigest, gitBlobSha, sha256Hex } from '../src/change-contracts.js';
 import type { ArtifactFile, ArtifactManifest, ManifestChangeKind } from '../src/change-contracts.js';
 import {
-  COMMON_DENY_SUMMARY, compilePathPolicy, gitCommitSha, gitTreeSha, inspectCandidate, isProtectedPath, pathProblem, taskPathRules,
+  compilePathPolicy, gitCommitSha, gitTreeSha, inspectCandidate, isProtectedPath, pathProblem, taskPathRules,
 } from '../src/change-policy.js';
 import type { BaseLeaf, BaseTreeSnapshot, CompiledPathPolicy } from '../src/change-policy.js';
+import { changeTaskProject } from '../src/change-runtime.js';
+import { loadRuntimePolicy } from '../src/policy.js';
+import { TaskProjectSchema } from '../src/task-contracts.js';
 
 // 입력은 모두 합성이고 SHA는 실제 git 형식으로 계산한다. 네트워크를 쓰지 않는다.
 const text = (value: string) => Buffer.from(value);
@@ -234,12 +238,47 @@ test('T19 B3 정책: 바이트가 manifest와 다르거나 텍스트가 아니�
 test('T19 B3 정책: 작업 정책 prefix는 한 곳에서 컴파일하고 가장 좁게 내린다', () => {
   assert.deepEqual(taskPathRules(smokePolicy(), 'fixture-org/fixture-repo'), {
     allowedPaths: ['src', 'tests', 'docs', 'README.md'],
-    forbiddenPaths: COMMON_DENY_SUMMARY,
+    forbiddenPaths: [],
   });
-  assert.ok(COMMON_DENY_SUMMARY.includes('.github'));
-  assert.ok(COMMON_DENY_SUMMARY.includes('AGENTS.md'));
-  // 작성 모델도 저장소별 보호 경로를 알고 시작한다. 모르면 게시에서 반드시 막힐 결과를 만든다.
-  assert.deepEqual([...taskPathRules(smokePolicy(), HOMELAB).forbiddenPaths].sort(), [...COMMON_DENY_SUMMARY, ...HOMELAB_DIRS, ...HOMELAB_FILES].sort());
+  // 작성 모델도 허용 범위 안의 저장소별 보호 경로를 알고 시작한다. 모르면 게시에서 반드시 막힐 결과를 만든다.
+  assert.deepEqual([...taskPathRules(wide()[0]!, HOMELAB).forbiddenPaths].sort(), [...HOMELAB_DIRS, ...HOMELAB_FILES].sort());
+});
+
+const numbered = (dir: string, count: number) => Array.from({ length: count }, (_, i) => `${dir}/private${i}/**`);
+const forbiddenFor = (allowedPaths: string[], deniedPaths: string[] = []) =>
+  TaskProjectSchema.parse(changeTaskProject(repositoryPolicy({ fullName: HOMELAB, allowedPaths, deniedPaths }), 'r1')).forbiddenPaths;
+
+test('작업자 목록: 허용 범위와 겹치는 보호 경로만 한 번씩 싣고, 정책이 적은 금지 경로는 모두 싣는다', () => {
+  assert.deepEqual(forbiddenFor(['apps/ice-escape/**', 'docs/**']), []);
+  assert.deepEqual(forbiddenFor(['infrastructure/**', 'apps/homelab-bot-notes/**', 'package.json5']), [], '이름의 앞부분만 같은 이웃은 겹치지 않는다');
+  assert.deepEqual(forbiddenFor(['apps/**']), ['apps/homelab-bot']);
+  assert.deepEqual(forbiddenFor(['infra/**', 'infrastructure/**', 'package.json']), ['infra', 'package.json']);
+  assert.deepEqual(forbiddenFor(['platform/olive/config/**']), ['platform/olive'], '허용이 보호 경로의 하위여도 겹친다');
+  assert.deepEqual(forbiddenFor(['Infra/**', 'APPS/**']), ['apps/homelab-bot', 'infra'], '게시 검사처럼 대소문자를 접어 견준다');
+  assert.deepEqual(forbiddenFor(['apps/**', 'infra/**'], ['infra/**', 'apps/homelab-bot/**', 'infra/**', 'docs/private/**']), ['infra', 'apps/homelab-bot', 'docs/private']);
+  // 허용 범위 밖의 보호 경로 때문에 상한을 넘던 정책이다.
+  assert.equal(forbiddenFor(['src/**'], numbered('src', 29)).length, 29);
+  assert.equal(forbiddenFor(['src/**'], numbered('src', 64)).length, 64);
+});
+
+test('작업자 목록: 줄여도 상한을 넘으면 정책을 읽을 때 까닭과 함께 거절한다', () => {
+  const load = (deniedPaths: string[]) => loadRuntimePolicy(JSON.stringify({ revision: 'r', owner: 'o', guild: 'g', conversationChannel: 'c', notificationChannel: 'n', dmEnabled: false, services: [],
+    change: { repositories: [repositoryPolicy(), { ...repositoryPolicy(), repoId: 4343, fullName: HOMELAB, allowedPaths: ['platform/**'], deniedPaths }] } }), 1);
+  const inside = HOMELAB_DIRS.filter(dir => dir.startsWith('platform/')).length;
+  const room = 64 - inside;
+  const fits = load([...numbered('platform', room), 'platform/olive/**']).change!.repositories[1]!;
+  assert.equal(TaskProjectSchema.parse(changeTaskProject(fits, 'r1')).forbiddenPaths.length, 64);
+  assert.throws(() => load(numbered('platform', room + 1)), { message: 'runtime_policies_invalid: change.repositories.1.deniedPaths.over_worker_limit_with_protected' });
+});
+
+test('게시 전 검사: 허용 범위 밖이라 작업자 목록에서 빠진 보호 경로도 모두 protected_path로 거절한다', () => {
+  const narrow = compilePathPolicy(['apps/ice-escape/**'], []) as { ok: true; policy: CompiledPathPolicy };
+  assert.deepEqual(taskPathRules(narrow.policy, HOMELAB).forbiddenPaths, []);
+  const common = ['.github/x.yaml', 'AGENTS.md', 'CLAUDE.md', 'CODEOWNERS', '.gitmodules', '.gitattributes', '.pre-commit-config.yaml', '.gitleaks.toml', '.env', '.npmrc', 'apps/ice-escape/AGENTS.md', 'apps/ice-escape/.env'];
+  const base = baseOf([leaf('docs/note.md', 'n\n')]);
+  for (const path of [...common, ...HOMELAB_DIRS.map(dir => `${dir}/x.yaml`), ...HOMELAB_FILES]) {
+    assert.deepEqual(inspect([{ path, kind: 'added' }], { base, policies: [narrow.policy], repository: HOMELAB }), { ok: false, reason: 'protected_path', path });
+  }
 });
 
 // homelab에서 올리브의 한계를 정하는 자리다. 구현의 목록을 가져다 쓰면 줄이 빠져도 함께 줄어 통과하므로 여기 따로 적는다.

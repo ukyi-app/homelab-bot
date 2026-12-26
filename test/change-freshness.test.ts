@@ -4,8 +4,10 @@ import { ok } from './change-store-fixture.js';
 import { REPO, branchOf, publishEnv, reapprove, repositoryPolicy } from './change-github-fake.js';
 import type { PublishEnv } from './change-github-fake.js';
 import { localDatabase } from './helpers.js';
+import { gitBlobSha } from '../src/change-contracts.js';
 import { gitCommitSha, gitTreeSha } from '../src/change-policy.js';
 import { ChangePublisher } from '../src/change-publisher.js';
+import { changeTaskProject } from '../src/change-runtime.js';
 
 // CHANGE-02·03: 승인 뒤 게시 경로의 재검사. 가짜 GitHub만 부른다.
 async function setup(options: Parameters<typeof publishEnv>[1] = {}) {
@@ -89,6 +91,26 @@ test('게시: homelab의 보호 디렉터리는 저장소 정책과 승인 문�
     env.policy.current = { ...env.policy.current!, fullName: 'ukyi-app/homelab', allowedPaths: ['src/**', 'infra/**'] };
     const key = await env.approve([{ path: 'src/a.ts', kind: 'modified' }, { path: 'infra/github/rulesets.tf', kind: 'added' }], { brief: { allowedPaths: ['src/**', 'infra/**'] } });
     assert.deepEqual(await env.publisher.publish(key), { kind: 'blocked', reason: 'protected_path' });
+    noWrites(env);
+  } finally { await close(); }
+});
+
+test('게시: 허용 범위 밖이라 작업자 목록에서 빠진 homelab 보호 경로도 게시와 writer가 첫 쓰기 전에 막는다', async () => {
+  const { env, close } = await setup();
+  try {
+    env.github.repoFullName = 'ukyi-app/homelab';
+    env.policy.current = { ...env.policy.current!, fullName: 'ukyi-app/homelab', allowedPaths: ['src/**'] };
+    assert.deepEqual(changeTaskProject(env.policy.current, 'r1').forbiddenPaths, []);
+    const path = 'infra/github/rulesets.tf';
+    const key = await env.approve([{ path: 'src/a.ts', kind: 'modified' }, { path, kind: 'added' }], { brief: { allowedPaths: ['src/**'] } });
+    assert.deepEqual(await env.publisher.publish(key), { kind: 'blocked', reason: 'protected_path' });
+    const content = Buffer.from('x\n');
+    const target = { key, repoId: env.policy.current.repoId };
+    const blobSha = gitBlobSha(content);
+    for (const sent of [await env.writerIO.writer.createBlobs({ target, files: [{ path, content, blobSha }] }),
+      await env.writerIO.writer.createTree({ target, baseTree: env.base.tree, entries: [{ path, mode: '100644', blobSha }] })]) {
+      assert.deepEqual([sent.kind, (sent as { code?: string }).code], ['not_sent', 'input_invalid']);
+    }
     noWrites(env);
   } finally { await close(); }
 });
