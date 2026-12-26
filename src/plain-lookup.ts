@@ -49,17 +49,17 @@ export const ALIVE_TEXT = Object.freeze({
 const RECEIVED_AT = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const STATUS_UNREADABLE = '지금은 기록을 읽지 못했어요. 잠시 뒤에 다시 물어봐 주세요.';
 // "지금 뭐 하고 있어?"의 답 글. 현관의 기록에는 올리브가 무엇을 어디까지 했는지가 없고, 답 없이 끝난 부탁도 남아 있다(waitingInputs의 함정).
-// 그래서 "하고 있다"가 아니라 "아직 답이 없다"로만 말한다. 기다리는 것이 없어도 올리브가 쉰다는 뜻은 아니다: 첫 답을 낸 뒤 조사를 잇기도 한다.
+// 그래서 "하고 있다"가 아니라 "답을 기다리거나 보내는 중"으로만 말한다. 이미 답이 나간 부탁도 다음 답이 열려 있으면 여기 들어 "답이 없다"고는 하지 않는다. 기다리는 것이 없어도 올리브가 쉰다는 뜻은 아니다: 첫 답을 낸 뒤 조사를 잇기도 한다.
 export function statusText(waiting: WaitingInputs): string {
   const { requests, elsewhere, unconfirmed, arrived, oldestAt, alerts } = waiting;
   const part = (n: number) => requests === 1 ? '이 부탁은' : `그중 ${n}개는`;
   return [
     ...(oldestAt === null ? ['제 기록으로는 지금 답을 기다리는 부탁이 없어요. 이미 답한 부탁을 올리브가 이어서 하고 있는지는 여기서 알 수 없어요.']
-      : [`제 기록으로는 아직 답이 없는 부탁이 ${requests}개 있어요. ${requests === 1 ? '' : '가장 오래된 것은 '}${RECEIVED_AT.format(oldestAt)}에 들어왔어요.`]),
+      : [`제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 ${requests}개 있어요. ${requests === 1 ? '' : '가장 오래된 것은 '}${RECEIVED_AT.format(oldestAt)}에 들어왔어요.`]),
     ...(elsewhere ? [`${part(elsewhere)} 다른 대화에서 맡기신 거예요.`] : []),
     ...(unconfirmed ? [`${part(unconfirmed)} 올리브가 받았는지 아직 확인되지 않았어요.`] : []),
     ...(arrived ? [`${part(arrived)} 답이 도착했고 보내는 일이 아직 끝나지 않았어요.`] : []),
-    ...(alerts ? [`경보가 와서 맡긴 진단 ${alerts}개는 아직 답이 없어요.`] : []),
+    ...(alerts ? [`경보가 와서 맡긴 진단 가운데 답을 기다리거나 답을 보내는 중인 것이 ${alerts}개 있어요.`] : []),
   ].join(' ');
 }
 
