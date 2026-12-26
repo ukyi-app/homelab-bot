@@ -823,6 +823,8 @@ const constraintsOf = async (db: Database) => JSON.stringify((await db.query(`SE
 
 test('T19 B0 migration: 016 DB에 017만 더하고 기존 표·제약·행을 바꾸지 않으며 파일을 다시 돌려도 그대로다', async () => {
   const pg = new PGlite();
+  // 준비되기 전에 부른 close는 끝나지 않는다. 기다리지 않으면 첫 단언의 실패가 시험의 시간 초과로 보인다.
+  await pg.waitReady;
   try {
     const db = migrationDatabase(pg);
     const upTo016 = MIGRATIONS.filter(file => Number.parseInt(file, 10) <= 16);
