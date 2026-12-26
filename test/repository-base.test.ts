@@ -52,6 +52,17 @@ test('정책: 목록에 없는 저장소는 GitHub에 묻지 않고 거절한다
   assert.deepEqual([h.calls.length, none.calls.length], [0, 0]);
 });
 
+test('막는 저장소: 정책에 있어도 이름이나 번호 하나만 맞으면 묻지 않고, 답과 기록이 정책에 없는 저장소와 같다', async () => {
+  const unlisted = setup();
+  const answer = await unlisted.read('example-org/example-web');
+  for (const [fullName, repoId] of [['ukyi-app/olive', 4242], ['Ukyi-App/Olive', 4242], ['example-org/renamed', 1461465326]] as const) {
+    const h = setup({ policy: async () => ({ change: { repositories: [{ repoId, fullName, baseBranches: ['main'] }] } }) as unknown as Policy,
+      answer: path => json(path.includes('/branches/') ? branchOf('main') : { ...REPOSITORY, id: repoId, full_name: fullName }) });
+    assert.deepEqual(await h.read(fullName), answer, fullName);
+    assert.deepEqual([h.calls, h.logs], [[], unlisted.logs], fullName);
+  }
+});
+
 test('기능 꺼짐: 정책과 GitHub를 보지 않고 not_configured다. 켜졌는지는 물을 때마다 본다', async () => {
   let on = false;
   const h = setup({ enabled: () => on });

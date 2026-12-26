@@ -1,7 +1,8 @@
-// 감독의 저장소 기준 조회(base_lookup)에 답할 값을 만든다: 정책에 있는 저장소의 기본 브랜치 끝 커밋과 그 커밋의 트리.
+// 감독의 저장소 기준 조회(base_lookup)에 답할 값을 만든다: 정책에 있고 쓰기를 막지 않은 저장소의 기본 브랜치 끝 커밋과 그 커밋의 트리.
 // 익명으로 읽는다. 작성 작업자도 자격 없이 공개 압축본을 받으므로, App 토큰으로만 보이는 저장소를 답하면 작업자가 시작하지 못한다.
 // 함정: 익명 한도는 출구 IP당 시간 60회이고 다른 공개 읽기와 나눠 쓴다. 넘으면 read_failed이고 다른 자격으로 넘어가지 않는다.
 import { z } from 'zod';
+import { isWriteBlocked } from './blocked-repositories.js';
 import type { Log } from './log.js';
 import type { RepositoryBase } from './olive-control-bases.js';
 import type { Policy } from './policy.js';
@@ -57,7 +58,8 @@ export function repositoryBaseReader(ports: RepositoryBasePorts): RepositoryBase
   return async repository => {
     if (!ports.enabled()) return done({ state: 'unavailable', reason: 'not_configured' });
     const allowed = (await ports.policy()).change?.repositories.find(item => item.fullName === repository);
-    if (!allowed) return done({ state: 'unavailable', reason: 'repository_not_allowed' });
+    // 막는 저장소도 정책에 없는 저장소와 같은 값으로 답한다. 쓰지 못할 곳의 기준을 주지 않고, 막혔다는 사실도 따로 알리지 않는다.
+    if (!allowed || isWriteBlocked(allowed.fullName, allowed.repoId)) return done({ state: 'unavailable', reason: 'repository_not_allowed' });
     const signal = AbortSignal.any([AbortSignal.timeout(ports.timeoutMs ?? BASE_READ_TIMEOUT_MS), ...(ports.shutdown ? [ports.shutdown] : [])]);
     try {
       const found = Repository.parse(await readJson(send, `/repos/${allowed.fullName}`, signal));
