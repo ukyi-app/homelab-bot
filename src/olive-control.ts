@@ -1,5 +1,8 @@
-// olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음, 관측 묶음, 입력 원문 묶음.
+// olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음, 관측 묶음, 입력 원문 묶음,
+// 저장소 기준 묶음.
 // 연결·저장소·Discord 없이 바이트와 값만 다룬다.
+export { BASE_UNAVAILABLE_REASONS } from './olive-control-bases.js';
+export type { BaseLookup, BaseReply, BaseUnavailableReason, RepositoryBase } from './olive-control-bases.js';
 export { CanonicalError, canonicalJson, digestOf, MAX_DEPTH } from './olive-control-canonical.js';
 export type { CanonicalFault } from './olive-control-canonical.js';
 export { ASSEMBLY_FAULTS, assembleCandidate, candidateDigestOf } from './olive-control-candidates.js';
