@@ -63,6 +63,8 @@ export interface PublisherConfig {
   frontRaw?: FrontRawSettings | null;
   // 새 입력에 같은 대화의 앞말을 붙이는 스위치. null(또는 없음)이면 꺼짐이다. 링크를 켰을 때만 읽는다. replies면 올리브의 답 글도 붙인다.
   frontHistory?: { replies: boolean } | null;
+  // 새 입력을 적는 판(front-raw-bytes.ts). 없으면 1이다. 올리브의 감독과 본체가 모두 판 2를 받은 뒤에만 켠다. 링크를 켰을 때만 읽는다.
+  frontInputVersion?: 2;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -118,11 +120,12 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   // 보관소 키는 링크가 켜졌을 때만 읽는다(꺼짐·잘못 켠 스위치에서는 읽지 않는다).
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
+  const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
   if (problems.length || !policy || !workerKey) throw new ConfigError(problems.length ? problems : ['unknown']);
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}) };
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -134,6 +137,11 @@ function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['fron
   const history = on('FRONT_HISTORY');
   const replies = on('FRONT_HISTORY_REPLIES');
   return history ? { replies } : null;
+}
+function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig['frontInputVersion'] {
+  const raw = env.FRONT_INPUT_VERSION;
+  if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
+  return raw === '2' ? 2 : undefined;
 }
 function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;

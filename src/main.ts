@@ -234,7 +234,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const deskTimers: DeskTimers = deps.oliveLink?.timers ?? { setInterval: (fn, ms) => setInterval(fn, ms),
     clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>) };
   const desk = config.oliveLink ? new FrontOliveDesk(deps.db,
-    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers) : undefined;
+    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   // 감독의 원문 조회에 답하는 처리기. 접수대가 있을 때만(링크를 켰을 때만) 만들고, 접수대의 보관소가 준비되지 않았으면 답하지 않는다.
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log })
@@ -246,6 +246,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
       forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
+  if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.

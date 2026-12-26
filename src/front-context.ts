@@ -1,7 +1,7 @@
-// 현관이 새 입력의 quoted 맨 앞에 붙이는 자료 조각. 접수대(front-olive-desk.ts)가 원문을 저장하기 직전에 한 번 모은다.
-// quoted는 자료 칸이라 조각은 명령·승인 권한이 없다. 조각을 만들지 못하거나 붙일 자리가 없어도 관리자의 새 말은 그대로 간다.
+// 현관이 새 입력에 붙이는 자료 조각. 판 1은 quoted 맨 앞, 판 2는 record 칸이다. 접수대(front-olive-desk.ts)가 원문을 저장하기 직전에 한 번 모은다.
+// 두 칸 모두 자료라 조각은 명령·승인 권한이 없다. 조각을 만들지 못하거나 붙일 자리가 없어도 관리자의 새 말은 그대로 간다.
 import { FrontRawBytesError, frontRawBytes } from './front-raw-bytes.js';
-import type { FrontRawMessage } from './front-raw-bytes.js';
+import type { FrontRawBytesVersion, FrontRawMessage } from './front-raw-bytes.js';
 import type { Log } from './log.js';
 
 // 앞에 놓는 차례다. 넘칠 때는 뒤에서부터 버린다(경보 줄이 마지막까지 남는다).
@@ -53,12 +53,14 @@ export async function gatherContext(sources: readonly ContextSource[], log: Log)
     .sort((a, b) => CONTEXT_KINDS.indexOf(a.kind) - CONTEXT_KINDS.indexOf(b.kind));
 }
 
-// 조각을 앞에 놓은 입력 바이트. 바이트 규칙에 맞지 않으면 뒤 조각부터 하나씩 버리고 다시 만든다. 조각이 하나도 없는데도 맞지 않으면
+// 조각을 붙인 입력 바이트. 바이트 규칙에 맞지 않으면 뒤 조각부터 하나씩 버리고 다시 만든다. 조각이 하나도 없는데도 맞지 않으면
 // 관리자의 말 자체가 틀린 것이라 그 오류를 그대로 던진다. kept는 바이트에 실제로 든 조각이다(만료와 출처는 이것만 따른다).
-export function contextBytes(message: FrontRawMessage, pieces: readonly ContextPiece[], log: Log): { bytes: Buffer; kept: readonly ContextPiece[] } {
+export function contextBytes(message: Omit<FrontRawMessage, 'record'>, pieces: readonly ContextPiece[], log: Log, version: FrontRawBytesVersion = 1): { bytes: Buffer; kept: readonly ContextPiece[] } {
   for (let count = pieces.length; ; count--) {
     const kept = pieces.slice(0, count);
-    try { return { bytes: frontRawBytes({ request: message.request, quoted: [...kept.map(piece => piece.text), ...message.quoted] }), kept }; }
+    const record = kept.map(piece => piece.text);
+    const lists = version === 2 ? { quoted: message.quoted, record } : { quoted: [...record, ...message.quoted] };
+    try { return { bytes: frontRawBytes({ request: message.request, ...lists }), kept }; }
     catch (error) {
       if (!(error instanceof FrontRawBytesError) || count === 0) throw error;
       log('front_context_skipped', { kind: pieces[count - 1]!.kind, reason: error.reason });
