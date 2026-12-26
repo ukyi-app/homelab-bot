@@ -177,7 +177,7 @@ export function backupSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clo
 
 // CronJob 하나의 판정. fine은 마지막 회차가 성공했거나 아직 실행 중, unsure는 결과를 알 수 없음이다.
 // suspended는 저장소의 선언으로 멈춰 둔 것이라 할 일로 세지 않는다. 손으로 멈춘 것은 저장소와 달라져 homelab 경보가 알린다.
-// 멈춤은 다음 회차만 막으므로 이미 도는 Job은 그대로 본다.
+// 멈춤은 다음 회차만 막는다. 이미 시작한 회차는 멈추지 않은 작업과 똑같이 보고, 문제가 없을 때만 suspended다.
 type CronVerdict = 'fine' | 'failed' | 'stuck' | 'unsure' | 'suspended';
 // CronJob status만으로는 판정하지 않는다. concurrencyPolicy Allow면 lastScheduleTime이 새 회차마다 갱신돼 옛 Job의
 // 장기 실행을 가리고, lastSuccessfulTime은 어느 회차의 성공인지 모른다(이전 회차가 마지막 회차 실패 뒤에 성공할 수 있다).
@@ -191,8 +191,9 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
   const starts = active.map(ref => find(ref)?.status?.startTime);
   if (starts.some(start => start !== undefined && readAt - start > JOB_RUNNING_LIMIT_MS)) return 'stuck';
   if (starts.some(start => !pastTime(start, readAt))) return 'unsure';
-  if (cron.spec?.suspend) return 'suspended';
+  const suspended = cron.spec?.suspend === true;
   const at = cron.status?.lastScheduleTime;
+  if (suspended && at === undefined) return 'suspended';
   if (!pastTime(at, readAt)) return 'unsure';
 
   const owned = (j: Job) => j.metadata.ownerReferences?.some(o => o.kind === 'CronJob' && o.name === cron.metadata.name
@@ -204,15 +205,17 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
   };
   const last = jobs.find(j => owned(j) && scheduled(j));
   // 이력 정리(successfulJobsHistoryLimit·ttlSecondsAfterFinished)로 지워졌을 수 있다. 성공이었는지 알 수 없다.
-  if (!last) return 'unsure';
+  // 멈춰 둔 작업은 새 회차가 없어 기록이 지워지는 것이 정상이다.
+  if (!last) return suspended ? 'suspended' : 'unsure';
+  const fine = suspended ? 'suspended' : 'fine';
   const condition = (type: string) => last.status?.conditions?.some(c => c.type === type && c.status === 'True') ?? false;
   if (condition('Failed')) return 'failed';
-  if (condition('Complete')) return 'fine';
+  if (condition('Complete')) return fine;
   // 아직 끝나지 않은 마지막 회차. active에 있으면 위에서 시작 시각을 봤다.
-  if (active.some(ref => find(ref) === last)) return 'fine';
+  if (active.some(ref => find(ref) === last)) return fine;
   const start = last.status?.startTime;
   if (!pastTime(start, readAt)) return 'unsure';
-  return readAt - start > JOB_RUNNING_LIMIT_MS ? 'stuck' : 'fine';
+  return readAt - start > JOB_RUNNING_LIMIT_MS ? 'stuck' : fine;
 }
 
 // CronJob 전체(클러스터 범위 list)와, 판정에 필요한 namespace의 Job 목록. 마지막 회차의 결과와 실행 중 Job의 시작 시각을 본다.
@@ -224,7 +227,7 @@ export function scheduledJobSource(kubernetes: Pick<KubernetesClient, 'get'>, no
     const crons = wholeList(CronJob).parse(await kubernetes.get('/apis/batch/v1/cronjobs', signal)).items;
     // 목록이 비어도 질의가 성공했으면 "없다"는 관측이다. 백업 예약(CNPG ScheduledBackup)은 CronJob이 아니라 백업 항목에서 본다.
     // Job은 판정에 쓰는 namespace만 읽는다(클러스터 전체 Job 목록은 응답 상한에 걸리기 쉽다). 경로에 넣기 전에 이름 모양을 검사한다.
-    const namespaces = [...new Set(crons.filter(c => c.status?.active?.length || (!c.spec?.suspend && c.status?.lastScheduleTime !== undefined))
+    const namespaces = [...new Set(crons.filter(c => c.status?.active?.length || c.status?.lastScheduleTime !== undefined)
       .map(c => c.metadata.namespace))];
     if (namespaces.some(ns => !k8sName.test(ns))) throw new Error('unexpected_object');
     const jobs = new Map(await Promise.all(namespaces.map(async ns => [ns,

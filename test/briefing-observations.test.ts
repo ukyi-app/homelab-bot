@@ -173,6 +173,22 @@ test('온전히 읽었다고 볼 수 없으면 정상이 아님: 다음 쪽이 �
   }
 });
 
+test('멈춘 예약 작업: 마지막 회차의 Job이 실패했으면 실패로 세고, 성공했거나 실행이 없으면 멈춰 둔 것으로만 셈', async () => {
+  const at = NOW - HOUR, failed = job('paused', at, failedRun(at + 1000)), older = job('paused', at - DAY, failedRun(at - DAY + 1000));
+  const done = job('paused', at, complete(at + 1000, at + 2000));
+  const read = (jobs: unknown[], active: unknown[] = [], lastScheduleTime: number | null = at) => scheduledJobSource(mock({ [JOBS_PATH]: { items: jobs },
+    [CRONJOBS_PATH]: { items: [cronjob('paused', { ...(lastScheduleTime === null ? {} : { lastScheduleTime: iso(lastScheduleTime) }), active }, true)] } }), now).read();
+  // 목록을 읽는 사이에 끝나 active에 남은 실패와, 이미 active에서 빠진 실패가 같다.
+  for (const active of [[ref(failed)], []]) {
+    const value = await read([failed], active);
+    assert.deepEqual([value.status, value.summary, value.note], ['problem', '예약 작업 1개의 마지막 실행이 실패했어요.', undefined]);
+  }
+  for (const [jobs, last] of [[[done, older], at], [[older], at], [[], at], [[], null]] as const) {
+    const value = await read([...jobs], [], last);
+    assert.deepEqual([value.status, value.summary, value.note], ['ok', '', '멈춰 둔 예약 작업이 1개 있어요.']);
+  }
+});
+
 // concurrencyPolicy Allow면 새 회차마다 lastScheduleTime이 갱신된다. 예약 시각이 아니라
 // active가 가리키는 개별 Job의 시작 시각으로 장기 실행을 본다.
 test('[T20 B5 fix] Allow 동시 실행: 새 회차가 예약돼도 오래 실행 중인 옛 Job을 장기 실행으로 잡음', async () => {
