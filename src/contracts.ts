@@ -40,6 +40,8 @@ export interface EventInput {
   replyTo?: string;
   // Discord의 답장 기능으로 쓴 글. 답장 상대가 누구든, 참조 글이 지워졌거나 빠졌어도 참이다(replyTo는 봇 글일 때만 있다).
   reply?: true;
+  // 쓴 뒤에 고친 글. 확인 카드의 승인만 본다(front-approval.ts).
+  edited?: true;
 }
 export interface Job {
   id: string; event_id: string; conversation_id: string; type: 'chat' | 'task' | 'read';

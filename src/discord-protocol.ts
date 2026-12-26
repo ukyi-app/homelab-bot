@@ -34,7 +34,9 @@ const MessageSchema = z.object({ id: z.string(), channel_id: z.string(), guild_i
   referenced_message: z.object({ id: z.string(), author: z.object({ id: z.string() }) }).nullable().optional(),
   // 관리자 요청인지 가르는 칸(requestFrame). 값은 읽기만 하고 본문 사본(message_snapshots의 message)은 쓰지 않는다.
   type: z.number().optional(), message_reference: z.object({ type: z.number().optional() }).nullable().optional(),
-  message_snapshots: z.array(z.unknown()).nullable().optional() });
+  message_snapshots: z.array(z.unknown()).nullable().optional(),
+  // 고친 적이 없으면 null이다. 있는지만 본다.
+  edited_timestamp: z.unknown().optional() });
 // Discord 메시지 종류 DEFAULT 0·REPLY 19만 사람이 쓴 글이다. 고정·스레드 생성·스레드 시작 글 같은 시스템 글은 요청이 아니다.
 const REQUEST_TYPES: ReadonlySet<number> = new Set([0, 19]);
 // 메시지 참조 종류 FORWARD(1). 전달은 다른 글을 그 시점 사본(message_snapshots)으로 싣는다. type이 없으면 DEFAULT(0, 답장)다.
@@ -173,6 +175,17 @@ export class DiscordProtocol implements DiscordRest {
         own: m.author.id === this.botId && !m.webhook_id, content: m.content ?? '' });
     }
     return { count: page.length, oldest: page.at(-1)?.id ?? null, messages };
+  }
+  // 이 봇이 쓴 그 글이 아직 있는가. 지워졌으면(404) false다. 권한이 없거나 늦으면 던진다: 확인하지 못한 것을 없음으로 답하지 않는다.
+  // Gateway 이벤트 차례 안에서 부르므로 짧은 제한을 쓴다.
+  async messageStands(channel: string, message: string): Promise<boolean> {
+    try {
+      const found = MessageSchema.parse(await this.api.request('GET', `/channels/${part(channel)}/messages/${part(message)}`, undefined, DISPATCH));
+      return found.id === message && found.author.id === this.botId && !found.webhook_id;
+    } catch (error) {
+      if (error instanceof DiscordRejected && error.status === 404) return false;
+      throw error;
+    }
   }
   async history(channel: string, after: string | null, limit: 100): Promise<EventInput[]> {
     const metadata = await this.channel(channel);
