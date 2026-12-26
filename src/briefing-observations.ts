@@ -36,6 +36,8 @@ export const CERT_QUERIES = Object.freeze({
   // 발급 전 인증서는 만료 값이 0이라 1970년이 가장 이른 만료로 잡힌다. 0을 빼고, 그런 인증서는 Ready 수 불일치로 잡힌다.
   earliest: 'min(certmanager_certificate_expiration_timestamp_seconds > 0)',
   ready: 'count(certmanager_certificate_ready_status{condition="True"} == 1)',
+  // 준비 상태를 알려 준 인증서의 수(값과 상관없음). 만료 값만 빠진 인증서는 count에도 ready에도 없어 이 수로만 드러난다.
+  tracked: 'count(certmanager_certificate_ready_status{condition="True"})',
   age: 'max(time() - timestamp(certmanager_certificate_expiration_timestamp_seconds))',
 });
 // restore-check 기록. last: 마지막으로 끝난 시도, pass: 마지막 통과(실패는 이 키를 건드리지 않음).
@@ -65,6 +67,8 @@ type CronJob = z.infer<typeof CronJob>;
 type Job = z.infer<typeof Job>;
 // CronJob 컨트롤러가 Job에 다는 예약 시각(RFC3339). 없으면 컨트롤러의 이름 규칙 <CronJob>-<예약 시각 분>으로 연결한다.
 const SCHEDULED_AT = 'batch.kubernetes.io/cronjob-scheduled-timestamp';
+// kubectl create job --from이 손으로 만든 실행에 다는 표시(값 manual). 이름을 사람이 정해 숫자로 끝나면 예약 회차의 이름처럼 보인다.
+const INSTANTIATED = 'cronjob.kubernetes.io/instantiate';
 
 type Kubernetes = Pick<KubernetesClient, 'get'>;
 // 이 파일의 Kubernetes 읽기는 모두 이 함수를 지난다. 같은 연결을 쓰는 다른 조회는 부분 응답을 가르지 않는다.
@@ -207,21 +211,23 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
   if (starts.some(start => !pastTime(start, readAt))) return 'unsure';
   const suspended = cron.spec?.suspend === true;
   const at = cron.status?.lastScheduleTime;
-  // 멈춰 둔 작업은 새 회차가 없어 마지막 회차의 기록이 지워지는 것이 정상이다. 그래서 연결된 Job이 없는 것만으로는 unsure가 아니다.
-  // 다만 마지막 회차일 수 있는 Job이 남아 있으면 결과를 읽지 못한 것이다. 마지막보다 앞선 회차임이 분명한 Job만 뺀다.
+  // 마지막 회차일 수 있는 Job인가. 다른 작업의 Job, 손으로 만든 실행, 마지막보다 앞선 회차임이 분명한 Job만 뺀다.
   const mayBeLast = (j: Job): boolean => {
     const refs = j.metadata.ownerReferences ?? [];
+    const listed = active.some(ref => find(ref) === j);
     const suffix = j.metadata.name.startsWith(`${cron.metadata.name}-`) ? j.metadata.name.slice(cron.metadata.name.length + 1) : '';
     const named = /^\d+$/.test(suffix) ? Number(suffix) : undefined;
-    if (refs.length ? !refs.some(o => o.kind === 'CronJob' && o.name === cron.metadata.name
-      && (cron.metadata.uid === undefined || o.uid === undefined || o.uid === cron.metadata.uid)) : named === undefined) return false;
+    if (!listed && (refs.length ? !refs.some(o => o.kind === 'CronJob' && o.name === cron.metadata.name
+      && (cron.metadata.uid === undefined || o.uid === undefined || o.uid === cron.metadata.uid)) : named === undefined)) return false;
     const value = j.metadata.annotations?.[SCHEDULED_AT];
-    // 손으로 만든 실행(kubectl create job --from)에는 예약 시각도 이름 규칙도 없고 active에도 들지 않는다. 예약 회차가 아니다.
-    if (value === undefined && named === undefined && !active.some(ref => find(ref) === j)) return false;
-    const minute = value === undefined ? named ?? NaN : Math.floor(Date.parse(value) / 60_000);
-    const last = at === undefined ? undefined : Math.floor(at / 60_000);
-    return last === undefined || named === last || !(minute < last);
+    // 손으로 만든 실행에는 예약 시각이 없고 active에도 들지 않는다. 예약 회차가 아니다.
+    if (!listed && value === undefined && (named === undefined || j.metadata.annotations?.[INSTANTIATED] === 'manual')) return false;
+    if (at === undefined) return true;
+    // 이름과 예약 시각이 어긋나면 어느 쪽이 맞는지 모른다. 있는 것이 모두 앞선 회차를 가리켜야 앞선 회차다.
+    const minutes = [...(named === undefined ? [] : [named]), ...(value === undefined ? [] : [Math.floor(Date.parse(value) / 60_000)])];
+    return !minutes.length || minutes.some(minute => !(minute < Math.floor(at / 60_000)));
   };
+  // 멈춰 둔 작업은 새 회차가 없어 마지막 회차의 기록이 지워지는 것이 정상이다. 그래서 연결된 Job이 없는 것만으로는 unsure가 아니다.
   const resting = (): CronVerdict => jobs.some(mayBeLast) ? 'unsure' : 'suspended';
   if (suspended && at === undefined) return resting();
   if (!pastTime(at, readAt)) return 'unsure';
@@ -236,7 +242,8 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
   const last = jobs.find(j => owned(j) && scheduled(j));
   // 이력 정리(successfulJobsHistoryLimit·ttlSecondsAfterFinished)로 지워졌을 수 있다. 성공이었는지 알 수 없다.
   if (!last) return suspended ? resting() : 'unsure';
-  const fine = suspended ? 'suspended' : 'fine';
+  // 이 회차의 성공이나 실행 중은 다른 Job이 마지막 회차가 아닐 때만 작업의 상태다. lastScheduleTime은 Job을 만든 뒤에 갱신돼 뒤처질 수 있다.
+  const fine = jobs.some(j => j !== last && mayBeLast(j)) ? 'unsure' : suspended ? 'suspended' : 'fine';
   const condition = (type: string) => last.status?.conditions?.some(c => c.type === type && c.status === 'True') ?? false;
   if (condition('Failed')) return 'failed';
   if (condition('Complete')) return fine;
@@ -289,14 +296,14 @@ export function certificateSource(metrics: CertificateMetrics, now: Clock): Obse
       if (series.length > 1) throw new Error('unexpected_metric');
       return series[0];
     };
-    const found = await Promise.all([CERT_QUERIES.count, CERT_QUERIES.earliest, CERT_QUERIES.ready, CERT_QUERIES.age].map(scalar));
-    const [count, earliest, ready, metricAge] = found.map(series => series?.value);
+    const found = await Promise.all([CERT_QUERIES.count, CERT_QUERIES.earliest, CERT_QUERIES.ready, CERT_QUERIES.age, CERT_QUERIES.tracked].map(scalar));
+    const [count, earliest, ready, metricAge, tracked] = found.map(series => series?.value);
     // 저장해 둔 옛 응답은 그때의 값이다. 가장 오래된 값의 시각을 관측 시각으로 내고 지표의 나이에도 더한다.
     const valueAt = Math.min(observedAt, ...found.flatMap(series => series ? [series.at] : []));
     const age = metricAge === undefined ? undefined : metricAge + (observedAt - valueAt) / 1000;
     // count()는 시계열이 없으면 빈 결과다. 인증서 0개(또는 수집 대상 없음)와 Ready 0개는 0으로 본다.
-    const total = count ?? 0, readyCount = ready ?? 0;
-    if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(readyCount) || readyCount < 0) throw new Error('unexpected_metric');
+    const total = count ?? 0, readyCount = ready ?? 0, trackedCount = tracked ?? 0;
+    if ([total, readyCount, trackedCount].some(n => !Number.isSafeInteger(n) || n < 0)) throw new Error('unexpected_metric');
     if (total === 0) return verdict(valueAt, [], ['인증서 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.']);
     // 개수가 있는데 신선도 값이 없으면 같은 시계열에 대한 답이 서로 맞지 않는다.
     if (metricAge === undefined || age === undefined || metricAge < 0) throw new Error('unexpected_metric');
@@ -307,7 +314,7 @@ export function certificateSource(metrics: CertificateMetrics, now: Clock): Obse
     else if (left < 0) problems.push('만료된 인증서가 있어요.');
     else if (left < CERT_EXPIRY_WARN_MS) problems.push(left < DAY ? '하루 안에 만료되는 인증서가 있어요.' : `${Math.floor(left / DAY)}일 뒤에 만료되는 인증서가 있어요.`);
     if (readyCount < total) problems.push(`인증서 ${total}개 가운데 ${total - readyCount}개가 준비되지 않았어요.`);
-    else if (readyCount > total) unsure.push('인증서의 수가 서로 맞지 않아 모두 준비됐는지 확인하지 못했어요.');
+    if (readyCount > total || trackedCount !== total) unsure.push('인증서의 수가 서로 맞지 않아 모두 준비됐는지 확인하지 못했어요.');
     if (age > CERT_METRICS_STALE_SECONDS) unsure.push(`인증서 상태가 ${Math.floor(age / 60)}분 전 값이라 지금은 어떤지 확인하지 못했어요.`);
     return verdict(valueAt, problems, unsure);
   } };
