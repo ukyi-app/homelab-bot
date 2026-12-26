@@ -189,6 +189,42 @@ test('멈춘 예약 작업: 마지막 회차의 Job이 실패했으면 실패로
   }
 });
 
+test('멈춘 예약 작업: 마지막 회차일 수 있는 Job이 남았는데 연결할 수 없으면 멈춰 둔 것이 아니라 확인하지 못한 것', async () => {
+  const at = NOW - HOUR, UNSURE = ['unsure', '예약 작업 1개의 마지막 결과는 확인하지 못했어요.', undefined], RESTING = ['ok', '', '멈춰 둔 예약 작업이 1개 있어요.'];
+  const read = async (run: ReturnType<typeof job>, scheduled: boolean, inActive = false) => {
+    const value = await scheduledJobSource(mock({ [JOBS_PATH]: { items: [run] }, [CRONJOBS_PATH]: { items: [cronjob('paused',
+      { ...(scheduled ? { lastScheduleTime: iso(at) } : {}), ...(inActive ? { active: [ref(run)] } : {}) }, true)] } }), now).read();
+    return [value.status, value.summary, value.note];
+  };
+  const failed = (scheduledAt = at, options: Parameters<typeof job>[3] = {}, metadata: Record<string, unknown> = {}) => {
+    const run = job('paused', scheduledAt, failedRun(scheduledAt + 1000), options);
+    return { ...run, metadata: { ...run.metadata, ...metadata } };
+  };
+  const annotation = (value: string) => ({ annotations: { 'batch.kubernetes.io/cronjob-scheduled-timestamp': value } });
+  // 예약 시각을 읽지 못함(active에 남은 것과 빠진 것), 이름과 예약 시각이 어긋남, 마지막보다 뒤의 회차, 소유자가 빠짐.
+  assert.deepEqual(await read(failed(at, {}, annotation('bad-time')), true, true), UNSURE);
+  assert.deepEqual(await read(failed(at, {}, annotation('bad-time')), true), UNSURE);
+  assert.deepEqual(await read(failed(at, {}, annotation(iso(at - DAY))), true), UNSURE);
+  assert.deepEqual(await read(failed(at + 30 * 60_000), true), UNSURE);
+  assert.deepEqual(await read(failed(at, {}, { ownerReferences: undefined }), true), UNSURE);
+  assert.deepEqual(await read(failed(at, {}, { ownerReferences: [{ kind: 'CronJob', name: 'paused' }] }), true), UNSURE);
+  assert.deepEqual(await read(failed(at, { annotation: false, name: 'renamed' }), true, true), UNSURE);
+  // 마지막 예약 시각이 빠졌는데 회차의 Job이 남아 있음.
+  assert.deepEqual(await read(failed(), false), UNSURE);
+  // 앞선 회차, 손으로 만든 실행, 다른 CronJob의 Job은 마지막 회차가 아니다.
+  for (const other of [failed(at - DAY), failed(at - DAY, { annotation: false }), failed(at, { annotation: false, name: 'paused-by-hand' }),
+    failed(at, { ownerUid: 'uid-old' }), failed(at, { owner: 'other', name: 'other-1' })]) assert.deepEqual(await read(other, true), RESTING, other.metadata.name);
+  assert.deepEqual(await read(failed(at, { annotation: false, name: 'paused-by-hand' }), false), RESTING);
+});
+
+test('예약 작업: 실행 중 목록에 없는 마지막 Job에 끝났다는 조건이 없으면 정상이 아님', async () => {
+  for (const suspend of [false, true]) {
+    const value = await scheduledJobSource(mock({ [JOBS_PATH]: { items: [job('a', NOW - HOUR, runningRun(NOW - HOUR + 1000))] },
+      [CRONJOBS_PATH]: { items: [cronjob('a', { lastScheduleTime: iso(NOW - HOUR) }, suspend)] } }), now).read();
+    assert.deepEqual([value.status, value.summary], ['unsure', '예약 작업 1개의 마지막 결과는 확인하지 못했어요.']);
+  }
+});
+
 test('Kubernetes 읽기: 206이나 다음 쪽이 있는 응답은 하루 글에서만 읽지 못한 것이고, 같은 연결의 다른 조회는 그대로 읽음', async () => {
   const deployment = { metadata: { name: 'fixture', namespace: 'app-a', generation: 1 }, spec: { replicas: 1 },
     status: { observedGeneration: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } };

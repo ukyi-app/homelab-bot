@@ -197,7 +197,23 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
   if (starts.some(start => !pastTime(start, readAt))) return 'unsure';
   const suspended = cron.spec?.suspend === true;
   const at = cron.status?.lastScheduleTime;
-  if (suspended && at === undefined) return 'suspended';
+  // 멈춰 둔 작업은 새 회차가 없어 마지막 회차의 기록이 지워지는 것이 정상이다. 그래서 연결된 Job이 없는 것만으로는 unsure가 아니다.
+  // 다만 마지막 회차일 수 있는 Job이 남아 있으면 결과를 읽지 못한 것이다. 마지막보다 앞선 회차임이 분명한 Job만 뺀다.
+  const mayBeLast = (j: Job): boolean => {
+    const refs = j.metadata.ownerReferences ?? [];
+    const suffix = j.metadata.name.startsWith(`${cron.metadata.name}-`) ? j.metadata.name.slice(cron.metadata.name.length + 1) : '';
+    const named = /^\d+$/.test(suffix) ? Number(suffix) : undefined;
+    if (refs.length ? !refs.some(o => o.kind === 'CronJob' && o.name === cron.metadata.name
+      && (cron.metadata.uid === undefined || o.uid === undefined || o.uid === cron.metadata.uid)) : named === undefined) return false;
+    const value = j.metadata.annotations?.[SCHEDULED_AT];
+    // 손으로 만든 실행(kubectl create job --from)에는 예약 시각도 이름 규칙도 없고 active에도 들지 않는다. 예약 회차가 아니다.
+    if (value === undefined && named === undefined && !active.some(ref => find(ref) === j)) return false;
+    const minute = value === undefined ? named ?? NaN : Math.floor(Date.parse(value) / 60_000);
+    const last = at === undefined ? undefined : Math.floor(at / 60_000);
+    return last === undefined || named === last || !(minute < last);
+  };
+  const resting = (): CronVerdict => jobs.some(mayBeLast) ? 'unsure' : 'suspended';
+  if (suspended && at === undefined) return resting();
   if (!pastTime(at, readAt)) return 'unsure';
 
   const owned = (j: Job) => j.metadata.ownerReferences?.some(o => o.kind === 'CronJob' && o.name === cron.metadata.name
@@ -209,17 +225,16 @@ function judgeCronJob(cron: CronJob, jobs: Job[], readAt: number): CronVerdict {
   };
   const last = jobs.find(j => owned(j) && scheduled(j));
   // 이력 정리(successfulJobsHistoryLimit·ttlSecondsAfterFinished)로 지워졌을 수 있다. 성공이었는지 알 수 없다.
-  // 멈춰 둔 작업은 새 회차가 없어 기록이 지워지는 것이 정상이다.
-  if (!last) return suspended ? 'suspended' : 'unsure';
+  if (!last) return suspended ? resting() : 'unsure';
   const fine = suspended ? 'suspended' : 'fine';
   const condition = (type: string) => last.status?.conditions?.some(c => c.type === type && c.status === 'True') ?? false;
   if (condition('Failed')) return 'failed';
   if (condition('Complete')) return fine;
   // 아직 끝나지 않은 마지막 회차. active에 있으면 위에서 시작 시각을 봤다.
   if (active.some(ref => find(ref) === last)) return fine;
+  // 컨트롤러는 끝난 Job만 active에서 뺀다. active에 없는데 끝났다는 조건도 없으면 실행 중이 아니라 결과를 읽지 못한 것이다.
   const start = last.status?.startTime;
-  if (!pastTime(start, readAt)) return 'unsure';
-  return readAt - start > JOB_RUNNING_LIMIT_MS ? 'stuck' : fine;
+  return pastTime(start, readAt) && readAt - start > JOB_RUNNING_LIMIT_MS ? 'stuck' : 'unsure';
 }
 
 // CronJob 전체(클러스터 범위 list)와, 판정에 필요한 namespace의 Job 목록. 마지막 회차의 결과와 실행 중 Job의 시작 시각을 본다.
@@ -231,7 +246,7 @@ export function scheduledJobSource(kubernetes: Kubernetes, now: Clock): Observat
     const crons = wholeList(CronJob).parse(await readWhole(kubernetes, '/apis/batch/v1/cronjobs', signal)).items;
     // 목록이 비어도 질의가 성공했으면 "없다"는 관측이다. 백업 예약(CNPG ScheduledBackup)은 CronJob이 아니라 백업 항목에서 본다.
     // Job은 판정에 쓰는 namespace만 읽는다(클러스터 전체 Job 목록은 응답 상한에 걸리기 쉽다). 경로에 넣기 전에 이름 모양을 검사한다.
-    const namespaces = [...new Set(crons.filter(c => c.status?.active?.length || c.status?.lastScheduleTime !== undefined)
+    const namespaces = [...new Set(crons.filter(c => c.spec?.suspend || c.status?.active?.length || c.status?.lastScheduleTime !== undefined)
       .map(c => c.metadata.namespace))];
     if (namespaces.some(ns => !k8sName.test(ns))) throw new Error('unexpected_object');
     const jobs = new Map(await Promise.all(namespaces.map(async ns => [ns,
