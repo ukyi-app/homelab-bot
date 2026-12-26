@@ -130,7 +130,7 @@ export const newChangeId = (): string => randomBytes(16).toString('hex');
 // change ID는 앞 8자부터 공개 바이트에 나오면 안 된다(AC-06: 앞 8·12·16·24·32자). 더 긴 앞부분은 모두 앞 8자를 품어서 이 값 하나로 다 잡힌다.
 export const CHANGE_ID_PUBLIC_PREFIX = 8;
 export const changeIdPrefix = (changeId: string): string => changeId.slice(0, CHANGE_ID_PUBLIC_PREFIX);
-// 세대 행을 만들 때 한 번만 부른다(ChangeStore.pinBase). 같은 이름이 또 나오면 change_generations.branch UNIQUE가 막는다.
+// 세대 행을 만들 때 한 번만 부른다(ChangeStore.pinBase). 올리브의 후보는 draw로 지문에서 정한 값을 준다(front-publication.ts). 같은 이름이 또 나오면 change_generations.branch UNIQUE가 막는다.
 // changeId를 주면 그 change ID의 앞 8자를 품은 이름은 다시 뽑는다. 그 이름의 추적 ID가 PR 글·커밋·표식에 실려 공개 검사(internal_marker)에 걸리기 때문이다.
 // 앞 글자와 이어 붙어 생기는 겹침(예: 표식의 "change:" 끝 글자 + 추적 ID)은 여기서 보지 않고 공개 검사가 막는다(새지 않고 게시가 멈춘다).
 export function newChangeBranchName(changeId?: string, draw: () => string = () => randomBytes(12).toString('hex')): string {
@@ -520,7 +520,8 @@ export interface ChangeWriterPort {
   readBlobExists(input: { target: ChangeTarget; sha: string }): Promise<boolean>;
   // truncated 응답을 쓰지 않는다. 끝까지 읽지 못하면 complete=false이고 호출자가 차단한다. 없으면 null이다.
   readTreeLeaves(input: { target: ChangeTarget; sha: string }): Promise<{ complete: boolean; leaves: { path: string; mode: string; blobSha: string }[] } | null>;
-  findPulls(input: { target: ChangeTarget; headBranch: string; baseBranch: string }): Promise<WriterPullSnapshot[]>;
+  // baseBranch가 없으면 대상 브랜치를 가리지 않는다. 사람이 PR의 대상을 바꿨어도 찾아야 할 때 쓴다.
+  findPulls(input: { target: ChangeTarget; headBranch: string; baseBranch?: string }): Promise<WriterPullSnapshot[]>;
 }
 // B4. 사람이 병합한 뒤의 읽기 전용 경로다. writer와 다른 자격을 쓴다.
 export type MergeReading = { state: 'open' } | { state: 'closed_unmerged' } | { state: 'merged'; prNumber: number; headSha: string; mergeCommit: string };

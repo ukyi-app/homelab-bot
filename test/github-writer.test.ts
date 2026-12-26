@@ -62,8 +62,10 @@ test('T19 B3 writer: 허용 route 표가 정확하다', () => {
     ['POST', '/app/installations/900/access_tokens'], ['POST', `${R}/git/blobs`], ['POST', `${R}/git/trees`], ['POST', `${R}/git/commits`], ['POST', `${R}/git/refs`], ['POST', `${R}/pulls`],
     ['GET', `${R}/git/ref/heads/main`], ['GET', `${R}/git/ref/heads/${BRANCH}`], ['GET', `${R}/git/commits/${sha('a')}`], ['GET', `${R}/git/blobs/${sha('a')}`],
     ['GET', `${R}/git/trees/${sha('a')}`], ['GET', `${R}/git/trees/${sha('a')}?recursive=1`], ['GET', `${R}/pulls?state=all&head=fixture-org:${BRANCH}&base=main&per_page=100`],
+    ['GET', `${R}/pulls?state=all&head=fixture-org:${BRANCH}&per_page=100`], ['GET', `${R}/pulls/41`],
     ['GET', '/repos/fixture-org/fixture-platform/contents/.github/workflows/app-build.yaml?ref=app-build-v1.0.1'],
     ['PATCH', `${R}/git/refs/heads/${BRANCH}`],
+    ['GET', R], ['GET', `${R}/compare/${'a'.repeat(40)}...main?per_page=1`],
     // 옛 꼴 브랜치는 읽기 경로로 계속 찾는다.
     ['GET', `${R}/git/ref/heads/${LEGACY_BRANCH}`], ['GET', `${R}/pulls?state=all&head=fixture-org:${LEGACY_BRANCH}&base=main&per_page=100`],
   ] as const) assert.equal(writerRouteAllowed(method, path), true, `${method} ${path}`);
@@ -84,7 +86,8 @@ test('T19 B3 writer: D-24 거부 사례는 route 표에 없다(encoded·method �
     ['POST', `${R}%2Fpulls%2F1%2Fmerge`], ['POST', `${R}/pulls%2F1%2Fmerge`], ['POST', `${R}/git/blobs/../../merges`], ['POST', `${R}/git/blobs/%2e%2e/%2e%2e/merges`], ['POST', `${R}//git/blobs`],
     ['POST', `${R}/git/blobs?x=1`], ['POST', `${R}/git/blobs#x`], ['POST', `/repos/../fixture-org/x/git/blobs`], ['POST', `/repos/fixture-org/../git/blobs`],
     ['GET', `${R}/git/ref/heads/..%2Fmain`], ['GET', `${R}/git/ref/tags/v1`], ['GET', `${R}/git/refs/heads/main`], ['GET', `${R}/git/matching-refs/heads/bot`],
-    ['GET', `${R}/pulls?state=open`], ['GET', `${R}/pulls?state=all&head=x:y&base=main&per_page=100&page=2`], ['GET', `${R}/pulls`], ['GET', `${R}/contents/src/a.ts?ref=main`],
+    ['GET', `${R}/pulls?state=open`], ['GET', `${R}/pulls?state=all&head=x:y&base=main&per_page=100&page=2`], ['GET', `${R}/pulls`], ['GET', `${R}/pulls/041`], ['GET', `${R}/pulls/41/files`], ['PATCH', `${R}/pulls/41`], ['GET', `${R}/contents/src/a.ts?ref=main`],
+    ['PATCH', R], ['DELETE', R], ['GET', `${R}/compare/main...${'a'.repeat(40)}?per_page=1`], ['GET', `${R}/compare/${'a'.repeat(40)}...main`], ['GET', `${R}/compare/${'a'.repeat(40)}...x:main?per_page=1`],
     ['HEAD', `${R}/git/blobs`], ['OPTIONS', `${R}/git/blobs`], ['post', `${R}/git/blobs`], ['POST', `${R}/git/refs/heads/${BRANCH}`], ['POST', '/app/installations/abc/access_tokens'], ['POST', '/installation/token'],
     // GraphQL은 병합·auto-merge 뮤테이션의 통로라 경로 자체가 없다.
     ['GET', '/graphql'], ['POST', '/graphql/'], ['POST', '/GRAPHQL'], ['POST', '/api/graphql'], ['POST', '/graphql?query=mutation'], ['POST', `${R}/graphql`],
@@ -169,7 +172,7 @@ test('T19 B3 writer: 코드 구조. fetch는 closure 한 곳이고 범용 API가
   assert.equal((source.match(/\bfetch\(/g) ?? []).length, 0);
   assert.equal((source.match(/globalThis|require\(|node:https|node:http/g) ?? []).length, 0);
   const s = setup();
-  assert.deepEqual(Object.keys(s.writer).sort(), ['createBlobs', 'createCommit', 'createPull', 'createRef', 'createTree', 'fastForwardBranch', 'findPulls', 'readBlobExists', 'readBranchHead', 'readCommit', 'readTreeLeaves']);
+  assert.deepEqual(Object.keys(s.writer).sort(), ['createBlobs', 'createCommit', 'createPull', 'createRef', 'createTree', 'fastForwardBranch', 'findPulls', 'readBlobExists', 'readBranchHead', 'readCommit', 'readDefaultBranch', 'readPull', 'readTreeLeaves']);
   assert.deepEqual(Object.keys(s.preflight).sort(), ['readBlobText', 'readBranchHead', 'readCommit', 'readPinnedWorkflow', 'readTreeLeaves']);
   for (const [method, path] of [['POST', '/repos/o/r/git/blobs'], ['POST', '/repos/o/r/git/refs'], ['POST', '/repos/o/r/pulls'], ['GET', '/repos/o/r/git/ref/heads/main']] as const) {
     assert.throws(() => assertAllowed(method, path), Denied, '리뷰 allowlist에 writer API가 없다');
@@ -470,11 +473,25 @@ test('T19 B3 writer: findPulls는 정확한 head·base만 돌려주고 상한을
   } });
   const found = await mixed.writer.findPulls({ target: TARGET, headBranch: BRANCH, baseBranch: 'main' });
   assert.equal(found.length, 1);
+  assert.deepEqual((await mixed.writer.findPulls({ target: TARGET, headBranch: BRANCH })).map(pull => pull.baseBranch), ['dev', 'main'], '대상을 주지 않으면 대상만 가리지 않는다');
   const full = createGitHubWriter({ app: { appId: '12345', privateKey: FAKE_APP_KEY }, receipts: OPEN_RECEIPTS, repositories: async () => REPOSITORY, authorizeWrite: ALLOW, now: () => github.clock, send: async (input, init) => {
     if (String(input).includes('state=all')) return new Response(JSON.stringify(Array.from({ length: 100 }, () => ({ number: 1, state: 'open', merged_at: null, title: 't', body: 'b', user: { id: BOT_USER }, head: { ref: BRANCH, sha: sha('a'), repo: { id: REPO.id } }, base: { ref: 'main', repo: { id: REPO.id } } }))), { status: 200 });
     return send(input, init);
   } });
   await assert.rejects(full.writer.findPulls({ target: TARGET, headBranch: BRANCH, baseBranch: 'main' }), /pull_list_incomplete/);
+});
+
+test('writer: readPull은 그 번호의 PR 하나를 대상 브랜치와 상관없이 읽고, 없으면 null, 번호나 저장소가 다르면 실패한다', async () => {
+  const { github, writer } = seeded();
+  const pull = github.addPull({ head: { ref: BRANCH, sha: sha('a'), repo: { id: REPO.id } }, base: { ref: 'release', repo: { id: REPO.id } } });
+  const read = (number: number) => writer.readPull({ target: TARGET, number });
+  assert.deepEqual([(await read(pull.number))!.baseBranch, (await read(pull.number))!.headSha, await read(pull.number + 1)], ['release', sha('a'), null]);
+  await assert.rejects(read(0), /read_input_invalid/);
+  pull.base.repo.id = REPO.id + 1;
+  await assert.rejects(read(pull.number), /read_response_invalid/);
+  pull.base.repo.id = REPO.id;
+  github.fail(/GET .*\/pulls\//, { status: 403 });
+  await assert.rejects(read(pull.number), /read_http_403/);
 });
 
 const WRITE_POST = /POST .*\/(?:git\/(?:blobs|trees|commits|refs)|pulls)$/;
