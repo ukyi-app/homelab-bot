@@ -9,6 +9,7 @@ import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
+import type { FrontHistory } from './front-history.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -61,7 +62,7 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
   return { request: request.join('\n').trim(), quoted };
 }
 // 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다.
-const withoutMention = (text: string, bot?: string) => bot ? text.replaceAll(`<@${bot}>`, '').replaceAll(`<@!${bot}>`, '') : text;
+export const withoutMention = (text: string, bot?: string) => bot ? text.replaceAll(`<@${bot}>`, '').replaceAll(`<@!${bot}>`, '') : text;
 const hasMention = (text: string, bot: string) => text.includes(`<@${bot}>`) || text.includes(`<@!${bot}>`);
 // 멘션으로 부른 글인지(채널, 활성 대화가 아닌 스레드·DM). 프레임 mentions의 봇은 글 속 멘션이나 봇 글에 단 답장의 알림에서 온다.
 // Discord는 인용 속 멘션도 mentions에 싣고, 답장의 참조 글(referenced_message)을 싣지 않을 때도 있어 replyTo만으로는 답장을 다 알아보지 못한다.
@@ -97,8 +98,10 @@ export class FrontIntake {
   private readonly lookups: PlainLookup;
   // cutoff: 종료 기한. abort되면 기다리던 조회를 버리고 같은 키의 고정 안내로 답한다(정상 종료가 DB를 닫기 전에 답 한 행을 남기게).
   // olive: 감독 접수대. 링크를 켰을 때만 조립이 넘긴다. 없으면 취소·입력 갈래가 없고 답은 지금의 고정 안내 그대로다.
+  // history: 새 입력에 앞말을 붙이는 쪽. 스위치를 켰을 때만 넘긴다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
-    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort) {
+    private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
+    private readonly history?: Pick<FrontHistory, 'source'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -144,7 +147,8 @@ export class FrontIntake {
     // 본문의 정지 세대는 열린 원장의 세대다(기록 없음이면 0, 풀린 세대면 그 세대).
     const submitted = !action && !closed && !lookup && this.olive && ledger && ledger.state !== 'unreadable'
       ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
-        stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0 }) === 'accepted' : false;
+        stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0,
+        ...(this.history ? { context: [this.history.source(input)] } : {}) }) === 'accepted' : false;
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),

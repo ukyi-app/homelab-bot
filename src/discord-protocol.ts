@@ -47,6 +47,11 @@ export function requestFrame(frame: Pick<z.infer<typeof MessageSchema>, 'type' |
   if (frame.message_reference?.type === FORWARD_REFERENCE) return false;
   return !frame.message_snapshots?.length;
 }
+// 대화 한 쪽에서 고른 글. person은 사람이 직접 쓴 글(requestFrame), own은 이 봇이 게시한 글이다.
+export interface PickedMessage { authorId: string; person: boolean; own: boolean; content: string }
+// count는 쪽에 있던 글 수, oldest는 그 가운데 가장 오래된 글의 ID다(더 오래된 글이 쪽 밖에 있을 수 있는지 가른다).
+export interface PickedPage { count: number; oldest: string | null; messages: ReadonlyMap<string, PickedMessage> }
+export const DISCORD_PAGE_MAX = 100;
 const SourceSchema = z.object({ id: z.string(), thread: z.object({ id: z.string() }).nullable().optional() });
 // 버튼 custom_id 허용 목록. custom_id는 `이름` 또는 `이름:대상`이고 parts는 ':'로 나눈 칸 수다(정확히 그 수만 받는다).
 // route는 수신(DiscordIngress.receive)의 처리 분기다: control은 '/' 제어와 같은 경로, proposal은 실행 확인(src/proposals.ts),
@@ -154,6 +159,20 @@ export class DiscordProtocol implements DiscordRest {
       if (messages.length < 100) return;
       before = messages[messages.length - 1]!.id;
     }
+  }
+  // before보다 앞의 글 한 쪽에서 wanted에 든 글만 돌려준다. 나머지 글은 여기서 버려 부른 쪽에 닿지 않는다.
+  // Discord는 최신부터 준다. Read Message History 권한이 없으면 거절하지 않고 빈 목록을 준다(Discord 문서 Get Channel Messages).
+  // Gateway 이벤트 차례 안에서 부르므로 짧은 제한을 쓴다.
+  async pickMessages(channel: string, before: string, wanted: ReadonlySet<string>): Promise<PickedPage> {
+    const page = z.array(MessageSchema).parse(await this.api.request('GET',
+      `/channels/${part(channel)}/messages?limit=${DISCORD_PAGE_MAX}&before=${part(before)}`, undefined, DISPATCH));
+    const messages = new Map<string, PickedMessage>();
+    for (const m of page) {
+      if (!wanted.has(m.id) || m.channel_id !== channel) continue;
+      messages.set(m.id, { authorId: m.author.id, person: !m.author.bot && !m.webhook_id && requestFrame(m),
+        own: m.author.id === this.botId && !m.webhook_id, content: m.content ?? '' });
+    }
+    return { count: page.length, oldest: page.at(-1)?.id ?? null, messages };
   }
   async history(channel: string, after: string | null, limit: 100): Promise<EventInput[]> {
     const metadata = await this.channel(channel);
