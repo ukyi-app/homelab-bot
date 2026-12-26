@@ -1,10 +1,11 @@
-import { after, test } from 'node:test';
+import { after, afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { PGlite } from '@electric-sql/pglite';
 import { ChangeStoreArtifacts, collectArtifact, compareBaseline, decodeArtifact, encodeArtifact, gitTreeSha } from '../src/change-artifact.js';
 import type { ChangeBaseline } from '../src/change-artifact.js';
 import { ARTIFACT_LIMITS, artifactDigest, gitBlobSha, sha256Hex } from '../src/change-contracts.js';
@@ -369,11 +370,16 @@ test('응답 상한: 받는 쪽도 2MiB를 넘으면 자르지 않고 실패다'
 
 // ---- 게시 서버 port ----
 
+const opened: PGlite[] = [];
+// PGlite 하나가 수백 MB를 쥔다. 파일 끝까지 모아 두면 시험 수만큼 쌓이므로 시험마다 닫는다.
+afterEach(async () => { for (const pg of opened.splice(0)) await pg.close(); });
+
 interface AuthorHarness { f: ChangeWorkerFixture; author: ClaudeChangeAuthor; bridge: ClaudeTaskBridge; app: Awaited<ReturnType<typeof dbFixture>>; job: Job; db: Database; key: ChangeKey; store: ChangeStore; baseCommit: string; baseTree: string;
   calls: { finalize: number; intercept?: (endpoint: string, send: () => Promise<{ response: unknown; bytes: number }>) => Promise<{ response: unknown; bytes: number }> } }
 async function authorHarness(options: { items?: TarItem[] } = {}): Promise<AuthorHarness> {
   const f = await fresh(options);
-  const { db } = await localDatabase();
+  const { db, pg } = await localDatabase();
+  opened.push(pg);
   const app = await dbFixture(db);
   const jobRow = await task(app, db, 'author-1', '자식 작업');
   const jobId = jobRow.id as string;
@@ -731,7 +737,8 @@ test('작성 port: 입력 출처를 시작 전에 막고, 공개 brief만 모델
 
 test('옛 작업자 호환: v2 없는 작업자면 supportsV2가 false이고 v1 /task 계약은 그대로다', async () => {
   const f = await fresh({ change: false });
-  const { db } = await localDatabase();
+  const { db, pg } = await localDatabase();
+  opened.push(pg);
   const app = await dbFixture(db);
   const bridge = new ClaudeTaskBridge(app.store, app.gate, new FakeTaskWorker(), { plan: async () => PLAN }, { log: () => {} }, f.port);
   const author = new ClaudeChangeAuthor({ bridge, store: app.store, gate: app.gate, worker: f.port, source: {} as ChangeAuthorSource, artifacts: new ChangeStoreArtifacts(new ChangeStore(db)) });

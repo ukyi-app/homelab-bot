@@ -59,11 +59,25 @@ async function migrate(pg: PGlite): Promise<void> {
 // 켜진 DB를 뜬 폴더라 복사본은 열 때마다 충돌 복구를 거치고, 그때 켜진 진행 기록 타이머(기본 10초 반복)를 PGlite가 끄지 않는다.
 // 그대로 두면 닫지 않은 복사본 하나가 파일 프로세스를 끝없이 붙잡으므로 뜨기 전에 0(끔)으로 적어 둔다.
 let image: Promise<Blob> | undefined;
+// 열린 PGlite 하나가 약 0.2GB를 쥔다. 닫지 않으면 파일 프로세스가 끝날 때까지 쌓여 기계의 메모리를 다 쓰므로, 그 전에 여기서 실패로 알린다.
+// localDatabase()로 연 것만 센다. 시험이 직접 만든 new PGlite()는 세지 않는다.
+const OPEN_LIMIT = 12;
+const live = new Set<PGlite>();
+function checkRoom(): void {
+  for (const pg of live) if (pg.closed) live.delete(pg);
+  if (live.size >= OPEN_LIMIT) throw new Error(`닫지 않은 시험 DB가 ${live.size}개라 더 열지 않는다. 하나가 약 0.2GB를 쥔다. afterEach나 반복문 끝에서 pg.close()로 닫는다.`);
+}
 export async function localDatabase(path?: string): Promise<{ db: Database; pg: PGlite }> {
   const first = path === undefined && image === undefined;
-  const pg = path !== undefined || first ? new PGlite(path) : new PGlite({ loadDataDir: await image! });
+  const loadDataDir = path !== undefined || first ? undefined : await image!;
+  // 세기와 열기 사이에 await가 있으면 동시에 여는 시험이 상한을 함께 지나간다.
+  checkRoom();
+  const pg = loadDataDir ? new PGlite({ loadDataDir }) : new PGlite(path);
+  live.add(pg);
   if (first) await (image = migrate(pg).then(() => pg.exec('ALTER SYSTEM SET log_startup_progress_interval = 0')).then(() => pg.dumpDataDir('none')));
   else if (path !== undefined) await migrate(pg);
+  // PGlite는 준비되기 전에 close()를 부르면 끝나지 않는다. 질의 없이 닫는 시험도 있으므로 복사본도 준비를 기다려 돌려준다.
+  else await pg.waitReady;
   const db: Database = {
     query: async <T>(sql: string, params: unknown[] = []) => pg.query<T>(sql, params),
     transaction: (fn, deadline) => pg.transaction(async tx => {
