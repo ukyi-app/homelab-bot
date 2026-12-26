@@ -88,6 +88,8 @@ const untrustedText = z.string().max(TASK_LIMITS.untrustedChars).refine(text => 
 export const TaskWorkerIdentitySchema = z.strictObject({ instance: uuid, storage: uuid });
 export type TaskWorkerIdentity = z.infer<typeof TaskWorkerIdentitySchema>;
 
+// 작업 정책의 경로는 prefix다. 대소문자를 그대로 보고 구분자까지 맞춘다. 작업자의 판정과 게시 서버가 보낼 목록을 줄이는 규칙이 갈라지면 막던 경로가 열리므로 둘 다 이 함수를 쓴다.
+export const matchesTaskPath = (path: string, prefix: string): boolean => path === prefix || path.startsWith(`${prefix}/`);
 export const TaskProjectSchema = z.strictObject({
   id: label, revision: label,
   allowedPaths: pathList.min(1), forbiddenPaths: pathList,

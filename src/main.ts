@@ -64,6 +64,7 @@ import { loadOliveLinkMaterial } from './olive-link-config.js';
 import { PolicyGate } from './policy.js';
 import { ReadAdapter } from './read.js';
 import { SERVICE_ACCOUNT, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
+import { repositoryBaseReader } from './repository-base.js';
 import { githubReviewIO, policyRepositories } from './github-review-io.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { GitHubIngress, RestrictedGitHub, ReviewDisabled, ReviewPolicySchema, ReviewPolicySource, ReviewPublisher, ReviewQueue,
@@ -247,7 +248,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
-      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs }) : undefined;
+      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined, policy: () => gate.current(), log, send, shutdown: stop.signal }) }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });

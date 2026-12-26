@@ -22,7 +22,8 @@ const other: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixtur
 const START = Date.UTC(2026, 11, 26, 12, 30);
 const HOUR = 3_600_000;
 const NONE = '제 기록으로는 지금 답을 기다리는 부탁이 없어요. 이미 답한 부탁을 올리브가 이어서 하고 있는지는 여기서 알 수 없어요.';
-const ONE = '제 기록으로는 아직 답이 없는 부탁이 1개 있어요. 12월 26일 21:30에 들어왔어요.';
+const ONE = '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 1개 있어요. 12월 26일 21:30에 들어왔어요.';
+const ALERT = '경보가 와서 맡긴 진단 가운데 답을 기다리거나 답을 보내는 중인 것이 1개 있어요.';
 let ids = 7000;
 const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
   ({ id: String(ids++), actor: OWNER, scope: chat, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
@@ -163,7 +164,8 @@ test('기록의 상태마다의 글: 확인 전, 맡김, 답 도착, 끝남', as
     ['취소를 적음', async h => insertCancel(h.db, { inputJobId: await h.input({ outcome: 'queued' }), messageId: String(ids++) }, h.f.now()), NONE],
     ['만료 직전', async h => { await h.input({ outcome: 'queued' }); h.f.advance(INPUT_RETENTION_MS - 1); }, ONE],
     ['만료', async h => { await h.input({ outcome: 'queued' }); h.f.advance(INPUT_RETENTION_MS); }, NONE],
-    ['경보 진단만', h => h.input({ outcome: 'queued', source: 'alert' }), `${NONE} 경보가 와서 맡긴 진단 1개는 아직 답이 없어요.`],
+    ['경보 진단만', h => h.input({ outcome: 'queued', source: 'alert' }), `${NONE} ${ALERT}`],
+    ['경보 진단의 첫 답 뒤 둘째 답이 도착', async h => { const id = await h.input({ outcome: 'queued', source: 'alert' }); await h.answer(id, 'posted'); await h.answer(id, 'open'); }, `${NONE} ${ALERT}`],
   ];
   for (const [name, arrange, text] of cases) {
     const h = await setup();
@@ -179,7 +181,7 @@ test('여럿이면 수와 가장 오래된 때를 말하고, 그때는 앞말에
   await h.input({ outcome: 'queued', at: START - HOUR });
   await h.input();
   await h.answer(await h.input({ outcome: 'queued' }), 'open');
-  assert.equal(await h.ask(), '제 기록으로는 아직 답이 없는 부탁이 4개 있어요. 가장 오래된 것은 12월 26일 19:30에 들어왔어요.'
+  assert.equal(await h.ask(), '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 4개 있어요. 가장 오래된 것은 12월 26일 19:30에 들어왔어요.'
     + ' 그중 1개는 올리브가 받았는지 아직 확인되지 않았어요. 그중 1개는 답이 도착했고 보내는 일이 아직 끝나지 않았어요.');
 });
 
@@ -192,7 +194,7 @@ test('다른 사람의 부탁은 세지 않고, 같은 사람이 다른 대화�
   assert.equal(await h.ask(), `${ONE} 이 부탁은 다른 대화에서 맡기신 거예요.`);
   await h.input({ outcome: 'queued' });
   const text = (await h.ask())!;
-  assert.equal(text, '제 기록으로는 아직 답이 없는 부탁이 2개 있어요. 가장 오래된 것은 12월 26일 21:30에 들어왔어요. 그중 1개는 다른 대화에서 맡기신 거예요.');
+  assert.equal(text, '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 2개 있어요. 가장 오래된 것은 12월 26일 21:30에 들어왔어요. 그중 1개는 다른 대화에서 맡기신 거예요.');
   assert.doesNotMatch(text, /fixture/);
 });
 

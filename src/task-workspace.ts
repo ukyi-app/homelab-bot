@@ -13,7 +13,7 @@ import type { Snapshot } from './codex-workspace.js';
 import type { RunDirs } from './executor.js';
 import { ArchiveError } from './review-input.js';
 import type { ArchiveFetcher } from './review-input.js';
-import { TASK_LIMITS, TASK_RETENTION, TaskChangeSchema } from './task-contracts.js';
+import { TASK_LIMITS, TASK_RETENTION, TaskChangeSchema, matchesTaskPath } from './task-contracts.js';
 import type { TaskChange, TaskFailureReason, TaskRequest } from './task-contracts.js';
 import { archiveContract } from './worker.js';
 
@@ -464,7 +464,6 @@ export class TaskSessions {
   }
 }
 
-const matchesPrefix = (path: string, prefix: string) => path === prefix || path.startsWith(`${prefix}/`);
 const sha256 = (data: string) => createHash('sha256').update(data).digest('hex');
 
 // 고정 CLI 2.1.308이 모델의 의도와 무관하게 작업 디렉터리 최상위에 남기는 빈 항목의 이름이다. 이 버전의 코드에서 뽑아 실측으로 맞췄다.
@@ -490,7 +489,7 @@ export function sandboxTraces(before: Snapshot, after: Snapshot): string[] {
 }
 
 const outsidePolicy = (path: string, project: Project) =>
-  project.forbiddenPaths.some(prefix => matchesPrefix(path, prefix)) || !project.allowedPaths.some(prefix => matchesPrefix(path, prefix));
+  project.forbiddenPaths.some(prefix => matchesTaskPath(path, prefix)) || !project.allowedPaths.some(prefix => matchesTaskPath(path, prefix));
 function outsideChanges(changed: readonly string[], before: Snapshot, after: Snapshot, project: Project): OutsideChanges | null {
   const outside = changed.filter(path => outsidePolicy(path, project));
   if (!outside.length) return null;
