@@ -728,7 +728,8 @@ test('공개 검사에 걸리거나 글을 깨는 이름과 제목은 싣지 않
   const repository = `${'o'.repeat(100)}/${'r'.repeat(100)}`;
   // 바뀌면서 길어지는 글자마다, 파일 이름을 가득 채운 카드로 본다.
   const full = (prefix: string) => Array.from({ length: 10 }, (_, i) => `${prefix}/${i}`.padEnd(45, 'a'));
-  const titles = ['@', '<', '://', '![', '#1', 'GH-1 '].map(text => text.repeat(400));
+  // 바뀌기 전 길이가 상한을 넘는 제목과, 상한 안이지만 바뀌면 넘는 제목이다.
+  const titles = ['@', '<', '://', '![', '#1', 'GH-1 '].flatMap(text => [text.repeat(400), text.repeat(Math.floor(150 / text.length))]);
   for (const [index, title] of titles.entries()) for (const files of [[...long('.github'), ...long('docs')], [...full('.github'), ...full('docs')]]) {
     const before = h.f.rest.messages.length;
     const card = await h.card({ repository, base: 'b'.repeat(128), title, files });
