@@ -54,7 +54,8 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
   const quoted: string[] = [];
   let block = false;
   for (const line of text.split('\n')) {
-    const marker = /^\s*(>>>|>)\s?(.*)$/.exec(line);
+    // s가 없으면 줄 안의 CR·U+2028·U+2029에서 맞지 않아 인용 줄 전체가 요청으로 간다.
+    const marker = /^\s*(>>>|>)\s?(.*)$/s.exec(line);
     if (marker?.[1] === '>>>') block = true;
     if (block || marker) quoted.push(marker ? marker[2]! : line);
     else request.push(line);

@@ -422,6 +422,15 @@ test('인용만 있던 말은 표시만 남고, 옮긴 글이 없으니 출처�
   assert.equal((await h.say('새 말')).quoted[0]!.split('\n').at(-1), `관리자 01-15 18:00: ${'가'.repeat(800)}…[뒤가 잘림] [인용은 뺌]`);
 });
 
+test('앞말의 인용 줄에 CR·U+2028·U+2029가 들어도 그 줄은 관리자의 말로 옮겨지지 않는다', async () => {
+  for (const mark of ['\r', '\u2028', '\u2029']) {
+    const h = await open();
+    await h.say(`요약해 줘\n> 옮긴${mark}글`);
+    h.advance(HOUR);
+    assert.deepEqual((await h.say('새 말')).quoted, [`${HEAD}\n${NO_REPLIES}\n관리자 01-15 17:00: 요약해 줘 [인용은 뺌]`], JSON.stringify(mark));
+  }
+});
+
 // ---- 비밀
 
 test('비밀: 지금 Discord의 글을 글마다 검사해 걸리면 통째로 빼고, 말이 빠지면 그 답도 빠지며, 빠질 인용이나 쪽 경계에 걸친 값도 잡는다', async () => {
