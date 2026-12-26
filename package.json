@@ -10,9 +10,9 @@
   "scripts": {
     "build": "tsc",
     "check": "tsc --noEmit",
-    "test": "npm run build && node --test --test-timeout=600000 --test-force-exit dist/test/*.test.js"
+    "test": "npm run build && timeout --foreground --kill-after=10s 26m node --test --test-timeout=600000 dist/test/*.test.js"
   },
-  "_testTimeoutReason": "끝나지 않는 시험 하나가 CI 작업을 몇 시간씩 붙잡지 않게 시험마다 10분에서 실패로 끊는다. 멈춘 시험은 열린 서버·타이머를 남겨 파일 프로세스가 끝나지 않으므로 --test-force-exit를 함께 준다.",
+  "_testTimeoutReason": "끝나지 않는 시험 하나가 CI 작업을 붙잡지 않게 시험마다 10분에서 실패로 끊는다. 멈춘 시험은 열린 서버·타이머를 남겨 파일 프로세스가 끝나지 않으므로 전체를 timeout으로 묶는다. 이 상한은 app-build test 작업의 timeout-minutes보다 짧아야 끊긴 파일 이름과 실패 요약이 기록에 남는다. --test-force-exit는 쓰지 않는다. 늦게 등록된 시험과 마지막 시험 뒤의 오류를 돌리지 않고 성공으로 끝내고, 파일마다의 결과 출력도 잘라 센 수가 준다.",
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.308",
     "@openai/codex": "0.163.0",
