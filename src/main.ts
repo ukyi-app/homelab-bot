@@ -643,7 +643,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history), publisher: new DiscordPublisher(store, gate, protocol) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing)) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;

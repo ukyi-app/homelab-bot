@@ -8,6 +8,7 @@ import type { BriefingConfig, BriefingSources, Observation } from '../src/briefi
 import { alertPart, checkedPart, dailyNote, deliveryPart, pullPart } from '../src/daily-note.js';
 import type { NightAlerts, OpenPull } from '../src/daily-note.js';
 import { DiscordRejected } from '../src/contracts.js';
+import { DiscordPublisher } from '../src/discord.js';
 import { PAGE_SIZE } from '../src/format.js';
 import { assembledRisk } from '../src/public-check.js';
 import { grafanaSeries } from '../src/read-transports.js';
@@ -155,6 +156,32 @@ test('하루 글: 시각이 없거나 틀린 봇은 같은 DB의 다른 봇이 �
   for (const scheduler of idle) assert.equal(await scheduler.tick(), 'idle');
   assert.deepEqual([off.reads, await runs()], [0, []]);
   assert.equal(await enabled.tick(), 'enqueued');
+});
+
+test('하루 글: 시각이 없는 봇의 게시자는 켜진 예약의 글을 집지 않고 다른 글만 보내며, 기한은 켠 게시자가 봄', async () => {
+  const off = new DiscordPublisher(f.store, f.gate, f.rest, undefined, false);
+  const outbox = async () => (await database.db.query("SELECT * FROM outbox WHERE message_key LIKE 'briefing:%' ORDER BY created_at")).rows as { state: string }[];
+  const world = fine();
+  world.pulls.homelab = [{ number: 1, title: '열린 PR', openedAt: SLOT }];
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'enqueued');
+  const waiting = await outbox();
+  const scope = { guild: f.policy.guild, channel: f.policy.notificationChannel, parent: null, kind: 'channel' as const };
+  await f.store.enqueue({ key: 'fixture-other', actor: f.policy.owner, scope, revision: f.policy.revision,
+    payload: { kind: 'message', channel: scope.channel, content: '다른 글', classification: 'safe_summary' } });
+  assert.equal(await off.deliver(), true);
+  assert.equal(f.rest.messages.length, 1);
+  for (const ts of [SLOT + MINUTE, SLOT + BRIEFING.skipAfterMs + 1]) {
+    at(ts); assert.equal(await off.deliver(), false);
+    assert.deepEqual(await outbox(), waiting);
+  }
+  while (await f.publisher.deliver());
+  assert.deepEqual([(await outbox()).map(row => row.state), f.rest.messages.length], [['blocked'], 1]);
+  // 예약이 꺼진 뒤 대기로 돌아온 사본은 켠 봇이 없으므로 이 게시자가 막아 끝낸다.
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  await database.db.query('UPDATE schedules SET enabled=false');
+  while (await off.deliver());
+  assert.deepEqual([(await outbox()).map(row => row.state), f.rest.messages.length], [['blocked', 'blocked'], 1]);
 });
 
 test('하루 글: 두 시간 전 정상, 숫자 요약, 소수 시각은 정상이 아니라 확인하지 못한 것', async () => {

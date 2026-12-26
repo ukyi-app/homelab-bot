@@ -80,6 +80,12 @@ test('T20 기동 [하루 글 꺼짐] BRIEFING_TIME이 없으면 원장이 켜져
   }
   assert.equal(rest.sent.length, 1);
   assert.equal(await metric(publisher, 'homelab_bot_briefing_enabled'), 0);
+  // 같은 DB에서 다른 봇이 예약을 켜고 넣은 글은 먼저 들어왔어도 건드리지 않고, 그 뒤에 들어온 경보만 보낸다.
+  const live = await stageBriefing(database.db, publisherConfig(), briefingTime(), 0);
+  await pendingAlert(database.db, 'alert:fixture-group:fixture-fingerprint:2');
+  await waitFor(() => rest.sent.length === 2);
+  assert.ok(rest.sent[1]!.content.includes('fixture-fingerprint:2'), rest.sent[1]!.content);
+  assert.deepEqual(await outboxState(database.db, live), ['pending']);
 });
 
 test('T20 기동 [장벽 순서] 원장 열기 → 재적용 → ensure → 첫 tick이 끝나기 전에는 게시자가 아무것도 보내지 않고, 지난 회차 브리핑은 첫 tick이 막음', async () => {

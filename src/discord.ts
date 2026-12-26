@@ -762,7 +762,8 @@ export function threadTitle(text: string): string {
 export const REACTION_WAIT_MS = 1000;
 export class DiscordPublisher {
   private readonly reactions: ReactionSync;
-  constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog) {
+  constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog,
+    private readonly dailyNotes = true) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -804,7 +805,7 @@ export class DiscordPublisher {
     if (copy && (!copy.enabled || (copy.slot_at !== null && this.store.now() - Number(copy.slot_at) > BRIEFING.skipAfterMs))) throw new Denied();
   }
   async deliver(): Promise<boolean> {
-    const row = await this.store.claimDelivery();
+    const row = await this.store.claimDelivery(this.dailyNotes);
     if (!row) { await this.syncReactions(); return false; }
     try { return await this.deliverRow(row); }
     finally { await this.syncReactions(); }
