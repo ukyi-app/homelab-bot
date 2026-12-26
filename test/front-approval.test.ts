@@ -487,6 +487,7 @@ test('보통 말로 넘긴 "올려"는 정지를 건너거나, 새 카드가 열
   assert.deepEqual(outcome, IGNORED);
   await h.stop(1, 'release_prepared', 'released');
   await h.publisher.reconcile();
+  h.advance(MIN);
   await h.card({ files: ['infra/a.tf'] });
   for (const again of [input, { ...input, edited: true as const }, { ...input, mention: true }]) assert.notDeepEqual(await h.front().receive(again), word('approved'));
   // 카드의 낱말이 아니어서 적지 않은 글은 고쳐서 다시 와도 고친 글이다.
