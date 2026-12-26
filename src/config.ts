@@ -70,6 +70,8 @@ export interface PublisherConfig {
   frontHistory?: { replies: boolean } | null;
   // 새 입력을 적는 판(front-raw-bytes.ts). 없으면 1이다. 올리브의 감독과 본체가 모두 판 2를 받은 뒤에만 켠다. 링크를 켰을 때만 읽는다.
   frontInputVersion?: 2;
+  // 올리브의 변경 후보로 초안 PR을 만드는 스위치(FRONT_PUBLICATION). 없으면 꺼짐이다. 켜지면 oliveLink와 changePr.writerApp이 있다.
+  frontPublication?: boolean;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -128,6 +130,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
   const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
+  const frontPublication = oliveLink ? frontPublicationConfig(env, changePr, problems) : false;
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -136,7 +139,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}) };
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontPublication ? { frontPublication } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -153,6 +156,13 @@ function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig[
   const raw = env.FRONT_INPUT_VERSION;
   if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
   return raw === '2' ? 2 : undefined;
+}
+// 쓰기 App 키는 CHANGE와 같은 것을 쓴다. 키 없이 켜면 후보를 받기만 하고 하나도 올리지 못하므로 기동을 거절한다.
+function frontPublicationConfig(env: Env, changePr: PublisherConfig['changePr'], problems: string[]): boolean {
+  const raw = env.FRONT_PUBLICATION;
+  if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_PUBLICATION(invalid)');
+  if (raw === 'on' && !changePr?.writerApp) problems.push('FRONT_PUBLICATION(on requires CHANGE_PR_ENABLED, GITHUB_WRITER_APP_ID, GITHUB_WRITER_APP_PRIVATE_KEY)');
+  return raw === 'on';
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
   const mode = alertThreadsMode(env);

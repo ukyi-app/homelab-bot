@@ -34,6 +34,7 @@ import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReplies } from './front-replies.js';
+import { FrontPublisher } from './front-publication.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -244,7 +245,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log })
     : undefined;
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
-  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log }) : undefined;
+  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
@@ -743,12 +744,16 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
+    // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
+    const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
+    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send }) : undefined;
+    if (publications) loop('front_publication', () => publications.step(), false);
     // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036의 표를 읽지 않는다).
     if (config.alertDiagnose && desk) {
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics());
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + (publications?.metrics() ?? ''));
     oliveLink.start();
     desk?.start();
   }
