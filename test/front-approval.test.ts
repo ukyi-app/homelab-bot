@@ -12,7 +12,7 @@ import type { Database } from '../src/database.js';
 import { MIGRATIONS, appliedMigrations, migrate, migrationVersion } from '../src/database.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
-import { APPROVAL, FrontApprovals, approvalMessage, cardWord, noteCandidate, spendApproval } from '../src/front-approval.js';
+import { APPROVAL, FrontApprovals, approvalMessage, cardWord, closeLeftCards, noteCandidate, spendApproval } from '../src/front-approval.js';
 import type { ApprovalCandidate, ApprovalMessage, CardRequest, CardSeen } from '../src/front-approval.js';
 import { CARD_ANSWERS } from '../src/front-approval-text.js';
 import { insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
@@ -42,8 +42,9 @@ async function open(options: { approvals?: boolean } = {}) {
   // 봇이 하는 모든 질의를 적는다.
   const queries: string[] = [];
   // before: 트랜잭션 안의 질의 바로 앞에 끼는 일. 연결이 하나라, 다른 연결이 그때 커밋한 것을 같은 트랜잭션의 쓰기로 흉내 낸다.
-  const hook: { before?: (sql: string, tx: Pick<Database, 'query'>) => Promise<unknown> | void } = {};
-  const db: Database = { query: (sql, params) => { queries.push(sql); return real.query(sql, params); }, transaction: (fn, deadline) => real.transaction(tx => fn({
+  // outside: 트랜잭션 밖의 질의 바로 앞에 끼는 일.
+  const hook: { before?: (sql: string, tx: Pick<Database, 'query'>) => Promise<unknown> | void; outside?: () => Promise<unknown> | void } = {};
+  const db: Database = { query: async (sql, params) => { queries.push(sql); await hook.outside?.(); return real.query(sql, params); }, transaction: (fn, deadline) => real.transaction(tx => fn({
     query: async (sql, params) => { queries.push(sql); await hook.before?.(sql, tx); return tx.query(sql, params); }, transaction: tx.transaction }), deadline) };
   const f = await fixture(db);
   let ids = 1000;
@@ -404,6 +405,135 @@ test('이미 보통 부탁이나 취소로 처리한 메시지는 카드가 확�
   await h.publisher.reconcile();
   for (const input of [asked, cut]) assert.deepEqual(await h.front().receive(input), submitted);
   assert.deepEqual(await h.states(), ['waiting']);
+});
+
+// ---- 처음 온 글로만 승인한다
+
+const IGNORED = { outcome: 'ignored' };
+// 끈 봇의 기동(main.ts의 barrier)이 하는 일이다. 진입점이 이것을 부르는지는 publisher-main.test.ts가 본다.
+const switchOff = (h: Awaited<ReturnType<typeof open>>) => closeLeftCards(h.db, h.f.now());
+
+test('꺼져 있을 때 무시한 "올려"는 다시 켠 뒤 같은 메시지로 들어와도 승인되지 않고, 끄기 전의 승인도 쓰지 못한다', async () => {
+  for (const lost of [true, false]) {
+    const h = await open();
+    h.f.rest.loseResponse = lost;
+    const card = await h.card();
+    await switchOff(h);
+    const input = h.message('올려');
+    assert.deepEqual(await h.frontOf(false).receive(input), IGNORED);
+    await h.publisher.reconcile();
+    assert.deepEqual(await h.front().receive(input), IGNORED, String(lost));
+    assert.equal(await h.approved(), 0);
+    assert.equal((await h.spend(card)).spent, false);
+  }
+  const h = await open();
+  const card = await h.card();
+  await h.say('올려');
+  await switchOff(h);
+  assert.deepEqual(await h.spend(card), { spent: false, reason: 'closed' });
+  // 다시 켠 뒤의 새 카드는 받는다.
+  const next = await h.card({ files: ['infra/b.tf'] });
+  assert.deepEqual((await h.say('올려')).outcome, word('approved'));
+  assert.equal((await h.spend(next)).spent, true);
+});
+
+test('나갔는지 모르는 카드가 만료돼 무시한 "올려"는, 발송이 확정되고 봇의 시계가 되돌아간 뒤 다시 와도 승인되지 않는다', async () => {
+  const h = await open();
+  const request = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] };
+  assert.deepEqual(await h.approvals().open(request, h.f.policy), { opened: true });
+  h.advance(24 * HOUR - MIN);
+  h.f.rest.loseResponse = true;
+  await h.deliver();
+  h.advance(MIN + 1000);
+  const { input, outcome } = await h.say('올려');
+  assert.deepEqual(outcome, IGNORED);
+  await h.publisher.reconcile();
+  assert.deepEqual((await h.db.query("SELECT state FROM outbox WHERE starts_with(idempotency_key, 'approval-card:')")).rows, [{ state: 'sent' }]);
+  h.advance(-31_000);
+  assert.deepEqual(await h.front().receive(input), IGNORED);
+  assert.equal(await h.approved(), 0);
+  assert.equal((await h.spend(request)).spent, false);
+});
+
+test('만료된 것을 한 번 본 카드는 시계가 되돌아가도 새로 쓴 "올려"로 승인되지 않는다', async () => {
+  for (const seenBy of ['취소', '올려줘']) {
+    const h = await open();
+    await h.card();
+    h.advance(24 * HOUR);
+    assert.deepEqual((await h.say(seenBy)).outcome, IGNORED);
+    h.advance(-MIN);
+    assert.deepEqual((await h.say('올려')).outcome, IGNORED, seenBy);
+    assert.deepEqual(await h.states(), ['closed']);
+  }
+  // 다른 카드를 승인하면서 본 만료도 같다.
+  const h = await open();
+  await h.card();
+  h.advance(HOUR);
+  await h.card({ files: ['infra/a.tf'] });
+  h.advance(23 * HOUR);
+  assert.deepEqual((await h.say('올려')).outcome, word('approved'));
+  h.advance(-MIN);
+  // 승인한 카드는 시계가 그 승인보다 일러 잠시 확인하지 못한다.
+  assert.deepEqual((await h.say('올려')).outcome, word('unverified'));
+  assert.deepEqual(await h.states(), ['closed', 'approved']);
+});
+
+test('보통 말로 넘긴 "올려"는 정지를 건너거나, 새 카드가 열리거나, 고친 글로 다시 와도 승인되지 않는다', async () => {
+  const h = await open();
+  h.f.rest.loseResponse = true;
+  await h.card();
+  await h.stop(1, 'stop_prepared', 'stopped');
+  const { input, outcome } = await h.say('올려');
+  assert.deepEqual(outcome, IGNORED);
+  await h.stop(1, 'release_prepared', 'released');
+  await h.publisher.reconcile();
+  await h.card({ files: ['infra/a.tf'] });
+  for (const again of [input, { ...input, edited: true as const }, { ...input, mention: true }]) assert.notDeepEqual(await h.front().receive(again), word('approved'));
+  // 카드의 낱말이 아니어서 적지 않은 글은 고쳐서 다시 와도 고친 글이다.
+  const before = await h.say('올려 볼까');
+  assert.deepEqual(before.outcome, IGNORED);
+  assert.deepEqual(await h.front().receive({ ...before.input, text: '올려', edited: true }), word('edited'));
+  assert.equal(await h.approved(), 0);
+  assert.deepEqual(await h.states(), ['closed', 'waiting']);
+});
+
+test('보이는 카드가 둘이고 하나를 잠시 확인하지 못하면 답장 없는 "올려"는 남은 카드를 승인하지 않는다', async () => {
+  const h = await open();
+  const first = await h.card();
+  h.advance(MIN);
+  await h.card({ files: ['infra/a.tf'] });
+  // 시계가 두 카드를 만든 시각 사이로 되돌아간다.
+  h.advance(-MIN / 2);
+  assert.deepEqual((await h.say('올려')).outcome, word('unverified'));
+  assert.deepEqual(await h.states(), ['waiting', 'waiting']);
+  // 어느 카드인지 말하면 받는다.
+  assert.deepEqual((await h.say('올려', { replyTo: first.id, reply: true })).outcome, word('approved'));
+  assert.deepEqual(await h.states(), ['approved', 'waiting']);
+});
+
+test('같은 "취소" 둘이 어느 질의 사이에서 겹쳐도 카드만 거절하고 다른 부탁은 취소하지 않는다', async () => {
+  for (const reply of [true, false]) {
+    let met = 0;
+    for (let at = 0; ; at++) {
+      const h = await open();
+      const card = await h.card();
+      h.advance(MIN);
+      await h.ask();
+      const input = h.message('취소', { mention: true, ...(reply ? { replyTo: card.id, reply: true } : {}) });
+      let left = at;
+      let other: unknown;
+      // 한 처리의 at번째 질의 바로 앞에서 다른 처리가 처음부터 끝까지 돈다.
+      h.hook.outside = async () => { if (left-- > 0) return; h.hook.outside = undefined; other = await h.front().receive(input); };
+      const outcome = await h.front().receive(input);
+      if (other === undefined) break;
+      met++;
+      assert.deepEqual([outcome, other], [word('declined'), word('declined')], `${reply} ${at}`);
+      assert.deepEqual(await h.cancels(), [], `${reply} ${at}`);
+      assert.deepEqual(await h.replies(input.id), [CARD_ANSWERS.declined]);
+      assert.deepEqual(await h.states(), ['declined']);
+    }
+    assert.ok(met >= 3, String(met));
+  }
 });
 
 // ---- 참조 글의 사본이 없는 답장

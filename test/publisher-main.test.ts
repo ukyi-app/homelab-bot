@@ -12,6 +12,7 @@ import { DiscordRejected } from '../src/contracts.js';
 import type { PublisherConfig } from '../src/config.js';
 import type { Database } from '../src/database.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
+import { insertInput } from '../src/front-input-jobs.js';
 import { FRONT_TEXT } from '../src/front-intake.js';
 import { ALIVE_TEXT } from '../src/plain-lookup.js';
 import { startPublisher } from '../src/main.js';
@@ -131,7 +132,7 @@ afterEach(async () => { await publisher?.stop(); publisher = undefined; await gw
 
 const SECRET = 'fixture-webhook-secret-value';
 async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; ports?: { app: number; alerts: number }; db?: Database;
-  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number; alertThreads?: boolean } = {}) {
+  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number; alertThreads?: boolean; frontApproval?: true } = {}) {
   const config: PublisherConfig = {
     databaseUrl: 'postgresql://unused', discordToken: 'fixture-discord-token',
     policy: loadRuntimePolicy(JSON.stringify({ revision: 'fixture-v1', owner: OWNER, guild: GUILD, conversationChannel: CHAT,
@@ -139,6 +140,7 @@ async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; por
     grafana: { url: auxBase, token: 'fixture-grafana-token' }, kubernetes: { url: auxBase }, workerUrl: `${auxBase}/`, healthchecksUrl: `${auxBase}/ping`,
     workerKey: generateKeyPairSync('ed25519').privateKey, githubWebhookSecret: SECRET,
     ...(options.alertThreads === undefined ? {} : { alertThreads: options.alertThreads }),
+    ...(options.frontApproval ? { frontApproval: true } : {}),
   };
   publisher = await startPublisher(config, { db: options.db ?? database.db, now: options.now, discord: rest, gatewayUrl: options.gateway === false ? () => new Promise(() => {}) : async () => ({ url: gw.url }),
     allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: join(serviceAccountDir, 'token'), caFile: null },
@@ -224,6 +226,29 @@ test('경보 스레드 진입점: 켜면 8081로 온 이름만 있는 경보가 
   gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', { id: '9101', type: 0, channel_id: summary!.path.split('/')[2], guild_id: GUILD, author: { id: OWNER }, content: '봐 줘', mentions: [] });
   await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 2);
   assert.equal((posts(/\/messages$/).at(-1)!.body as { message_reference?: { message_id: string } }).message_reference?.message_id, '9101');
+});
+
+test('확인 카드 진입점: 끈 봇은 첫 말을 받기 전에 남은 카드를 닫고 실패하면 다시 한다. 켠 봇은 카드를 그대로 둔다', async () => {
+  const job = '00000000-0000-4000-8000-0000000000a1';
+  await insertInput(database.db, { messageId: '1', scope: { kind: 'channel', guild: GUILD, channel: CHAT, parent: null }, actorId: OWNER, sourceRef: `front-raw/${job}`,
+    sourceDigest: 'a'.repeat(64), receivedAt: 1, stopGeneration: 0 }, 1, job);
+  await database.db.query(`INSERT INTO front_approval_cards(card_job_id,input_job_id,channel_id,actor_id,repository,file_count,subject,subject_now,stop_generation,created_at,expires_at,state)
+    VALUES ($1,$1,$2,$3,'a/b',1,repeat('b',64),repeat('b',64),0,1,86400001,'waiting')`, [job, CHAT, OWNER]);
+  const card = async () => (await database.db.query('SELECT state, closed_reason FROM front_approval_cards')).rows;
+  const on = await boot({ frontApproval: true });
+  await ready();
+  assert.deepEqual(await card(), [{ state: 'waiting', closed_reason: null }]);
+  await on.stop();
+  rest.calls.length = 0;
+  const asked: string[] = [];
+  const db: Database = { transaction: database.db.transaction.bind(database.db), query: async (sql, params) => {
+    if (sql.includes('front_approval_cards')) { asked.push(sql); if (asked.length === 1) throw new Error('fixture_db_down'); }
+    return database.db.query(sql, params);
+  } };
+  await boot({ db });
+  await ready();
+  assert.deepEqual(await card(), [{ state: 'closed', closed_reason: 'switched_off' }]);
+  assert.equal(asked.length, 2);
 });
 
 test('T16b 진입점(O08 F5): READY 뒤 guild·전역 명령을 모두 빈 목록으로 맞추고, 같으면 다시 쓰지 않음', async () => {
