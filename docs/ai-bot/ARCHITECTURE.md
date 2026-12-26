@@ -1938,7 +1938,7 @@ requested → admitted → authoring → snapshot_ready → verifying → review
 
 writer의 `PATCH git/refs`는 위의 변경 브랜치 fast-forward 한 줄뿐이고(C26) 강제 갱신은 없다. `PATCH pulls`는 없다. 병합·`/merges`·dispatch·update-branch·GraphQL·리뷰 API·DELETE도 없다. PR 리뷰 읽기와 안내 리뷰 게시는 writer가 아니라 리뷰 App(`github-review-io.ts`)이 한다(§6 리뷰 행). `github-app.ts`의 리뷰 allowlist와 writer는 `TokenResponse`·`grantedExactly`만 공유한다.
 
-**쓰지 않는 저장소.** 목록과 이름 비교는 `src/blocked-repositories.ts` 한 곳에 있다. writer는 토큰 발급·쓰기·읽기 앞의 `resolve`에서 `repository_denied`로 끝내고, 변경 저장소 정책도 없는 것으로 답해 접수에서 닫는다. 리뷰 App은 자동 리뷰와 안내 리뷰 게시를 막고, 말로 한 리뷰 요청은 PR을 읽기 전에 거절한다. 읽기는 막지 않는다. 정책이 그 저장소를 허용해도 막는다. 함정: 이름으로 비교하므로 저장소 이름을 바꾸면 목록에 새 이름을 더해야 한다.
+**쓰지 않는 저장소.** 목록과 비교는 `src/blocked-repositories.ts` 한 곳에 있다. 이름과 GitHub 저장소 ID 가운데 하나만 맞아도 막는다. 그래서 이름을 바꾸거나 같은 이름으로 다시 만들어도 막힌다. writer는 토큰 발급·쓰기·읽기 앞의 `resolve`에서 `repository_denied`로 끝내고, 변경 저장소 정책도 없는 것으로 답해 접수에서 닫는다. 리뷰 App은 자동 리뷰와 안내 리뷰 게시를 막고, 말로 한 리뷰 요청은 PR을 읽기 전에 거절한다. 읽기는 막지 않는다. 정책이 그 저장소를 허용해도 막는다. 정책에 ID가 있으면 토큰을 받기 전에 막는다. 정책 목록 밖의 리뷰 요청은 토큰 응답에서야 ID를 알므로, 요청한 이름이 목록에 없고 ID만 맞으면 메타데이터 읽기 토큰이 한 번 발급되고 쓰지 않은 채 버려진다. 토큰 응답의 이름·ID 짝이 정책과 다르면 두 App 모두 그 토큰을 쓰지 않는다.
 
 **토큰.** contents `{contents:'write'}`, PR `{contents:'read',pull_requests:'write'}` 두 종류다. 캐시 키는 change ID·generation·저장소·설치·scope이고 closure 안에만 있다. 만료 5분 전부터 새로 받는다. 쓰기 토큰은 첫 쓰기 때 발급하므로 공개 검사가 끝나기 전에는 존재하지 않는다. mutation은 401이어도 다시 보내지 않는다.
 

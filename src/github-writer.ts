@@ -219,7 +219,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     try {
       const repo = await repositories(repoId);
       // 토큰 발급·쓰기·읽기가 모두 이 함수를 먼저 지난다. 그래서 막는 저장소로는 요청이 하나도 나가지 않는다.
-      return usableRepository(repo, repoId) && !isWriteBlocked(repo.fullName) ? repo : { denied: 'repository_denied' };
+      return usableRepository(repo, repoId) && !isWriteBlocked(repo.fullName, repo.id) ? repo : { denied: 'repository_denied' };
     } catch (error) { return { denied: error instanceof Denied ? 'repository_denied' : 'policy_unavailable' }; }
   };
   const isDenied = (value: WriterRepository | { denied: string }): value is { denied: string } => 'denied' in value;

@@ -882,6 +882,16 @@ for (const blocked of ['ukyi-app/homelab-bot', 'ukyi-app/olive', 'ukyi-app/homel
     }
   });
 }
+test('리뷰 App: 이름이 바뀐 막는 저장소도 정책의 ID로 알아보고 토큰 없이 거절한다', async () => {
+  for (const id of [1424026326, 1461465326, 1265300299, 1424026433]) {
+    const fake = new Fake();
+    const io = fake.io(async fullName => ({ ...REPO, id, fullName }));
+    const repository = 'ukyi-app/renamed';
+    await rejectsWith(post(io.transport, write({ path: `/repos/${repository}/pulls/5/reviews` }), repository), 403);
+    assert.deepEqual(await io.guidance.post({ ...GUIDANCE, repository }), { kind: 'not_sent', code: 'repository_denied' }, String(id));
+    assert.deepEqual(fake.sent, [], String(id));
+  }
+});
 test('리뷰 App: 막지 않는 저장소는 같은 조회로 토큰을 받고, 막는 저장소도 읽기는 그대로다', async () => {
   const fake = new Fake(() => json({ id: 4242 }));
   await post(fake.io(permissive).transport);
@@ -1032,6 +1042,29 @@ test('C30 접수: 글을 남기지 않는 저장소의 리뷰 요청은 GitHub�
       assert.deepEqual(await reviewRequestsOf(f.store)!.request({ repository, pr: 5, key: `fixture-${repository}` }), { outcome: 'refused', reason: 'write_blocked' }, repository);
     }
     assert.deepEqual(fake.sent, []);
+    assert.deepEqual((await database.db.query('SELECT job_id FROM pr_reviews')).rows, []);
+  } finally { await database.pg.close(); }
+});
+
+test('C30 접수: 이름이 바뀐 막는 저장소는 정책의 ID면 GitHub에 묻지 않고, 정책 밖이면 토큰 응답의 ID를 본 즉시 거절한다', async () => {
+  const database = await localDatabase();
+  try {
+    const f = await fixture(database.db);
+    const blocked = 1461465326, listed = 'ukyi-app/renamed-listed';
+    f.policy.review = { repositories: [{ ...REPO, id: blocked, fullName: listed, visibility: 'public' }], allowedBotAuthorIds: [], commentCommand: null, reviewDrafts: false,
+      rereviewOnBaseMove: false, comparison: 'base_head', reviewSince: 0, internalMarkers: [],
+      input: { maxFiles: 20, maxFileBytes: 100_000, maxDiffBytes: 200_000, maxArchiveBytes: 1_000_000, maxBodyChars: 4000 },
+      publish: { maxFindings: 10, maxInlineComments: 5, maxBodyChars: 20_000 }, reconcile: { maxPages: 1, maxReviewsPerRun: 1 } } satisfies ReviewPolicy;
+    const source = new ReviewPolicySource(f.gate);
+    const fake = new Fake(sideRoutes());
+    fake.token = scopedToken(fake, [{ ...SIDE, id: blocked }]);
+    githubReviewIO({ app: APP, repositories: policyRepositories(source, f.store), send: fake.send, now: () => fake.clock, requests: { store: f.store, policy: source } });
+    const request = (repository: string) => reviewRequestsOf(f.store)!.request({ repository, pr: 5, key: `fixture-${repository}` });
+    assert.deepEqual(await request(listed), { outcome: 'refused', reason: 'write_blocked' });
+    assert.equal(fake.sent.length, 0);
+    assert.deepEqual(await request(SIDE.fullName), { outcome: 'refused', reason: 'write_blocked' });
+    // 토큰 응답 뒤에는 그 토큰을 쓰는 요청이 없다.
+    assert.deepEqual(fake.sent.map(sent => sent.path), [`/repos/${SIDE.fullName}/installation`, `/app/installations/${SIDE.installationId}/access_tokens`]);
     assert.deepEqual((await database.db.query('SELECT job_id FROM pr_reviews')).rows, []);
   } finally { await database.pg.close(); }
 });

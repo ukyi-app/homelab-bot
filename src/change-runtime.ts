@@ -122,7 +122,7 @@ export function changeRepositoryPolicies(gate: PolicyGate): ChangeRepositoryPoli
     const policy = await gate.current();
     const repository = policy.change?.repositories.find(item => item.repoId === repoId);
     // writer의 거절은 읽기 실패로 보여 게시가 끝없이 미뤄진다. 정책이 없는 저장소로 답해 접수에서 닫는다.
-    return repository && !isWriteBlocked(repository.fullName) ? { ...repository, revision: policy.revision } : null;
+    return repository && !isWriteBlocked(repository.fullName, repository.repoId) ? { ...repository, revision: policy.revision } : null;
   };
 }
 

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isWriteBlocked } from './blocked-repositories.js';
+import { RepositoryBlocked, isWriteBlocked } from './blocked-repositories.js';
 import type { WriterOutcome } from './change-contracts.js';
 import { DEFAULTS, Denied, PolicyUnavailable } from './contracts.js';
 import { GitHubApi, GitHubAppAuth, GitHubTokenError, TokenResponse, appJwt, assertAllowed, grantedExactly } from './github-app.js';
@@ -182,8 +182,9 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
   const { repositories } = options;
   // 글을 남기는 길(자동 리뷰·안내 리뷰)만 쓴다. 읽기는 repositories를 그대로 쓴다.
   const writable: RepositoryLookup = async fullName => {
-    if (isWriteBlocked(fullName)) throw new Denied();
-    return repositories(fullName);
+    const repo = await repositories(fullName);
+    if (isWriteBlocked(fullName, repo.id)) throw new Denied();
+    return repo;
   };
   const readFrom = (repo: BoundRepository, suffix: string): Promise<unknown> => {
     const path = `/repos/${repo.fullName}${suffix}`;
@@ -218,6 +219,8 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
       if (!issued.success || !granted || granted.full_name.toLowerCase() !== fullName.toLowerCase() || !grantedExactly(issued.data.permissions, METADATA)) {
         throw new Error('github_token_mismatch');
       }
+      // 이름이 바뀐 막는 저장소는 ID가 처음 오는 이 응답에서야 드러난다. 받은 토큰은 쓰지도 저장하지도 않고 버린다.
+      if (isWriteBlocked(granted.full_name, granted.id)) throw new RepositoryBlocked();
       const path = `/repos/${granted.full_name}`;
       assertAllowed('GET', path);
       const info = parse(RepositorySchema, await api.call('GET', path, issued.data.token));
