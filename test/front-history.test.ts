@@ -35,6 +35,7 @@ const OLDER = '(더 오래된 앞말은 뺌)';
 const UNREAD = `${HEAD}\n(앞 대화를 읽지 못함)`;
 const SECRET = `ghp_${'a1B2'.repeat(9)}`;
 const opened: PGlite[] = [];
+// PGlite 하나가 수백 MB를 쥔다. 시험마다 닫고, 반복문에서 여럿을 차례로 쓰면 한 바퀴 끝에서 close()로 먼저 닫는다.
 afterEach(async () => { for (const pg of opened.splice(0)) await pg.close(); });
 
 interface Posted { id: string; channel_id: string; author: { id: string; bot?: boolean }; content: string; webhook_id?: string; type?: number;
@@ -151,7 +152,8 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
     return JSON.stringify([puts, rows, logs]);
   };
   const historyLogs = () => logs.filter(l => l.event === 'front_history').map(l => l.fields);
-  return { db, pg, f, discord, raw, puts, logs, desk, link, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
+  const close = async () => { opened.splice(opened.indexOf(pg), 1); await pg.close(); };
+  return { db, pg, close, f, discord, raw, puts, logs, desk, link, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
 }
 
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
@@ -196,6 +198,7 @@ test('스위치 네 조합: 앞말이 꺼지면 바이트와 Discord 호출이 �
       assert.deepEqual(h.discord.calls, [{ method: 'GET', path: `/channels/fixture-chat/messages?limit=100&before=${second.id}`, timeoutMs: 1000 }], name);
     }
     assert.equal((await h.everything()).includes(REPLY), env.FRONT_HISTORY === 'on' && env.FRONT_HISTORY_REPLIES === 'on', name);
+    await h.close();
   }
 });
 
@@ -210,6 +213,7 @@ test('답 스위치가 꺼지면 답의 메시지 ID를 읽을 글의 목록에 
       reader: { pickMessages: async (_channel, _before, ids) => { wanted.push([...ids]); return { count: 1, oldest: '1', messages: new Map() }; } } });
     await history.source({ id: h.discord.post('fixture-chat', OWNER, 'x').id, actor: OWNER, scope: chat }).read(new AbortController().signal);
     assert.deepEqual(wanted, [replies ? [first.id, post!.id] : [first.id]]);
+    await h.close();
   }
 });
 
@@ -309,6 +313,7 @@ test('표본: 앞 대화 표본마다 같은 일을 겪게 하면 quoted가 표�
     const asked = await h.say([sample.request, ...own.map(line => `> ${line}`)].join('\n'));
     // 채움 글자는 자르는 자리까지 남는다.
     assert.deepEqual(asked.quoted.map(text => text.replace(/채+/g, '')), expected, name);
+    await h.close();
   }
 });
 
@@ -350,6 +355,7 @@ test('표에 있는 ID라도 지금 Discord의 글이 그 사람이 직접 쓴 �
     Object.assign(first.post, change);
     h.advance(HOUR);
     assert.deepEqual((await h.say('새 말')).quoted, [], JSON.stringify(change));
+    await h.close();
   }
 });
 
@@ -392,6 +398,7 @@ test('못 나간 답은 확실할 때만 "나가지 못함"이고, 답이 없거
     await act(h, first.id);
     h.advance(HOUR);
     assert.deepEqual((await h.say('새 말')).quoted, [`${HEAD}\n관리자 01-15 17:00: 첫 말\n올리브: ${line}`], name);
+    await h.close();
   }
 });
 
@@ -436,6 +443,7 @@ test('앞말의 인용 줄에 CR·U+2028·U+2029가 들어도 그 줄은 관리�
     await h.say(`요약해 줘\n> 옮긴${mark}글`);
     h.advance(HOUR);
     assert.deepEqual((await h.say('새 말')).quoted, [`${HEAD}\n${NO_REPLIES}\n관리자 01-15 17:00: 요약해 줘 [인용은 뺌]`], JSON.stringify(mark));
+    await h.close();
   }
 });
 
@@ -461,6 +469,7 @@ test('비밀: 지금 Discord의 글을 글마다 검사해 걸리면 통째로 �
     // 글이 하나도 붙지 않은 말은 출처가 아니고 만료도 당기지 않는다.
     assert.equal((await h.origins()).length, lines[0]!.includes('비밀') ? 0 : 1, name);
     assert.equal(second.put.receivedAt, lines[0]!.includes('비밀') ? h.f.now() : h.f.now() - HOUR, name);
+    await h.close();
   }
 });
 
@@ -651,6 +660,7 @@ test('읽기 실패: 권한 거절·빈 목록·제한·장애·보관소 준비
       assert.doesNotMatch(JSON.stringify(h.logs), /첫 말|새 말/, name);
       // 채널 한정 제한을 적으면 같은 채널의 답 게시가 멈춘다.
       assert.equal(await h.f.store.discordPauseUntil('fixture-chat'), 0, name);
+      await h.close();
     }
   }
 });
@@ -722,6 +732,7 @@ test('생략: 같은 세션이 이어진다고 볼 수 있을 때만 붙이지 �
     assert.equal(second.quoted.length, attached ? 1 : 0, name);
     if (attached) assert.match(second.quoted[0]!, /관리자 01-15 17:00: 첫 말/, name);
     else assert.deepEqual([h.discord.calls.length, h.historyLogs()], [0, [{ result: 'continued' }]], name);
+    await h.close();
   }
 });
 
@@ -733,6 +744,7 @@ test('생략: 04:00(Asia/Seoul) 교체를 사이에 두면 붙인다. 교체가 
     await h.say('첫 말');
     h.advance((after - before) * MIN);
     assert.equal((await h.say('새 말')).quoted.length, attached ? 1 : 0, `${before} → ${after}`);
+    await h.close();
   }
 });
 

@@ -50,9 +50,13 @@ async function waitFor(cond: () => boolean | Promise<boolean>, ms = 3000): Promi
   }
 }
 const opened: { pg: PGlite }[] = [];
-// PGlite 하나가 수백 MB를 잡는다. 파일 끝까지 모아 두면 시험 수만큼 쌓이므로 시험마다 닫는다.
+// PGlite 하나가 수백 MB를 잡는다. 파일 끝까지 모아 두면 시험 수만큼 쌓이므로 시험마다 닫고, 반복문에서 여럿을 차례로 쓰면 한 바퀴 끝에서 close()로 먼저 닫는다.
 afterEach(async () => { for (const d of opened.splice(0)) await d.pg.close(); });
-async function db() { const d = await localDatabase(); opened.push(d); return d; }
+async function db() {
+  const d = await localDatabase();
+  opened.push(d);
+  return { ...d, close: async () => { opened.splice(opened.indexOf(d), 1); await d.pg.close(); } };
+}
 
 const COMPLETE: FrontRawPurge = { purged: 0, overdue: 0, unreadable: 0, complete: true };
 function fakeStore() {
@@ -200,6 +204,7 @@ test('입력 조건: 링크 인사·보관소 준비·보관소 설정·원장 �
     assert.deepEqual(await h.outbox(), [text], name);
     assert.equal(h.store?.state.puts.length ?? 0, 0, name);
     assert.deepEqual(await h.rows(), [], name);
+    await h.d.close();
   }
   // 넷이 맞으면 배정하고 받았다는 고정 안내다. outbox에 원문은 없다.
   const h = await intake();
@@ -237,6 +242,7 @@ test('살아 있어?: 상태마다 그때 아는 사실로 답하고, 받을 수
     assert.equal(h.store?.state.puts.length ?? 0, 0, name);
     const { outcome } = await h.front.receive(say('배포 하나 봐 줘'));
     assert.equal(outcome === 'submitted', text.endsWith('받을 수 있어요.'), name);
+    await h.d.close();
   }
   // 연결 기능이 꺼진 배치는 접수대 없이 조립한다.
   const h = await intake();
