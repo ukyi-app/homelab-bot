@@ -106,10 +106,10 @@ async function open(start: string, on: { alert?: boolean; history?: boolean } = 
   await alert('firing');
   const thread = discord.threads[0]!;
   // 관리자가 올리브를 부르지 않고 쓰고, 감독이 큐에 넣었다고 확정한다. channel이 스레드가 아니면 멘션으로 부른다.
-  const say = async (text: string, channel = thread) => {
+  const say = async (text: string, channel = thread, mark: { reply?: true } = {}) => {
     const inThread = channel === thread;
     const post = discord.post(channel, OWNER, inThread ? text : '<@' + BOT + '> ' + text);
-    const outcome = await front.receive({ id: post.id, actor: OWNER, kind: 'message', text: post.content, mention: !inThread, botUser: BOT,
+    const outcome = await front.receive({ id: post.id, actor: OWNER, kind: 'message', text: post.content, mention: !inThread, botUser: BOT, ...mark,
       scope: inThread ? { kind: 'thread', guild: 'fixture-guild', channel, parent: NOTIFY } : { kind: 'channel', guild: 'fixture-guild', channel, parent: null } });
     assert.equal(outcome.outcome, 'submitted');
     const job = (await inputByMessage(db, post.id))!;
@@ -189,6 +189,18 @@ test('입력의 판: 경보 줄은 판 1이면 quoted 앞, 판 2면 record에 �
     assert.equal(second.receivedAt, first.receivedAt, String(version));
     assert.equal((await h.origins()).length, 1, String(version));
   }
+});
+
+test('답장으로 쓴 말도 경보 줄과 앞말이 같이 붙고, 저장하는 바이트에 답장 표시가 들지 않는다', async () => {
+  const PAST = HEAD + '\\n관리자 12-24 21:30: 봐 줘\\n올리브: (답을 확인하지 못함)';
+  const line = FIRING.replace('\n', '\\n');
+  const h = await open('12-24 21:30');
+  assert.equal((await h.say('봐 줘', h.thread, { reply: true })).text, '{"v":1,"request":"봐 줘","quoted":["' + line + '"]}');
+  h.f.advance(HOUR);
+  const second = await h.say('아직이야?\n> 옮긴 줄', h.thread, { reply: true });
+  assert.equal(second.text, '{"v":1,"request":"아직이야?","quoted":["' + line + '","' + PAST + '","옮긴 줄"]}');
+  assert.equal(second.receivedAt, h.f.now() - HOUR);
+  assert.equal((await h.origins()).length, 1);
 });
 
 test('7일 넘게 울리는 경보 스레드: 경보 줄은 그대로 붙고 만료를 당기지 않으며, 오래된 앞말만 빠진다', async () => {

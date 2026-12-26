@@ -118,6 +118,16 @@ test('T19 B3 writer: 워크플로·보호 파일은 blob·tree 어느 쪽으로�
   await refused(github, () => writer.createBlobs({ target: TARGET, files: [FILE, { ...FILE, path: '.github/workflows/x.yaml' }] }), 'input_invalid');
 });
 
+test('writer: homelab의 보호 디렉터리는 blob·tree 어느 쪽으로도 나가지 않고 다른 저장소의 같은 경로는 막지 않는다', async () => {
+  const path = 'infra/github/rulesets.tf';
+  const at = (fullName: string) => setup(async () => ({ ...REPOSITORY, fullName }));
+  const homelab = at('ukyi-app/homelab');
+  await refused(homelab.github, () => homelab.writer.createBlobs({ target: TARGET, files: [FILE, { ...FILE, path }] }), 'input_invalid');
+  await refused(homelab.github, () => homelab.writer.createTree({ target: TARGET, baseTree: sha('a'), entries: [{ ...TREE_ENTRY, path }] }), 'input_invalid');
+  const other = setup();
+  assert.equal((await other.writer.createBlobs({ target: TARGET, files: [{ ...FILE, path }] })).kind, 'confirmed');
+});
+
 test('T19 B3 writer: 변경 내용 상한을 넘으면 자르지 않고 토큰 발급 전에 멈춘다', async () => {
   const { github, writer } = setup();
   const part = (name: string, size: number) => {

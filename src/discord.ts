@@ -89,7 +89,7 @@ const EventSchema = z.strictObject({
   text: z.string().max(DEFAULTS.maxInputChars), kind: z.enum(['message', 'command', 'button']),
   bot: z.boolean().optional(), webhook: z.boolean().optional(), mention: z.boolean().optional(),
   command: z.string().optional(), target: z.string().optional(), urgent: z.boolean().optional(),
-  botUser: z.string().regex(/^\d{1,20}$/).optional(), replyTo: z.string().regex(/^\d{1,20}$/).optional(),
+  botUser: z.string().regex(/^\d{1,20}$/).optional(), replyTo: z.string().regex(/^\d{1,20}$/).optional(), reply: z.literal(true).optional(),
 });
 export class DiscordIngress {
   constructor(private readonly store: Store, private readonly gate: PolicyGate,
@@ -1038,7 +1038,10 @@ export interface GatewayFrame {
   channel_id: string; guild_id?: string; content?: string; mentions?: { id: string }[];
   // 답장의 참조 글. 참조 글이 지워졌으면 null이고, Discord가 싣지 않으면 없다. 둘 다 답장 참조 없음으로 본다.
   referenced_message?: { id: string; author: { id: string } } | null;
+  type?: number;
 }
+// Discord 메시지 종류 REPLY. 참조 글이 지워지거나 빠져도 남고, 전달 글은 참조가 있어도 이 종류가 아니라서 답장을 이 값으로 가른다.
+const REPLY_TYPE = 19;
 export async function gatewayMessage(frame: GatewayFrame, botId: string,
   lookup: (channel: string) => Promise<{ type: number; parent_id?: string; guild_id?: string }>): Promise<EventInput> {
   const channel = await lookup(frame.channel_id);
@@ -1049,6 +1052,7 @@ export async function gatewayMessage(frame: GatewayFrame, botId: string,
     scope: { kind, guild: frame.guild_id ?? null, channel: frame.channel_id, parent: kind === 'thread' ? channel.parent_id ?? null : null },
     text: frame.content ?? '', kind: 'message', mention: frame.mentions?.some(m => m.id === botId),
     ...(snowflake(botId) ? { botUser: botId } : {}),
+    ...(frame.type === REPLY_TYPE ? { reply: true as const } : {}),
     ...(frame.referenced_message?.author.id === botId && snowflake(frame.referenced_message.id) ? { replyTo: frame.referenced_message.id } : {}) };
 }
 const snowflake = (value: string) => /^\d{1,20}$/.test(value);

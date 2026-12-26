@@ -11,6 +11,7 @@ import {
 import type {
   ArtifactBundle, ArtifactFile, ArtifactManifest, ChangeBrief, ChangeKey, ChangeReviewPort, EvidenceBundle, EvidenceKey, ReviewReceipt, SelfFixFinding, VerificationReceipt,
 } from './change-contracts.js';
+import { isProtectedPath } from './change-policy.js';
 import type { ChangeRequest, ChangeStore } from './change-store.js';
 import { DEFAULTS, Denied, RateLimitInfoSchema, WorkerRejected } from './contracts.js';
 import type { Job, RateLimitInfo } from './contracts.js';
@@ -370,13 +371,6 @@ export function patchBaseProblems(expected: ChangeReviewTask['trusted']['expecte
 
 // ---- 판정 ----
 
-const PROTECTED_NAMES = new Set(['agents.md', 'claude.md', 'codeowners', '.gitmodules', '.pre-commit-config.yaml']);
-// B3의 첫 blob 전 경로 검사가 집행 지점이다. 여기서도 보아 리뷰 결과만 보는 사람이 놓치지 않게 한다.
-function isProtectedPath(path: string): boolean {
-  const segments = path.toLowerCase().split('/');
-  const name = segments.at(-1)!;
-  return segments.includes('.github') || PROTECTED_NAMES.has(name) || name.startsWith('.gitleaks');
-}
 export const findingsDigest = (findings: { problems: readonly string[]; output: unknown }): string =>
   createHash('sha256').update(`homelab-bot/change-review-findings/v1\n${canonicalJson(findings)}`).digest('hex');
 function outputRestricted(output: ChangeReviewOutput, markers: readonly string[]): boolean {
@@ -385,7 +379,7 @@ function outputRestricted(output: ChangeReviewOutput, markers: readonly string[]
   return SECRET_PATTERNS.some(pattern => pattern.test(text)) || markers.some(marker => lower.includes(marker.toLowerCase()));
 }
 export interface ReviewDecisionInput {
-  jobId: string; sessionId: string; bundle: EvidenceBundle; changedPaths: readonly string[]; criteria: number; required: readonly string[];
+  jobId: string; sessionId: string; repository: string | null; bundle: EvidenceBundle; changedPaths: readonly string[]; criteria: number; required: readonly string[];
   verifications: readonly Pick<VerificationReceipt, 'commandId' | 'status'>[]; problems: readonly string[]; output: ChangeReviewOutput | null; internalMarkers: readonly string[];
 }
 // 판정은 코드가 한다. 모델 문장은 risks·verdict로 들어가지 않고 고른 코드와 우선순위만 쓴다. 공개 경로는 receipt만 보므로 자유문이 그 경로에 닿지 않는다.
@@ -399,7 +393,8 @@ export function decideReview(input: ReviewDecisionInput): { receipt: ReviewRecei
     if (!status) gaps.add('verification_missing');
     else if (status !== 'passed') raise('P1', 'other', 'verification_not_passed');
   }
-  if (input.changedPaths.some(isProtectedPath)) raise('P0', 'protected_path', 'protected_path_changed');
+  // 집행은 첫 blob 전의 inspectCandidate가 한다. 여기서도 같은 판정을 내 리뷰 결과만 보는 사람이 놓치지 않게 한다.
+  if (input.changedPaths.some(path => isProtectedPath(path, input.repository))) raise('P0', 'protected_path', 'protected_path_changed');
   const output = input.output;
   if (!output && !gaps.size) gaps.add('model_not_run');
   if (output) {
@@ -438,7 +433,7 @@ export function selfFixable(receipt: ReviewReceipt): boolean {
 }
 // 모델 지적 없이 코드가 정한 P0·P1의 고정 설명이다. 모델 문장이 아니다.
 const CODE_FINDINGS: Readonly<Record<string, string>> = Object.freeze({
-  protected_path_changed: '보호 경로(.github, 지침·보안 설정 파일)를 바꿨다',
+  protected_path_changed: '보호 경로(.github, 지침·보안 설정 파일, 저장소별 보호 경로)를 바꿨다',
   goal_not_met: '변경이 목표를 채우지 못했다',
   acceptance_not_met: '채우지 못한 인수 조건이 있다',
 });
@@ -996,7 +991,7 @@ export class ChangeReviewService implements ChangeReviewPort {
     const evidence = await this.loadEvidence(key);
     if (!evidence) { await this.closeJob(job, 'failed', 'evidence_missing'); return null; }
     const context = await this.deps.context();
-    const decision = decideReview({ jobId: job.id, sessionId: result.sessionId, bundle: evidence.bundle,
+    const decision = decideReview({ jobId: job.id, sessionId: result.sessionId, repository: context.repository(evidence.bundle.repoId), bundle: evidence.bundle,
       changedPaths: evidence.artifact.manifest.entries.filter(entry => entry.changeKind !== 'unchanged').map(entry => entry.path),
       criteria: evidence.brief.acceptanceCriteria.length, required: evidence.brief.verificationCommandIds, verifications: evidence.verifications,
       problems: result.problems, output, internalMarkers: context.internalMarkers });

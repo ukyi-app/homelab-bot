@@ -65,9 +65,9 @@ const ALIVE = ['살아 있어?', '살아있어', '올리브 살아 있어?', '�
 const DEPLOYMENT = ['올리브 배포 상태', '올리브 배포 상태 알려 줘', '봇 배포 상태 어때?', '너 배포 상태 보여 줘', 'homelab-bot 배포 상태', '올리브의 배포 상태는?'];
 const DEPLOYMENT_READ = { datasource: 'kubernetes', namespace: 'app-homelab-bot', query: 'deployment/homelab-bot' };
 
-test('표의 보기는 살아 있는지·배포 상태 둘뿐이고, 배포 상태의 대상은 카탈로그의 허용 템플릿(공개 표시명 "배포 상태")이다', () => {
+test('표의 보기는 살아 있는지·하는 일·배포 상태 셋뿐이고, 배포 상태의 대상은 카탈로그의 허용 템플릿(공개 표시명 "배포 상태")이다', () => {
   assert.deepEqual(PLAIN_LOOKUPS.map(row => [row.view, row.target]),
-    [['alive', null], ['deployment', { service: 'homelab-bot', template: 'homelab-bot-deployment' }]]);
+    [['alive', null], ['status', null], ['deployment', { service: 'homelab-bot', template: 'homelab-bot-deployment' }]]);
   const template = TEMPLATES.find(t => t.id === 'homelab-bot-deployment')!;
   assert.deepEqual([template.service, template.datasource, template.kind, template.label], ['homelab-bot', 'kubernetes', 'status', '배포 상태']);
   assert.ok(SERVICES.some(s => s.id === template.service && s.namespace === template.namespace));

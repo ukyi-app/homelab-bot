@@ -1,13 +1,13 @@
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Scope } from './contracts.js';
+import type { WaitingInputs } from './front-input-jobs.js';
 import { readSummary } from './read.js';
 import type { ReadAdapter } from './read.js';
 
 // 모델 없는 조회(AC-05). 뜻이 분명한 한국어 표현만 (보기, 대상) 고정 표로 잇고, 표에 없는 말은 고르지 않는다(입구의 고정 안내로 간다).
 // 자연어 전체를 이해하려 하지 않는다: 대상·기간·진단이 섞인 말은 모델이 맡을 몫이라 여기서 넓혀 잡지 않는다.
-// "진행 중 작업" 보기는 없다. 그 답은 현관 입력 기록과 감독 상태에서 읽어야 하고 그 길이 정해지기 전이다.
 
-export type LookupView = 'alive' | 'deployment';
+export type LookupView = 'alive' | 'status' | 'deployment';
 export interface LookupTarget { service: string; template: string }
 export interface Lookup { view: LookupView; target: LookupTarget | null }
 
@@ -18,6 +18,10 @@ const ASK = '(?:어때|어때요|알려 ?줘|알려 ?주세요|보여 ?줘|보�
 export const PLAIN_LOOKUPS = Object.freeze([
   // 현관이 이미 아는 상태로만 답한다(ALIVE_TEXT). 밖에 묻지 않으므로 조회 대상이 없다.
   { view: 'alive', target: null, pattern: new RegExp('^(?:(?:올리브|너) ?)?(?:지금 ?)?살아 ?있(?:어|어요|니|나|나요)$') },
+  // 현관의 입력 기록으로만 답한다(statusText). 연결을 묻는 말("살아 있어")은 위 줄, 하는 일을 묻는 말은 이 줄이고 둘이 섞인 말은 표 밖이다.
+  // 부탁을 잘못 잡아 삼키는 것이 답이 늦는 것보다 나빠서, 목록·내용을 달라는 말("진행 중인 작업 알려 줘")과 지난 일·대상이 있는 물음은 넣지 않는다.
+  { view: 'status', target: null, pattern: new RegExp('^(?:(?:올리브(?:야|는)?|너는?|넌),? ?)?(?:지금 ?)?(?:뭐 ?(?:해|해요|하니)|(?:뭐|뭘) ?하고 ?있(?:어|어요|니|나요)'
+    + '|뭐 ?하는 ?중(?:이야|이에요)?|진행 ?중인 ?(?:거|것|일|작업|부탁) ?있(?:어|어요|니|나요))$') },
   // 대상은 catalog.ts의 TEMPLATES에 있는 허용 템플릿이어야 한다(시험이 본다). 표시명이 요약의 출처 칸에 실린다.
   { view: 'deployment', target: Object.freeze({ service: 'homelab-bot', template: 'homelab-bot-deployment' }),
     pattern: new RegExp(`^${SELF} ?(?:의 ?)?배포 ?상태(?: ?(?:는|좀))?(?: ?${ASK})?$`) },
@@ -41,6 +45,23 @@ export const ALIVE_TEXT = Object.freeze({
   unprepared: '올리브와 연결돼 있지만 부탁을 보관할 곳이 준비되지 않아 지금은 부탁을 받을 수 없어요.',
   off: '글은 읽고 있지만 올리브와 연결하는 기능이 꺼져 있어 부탁을 받을 수 없어요.',
 });
+
+const RECEIVED_AT = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+export const STATUS_UNREADABLE = '지금은 기록을 읽지 못했어요. 잠시 뒤에 다시 물어봐 주세요.';
+// "지금 뭐 하고 있어?"의 답 글. 현관의 기록에는 올리브가 무엇을 어디까지 했는지가 없고, 답 없이 끝난 부탁도 남아 있다(waitingInputs의 함정).
+// 그래서 "하고 있다"가 아니라 "아직 답이 없다"로만 말한다. 기다리는 것이 없어도 올리브가 쉰다는 뜻은 아니다: 첫 답을 낸 뒤 조사를 잇기도 한다.
+export function statusText(waiting: WaitingInputs): string {
+  const { requests, elsewhere, unconfirmed, arrived, oldestAt, alerts } = waiting;
+  const part = (n: number) => requests === 1 ? '이 부탁은' : `그중 ${n}개는`;
+  return [
+    ...(oldestAt === null ? ['제 기록으로는 지금 답을 기다리는 부탁이 없어요. 이미 답한 부탁을 올리브가 이어서 하고 있는지는 여기서 알 수 없어요.']
+      : [`제 기록으로는 아직 답이 없는 부탁이 ${requests}개 있어요. ${requests === 1 ? '' : '가장 오래된 것은 '}${RECEIVED_AT.format(oldestAt)}에 들어왔어요.`]),
+    ...(elsewhere ? [`${part(elsewhere)} 다른 대화에서 맡기신 거예요.`] : []),
+    ...(unconfirmed ? [`${part(unconfirmed)} 올리브가 받았는지 아직 확인되지 않았어요.`] : []),
+    ...(arrived ? [`${part(arrived)} 답이 도착했고 보내는 일이 아직 끝나지 않았어요.`] : []),
+    ...(alerts ? [`경보가 와서 맡긴 진단 ${alerts}개는 아직 답이 없어요.`] : []),
+  ].join(' ');
+}
 
 // unanswered: 조회 답 대신 입구의 고정 안내로 간다. refused는 정책이 그 서비스를 열지 않음, policy_unavailable은 입구 인가 뒤
 // 정책을 다시 읽지 못함, stopping은 종료 기한(front-intake.ts의 cutoff)이다.
