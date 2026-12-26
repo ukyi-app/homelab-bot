@@ -83,8 +83,8 @@ export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferB
   // 연결 하나에서 동시에 처리하는 원문 조회 수. 넘는 물음은 답하지 않는다(감독에는 시간 초과 = 모름). 감독은 원문 하나에 조각 둘을
   // 차례로 묻고 배정 한 번에 입력 하나를 고르므로 4면 넉넉하다. 처리 하나가 원문 하나(64KiB 이하)를 메모리에 잡으므로 256KiB에서 멈춘다.
   sourceFetches: 4,
-  // 연결 하나에서 동시에 처리하는 저장소 기준 조회 수. 넘는 물음은 답하지 않는다. 물음 하나가 익명 GitHub 읽기 두 번(IP당 시간 60회)이라
-  // 겹친 물음이 그 한도를 한꺼번에 쓰지 않게 한다.
+  // 연결 하나에서 동시에 처리하는 저장소 기준 조회 수. 넘는 물음은 답하지 않는다. 물음 하나가 익명 GitHub 읽기를 여러 번 하고(repository-base.ts)
+  // 그 한도가 IP당 시간 60회라, 겹친 물음이 한도를 한꺼번에 쓰지 않게 한다.
   baseLookups: 2,
 });
 
@@ -164,6 +164,8 @@ interface Connection {
   // 인사 뒤 실행 세대 조회처럼 받기 줄 밖으로 넘긴 링크 자신의 일. 받기 상한에는 세지 않고 멈출 때만 기다린다.
   readonly background: Set<Promise<void>>;
   closed: boolean;
+  // closed와 함께 중단된다. 받기 줄 밖에서 바깥을 읽는 처리(저장소 기준 조회)에 넘겨 닫힌 연결의 읽기를 끊는다.
+  readonly ended: AbortController;
 }
 
 export type LinkState = 'stopped' | 'connecting' | 'handshaking' | 'agreed' | 'policy_mismatch' | 'waiting';
@@ -322,7 +324,7 @@ export class OliveLink {
       request: (action, body, job, issuedAt) => this.#request(conn, action, body, job, issuedAt),
     });
     const conn: Connection = { id, socket, decoder: new FrameDecoder(), awaiting: new Map(), follower, inputs, execution: { known: false }, handshake: 'none',
-      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), sources: 0, bases: 0, background: new Set(), closed: false };
+      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), sources: 0, bases: 0, background: new Set(), closed: false, ended: new AbortController() };
     this.#conn = conn;
     socket.once('secureConnect', () => this.#onSecure(conn));
     socket.on('data', (chunk: Buffer) => this.#onData(conn, chunk));
@@ -470,8 +472,8 @@ export class OliveLink {
       if (conn.bases >= LINK_LIMITS.baseLookups) { this.#ports.log('olive_link_base', { result: 'busy' }); return; }
       conn.bases++;
       const repository = body.repository as string;
-      // 읽는 사이 연결이 닫혔으면 #send가 싣지 않는다. 다른 연결로 답하면 그 연결의 기다림에 맞지 않는다.
-      const answer = this.#ports.bases(repository).then(base => {
+      // 읽는 사이 연결이 닫혔으면 읽기를 끊고 #send도 싣지 않는다. 다른 연결로 답하면 그 연결의 기다림에 맞지 않는다.
+      const answer = this.#ports.bases(repository, conn.ended.signal).then(base => {
         this.#send(conn, 'base_reply', { in_reply_to: v.header.request_id, repository, base });
       }).catch(error => {
         this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
@@ -632,6 +634,7 @@ export class OliveLink {
   #close(conn: Connection, reason: string, detail?: string): void {
     if (conn.closed) return;
     conn.closed = true;
+    conn.ended.abort();
     const waiting = [...conn.awaiting.values()];
     conn.awaiting.clear();
     for (const request of waiting) request.settle?.('lost');

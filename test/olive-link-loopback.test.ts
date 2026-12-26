@@ -20,9 +20,11 @@ import { inputBody, inputByMessage, insertInput, settleJob } from '../src/front-
 import { FrontSourceResponder } from '../src/front-source-responder.js';
 import type { SourceReader } from '../src/front-source-responder.js';
 import { FRONT_RAW_RETENTION_MS } from '../src/front-raw-store.js';
+import { repositoryBaseReader } from '../src/repository-base.js';
 import type { RepositoryBaseReader } from '../src/repository-base.js';
 import type { RepositoryBase } from '../src/olive-control.js';
 import { PolicyGate } from '../src/policy.js';
+import type { Policy } from '../src/policy.js';
 import { localDatabase } from './helpers.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
@@ -710,6 +712,36 @@ test('저장소 기준 조회: 읽는 동안 다른 조회에 답하고, 연결�
   await waitFor(() => waiting.length === 1);
   waiting[0]!(BASE);
   await waitFor(() => answersOf(side).length === LINK_LIMITS.baseLookups + 1);
+});
+
+test('저장소 기준 조회: 연결이 닫히면 그 연결의 읽기를 끊고 더 읽지 않으며, 새 연결의 물음은 처음부터 읽어 답한다', async () => {
+  // 첫 연결의 읽기는 끊길 때까지 답하지 않는다.
+  const signals: AbortSignal[] = [];
+  let hang = true;
+  const send = ((url: string, init: RequestInit) => {
+    const signal = init.signal!;
+    signals.push(signal);
+    if (hang) return new Promise((_resolve, reject) => { signal.addEventListener('abort', () => { reject(signal.reason as Error); }); });
+    return Promise.resolve(new Response(JSON.stringify(url.includes('/branches/') ? { name: 'main', commit: { sha: '1a'.repeat(20), commit: { tree: { sha: '2b'.repeat(20) } } } }
+      : { id: 4242, full_name: LOOKUP.repository, default_branch: 'main' })));
+  }) as typeof fetch;
+  const policy = { change: { repositories: [{ repoId: 4242, fullName: LOOKUP.repository, baseBranches: ['main'] }] } } as unknown as Policy;
+  const results: unknown[] = [];
+  const h = await harness({ bases: repositoryBaseReader({ enabled: () => true, policy: async () => policy, log: (_event, fields = {}) => { results.push(fields.result); }, send }) });
+  const first = await agreedSide(h);
+  for (let i = 0; i < LINK_LIMITS.baseLookups; i++) first.send('base_lookup', LOOKUP);
+  await waitFor(() => signals.length === LINK_LIMITS.baseLookups);
+  assert.deepEqual(signals.map(signal => signal.aborted), [false, false]);
+  first.socket.destroy();
+  await waitFor(() => results.length === LINK_LIMITS.baseLookups);
+  assert.deepEqual(results, ['read_failed', 'read_failed']);
+  assert.equal(signals.length, LINK_LIMITS.baseLookups);
+  hang = false;
+  const second = await agreedSide(h, 1);
+  second.send('base_lookup', LOOKUP);
+  await waitFor(() => answersOf(second).length === 1);
+  assert.deepEqual(bodyOf(answersOf(second)[0]!.frame).base, BASE);
+  assert.equal(signals.slice(LINK_LIMITS.baseLookups).some(signal => signal.aborted), false);
 });
 
 test('저장소 기준 조회: 읽는 쪽이 던지거나 없으면 답하지 않고 연결은 그대로다. 정책이 어긋난 연결의 물음은 읽지 않는다', async () => {

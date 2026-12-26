@@ -15,26 +15,33 @@ const branchOf = (name: string) => ({ name, commit: { sha: COMMIT, node_id: 'C_x
 const json = (value: unknown, init: ResponseInit = {}) => new Response(JSON.stringify(value), init);
 
 interface Call { url: string; init: RequestInit }
-function setup(over: Partial<RepositoryBasePorts> & { answer?: (path: string) => Response | Promise<Response>; baseBranches?: string[] } = {}) {
+// answer의 nth는 이 물음의 몇 번째 읽기인가(1부터). 같은 주소를 두 번 읽으므로 주소만으로는 가를 수 없다.
+function setup(over: Partial<RepositoryBasePorts> & { answer?: (path: string, nth: number) => Response | Promise<Response>; baseBranches?: string[] } = {}) {
   const calls: Call[] = [];
   const logs: Record<string, unknown>[] = [];
   const answer = over.answer ?? (path => json(path.includes('/branches/') ? branchOf('main') : REPOSITORY));
   const policy = { change: { repositories: [{ repoId: 4242, fullName: NAME, baseBranches: over.baseBranches ?? ['release', 'main'] }] } } as unknown as Policy;
-  const read = repositoryBaseReader({
+  const reader = repositoryBaseReader({
     enabled: () => true, policy: async () => policy, log: (event, fields = {}) => { logs.push({ event, ...fields }); },
     send: (async (url: string, init: RequestInit) => {
       calls.push({ url, init });
-      return answer(new URL(url).pathname);
+      return answer(new URL(url).pathname, calls.length);
     }) as typeof fetch, ...over });
+  const read = (repository: string, closed: AbortSignal = new AbortController().signal) => reader(repository, closed);
   return { read, calls, logs, paths: () => calls.map(call => new URL(call.url).pathname) };
 }
 const failed = { state: 'unavailable', reason: 'read_failed' };
 const refused = { state: 'unavailable', reason: 'repository_not_allowed' };
+// 끊기 전에는 영영 답하지 않는다. AbortSignal.timeout의 타이머는 프로세스를 붙들지 않으므로 응답 대기가 대신 붙든다.
+const hangUntilAborted = (signal: AbortSignal) => new Promise<Response>((_resolve, reject) => {
+  const alive = setInterval(() => {}, 1000);
+  signal.addEventListener('abort', () => { clearInterval(alive); reject(signal.reason as Error); });
+});
 
-test('기준: 정책에 있는 저장소의 기본 브랜치 끝 커밋과 그 트리를 한 응답에서 얻는다. 자격을 싣지 않고 리다이렉트를 따르지 않는다', async () => {
+test('기준: 정책에 있는 저장소의 기본 브랜치 끝 커밋과 그 트리를 한 응답에서 얻고, 답하기 전에 저장소를 다시 읽는다. 자격을 싣지 않고 리다이렉트를 따르지 않는다', async () => {
   const h = setup();
   assert.deepEqual(await h.read(NAME), { state: 'pinned', repository_id: 4242, commit: COMMIT, tree: TREE });
-  assert.deepEqual(h.calls.map(call => call.url), [`https://api.github.com/repos/${NAME}`, `https://api.github.com/repos/${NAME}/branches/main`]);
+  assert.deepEqual(h.calls.map(call => call.url), [`https://api.github.com/repos/${NAME}`, `https://api.github.com/repos/${NAME}/branches/main`, `https://api.github.com/repos/${NAME}`]);
   for (const { init } of h.calls) {
     assert.equal(init.method, 'GET');
     assert.equal(init.redirect, 'manual');
@@ -90,6 +97,31 @@ test('응답의 저장소가 정책과 다르면 read_failed다: 숫자 ID, 이�
   }
 });
 
+test('읽는 사이 이름이 다른 저장소로 넘어가면 그 저장소의 커밋을 이 번호로 답하지 않고 read_failed다', async () => {
+  const other = { ...branchOf('main'), commit: { ...branchOf('main').commit, sha: 'c'.repeat(40), commit: { tree: { sha: 'd'.repeat(40) } } } };
+  // from: 이름이 넘어간 뒤의 첫 읽기. 2는 브랜치부터 남의 것이고, 3은 브랜치까지는 우리 것이다.
+  for (const from of [2, 3]) for (const moved of [{ id: 9001 }, { full_name: 'example-org/renamed' }]) {
+    const h = setup({ answer: (path, nth) => json(path.includes('/branches/') ? (nth >= from ? other : branchOf('main')) : { ...REPOSITORY, ...(nth >= from ? moved : {}) }) });
+    assert.deepEqual(await h.read(NAME), failed, `${from} ${JSON.stringify(moved)}`);
+    assert.deepEqual(h.logs, [{ event: 'olive_link_base', result: 'read_failed', code: 'repository_changed' }]);
+  }
+});
+
+test('읽는 사이 기본 브랜치가 바뀌면 옛 브랜치의 커밋을 답하지 않고 read_failed다. 새 브랜치가 정책에 있어도 같고, 정책 밖이면 다음 물음이 거절된다', async () => {
+  for (const next of ['next', 'release']) {
+    const h = setup({ answer: (path, nth) => json(path.includes('/branches/') ? branchOf('main') : { ...REPOSITORY, default_branch: nth === 1 ? 'main' : next }) });
+    assert.deepEqual(await h.read(NAME), failed, next);
+    assert.deepEqual(h.logs, [{ event: 'olive_link_base', result: 'read_failed', code: 'repository_changed' }]);
+    if (next === 'next') assert.deepEqual(await h.read(NAME), refused);
+  }
+});
+
+test('빈 기본 브랜치는 정책 거절이 아니라 규칙과 다른 응답이다(read_failed)', async () => {
+  const h = setup({ answer: () => json({ ...REPOSITORY, default_branch: '' }) });
+  assert.deepEqual(await h.read(NAME), failed);
+  assert.equal(h.calls.length, 1);
+});
+
 test('GitHub의 오류·한도·리다이렉트와 규칙과 다른 응답은 모두 read_failed이고, 응답의 글은 답과 기록에 없다', async () => {
   const secret = 'https://example.invalid/leak';
   const good = (path: string) => json(path.includes('/branches/') ? branchOf('main') : REPOSITORY);
@@ -103,11 +135,11 @@ test('GitHub의 오류·한도·리다이렉트와 규칙과 다른 응답은 �
     ['끊김', () => Promise.reject(new TypeError(secret))],
     ['크기 초과', () => json({ ...REPOSITORY, ...branch, pad: 'x'.repeat(BASE_RESPONSE_LIMIT_BYTES) })],
   ];
-  for (const at of ['repository', 'branch']) {
+  for (const at of [1, 2, 3]) {
     for (const [name, answer] of bad) {
-      const h = setup({ answer: path => (path.includes('/branches/') === (at === 'branch') ? answer() : good(path)) });
+      const h = setup({ answer: (path, nth) => (nth === at ? answer() : good(path)) });
       assert.deepEqual(await h.read(NAME), failed, `${at} ${name}`);
-      assert.equal(h.calls.length, at === 'branch' ? 2 : 1, `${at} ${name}`);
+      assert.equal(h.calls.length, at, `${at} ${name}`);
       assert.equal(JSON.stringify(h.logs).includes('example'), false, `${at} ${name}`);
     }
   }
@@ -118,13 +150,8 @@ test('GitHub의 오류·한도·리다이렉트와 규칙과 다른 응답은 �
 });
 
 test('멈춤: 시한이 지나거나 종료 신호가 오면 기다리던 읽기를 끊고 read_failed다. 정책을 읽지 못하면 답을 지어내지 않고 던진다', async () => {
-  // 끊기 전에는 영영 답하지 않는다. AbortSignal.timeout의 타이머는 프로세스를 붙들지 않으므로 응답 대기가 대신 붙든다.
   let given: AbortSignal | undefined;
-  const hang = ((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
-    given = init.signal!;
-    const alive = setInterval(() => {}, 1000);
-    init.signal!.addEventListener('abort', () => { clearInterval(alive); reject(init.signal!.reason as Error); });
-  })) as typeof fetch;
+  const hang = ((_url: string, init: RequestInit) => { given = init.signal!; return hangUntilAborted(given); }) as typeof fetch;
   assert.deepEqual(await setup({ send: hang, timeoutMs: 20 }).read(NAME), failed);
   const stop = new AbortController();
   const h = setup({ shutdown: stop.signal, send: hang });
@@ -136,6 +163,43 @@ test('멈춤: 시한이 지나거나 종료 신호가 오면 기다리던 읽기
   const unreadable = setup({ policy: async () => { throw new Error('policy_unavailable'); } });
   await assert.rejects(unreadable.read(NAME), /policy_unavailable/);
   assert.equal(unreadable.calls.length, 0);
+});
+
+test('시한: 읽기마다가 아니라 물음 하나의 읽기를 모두 합쳐 잰다', async () => {
+  // 읽기 하나는 시한 안에 끝나지만 셋의 합은 넘는다.
+  const slow = (async (url: string, init: RequestInit) => {
+    await Promise.race([new Promise(resolve => { setTimeout(resolve, 200); }), hangUntilAborted(init.signal!)]);
+    return json(url.includes('/branches/') ? branchOf('main') : REPOSITORY);
+  }) as typeof fetch;
+  assert.deepEqual(await setup({ send: slow, timeoutMs: 500 }).read(NAME), failed);
+});
+
+test('닫힌 연결: 돌던 읽기를 끊고 다음 읽기를 시작하지 않는다. 정책을 읽는 사이 닫혔으면 하나도 읽지 않는다', async () => {
+  for (const at of [1, 2, 3]) {
+    const hung = new AbortController();
+    const h = setup({ answer: (path, nth) => {
+      if (nth === at) { setImmediate(() => { hung.abort(); }); return hangUntilAborted(h.calls[nth - 1]!.init.signal!); }
+      return json(path.includes('/branches/') ? branchOf('main') : REPOSITORY);
+    } });
+    assert.deepEqual(await h.read(NAME, hung.signal), failed, `돌던 읽기 ${at}`);
+    assert.equal(h.calls.length, at, `돌던 읽기 ${at}`);
+    // 시한이 아니라 닫힘이 끊었다.
+    assert.deepEqual(h.logs, [{ event: 'olive_link_base', result: 'read_failed', code: 'AbortError' }], `돌던 읽기 ${at}`);
+  }
+  for (const at of [1, 2]) {
+    // 응답이 온 바로 그때 닫힌다.
+    const between = new AbortController();
+    const h = setup({ answer: (path, nth) => {
+      if (nth === at) between.abort();
+      return json(path.includes('/branches/') ? branchOf('main') : REPOSITORY);
+    } });
+    assert.deepEqual(await h.read(NAME, between.signal), failed, `읽기 ${at} 뒤`);
+    assert.equal(h.calls.length, at, `읽기 ${at} 뒤`);
+  }
+  const early = new AbortController();
+  const h = setup({ policy: async () => { early.abort(); return { change: { repositories: [{ repoId: 4242, fullName: NAME, baseBranches: ['main'] }] } } as unknown as Policy; } });
+  assert.deepEqual(await h.read(NAME, early.signal), failed);
+  assert.equal(h.calls.length, 0);
 });
 
 test('정적: 읽는 쪽을 만드는 곳은 조립 하나이고, 변경 기능과 같은 조건으로 켜진다', () => {
