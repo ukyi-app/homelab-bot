@@ -78,10 +78,8 @@ export function mentionCall(input: Pick<EventInput, 'mention' | 'replyTo' | 'bot
   if (!bot) return false;
   return !hasMention(input.text, bot) || hasMention(outsideRenderedQuotes(input.text), bot);
 }
-// 다른 글을 가리키는 글인지(봇 글에 단 답장, 인용). 봇 멘션 표기 없이 알림만 온 글은 참조 글이 빠진 답장이다(mentionCall과 같은 근거).
-// 함정: 봇이 아닌 글에 단 답장은 EventInput에 표시가 없어 가리지 못한다.
-const pointsElsewhere = (input: EventInput, quoted: readonly string[]): boolean =>
-  quoted.length > 0 || input.replyTo !== undefined || (input.mention === true && !!input.botUser && !hasMention(input.text, input.botUser));
+// 다른 글을 가리키는 글인지(누구의 글에든 단 답장, 인용).
+const pointsElsewhere = (input: Pick<EventInput, 'reply'>, quoted: readonly string[]): boolean => quoted.length > 0 || input.reply === true;
 // 호출 판정의 인용은 Discord가 인용으로 그리는 줄(줄 머리 `> `, `>>> `부터 글 끝, 띄어쓰기 필수)만이다. 띄어쓰기 없는 `>` 줄은
 // 화면에 일반 글로 보여 그 줄의 멘션은 부름이다. 요청 글 분리(splitQuotes)는 그 줄도 자료로 내리는 보수적 규칙을 그대로 쓴다.
 function outsideRenderedQuotes(text: string): string {

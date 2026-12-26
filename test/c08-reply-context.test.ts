@@ -88,6 +88,18 @@ test('AC-2 남의 글 답장, 참조 글이 지워졌거나 Discord가 생략한
   }
 });
 
+test('답장인지는 메시지 종류로 가르고, 남의 글에 단 답장도 저장한 대화 기록은 답장이 아닌 같은 글과 바이트까지 같다', async () => {
+  const seen: (true | undefined)[] = [];
+  const stored: unknown[] = [];
+  for (const extra of [{ type: 0 }, { type: 19, ...referenced('7991', 'fixture-friend', POST) }, { type: 19, message_reference: { message_id: '7991' }, referenced_message: null }]) {
+    const message = frame(`<@${BOT}> 이거 왜 그래요?`, extra);
+    await protocol().gateway('MESSAGE_CREATE', message, { receive: async input => { seen.push(input.reply); return f.ingress.receive(input); } });
+    stored.push((await database.db.query<{ payload: string }>('SELECT payload::text AS payload FROM events WHERE delivery_id=$1', [message.id])).rows[0]!.payload);
+  }
+  assert.deepEqual(seen, [undefined, true, true]);
+  assert.deepEqual(stored, [stored[0], stored[0], stored[0]]);
+});
+
 test('AC-2 7일 정리로 본문을 비운 봇 글에 답장하면 자료 항목을 넣지 않는다', async () => {
   await botPost('7992', POST);
   f.advance(8 * 86_400_000);

@@ -4,13 +4,14 @@ import { randomUUID } from 'node:crypto';
 import type { PGlite } from '@electric-sql/pglite';
 import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
+import { DiscordProtocol } from '../src/discord-protocol.js';
 import { FrontIntake } from '../src/front-intake.js';
 import { INPUT_RETENTION_MS, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskIntake, FrontRawPort } from '../src/front-olive-desk.js';
 import { PLAIN_LOOKUPS, plainLookup } from '../src/plain-lookup.js';
 import { Store } from '../src/store.js';
-import { fixture, localDatabase } from './helpers.js';
+import { fixture, localDatabase, thread } from './helpers.js';
 
 // "지금 뭐 하고 있어?": 모델과 올리브 없이 현관의 입력 기록만으로 하는 답.
 const BOT = '900000000000000001';
@@ -88,12 +89,60 @@ test('한 말은 표의 한 줄에만 맞고, 연결을 묻는 말은 살아 있
   assert.equal(plainLookup('올리브 지금 살아 있어?')?.view, 'alive');
 });
 
-test('다른 글을 가리키는 물음(올리브 글에 단 답장, 참조 글이 빠진 답장, 인용이 붙은 글)은 올리브에 넘긴다', async () => {
+// Discord가 보내는 프레임 그대로 넣는다. 답장인지는 프레임에만 있어서 EventInput을 지어 넣으면 가르는 자리를 지나지 않는다.
+const frames = () => {
+  const text = `<@${BOT}> 지금 뭐 하고 있어?`;
+  const base = { type: 0, channel_id: chat.channel, guild_id: chat.guild, author: { id: OWNER }, content: text, mentions: [{ id: BOT }] };
+  const reply = { ...base, type: 19, message_reference: { type: 0, message_id: '6001' } };
+  const to = (author: string) => ({ ...reply, referenced_message: { id: '6001', author: { id: author } } });
+  return {
+    plain: { '그냥 말': base },
+    pointing: {
+      '올리브 글의 답장': to(BOT), '다른 사람 글의 답장': to('fixture-someone'), '자기 글의 답장': to(OWNER),
+      '지워진 글의 답장': { ...reply, referenced_message: null }, '참조 글이 빠진 답장': reply,
+      '알림만 온 답장': { ...reply, content: '지금 뭐 하고 있어?' },
+      '맡은 스레드에서 부르지 않고 단 답장': { ...to('fixture-someone'), channel_id: thread.channel, content: '지금 뭐 하고 있어?', mentions: [] },
+      '인용이 붙은 말': { ...base, content: `> 배포 로그\n${text}` },
+    },
+  };
+};
+const channels = { request: async (_: string, path: string) => path.endsWith(thread.channel)
+  ? { id: thread.channel, type: 11, guild_id: thread.guild, parent_id: thread.parent } : { id: chat.channel, type: 0, guild_id: chat.guild } };
+
+test('다른 글을 가리키는 물음(누구의 글에든 단 답장, 인용이 붙은 글)은 올리브에 넘기고, 그냥 말에만 바로 답한다', async () => {
   const h = await setup();
-  for (const message of [say('지금 뭐 하고 있어?', { replyTo: '6001' }), say('', { text: '지금 뭐 하고 있어?' }), say('', { text: `> 배포 로그\n<@${BOT}> 지금 뭐 하고 있어?` })]) {
-    assert.equal((await h.front.receive(message)).outcome, 'submitted', JSON.stringify(message.text));
+  await h.f.store.save({ id: '6900', actor: OWNER, scope: thread, kind: 'message', text: '앞선 부탁', mention: true }, h.f.policy.revision, true);
+  await h.db.query('UPDATE conversations SET active=true');
+  const protocol = new DiscordProtocol(channels, BOT, h.f.now);
+  const receive = async (frame: object) => {
+    let outcome = '';
+    await protocol.gateway('MESSAGE_CREATE', { id: String(ids++), ...frame }, { receive: async input => { outcome = (await h.front.receive(input)).outcome; } });
+    return outcome;
+  };
+  const { plain, pointing } = frames();
+  for (const [name, frame] of Object.entries(plain)) assert.equal(await receive(frame), 'lookup', name);
+  assert.deepEqual(h.desk.submits, []);
+  for (const [name, frame] of Object.entries(pointing)) assert.equal(await receive(frame), 'submitted', name);
+  assert.deepEqual(h.desk.submits, Object.keys(pointing).map(() => '지금 뭐 하고 있어?'));
+});
+
+test('답장이라는 표시는 이 물음만 가른다: 취소 낱말·관리 요청·다른 조회·보통 말은 답장이어도 결과, 넘긴 것, 답 글이 같다', async () => {
+  const seen = [];
+  for (const reply of [{}, { reply: true as const }]) {
+    const h = await setup();
+    const calls: unknown[] = [];
+    const port = { intake: () => 'open' as const, cancel: async (message: unknown) => { calls.push(message); return 'recorded' as const; },
+      submit: async (message: unknown) => { calls.push(message); return 'accepted' as const; } };
+    const front = new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {}, port);
+    const outcomes = [];
+    let id = 100;
+    for (const text of ['취소', '아니', '비상 정지 풀어', '살아 있어?', '배포 봐 줘', '배포 봐 줘\n> 옮긴 줄']) outcomes.push(await front.receive(say(text, { id: String(id++), ...reply })));
+    const rows = (await h.db.query('SELECT idempotency_key, payload::text AS payload FROM outbox ORDER BY idempotency_key')).rows;
+    assert.deepEqual(outcomes.map(o => o.outcome), ['cancel', 'cancel', 'admin_refused', 'lookup', 'submitted', 'submitted']);
+    assert.equal(rows.length, 6);
+    seen.push({ outcomes, calls, rows });
   }
-  assert.equal(h.desk.submits.length, 3);
+  assert.deepEqual(seen[1], seen[0]);
 });
 
 test('기록의 상태마다의 글: 확인 전, 맡김, 답 도착, 끝남', async () => {
@@ -176,7 +225,7 @@ test('부탁을 받을 수 없는 상태에서도 답하고 그 까닭을 앞에
   assert.equal(await h.ask(), stopped);
   h.desk.state = 'open';
   assert.equal(await h.ask(), stopped);
-  for (const message of [say('배포 봐 줘'), say('살아 있어?'), say('지금 뭐 하고 있어?', { replyTo: '6001' })]) {
+  for (const message of [say('배포 봐 줘'), say('살아 있어?'), say('지금 뭐 하고 있어?', { reply: true })]) {
     assert.deepEqual([(await h.front.receive(message)).outcome, await h.contentOf(message.id)], ['intake_closed', '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.']);
   }
   assert.deepEqual(h.desk.submits, []);
