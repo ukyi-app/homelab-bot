@@ -35,6 +35,10 @@ export const openFrontRaw = (settings: FrontRawSettings, now: () => number, log:
 
 // 준비되지 않은 보관소를 다시 보는 간격. 준비된 뒤에는 정리 주기(1시간)만 돈다.
 export const FRONT_RAW_PROBE_EVERY_MS = 60_000;
+// 기동 때 봇 밖 정리 작업이나 끝나는 중인 앞 파드가 폴더 잠금을 쥐고 있으면(in_use) 이 간격으로 이만큼 다시 본다. 정리 작업은 몇 초면 끝나는데
+// 다음 확인까지 기다리면 그동안 온 부탁이 모두 거절된다. 다 쓰면 위 간격으로 돌아간다.
+export const FRONT_RAW_BUSY_RETRY_MS = 2_000;
+export const FRONT_RAW_BUSY_RETRIES = 15;
 const INPUT_FAULTS: ReadonlySet<string> = new Set(['too_large', 'empty', 'expired', 'expired_during_write', 'invalid_time']);
 
 export type SubmitResult = 'accepted' | 'unavailable';
@@ -49,6 +53,8 @@ export class FrontOliveDesk {
   #purging: Promise<void> | null = null;
   #lastPurgeAt = -Infinity;
   #timer: unknown = null;
+  #busyTimer: unknown = null;
+  #busyLeft = FRONT_RAW_BUSY_RETRIES;
   #stopped = false;
   #link: DeskLink | null = null;
   readonly #counts = { accepted: 0, unavailable: 0, putFailed: 0, cancels: 0 };
@@ -72,6 +78,7 @@ export class FrontOliveDesk {
     this.#stopped = true;
     if (this.#timer !== null) this.timers.clearInterval(this.#timer);
     this.#timer = null;
+    this.#endBusy();
     await this.#purging;
     if (this.store) await this.store.close().catch(error => this.#alert('close', error));
   }
@@ -192,8 +199,13 @@ export class FrontOliveDesk {
     const store = this.store;
     this.#purging = (async () => {
       let result: FrontRawPurge | undefined;
+      let busy = false;
       try { result = await store.purgeExpired(); }
-      catch (error) { this.#alert('purge', error); }
+      catch (error) {
+        busy = error instanceof FrontRawError && error.reason === 'in_use';
+        this.#alert('purge', error);
+      }
+      this.#retryBusy(busy);
       this.#lastPurgeAt = this.now();
       const ready = result?.complete === true || result?.usable === true;
       if (result && result.purged) this.log('front_raw_purged', { purged: result.purged });
@@ -202,6 +214,18 @@ export class FrontOliveDesk {
       this.#ready = ready;
     })().finally(() => { this.#purging = null; });
     await this.#purging;
+  }
+
+  // 기동 뒤 첫 잠금을 잡을 때까지만 쓴다. 한 번 잡은 잠금은 close()까지 쥐므로 그 뒤의 in_use는 이 틈이 아니다.
+  #retryBusy(busy: boolean): void {
+    if (!busy) this.#busyLeft = 0;
+    if (this.#busyLeft <= 0 || this.#stopped) { this.#endBusy(); return; }
+    this.#busyLeft--;
+    this.#busyTimer ??= this.timers.setInterval(() => { void this.#probe(); }, FRONT_RAW_BUSY_RETRY_MS);
+  }
+  #endBusy(): void {
+    if (this.#busyTimer !== null) this.timers.clearInterval(this.#busyTimer);
+    this.#busyTimer = null;
   }
 
   // 경보는 기존 길(구조화 기록 + 지표)로만 낸다. 사유·단계·폴더 역할·errno 이름만 싣고 원문·참조·digest는 싣지 않는다.

@@ -411,6 +411,55 @@ async function until(done: () => boolean): Promise<void> {
 const db = { query: async () => ({ rows: [] }) } as unknown as Pick<Database, 'query'>;
 const message = { messageId: '100', actorId: '200', scope: { kind: 'channel', channel: '300', guild: '400', parent: null } as const, request: '새 부탁', quoted: [], stopGeneration: 0 };
 
+test('먼저 잡힌 잠금: 기동 때 in_use면 2초마다 다시 보아 잠금이 풀린 뒤 곧 새 부탁을 받고, 짧은 간격은 그때 멈춘다', async () => {
+  await withPair(async dirs => {
+    const m = new Machine();
+    const held = open(dirs, m);
+    await held.purgeExpired();
+    const { timers, fire, periods } = deskTimers();
+    let busy = 0;
+    const desk = new FrontOliveDesk(db, open(dirs, m), m.now, (_event, detail) => { if (detail?.reason === 'in_use' && detail.op === 'purge') busy++; }, timers);
+    desk.attach({ agreed: () => true, kickInputs: quiet });
+    try {
+      desk.start();
+      await until(() => busy === 1);
+      assert.deepEqual(periods(), [2_000, 60_000]);
+      fire(2_000);
+      await until(() => busy === 2);
+      // 잠금이 풀리기 전에 온 부탁의 답은 그대로 거절이다.
+      assert.equal(await desk.submit(message), 'unavailable');
+      await held.close();
+      fire(2_000);
+      await until(() => desk.ready());
+      assert.equal(desk.intake(), 'open');
+      assert.deepEqual(periods(), [60_000]);
+    } finally {
+      await desk.stop();
+      await held.close();
+    }
+    assert.deepEqual(periods(), []);
+  });
+});
+
+test('짧은 재시도의 끝: 계속 in_use면 정한 횟수 뒤 60초 간격으로 돌아가고, 한 번 연 뒤나 다른 오류에는 짧게 다시 보지 않는다', async () => {
+  const port = (purge: () => Promise<Awaited<ReturnType<FrontRawPort['purgeExpired']>>>) => ({ purgeExpired: purge, close: async () => {}, metrics: () => '' }) as unknown as FrontRawPort;
+  let calls = 0;
+  const { timers, fire, periods } = deskTimers();
+  const desk = new FrontOliveDesk(db, port(async () => { calls++; throw new FrontRawError('in_use', 'lock', 'primary'); }), () => T0, quiet, timers);
+  desk.start();
+  for (let i = 0; i < 40 && periods().includes(2_000) || i === 0; i++) { await new Promise(resolve => setTimeout(resolve, 0)); fire(2_000); }
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(calls, 16);
+  assert.deepEqual(periods(), [60_000]);
+  await desk.stop();
+  const failing = deskTimers();
+  const broken = new FrontOliveDesk(db, port(async () => { throw new FrontRawError('missing', 'verify', 'copy'); }), () => T0, quiet, failing.timers);
+  broken.start();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(failing.periods(), [60_000]);
+  await broken.stop();
+});
+
 test('접수대 준비: 일부러 남긴 것뿐인 미완료(usable)는 새 부탁을 막지 않고 경보만 남기며, 그 밖의 미완료는 막는다', async () => {
   for (const usable of [true, undefined]) {
     const alerts: unknown[] = [];
