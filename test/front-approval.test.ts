@@ -13,11 +13,13 @@ import { MIGRATIONS, appliedMigrations, migrate, migrationVersion } from '../src
 import { DiscordPublisher } from '../src/discord.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { APPROVAL, FrontApprovals, approvalMessage, cardWord, noteCandidate, spendApproval } from '../src/front-approval.js';
-import type { ApprovalCandidate, ApprovalMessage, CardRequest } from '../src/front-approval.js';
+import type { ApprovalCandidate, ApprovalMessage, CardRequest, CardSeen } from '../src/front-approval.js';
 import { CARD_ANSWERS } from '../src/front-approval-text.js';
-import { insertInput, inputByMessage } from '../src/front-input-jobs.js';
+import { insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
+import type { InputOutcome } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
+import { intakeOpen, readStopLedger } from '../src/stop-ledger.js';
 import { fixture, localDatabase } from './helpers.js';
 
 // 확인 카드의 승인: AC-24의 예, 이번 메시지의 ID로만, "취소"가 겹칠 때, 카드의 글, 꺼진 봇, 이관 038.
@@ -39,8 +41,10 @@ async function open(options: { approvals?: boolean } = {}) {
   opened.push(pg);
   // 봇이 하는 모든 질의를 적는다.
   const queries: string[] = [];
+  // before: 트랜잭션 안의 질의 바로 앞에 끼는 일. 연결이 하나라, 다른 연결이 그때 커밋한 것을 같은 트랜잭션의 쓰기로 흉내 낸다.
+  const hook: { before?: (sql: string, tx: Pick<Database, 'query'>) => Promise<unknown> | void } = {};
   const db: Database = { query: (sql, params) => { queries.push(sql); return real.query(sql, params); }, transaction: (fn, deadline) => real.transaction(tx => fn({
-    query: (sql, params) => { queries.push(sql); return tx.query(sql, params); }, transaction: tx.transaction }), deadline) };
+    query: async (sql, params) => { queries.push(sql); await hook.before?.(sql, tx); return tx.query(sql, params); }, transaction: tx.transaction }), deadline) };
   const f = await fixture(db);
   let ids = 1000;
   // Discord처럼 쓴 차례대로 커지는 숫자 ID를 준다.
@@ -49,6 +53,8 @@ async function open(options: { approvals?: boolean } = {}) {
     if (old) return old;
     const record = { id: String(++ids), channel, body };
     f.rest.messages.push(record);
+    // 글은 떴는데 응답을 잃었다.
+    if (f.rest.loseResponse) { f.rest.loseResponse = false; throw new Error('response_lost'); }
     return record;
   };
   const removed = new Set<string>();
@@ -66,17 +72,21 @@ async function open(options: { approvals?: boolean } = {}) {
     cancel: desk.cancel.bind(desk), intake: () => 'open' as const };
   // 부를 때마다 새로 만든다. 다시 뜬 봇처럼 기억이 DB에만 있다.
   const approvals = () => new FrontApprovals({ db, store: f.store, discord, now: f.now, log });
-  const front = () => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, options.approvals === false ? undefined : approvals());
+  const frontOf = (on: boolean) => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, on ? approvals() : undefined);
+  const front = () => frontOf(options.approvals !== false);
   const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true);
   const message = (text: string, extra: Partial<EventInput> = {}): EventInput => ({ id: String(++ids), actor: OWNER, scope: thread, kind: 'message', text, botUser: BOT, ...extra });
   const say = async (text: string, extra: Partial<EventInput> = {}) => {
     const input = message(text, extra);
     return { input, outcome: await front().receive(input) };
   };
-  const ask = async (scope: Scope = thread) => {
+  // outcome: 감독이 확정한 결과. null이면 아직 확정이 없다.
+  const ask = async (scope: Scope = thread, outcome: InputOutcome | null = 'queued') => {
     const messageId = String(++ids);
     await insertInput(db, { messageId, scope, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0 }, f.now());
-    return (await inputByMessage(db, messageId))!.jobId;
+    const { jobId } = (await inputByMessage(db, messageId))!;
+    if (outcome) await settleJob(db, 'front_input_jobs', jobId, outcome, f.now());
+    return jobId;
   };
   const deliver = async () => { while (await publisher.deliver()) { /* 발송함을 비운다 */ } };
   // 카드 하나를 실제 발송 길로 띄운다. id는 카드 글의 Discord ID다.
@@ -87,13 +97,14 @@ async function open(options: { approvals?: boolean } = {}) {
     await deliver();
     return { ...request, id: f.rest.messages.at(-1)!.id, text: f.rest.messages.at(-1)!.body.content };
   };
-  const spend = (candidate: ApprovalCandidate) => db.transaction(tx => spendApproval(tx, candidate, f.now()));
+  const spendWith = (candidate: ApprovalCandidate, seen: CardSeen | null) => db.transaction(tx => spendApproval(tx, candidate, seen, f.now));
+  const spend = async (candidate: ApprovalCandidate) => spendWith(candidate, await approvals().look(candidate));
   const states = async () => (await db.query<{ state: string }>('SELECT state FROM front_approval_cards ORDER BY created_at, card_job_id')).rows.map(r => r.state);
   const approved = async () => (await db.query<{ n: number }>("SELECT count(*)::int AS n FROM front_approval_cards WHERE approved_at IS NOT NULL")).rows[0]!.n;
   const replies = async (id: string) => (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key = $1", [`front:${id}`])).rows.map(r => r.content);
   const cancels = async () => (await db.query<{ input_job_id: string }>('SELECT input_job_id FROM front_input_cancels')).rows.map(r => r.input_job_id);
   const stop = async (generation: number, ...phases: string[]) => { for (const phase of phases) await db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,'cli',$3)", [generation, phase, f.now()]); };
-  return { db, pg, f, queries, removed, lookups, discord, logs, submitted, approvals, front, message, say, ask, card, spend, states, approved, replies, cancels, stop, advance: f.advance };
+  return { db, pg, f, hook, publisher, deliver, frontOf, spendWith, queries, removed, lookups, discord, logs, submitted, approvals, front, message, say, ask, card, spend, states, approved, replies, cancels, stop, advance: f.advance };
 }
 const word = (result: string) => ({ outcome: 'card', result });
 
@@ -109,7 +120,7 @@ test('23시간 뒤의 "올려"는 승인이고 올리브로 가지 않으며, �
   assert.deepEqual(await h.replies(input.id), [CARD_ANSWERS.approved]);
   assert.deepEqual(h.submitted, []);
   assert.deepEqual((await Promise.all([h.spend(card), h.spend(card)])).sort((a, b) => Number(b.spent) - Number(a.spent)),
-    [{ spent: true, cardJobId: card.cardJobId, messageId: input.id }, { spent: false, reason: 'used' }]);
+    [{ spent: true, cardJobId: card.cardJobId, messageId: input.id, until: h.f.now() + 10 * MIN }, { spent: false, reason: 'used' }]);
   assert.deepEqual(await h.states(), ['spent']);
 });
 
@@ -325,6 +336,220 @@ test('승인을 적지 못하면 던지고, "올려"가 새 부탁으로 넘어�
   assert.deepEqual(await h.front().receive(input), word('approved'));
 });
 
+// ---- 나갔는지 모르는 카드
+
+const cardState = (h: Awaited<ReturnType<typeof open>>, set: string) => h.db.query(`UPDATE outbox SET ${set} WHERE starts_with(idempotency_key, 'approval-card:')`);
+
+test('발송 응답을 잃은 카드에 쓴 말은 확인하지 못했다고 답하고, 발송이 확정된 뒤 같은 메시지가 다시 와도 승인이나 취소가 되지 않는다', async () => {
+  const h = await open();
+  h.f.rest.loseResponse = true;
+  const card = await h.card();
+  assert.deepEqual((await h.db.query("SELECT state, external_id FROM outbox WHERE starts_with(idempotency_key, 'approval-card:')")).rows, [{ state: 'unknown', external_id: null }]);
+  const said = [];
+  for (const [text, extra] of [['올려', {}], ['올려', { replyTo: card.id, reply: true, mention: true }], ['취소', { mention: true }], ['취소', { replyTo: card.id, reply: true, mention: true }],
+    ['취소해 줘', { mention: true }]] as const) {
+    const one = await h.say(text, extra);
+    assert.deepEqual(one.outcome, word('unverified'), JSON.stringify([text, extra]));
+    assert.deepEqual(await h.replies(one.input.id), [CARD_ANSWERS.unverified]);
+    said.push(one.input);
+  }
+  await h.publisher.reconcile();
+  assert.deepEqual((await h.db.query("SELECT state, external_id FROM outbox WHERE starts_with(idempotency_key, 'approval-card:')")).rows, [{ state: 'sent', external_id: card.id }]);
+  for (const input of said) assert.deepEqual(await h.front().receive(input), word('unverified'));
+  assert.deepEqual(await h.states(), ['waiting']);
+  assert.deepEqual(h.submitted, []);
+  assert.deepEqual(await h.cancels(), []);
+  // 확정된 뒤 새로 쓴 말은 받는다.
+  assert.deepEqual((await h.say('올려')).outcome, word('approved'));
+});
+
+test('카드의 발송 상태마다: 보내는 중과 결과를 찾지 못해 닫은 것은 모르는 카드이고, 보내기 전에 막힌 것은 뜬 적 없는 카드다', async () => {
+  const lost = word('unverified');
+  const plain = { outcome: 'ignored' };
+  for (const [set, outcome] of [["state='sending'", lost], ["state='sending', dispatch_started=true", lost], ["state='blocked', dispatch_started=true", lost],
+    ["state='blocked', dispatch_started=false", plain], ["state='pending', dispatch_started=false", plain]] as const) {
+    const h = await open();
+    await h.card();
+    await cardState(h, `external_id=NULL, ${set}`);
+    assert.deepEqual((await h.say('올려')).outcome, outcome, set);
+    // 만료된 카드는 나갔는지 몰라도 승인될 수 없다. 보통 말을 막지 않는다.
+    h.advance(24 * HOUR);
+    assert.deepEqual((await h.say('올려')).outcome, plain, set);
+  }
+});
+
+test('카드가 둘이고 하나만 발송이 확정됐으면 답장 없는 말로는 어느 것도 정하지 않고, 확정된 카드에 단 답장은 받는다', async () => {
+  const h = await open();
+  const first = await h.card();
+  h.advance(MIN);
+  h.f.rest.loseResponse = true;
+  const second = await h.card({ files: ['infra/a.tf'] });
+  for (const text of ['올려', '취소']) assert.deepEqual((await h.say(text)).outcome, word('unverified'), text);
+  assert.deepEqual((await h.say('올려', { replyTo: second.id, reply: true })).outcome, word('unverified'));
+  assert.deepEqual(await h.states(), ['waiting', 'waiting']);
+  assert.deepEqual((await h.say('올려', { replyTo: first.id, reply: true })).outcome, word('approved'));
+  assert.deepEqual(await h.states(), ['approved', 'waiting']);
+});
+
+test('이미 보통 부탁이나 취소로 처리한 메시지는 카드가 확정된 뒤 다시 와도 다시 가르지 않는다', async () => {
+  const h = await open();
+  h.f.rest.loseResponse = true;
+  await h.card();
+  const asked = h.message('올려', { mention: true });
+  const submitted = { outcome: 'submitted', request: '올려', quoted: [] };
+  assert.deepEqual(await h.frontOf(false).receive(asked), submitted);
+  // 답 글을 넣기 전에 끊겨 입력 행만 남은 메시지.
+  const cut = h.message('올려', { mention: true });
+  await insertInput(h.db, { messageId: cut.id, scope: thread, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0 }, h.f.now());
+  await h.publisher.reconcile();
+  for (const input of [asked, cut]) assert.deepEqual(await h.front().receive(input), submitted);
+  assert.deepEqual(await h.states(), ['waiting']);
+});
+
+// ---- 참조 글의 사본이 없는 답장
+
+test('답장 프레임에 참조 글의 사본이 없어도 ID로 카드를 알아보고, 다른 부탁을 취소하지 않는다', async () => {
+  for (const copy of [{}, { referenced_message: null }]) for (const [text, state] of [['취소', 'declined'], ['올려', 'approved']] as const) {
+    const h = await open();
+    const card = await h.card();
+    h.advance(MIN);
+    await h.ask();
+    const protocol = new DiscordProtocol({ request: async () => ({ id: 'fixture-thread', type: 11, guild_id: GUILD, parent_id: 'fixture-chat' }) }, BOT, h.f.now);
+    const frame = (id: string) => ({ id: h.message('').id, channel_id: 'fixture-thread', guild_id: GUILD, author: { id: OWNER }, type: 19, content: text, mentions: [{ id: BOT }],
+      message_reference: { type: 0, message_id: id, channel_id: 'fixture-thread' }, ...copy });
+    await protocol.gateway('MESSAGE_CREATE', frame(card.id), h.front());
+    assert.deepEqual(await h.states(), [state], text);
+    assert.deepEqual(await h.cancels(), [], text);
+  }
+});
+
+// ---- 승인과 소비가 함께 보는 조건
+
+test('승인한 뒤 카드 글을 지우면 승인을 쓸 수 없고, 확인하지 못했거나 확인이 낡았거나 다른 카드의 확인이면 쓰지 않은 채 다시 할 수 있다', async () => {
+  const h = await open();
+  const card = await h.card();
+  await h.say('올려');
+  const unverified = { spent: false, reason: 'unverified' };
+  h.discord.fail = true;
+  assert.deepEqual(await h.spend(card), unverified);
+  h.discord.fail = false;
+  const seen = (await h.approvals().look(card))!;
+  assert.deepEqual(await h.spendWith(card, { ...seen, cardJobId: randomUUID() }), unverified);
+  h.advance(30_001);
+  assert.deepEqual(await h.spendWith(card, seen), unverified);
+  assert.deepEqual(await h.states(), ['approved']);
+  h.removed.add(card.id);
+  assert.deepEqual(await h.spend(card), { spent: false, reason: 'deleted' });
+  h.removed.clear();
+  assert.deepEqual(await h.spend(card), { spent: false, reason: 'closed' });
+});
+
+test('같은 밀리초에 새 카드가 나와도, 두 요청이 겹쳐도 열린 카드는 하나이고 그 카드의 승인만 쓴다', async () => {
+  const h = await open();
+  const old = await h.card({ cardJobId: 'ffffffff-ffff-4fff-bfff-ffffffffffff' });
+  const next = await h.card({ cardJobId: '00000000-0000-4000-8000-000000000000', inputJobId: old.inputJobId });
+  assert.deepEqual((await h.say('올려')).outcome, word('approved'));
+  const spent = await h.spend(next);
+  assert.equal(spent.spent && spent.cardJobId, next.cardJobId);
+
+  const both = await open();
+  const inputJobId = await both.ask();
+  const request = () => ({ cardJobId: randomUUID(), inputJobId, candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] });
+  assert.deepEqual(await Promise.all([both.approvals().open(request(), both.f.policy), both.approvals().open(request(), both.f.policy)]), [{ opened: true }, { opened: true }]);
+  assert.deepEqual((await both.states()).sort(), ['closed', 'waiting']);
+});
+
+test('카드를 띄운 뒤 부탁이 끝나거나 만료되면 승인도 소비도 할 수 없고, 감독의 확정을 모르면 쓰지 않은 채 기다린다', async () => {
+  // 확정된 행은 바뀌지 않으므로(033의 트리거) 옛 카드가 남은 DB를 트리거를 끄고 만든다.
+  const input = async (h: Awaited<ReturnType<typeof open>>, set: string) => {
+    await h.pg.exec(`ALTER TABLE front_input_jobs DISABLE TRIGGER USER; UPDATE front_input_jobs SET ${set}; ALTER TABLE front_input_jobs ENABLE TRIGGER USER`);
+  };
+  const cases = [["outcome='refused'", 'input_ended', 'closed'], ["outcome='lapsed'", 'input_ended', 'closed'], ["state='open', outcome=NULL, settled_at=NULL", 'unverified', null]] as const;
+  for (const [set, reason, end] of cases) {
+    const waiting = await open();
+    await waiting.card();
+    await input(waiting, set);
+    assert.deepEqual((await waiting.say('올려')).outcome, word(reason), set);
+    assert.deepEqual(await waiting.states(), [end ?? 'waiting'], set);
+    const approved = await open();
+    const card = await approved.card();
+    await approved.say('올려');
+    await input(approved, set);
+    assert.deepEqual(await approved.spend(card), { spent: false, reason }, set);
+    assert.deepEqual(await approved.states(), [end ?? 'approved'], set);
+  }
+  const h = await open();
+  const inputJobId = await h.ask();
+  h.advance(167 * HOUR);
+  const card = await h.card({ inputJobId });
+  h.advance(HOUR - 5 * MIN);
+  assert.deepEqual((await h.say('올려')).outcome, word('approved'));
+  h.advance(5 * MIN);
+  assert.deepEqual(await h.spend(card), { spent: false, reason: 'input_ended' });
+  const late = await open();
+  const old = await late.ask();
+  late.advance(167 * HOUR);
+  await late.card({ inputJobId: old });
+  late.advance(2 * HOUR);
+  assert.deepEqual((await late.say('올려')).outcome, word('input_ended'));
+});
+
+test('판정한 뒤 상태를 바꾸기 직전에 커밋된 정지와 취소도 승인과 소비를 막는다', async () => {
+  const stop = (tx: Pick<Database, 'query'>) => tx.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stop_prepared','cli',1)");
+  const cancel = (tx: Pick<Database, 'query'>) => tx.query("INSERT INTO front_input_cancels(job_id,input_job_id,message_id,request_digest,state,created_at) SELECT $1, job_id, '1', repeat('a',64), 'open', 1 FROM front_input_jobs", [randomUUID()]);
+  for (const [write, reason] of [[stop, 'stopped'], [cancel, 'withdrawn']] as const) for (const at of ['lock', 'update'] as const) {
+    const arm = (h: Awaited<ReturnType<typeof open>>, state: string) => {
+      let armed = true;
+      h.hook.before = async (sql, tx) => {
+        if (!armed || !(at === 'lock' ? sql.endsWith('FOR UPDATE') : sql.startsWith(`UPDATE front_approval_cards c SET state = '${state}'`))) return;
+        armed = false;
+        await write(tx);
+      };
+      return () => armed;
+    };
+    const h = await open();
+    await h.card();
+    const waiting = arm(h, 'approved');
+    assert.deepEqual((await h.say('올려')).outcome, word(reason), `approve ${reason} ${at}`);
+    assert.equal(waiting(), false);
+    assert.deepEqual(await h.states(), ['closed']);
+    const later = await open();
+    const card = await later.card();
+    await later.say('올려');
+    arm(later, 'spent');
+    assert.deepEqual(await later.spend(card), { spent: false, reason }, `spend ${reason} ${at}`);
+    assert.deepEqual(await later.states(), ['closed']);
+  }
+});
+
+test('카드의 정지 조건은 접수가 열렸고 카드를 띄운 세대와 같을 때만 풀린다(stop-ledger.ts의 intakeOpen과 견준다)', async () => {
+  const rows = [[1, 'stop_prepared'], [1, 'stopped'], [1, 'release_prepared'], [1, 'released'], [2, 'stop_prepared']] as const;
+  for (const from of [0, 4]) for (let to = from; to <= rows.length; to++) {
+    const h = await open();
+    for (const [generation, phase] of rows.slice(0, from)) await h.stop(generation, phase);
+    await h.card();
+    for (const [generation, phase] of rows.slice(from, to)) await h.stop(generation, phase);
+    const ledger = await readStopLedger(h.db);
+    const free = intakeOpen(ledger) && (ledger.state === 'recorded' ? ledger.generation : 0) === (from ? 1 : 0);
+    assert.deepEqual((await h.say('올려')).outcome, word(free ? 'approved' : 'stopped'), `${from} ${to}`);
+  }
+});
+
+test('행 잠금을 기다린 시간도 카드의 24시간과 승인의 10분에 든다', async () => {
+  const slow = (h: Awaited<ReturnType<typeof open>>) => { h.hook.before = sql => { if (/ FOR UPDATE$/.test(sql)) { h.hook.before = undefined; h.advance(80); } }; };
+  const h = await open();
+  const card = await h.card();
+  await h.say('올려');
+  h.advance(10 * MIN - 1);
+  slow(h);
+  assert.deepEqual(await h.spend(card), { spent: false, reason: 'lapsed' });
+  const waiting = await open();
+  await waiting.card();
+  waiting.advance(24 * HOUR - 1);
+  slow(waiting);
+  assert.deepEqual((await waiting.say('올려')).outcome, word('expired'));
+});
+
 // ---- 카드를 무효로 만드는 일
 
 test('정지는 카드와 승인을 무효로 하고 풀어도 살아나지 않는다', async () => {
@@ -501,8 +726,20 @@ test('공개 검사에 걸리거나 글을 깨는 이름과 제목은 싣지 않
   const long = (prefix: string) => Array.from({ length: 60 }, (_, i) => `${prefix}/${String(i).padStart(3, '0')}${'가'.repeat(80)}.md`);
   const sent = h.f.rest.messages.length;
   const repository = `${'o'.repeat(100)}/${'r'.repeat(100)}`;
-  await h.card({ repository, base: 'b'.repeat(128), title: '@'.repeat(400), files: [...long('.github'), ...long('docs')] });
-  assert.equal(h.f.rest.messages.length, sent + 1);
+  // 바뀌면서 길어지는 글자마다, 파일 이름을 가득 채운 카드로 본다.
+  const full = (prefix: string) => Array.from({ length: 10 }, (_, i) => `${prefix}/${i}`.padEnd(45, 'a'));
+  const titles = ['@', '<', '://', '![', '#1', 'GH-1 '].map(text => text.repeat(400));
+  for (const [index, title] of titles.entries()) for (const files of [[...long('.github'), ...long('docs')], [...full('.github'), ...full('docs')]]) {
+    const before = h.f.rest.messages.length;
+    const card = await h.card({ repository, base: 'b'.repeat(128), title, files });
+    assert.equal(h.f.rest.messages.length, before + 1, `${index}`);
+    assert.match(card.text, /이 글에 답장으로 써 주세요/);
+  }
+  assert.equal(h.f.rest.messages.length, sent + titles.length * 2);
+  // 자르는 자리의 글자를 반으로 가르지 않는다.
+  const emoji = await h.card({ title: '가'.repeat(149) + '😀'.repeat(20), files: ['infra/a.tf'] });
+  assert.match(emoji.text, /가… \(파일 1개\)/);
+  assert.doesNotMatch(emoji.text, /\p{Surrogate}/u);
 });
 
 test('카드를 띄우지 않는 경우: 보호 경로가 없음, 막는 저장소, 모르는·취소된·만료된 부탁, 정지, 같은 ID의 다른 내용', async () => {
@@ -522,6 +759,12 @@ test('카드를 띄우지 않는 경우: 보호 경로가 없음, 막는 저장�
   const cancelled = await h.ask();
   await h.db.query("INSERT INTO front_input_cancels(job_id,input_job_id,message_id,request_digest,state,created_at) VALUES ($1,$2,'1',repeat('a',64),'open',1)", [randomUUID(), cancelled]);
   await refused({ cardJobId: randomUUID(), inputJobId: cancelled }, 'input_withdrawn');
+  for (const outcome of ['refused', 'lapsed'] as const) await refused({ cardJobId: randomUUID(), inputJobId: await h.ask(thread, outcome) }, 'input_ended');
+  // 감독이 받았는지 아직 모르면 거절과 가른다. 확정되면 같은 요청으로 띄울 수 있다.
+  const unsettled = { cardJobId: randomUUID(), inputJobId: await h.ask(thread, null) };
+  await refused(unsettled, 'unverified');
+  await settleJob(h.db, 'front_input_jobs', unsettled.inputJobId, 'queued', h.f.now());
+  assert.deepEqual(await h.approvals().open({ ...base, ...unsettled }, h.f.policy), { opened: true });
   h.advance(168 * HOUR);
   await refused({ cardJobId: randomUUID() }, 'input_expired');
   await h.stop(1, 'stop_prepared');
@@ -569,6 +812,10 @@ test('이관 038의 시한은 코드와 같고, 코드를 거치지 않은 늦�
   await assert.rejects(set(`approved_at=${at + 1}`), /front_approval_cards_approved_once/);
   await assert.rejects(set("state='waiting', approved_at=NULL, approved_message_id=NULL"), /front_approval_cards_approved_once/);
   await assert.rejects(set(`state='spent', settled_at=${at + APPROVAL.spendMs}`), /check constraint/);
+  await assert.rejects(set(`state='spent', settled_at=${at - 1}`), /check constraint/);
+  // 같은 일의 열린 카드는 하나다.
+  await assert.rejects(h.db.query(`INSERT INTO front_approval_cards SELECT (jsonb_populate_record(c, jsonb_build_object('card_job_id', $1::text, 'state', 'waiting', 'approved_at', NULL, 'approved_message_id', NULL))).* FROM front_approval_cards c`,
+    [randomUUID()]), /front_approval_cards_open_work/);
   await set(`state='spent', settled_at=${at}`);
   await assert.rejects(set("state='approved', settled_at=NULL"), /front_approval_cards_settled/);
   // 글이나 파일 이름을 두는 칸이 없다.

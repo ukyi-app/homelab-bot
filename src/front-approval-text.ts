@@ -8,7 +8,7 @@ const TIME = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: '
 
 export const CARD_ANSWERS = Object.freeze({
   approved: '승인했어요. 이제 PR로 올릴게요. 10분 안에 시작하지 못하면 이 승인은 사라져요.',
-  declined: '카드를 취소했어요. PR로 올리지 않을게요. 진행 중인 부탁은 그대로예요. 그것도 멈추려면 `멈춰`라고 써 주세요.',
+  declined: '카드를 취소했어요. PR로 올리지 않을게요. 진행 중인 부탁은 그대로예요. 마지막 부탁도 멈추려면 저를 멘션하고 `멈춰`라고 써 주세요.',
   near: '`올려` 또는 `취소`라고만 써 주세요.',
   edited: '고친 글은 받지 않아요. `올려` 또는 `취소`라고 새로 써 주세요.',
   elsewhere: '어느 카드에 하신 말인지 알 수 없어 올리지 않았어요. 올릴 카드에 답장으로 `올려`라고 써 주세요.',
@@ -18,6 +18,7 @@ export const CARD_ANSWERS = Object.freeze({
   changed: '카드를 띄운 뒤에 내용이 바뀌어서 올리지 않았어요. 바뀐 내용은 새 카드로만 올릴 수 있어요.',
   stopped: '올리브를 정지해서 이 카드는 쓸 수 없어요. 정지를 푼 뒤에 다시 부탁해 주세요.',
   withdrawn: '이 변경을 맡긴 부탁이 취소돼서 올리지 않았어요.',
+  input_ended: '이 변경을 맡긴 부탁이 이미 끝나서 올리지 않았어요. 다시 부탁해 주세요.',
   lapsed: '승인한 뒤 10분 안에 올리지 못해서 그 승인은 사라졌어요. 다시 부탁해 주세요.',
   deleted: '카드 글이 지워져 있어서 올리지 않았어요. 다시 부탁해 주세요.',
   unverified: '카드를 확인하지 못해서 올리지 않았어요. 잠시 뒤에 다시 써 주세요.',
@@ -31,7 +32,17 @@ export function whichCard(cards: readonly { repository: string; fileCount: numbe
 
 // 카드는 한 글이어야 한다. 나뉘면 뒤쪽에 단 답장이 카드를 가리키지 못한다. 상한들의 합이 발송함의 한 쪽(format.ts)을 넘지 않는지 시험이 본다.
 const NAMES = Object.freeze({ count: 10, chars: 450, one: 160 });
+// 카드에 실리는 꼴(neutralizePublicText를 거친 뒤)의 길이다. 바꾸기 전 길이로 자르면 `<` 같은 글자가 몇 배로 늘어 상한을 넘는다.
 const TITLE_MAX = 150;
+const GRAPHEMES = new Intl.Segmenter('ko', { granularity: 'grapheme' });
+function shownTitle(line: string): string {
+  const whole = neutralizePublicText(line);
+  if (whole.length <= TITLE_MAX) return whole;
+  const letters = Array.from(GRAPHEMES.segment(line.slice(0, TITLE_MAX + 1)), part => part.segment);
+  // 끝의 글자는 slice가 가른 것일 수 있다.
+  do letters.pop(); while (neutralizePublicText(letters.join('')).length > TITLE_MAX);
+  return `${neutralizePublicText(letters.join(''))}…`;
+}
 // 이름은 공개 검사를 지난 것만 싣는다. 싣지 못한 것은 수로 알려, 관리자가 다 본 줄 알고 승인하지 않게 한다.
 function names(paths: readonly string[], policy: MarkerPolicy): string {
   const safe = paths.filter(path => !pathProblem(path) && !path.includes('`') && path.length <= NAMES.one && freeTextRisk(path, policy) === null);
@@ -52,7 +63,7 @@ export interface CardView { repository: string; base: string; title: string; gua
 export function renderApprovalCard(view: CardView, policy: MarkerPolicy): string | null {
   if (freeTextRisk(view.repository, policy) || freeTextRisk(view.base, policy)) return null;
   const line = view.title.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').replaceAll('`', "'").trim();
-  const title = !line || freeTextRisk(line, policy) ? PUBLIC_WITHHELD : neutralizePublicText(line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX)}…` : line);
+  const title = !line || freeTextRisk(line, policy) ? PUBLIC_WITHHELD : shownTitle(line);
   const total = view.guarded.length + view.others.length;
   return [
     '이 변경은 함부로 바꾸면 안 되는 파일을 건드려요. PR로 올려도 될까요?',

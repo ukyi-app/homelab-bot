@@ -30,10 +30,12 @@ CREATE TABLE IF NOT EXISTS front_approval_cards (
   CHECK (state <> 'waiting' OR approved_at IS NULL),
   CHECK (state NOT IN ('approved','spent') OR approved_at IS NOT NULL),
   CHECK ((state IN ('waiting','approved')) = (settled_at IS NULL)),
-  CHECK (state <> 'spent' OR (settled_at < approved_at + 600000 AND subject_now = subject)),
+  CHECK (state <> 'spent' OR (settled_at < approved_at + 600000 AND settled_at >= approved_at AND subject_now = subject)),
   CHECK ((state = 'closed') = (closed_reason IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS front_approval_cards_open ON front_approval_cards (channel_id) WHERE state IN ('waiting','approved');
+-- 같은 일(부탁과 저장소)의 열린 카드는 하나다. 새 카드는 앞 카드를 닫은 뒤에만 들어간다.
+CREATE UNIQUE INDEX IF NOT EXISTS front_approval_cards_open_work ON front_approval_cards (input_job_id, repository) WHERE state IN ('waiting','approved');
 CREATE INDEX IF NOT EXISTS front_approval_cards_work ON front_approval_cards (input_job_id, repository, created_at);
 
 CREATE OR REPLACE FUNCTION front_approval_cards_guard() RETURNS trigger LANGUAGE plpgsql AS $$
