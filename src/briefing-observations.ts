@@ -1,6 +1,5 @@
 import { z } from 'zod';
-import { localDate, validZone } from './briefing.js';
-import type { Observation, ObservationSource, RestoreCheck } from './briefing.js';
+import type { Observation, ObservationSource } from './briefing.js';
 import type { Clock } from './contracts.js';
 import type { ReadTransport } from './read.js';
 import type { KubernetesClient } from './read-transports.js';
@@ -11,10 +10,10 @@ import type { KubernetesClient } from './read-transports.js';
 // - 인증서: cert-manager 지표(수집 job cert-manager)를 /read와 같은 Grafana transport로 집계 질의한다.
 //   클러스터 안 Certificate CR만 본다. 공개 TLS(Cloudflare 종단)·ts.net 인증서는 cert-manager 밖이라 범위 밖이다.
 // - 복원 검증: `homelab db restore-check`가 Cluster pg에 남기는 annotation 두 개를 백업 원본이 이미 읽는
-//   Cluster 응답에서 읽는다. 기록은 CLI가 쓴 것이라 "CLI 기록 기준"으로 적고, 기록 오류는 복원 검증만 미확인으로 둔다.
+//   Cluster 응답에서 읽는다. 백업이 성공했다는 것과 되살아난다는 것은 다른 사실이라 문장을 따로 쓴다.
 // 관측 시각은 요청 직전 시각이다. Kubernetes API는 현재 상태를 돌려주므로 "오래된 값"은 원본 안의 시각(백업 완료,
-// Job 시작)으로 판단한다. 읽기 실패·권한 없음(403)·모양이 틀린 응답은 throw해 브리핑이 읽기 불가·미확인으로 적게 한다.
-// 요약에는 객체 이름과 나이만 넣는다. Backup의 status.error 같은 원문은 저장소 주소·경로가 섞일 수 있어 넣지 않는다.
+// Job 시작)으로 판단한다. 읽기 실패·권한 없음(403)·모양이 틀린 응답은 throw해 글이 확인하지 못했다고 적게 한다.
+// 문장에는 예약 작업의 이름과 나이, 개수만 넣는다. Backup의 status.error 같은 원문은 저장소 주소·경로가 섞일 수 있어 넣지 않는다.
 
 // 브리핑의 원본 시간 제한(BRIEFING.sourceTimeoutMs 10초)보다 짧게 끊어 늦은 요청이 뒤에 남지 않게 한다.
 export const OBSERVATION_TIMEOUT_MS = 8000;
@@ -67,11 +66,22 @@ type Job = z.infer<typeof Job>;
 const SCHEDULED_AT = 'batch.kubernetes.io/cronjob-scheduled-timestamp';
 const list = <T extends z.ZodTypeAny>(item: T) => z.object({ items: z.array(item) });
 
+// 문제와 확인하지 못한 것이 함께 있으면 문제로 세고 문장은 둘 다 싣는다.
+const verdict = (observedAt: number, problems: readonly string[], unsure: readonly string[], note?: string): Observation => ({ observedAt,
+  status: problems.length ? 'problem' : unsure.length ? 'unsure' : 'ok', summary: [...problems, ...unsure].join(' '), ...(note ? { note } : {}) });
+
 const hours = (ms: number) => `${Math.max(0, Math.floor(ms / 3_600_000))}시간 전`;
 const names = (values: string[]) => values.length > NAMES_SHOWN
   ? `${values.slice(0, NAMES_SHOWN).join(', ')} 외 ${values.length - NAMES_SHOWN}개` : values.join(', ');
 const k8sName = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 
+// `homelab db restore-check`가 Cluster annotation에 남긴 기록(CLI 기록)의 판정. 시각은 정수 ms다.
+// passAt: 유효한 마지막 통과. failedAt: 통과보다 새로운 유효한 실패.
+// staleDays: 통과가 100일을 넘었을 때의 경과 일수. issue: 무효로 버린 기록이 있으면 그 사유.
+export interface RestoreCheck {
+  status: 'verified' | 'problem' | 'unknown'; passAt: number | null; failedAt: number | null;
+  staleDays: number | null; issue: 'format' | 'cluster' | 'future' | null;
+}
 // 기록 값 스키마 v1. 시각은 RFC3339 UTC(Z)만 받는다. 통과는 확인한 DB가 1개 이상이고(0개는 실패 no_db) reason이 없다.
 const UtcTime = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/).pipe(Time);
 const RestoreRecord = z.strictObject({ v: z.literal(1), run: z.string().min(1).max(128), result: z.enum(['pass', 'fail']),
@@ -92,7 +102,7 @@ function restoreRecord(raw: unknown, expect: 'pass' | undefined, uid: string | u
   if (parsed.data.at > observedAt) return { issue: 'future' };
   return { result: parsed.data.result, at: parsed.data.at };
 }
-// 복원 검증 판정. 백업 status와 섞지 않는다(브리핑이 따로 적음). 예상 못 한 값도 throw하지 않고 미확인으로 둔다.
+// 복원 검증 판정. 예상 못 한 값도 throw하지 않고 unknown으로 둔다(백업 판정까지 읽지 못한 것이 되지 않게).
 export function restoreCheck(annotations: unknown, uid: string | undefined, observedAt: number): RestoreCheck {
   try {
     const values = annotations === undefined ? {} : annotations;
@@ -112,12 +122,23 @@ export function restoreCheck(annotations: unknown, uid: string | undefined, obse
   }
 }
 
+const ago = (ms: number) => ms < DAY ? hours(ms) : `${Math.floor(ms / DAY)}일 전`;
+function restoreSentences(check: RestoreCheck, observedAt: number): { problems: string[]; unsure: string[]; note?: string } {
+  const problems = [
+    ...(check.failedAt !== null ? [`백업을 되살려 보는 시험이 ${ago(observedAt - check.failedAt)}에 실패했어요.`] : []),
+    ...(check.staleDays !== null ? [`백업을 되살려 본 지 ${check.staleDays}일이 지났어요(기준 ${RESTORE_STALE_MS / DAY}일).`] : []),
+  ];
+  // cluster는 지웠다 다시 만들기 전 데이터베이스의 기록이다. 읽지 못한 것이 아니라 지금 데이터베이스의 기록이 없는 것이다.
+  const unsure = check.issue === 'format' || check.issue === 'future' ? ['백업을 되살려 본 기록이 잘못돼 있어 확인하지 못했어요.'] : [];
+  return problems.length || unsure.length || check.passAt !== null ? { problems, unsure } : { problems, unsure, note: '백업을 되살려 본 기록은 아직 없어요.' };
+}
+
 // CNPG 백업. 성공은 phase completed의 stoppedAt만 센다. Cluster 조건으로 WAL 아카이브와 마지막 백업 결과를 함께 본다.
 export function backupSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clock,
   target: { namespace: string; cluster: string }): ObservationSource {
   const { namespace, cluster } = target;
   if (!k8sName.test(namespace) || !k8sName.test(cluster)) throw new Error('invalid_backup_target');
-  return { id: `backup:${namespace}/${cluster}`, label: `PostgreSQL 백업(${cluster})`, kind: 'backup', async read(): Promise<Observation> {
+  return { id: `backup:${namespace}/${cluster}`, label: '백업', kind: 'backup', async read(): Promise<Observation> {
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
     const [rawCluster, rawBackups] = await Promise.all([
@@ -129,45 +150,45 @@ export function backupSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clo
     // 라벨 선택이 무시돼도 다른 클러스터의 백업을 세지 않게 spec으로 한 번 더 거른다.
     const backups = list(Backup).parse(rawBackups).items.filter(b => b.metadata.namespace === namespace && b.spec.cluster.name === cluster);
     const condition = (type: string) => state.status?.conditions?.find(c => c.type === type)?.status;
-    const problems: string[] = [];
+    const problems: string[] = [], unsure: string[] = [];
     const archiving = condition('ContinuousArchiving');
-    if (archiving !== 'True') problems.push(archiving === undefined ? 'WAL 아카이브 상태 없음' : 'WAL 아카이브 실패');
-    if (condition('LastBackupSucceeded') === 'False') problems.push('클러스터가 마지막 백업 실패를 보고');
+    if (archiving === undefined) unsure.push('백업 뒤에 바뀐 내용을 보관하고 있는지 확인하지 못했어요.');
     const done = backups.flatMap(b => b.status?.phase === 'completed' && b.status.stoppedAt !== undefined ? [b.status.stoppedAt] : []);
     const age = done.length ? observedAt - Math.max(...done) : undefined;
-    if (age === undefined) problems.push('완료된 백업 없음');
-    else if (age > BACKUP_STALE_MS) problems.push(`마지막 성공 백업 ${hours(age)}(26시간 기준 초과)`);
-    const fresh = age !== undefined && age <= BACKUP_STALE_MS ? [`마지막 성공 백업 ${hours(age)}`] : [];
-    // 가장 최근에 시작한 백업이 실패했으면 그 뒤 성공이 없다는 뜻이다. 진행 중은 문제로 보지 않는다(다음 브리핑에서 다시 본다).
+    if (age === undefined) problems.push('완료된 백업이 없어요.');
+    else if (age > BACKUP_STALE_MS) problems.push(`마지막으로 성공한 백업이 ${hours(age)}이에요(기준 ${BACKUP_STALE_MS / 3_600_000}시간).`);
+    // 가장 최근에 시작한 백업이 실패했으면 그 뒤 성공이 없다는 뜻이다. 진행 중은 문제로 보지 않는다(다음 글에서 다시 본다).
     const started = (b: z.infer<typeof Backup>) => b.status?.startedAt ?? b.metadata.creationTimestamp ?? 0;
     const latest = backups.reduce<z.infer<typeof Backup> | undefined>((a, b) => !a || started(b) > started(a) ? b : a, undefined);
-    if (latest?.status?.phase === 'failed') problems.push(`최근 백업 실패(${latest.metadata.name})`);
-    else if (latest?.status?.phase === 'walArchivingFailing') problems.push(`최근 백업의 WAL 아카이브 실패(${latest.metadata.name})`);
-    const restore = restoreCheck(state.metadata.annotations, state.metadata.uid, observedAt);
-    const verified = { restoreVerifiedAt: restore.passAt, restoreCheck: restore };
-    return problems.length
-      ? { observedAt, status: 'problem', summary: [...problems, ...fresh].join(', '), ...verified }
-      : { observedAt, status: 'ok', summary: `${fresh[0]} · WAL 아카이브 정상`, ...verified };
+    const phase = latest?.status?.phase;
+    if (condition('LastBackupSucceeded') === 'False' || phase === 'failed') problems.push('가장 최근 백업이 실패했어요.');
+    if ((archiving !== undefined && archiving !== 'True') || phase === 'walArchivingFailing') problems.push('백업 뒤에 바뀐 내용을 보관하지 못하고 있어요.');
+    const restore = restoreSentences(restoreCheck(state.metadata.annotations, state.metadata.uid, observedAt), observedAt);
+    // 되살리기만 문제면 백업 자체는 정상이라는 말을 남긴다. 빼면 백업이 실패한 것처럼 읽힌다.
+    const fine = !problems.length && !unsure.length && restore.problems.length + restore.unsure.length > 0 ? ['백업은 정상이에요.'] : [];
+    const said = verdict(observedAt, [...problems, ...restore.problems], [...unsure, ...restore.unsure], restore.note);
+    return { ...said, summary: [...fine, said.summary].join(' ') };
   } };
 }
 
-// CronJob 하나의 판정. reason이 있으면 확인 필요, running이면 마지막 회차가 아직 실행 중(정상)이다.
+// CronJob 하나의 판정. fine은 마지막 회차가 성공했거나 아직 실행 중, unsure는 결과를 알 수 없음이다.
+// suspended는 저장소의 선언으로 멈춰 둔 것이라 할 일로 세지 않는다. 손으로 멈춘 것은 저장소와 달라져 homelab 경보가 알린다.
+type CronVerdict = 'fine' | 'failed' | 'stuck' | 'unsure' | 'suspended';
 // CronJob status만으로는 판정하지 않는다. concurrencyPolicy Allow면 lastScheduleTime이 새 회차마다 갱신돼 옛 Job의
 // 장기 실행을 가리고, lastSuccessfulTime은 어느 회차의 성공인지 모른다(이전 회차가 마지막 회차 실패 뒤에 성공할 수 있다).
 // 그래서 active가 가리키는 Job의 시작 시각과, 마지막 예약 회차에 해당하는 Job의 조건을 본다.
-// 연결하지 못하거나 시각·조건을 못 읽으면 정상으로 두지 않는다. 관측 상태가 ok·problem 둘뿐이라 "미확인" 문구를 단 확인 필요로 낸다
-// (원본 전체를 throw하면 다른 CronJob의 관측까지 읽기 불가가 된다).
-function judgeCronJob(cron: CronJob, jobs: Job[], observedAt: number): { reason?: string; running?: boolean } {
-  if (cron.spec?.suspend) return { reason: '일시 중지' };
+// 연결하지 못하거나 시각·조건을 못 읽으면 정상으로 두지 않고 unsure로 낸다(원본 전체를 throw하면 다른 CronJob의 관측까지 읽지 못한 것이 된다).
+function judgeCronJob(cron: CronJob, jobs: Job[], observedAt: number): CronVerdict {
+  if (cron.spec?.suspend) return 'suspended';
   const at = cron.status?.lastScheduleTime;
-  if (at === undefined) return { reason: '실행 기록 없음' };
+  if (at === undefined) return 'unsure';
   const active = cron.status?.active ?? [];
   // active 항목은 이름과 uid로 찾는다. 같은 이름으로 다시 만든 Job(uid 다름)은 다른 Job이다.
   const find = (ref: { name: string; uid?: string | undefined }) =>
     jobs.find(j => j.metadata.name === ref.name && (ref.uid === undefined || j.metadata.uid === ref.uid));
   const starts = active.map(ref => find(ref)?.status?.startTime);
-  if (starts.some(start => start !== undefined && observedAt - start > JOB_RUNNING_LIMIT_MS)) return { reason: '24시간 넘게 실행 중' };
-  if (starts.some(start => start === undefined)) return { reason: '실행 중 Job 시작 시각 미확인' };
+  if (starts.some(start => start !== undefined && observedAt - start > JOB_RUNNING_LIMIT_MS)) return 'stuck';
+  if (starts.some(start => start === undefined)) return 'unsure';
 
   const owned = (j: Job) => j.metadata.ownerReferences?.some(o => o.kind === 'CronJob' && o.name === cron.metadata.name
     && (cron.metadata.uid === undefined || o.uid === cron.metadata.uid)) ?? false;
@@ -178,26 +199,25 @@ function judgeCronJob(cron: CronJob, jobs: Job[], observedAt: number): { reason?
   };
   const last = jobs.find(j => owned(j) && scheduled(j));
   // 이력 정리(successfulJobsHistoryLimit·ttlSecondsAfterFinished)로 지워졌을 수 있다. 성공이었는지 알 수 없다.
-  if (!last) return { reason: '마지막 회차 Job 없음 · 결과 미확인' };
+  if (!last) return 'unsure';
   const condition = (type: string) => last.status?.conditions?.some(c => c.type === type && c.status === 'True') ?? false;
-  if (condition('Failed')) return { reason: '마지막 실행 실패' };
-  if (condition('Complete')) return {};
+  if (condition('Failed')) return 'failed';
+  if (condition('Complete')) return 'fine';
   // 아직 끝나지 않은 마지막 회차. active에 있으면 위에서 시작 시각을 봤다.
-  if (active.some(ref => find(ref) === last)) return { running: true };
+  if (active.some(ref => find(ref) === last)) return 'fine';
   const start = last.status?.startTime;
-  if (start === undefined) return { reason: '마지막 회차 결과 미확인' };
-  return observedAt - start > JOB_RUNNING_LIMIT_MS ? { reason: '24시간 넘게 실행 중' } : { running: true };
+  if (start === undefined) return 'unsure';
+  return observedAt - start > JOB_RUNNING_LIMIT_MS ? 'stuck' : 'fine';
 }
 
 // CronJob 전체(클러스터 범위 list)와, 판정에 필요한 namespace의 Job 목록. 마지막 회차의 결과와 실행 중 Job의 시작 시각을 본다.
 // 한계: cron 식을 해석하지 않아 컨트롤러가 회차를 건너뛴 것은 여기서 못 잡는다(homelab 경보 몫).
 export function scheduledJobSource(kubernetes: Pick<KubernetesClient, 'get'>, now: Clock): ObservationSource {
-  return { id: 'scheduled_job:cronjobs', label: '예약 작업(CronJob)', kind: 'scheduled_job', async read(): Promise<Observation> {
+  return { id: 'scheduled_job:cronjobs', label: '예약 작업', kind: 'scheduled_job', async read(): Promise<Observation> {
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
     const crons = list(CronJob).parse(await kubernetes.get('/apis/batch/v1/cronjobs', signal)).items;
     // 목록이 비어도 질의가 성공했으면 "없다"는 관측이다. 백업 예약(CNPG ScheduledBackup)은 CronJob이 아니라 백업 항목에서 본다.
-    if (!crons.length) return { observedAt, status: 'ok', summary: '등록된 CronJob 없음' };
     // Job은 판정에 쓰는 namespace만 읽는다(클러스터 전체 Job 목록은 응답 상한에 걸리기 쉽다). 경로에 넣기 전에 이름 모양을 검사한다.
     const namespaces = [...new Set(crons.filter(c => !c.spec?.suspend && c.status?.lastScheduleTime !== undefined)
       .map(c => c.metadata.namespace))];
@@ -205,28 +225,26 @@ export function scheduledJobSource(kubernetes: Pick<KubernetesClient, 'get'>, no
     const jobs = new Map(await Promise.all(namespaces.map(async ns => [ns,
       list(Job).parse(await kubernetes.get(`/apis/batch/v1/namespaces/${ns}/jobs`, signal)).items
         .filter(j => j.metadata.namespace === ns)] as const)));
-    const problems: string[] = [];
-    let running = 0;
+    const by = new Map<CronVerdict, string[]>();
     for (const cron of crons) {
-      const verdict = judgeCronJob(cron, jobs.get(cron.metadata.namespace) ?? [], observedAt);
-      if (verdict.reason) problems.push(`${cron.metadata.namespace}/${cron.metadata.name}(${verdict.reason})`);
-      else if (verdict.running) running++;
+      const found = judgeCronJob(cron, jobs.get(cron.metadata.namespace) ?? [], observedAt);
+      by.set(found, [...by.get(found) ?? [], cron.metadata.name]);
     }
-    if (problems.length) return { observedAt, status: 'problem', summary: `CronJob ${crons.length}개 중 확인 필요 ${problems.length}개: ${names(problems)}` };
-    return { observedAt, status: 'ok', summary: running
-      ? `CronJob ${crons.length}개 중 마지막 실행 성공 ${crons.length - running}개, 실행 중 ${running}개`
-      : `CronJob ${crons.length}개 마지막 실행 성공` };
+    const sentence = (found: CronVerdict, say: (jobs: string) => string) => by.has(found) ? [say(names(by.get(found)!))] : [];
+    return verdict(observedAt, [
+      ...sentence('failed', jobs => `예약 작업 ${jobs}의 마지막 실행이 실패했어요.`),
+      ...sentence('stuck', jobs => `예약 작업 ${jobs}의 실행이 24시간 넘게 끝나지 않았어요.`),
+    ], sentence('unsure', jobs => `예약 작업 ${jobs}의 마지막 결과는 확인하지 못했어요.`),
+    by.has('suspended') ? `멈춰 둔 예약 작업이 ${by.get('suspended')!.length}개 있어요.` : undefined);
   } };
 }
 
 // 집계 질의 하나의 값. 빈 결과(시계열 없음)는 undefined, 시계열이 둘 이상이면 집계가 아니라 모양 오류다.
 const Scalar = z.strictObject({ observedAt: z.number(), rows: z.array(z.strictObject({ value: z.number() })).max(1) });
 export interface CertificateMetrics { transport: Pick<ReadTransport, 'query'>; datasource: string }
-// cert-manager 인증서. 질의 실패·응답 모양 오류는 throw한다(브리핑이 읽기 불가·미확인으로 적음).
-// zone은 만료 날짜를 적는 시간대다(브리핑 시간대). 틀리면 UTC로 적는다.
-export function certificateSource(metrics: CertificateMetrics, now: Clock, zone = 'UTC'): ObservationSource {
-  const timeZone = validZone(zone) ? zone : 'UTC';
-  return { id: 'certificate:cert-manager', label: '인증서(cert-manager)', kind: 'certificate', async read(): Promise<Observation> {
+// cert-manager 인증서. 질의 실패·응답 모양 오류는 throw한다(글이 확인하지 못했다고 적음).
+export function certificateSource(metrics: CertificateMetrics, now: Clock): ObservationSource {
+  return { id: 'certificate:cert-manager', label: '인증서', kind: 'certificate', async read(): Promise<Observation> {
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
     const scalar = async (query: string) => {
@@ -239,33 +257,29 @@ export function certificateSource(metrics: CertificateMetrics, now: Clock, zone 
     // count()는 시계열이 없으면 빈 결과다. 인증서 0개(또는 수집 대상 없음)와 Ready 0개는 0으로 본다.
     const total = count ?? 0, readyCount = ready ?? 0;
     if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(readyCount) || readyCount < 0) throw new Error('unexpected_metric');
-    if (total === 0) return { observedAt, status: 'problem', summary: '인증서 지표 0개(cert-manager 수집·인증서 확인 필요)' };
+    if (total === 0) return verdict(observedAt, [], ['인증서 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.']);
     // 개수가 있는데 신선도 값이 없으면 같은 시계열에 대한 답이 서로 맞지 않는다.
     if (age === undefined || !Number.isFinite(age)) throw new Error('unexpected_metric');
     // 만료 값이 모두 0(전부 발급 전)이면 min 결과가 빈다. 모양 오류가 아니라 관측된 문제다.
     if (earliest !== undefined && !Number.isFinite(earliest)) throw new Error('unexpected_metric');
     const left = earliest === undefined ? undefined : earliest * 1000 - observedAt;
-    const expiry = earliest === undefined || left === undefined ? []
-      : [`가장 이른 만료 ${localDate(earliest * 1000, timeZone)}(${left >= 0 ? `${Math.floor(left / DAY)}일` : '만료됨'})`];
-    const problems: string[] = [];
-    if (left === undefined) problems.push('만료 시각 없음');
-    else if (left < 0) problems.push('만료된 인증서 있음');
-    else if (left < CERT_EXPIRY_WARN_MS) problems.push('만료 임박(7일 미만)');
-    if (readyCount < total) problems.push(`Ready 아님 ${total - readyCount}개(전체 ${total}개)`);
-    else if (readyCount > total) problems.push(`Ready 수 불일치(Ready ${readyCount}, 전체 ${total})`);
-    if (age > CERT_METRICS_STALE_SECONDS) problems.push(`지표 오래됨 ${Math.floor(age / 60)}분(10분 기준 초과)`);
-    return problems.length
-      ? { observedAt, status: 'problem', summary: [problems.join(', '), ...expiry].join(' · ') }
-      : { observedAt, status: 'ok', summary: [`${total}개 모두 Ready`, ...expiry].join(' · ') };
+    const problems: string[] = [], unsure: string[] = [];
+    if (left === undefined) problems.push('만료 시각이 정해진 인증서가 하나도 없어요.');
+    else if (left < 0) problems.push('만료된 인증서가 있어요.');
+    else if (left < CERT_EXPIRY_WARN_MS) problems.push(left < DAY ? '하루 안에 만료되는 인증서가 있어요.' : `${Math.floor(left / DAY)}일 뒤에 만료되는 인증서가 있어요.`);
+    if (readyCount < total) problems.push(`인증서 ${total}개 가운데 ${total - readyCount}개가 준비되지 않았어요.`);
+    else if (readyCount > total) unsure.push('인증서의 수가 서로 맞지 않아 모두 준비됐는지 확인하지 못했어요.');
+    if (age > CERT_METRICS_STALE_SECONDS) unsure.push(`인증서 상태가 ${Math.floor(age / 60)}분 전 값이라 지금은 어떤지 확인하지 못했어요.`);
+    return verdict(observedAt, problems, unsure);
   } };
 }
 
 // 진입점이 BriefingScheduler에 넣는 관측 원본. kubernetes는 읽기 transport와 같은 연결(kubernetesTransport 반환값)을 쓴다.
 // certificates는 /read의 Grafana transport와 메트릭 datasource uid다. 없으면 인증서 원본을 만들지 않는다
-// (브리핑이 "인증서: 연결된 조회 없음 · 미확인"으로 적음).
+// (글이 인증서를 확인하지 못했다고 적음).
 export function briefingSources(transports: { kubernetes: Pick<KubernetesClient, 'get'>; certificates?: CertificateMetrics | undefined },
-  now: Clock, zone?: string): ObservationSource[] {
+  now: Clock): ObservationSource[] {
   return [...BACKUP_CLUSTERS.map(target => backupSource(transports.kubernetes, now, target)),
-    ...(transports.certificates ? [certificateSource(transports.certificates, now, zone)] : []),
+    ...(transports.certificates ? [certificateSource(transports.certificates, now)] : []),
     scheduledJobSource(transports.kubernetes, now)];
 }

@@ -1,0 +1,118 @@
+import { bounded } from './format.js';
+import type { Policy } from './policy.js';
+import { freeTextRisk } from './public-check.js';
+import { daysBetween, hourMinute, monthDay } from './zoned-time.js';
+
+// 하루 한 번 오는 글의 꼴. 재료를 받아 글을 만들기만 하고 읽거나 저장하지 않는다. 모델을 부르지 않는다.
+// 줄을 더할 때는 NotePart를 만드는 함수를 하나 더하고, 부르는 곳(briefing.ts)의 배열에서 그 줄의 차례에 넣는다.
+export interface NotePart {
+  review: number;       // 관리자가 봐 줄 PR의 수
+  check: number;        // 관리자가 확인해 줄 것의 수
+  unread: number;       // 읽지 못해 정상인지 말할 수 없는 것의 수
+  told: boolean;        // 거짓이면 이 줄만으로는 글을 보내지 않는다
+  text: string | null;  // null이면 줄을 싣지 않는다
+}
+const EMPTY: NotePart = Object.freeze({ review: 0, check: 0, unread: 0, told: false, text: null });
+
+export const BRIEFING_TEXT = Object.freeze({
+  nothingToDo: '**오늘은 하실 일이 없어요.**',
+  todo: (counts: string) => `**${counts} 있어요.**`,
+  todoWithUnread: (counts: string, unread: number) => `**${counts} 있어요. 확인하지 못한 것도 ${unread}개 있어요.**`,
+  onlyUnread: (unread: number) => `**확인된 할 일은 없지만, 확인하지 못한 것이 ${unread}개 있어요.**`,
+  pullsUnread: (repositories: string) => `${repositories} 저장소의 PR은 확인하지 못했어요.`,
+  alertsUnread: '밤사이 경보는 확인하지 못했어요.',
+  otherAlerts: (count: number) => `이 글이 설명하지 못하는 경보가 ${count}개 있었어요. Telegram에서 확인해 주세요.`,
+  lastRead: (at: string) => `마지막으로 읽은 때는 ${at}이에요.`,
+  missed: (dates: string) => `${dates} 글은 보내지 못했어요.`,
+  previousBlocked: (date: string) => `${date} 글은 전해 드리지 못했어요.`,
+  previousUnknown: (date: string) => `${date} 글이 전해졌는지 확인하지 못했어요.`,
+  previousPending: (date: string) => `${date} 글은 아직 전해지기를 기다리고 있어요.`,
+  late: (due: string, written: string) => `이 글은 ${due}에 보낼 예정이었는데 ${written}에 썼어요.`,
+  // 공개 검사에 걸리면 글 대신 싣는 고정 문구. 걸린 글은 한 글자도 싣지 않는다.
+  withheld: '밖에 보이면 안 되는 내용이 섞여 있어 오늘 글은 싣지 않았어요. 상태는 `homelab` CLI에서 확인해 주세요.',
+});
+
+// 받침이 있으면 앞의 조사, 없으면 뒤의 조사. 한글로 끝나는 낱말에만 쓴다.
+const particle = (word: string, closed: string, open: string) => word + ((word.charCodeAt(word.length - 1) - 0xac00) % 28 ? closed : open);
+const topic = (word: string) => particle(word, '은', '는');
+const both = (words: readonly string[]) => words.length === 2 ? `${particle(words[0]!, '과', '와')} ${words[1]}` : words.join(', ');
+// 하나면 이어 쓰고 여럿이면 줄마다 하나씩 쓴다. 넘치는 것은 수로만 적는다.
+const SHOWN = 5;
+function listed(title: string, summary: (count: number) => string, items: readonly string[], tail: readonly string[]): string {
+  if (items.length < 2) return `→ ${title}: ${[...items, ...tail].join(' ')}`;
+  return [`→ ${title}: ${summary(items.length)}`, ...items.slice(0, SHOWN).map(item => `- ${item}`),
+    ...(items.length > SHOWN ? [`- 그 밖에 ${items.length - SHOWN}개`] : []), ...tail].join('\n');
+}
+
+export interface OpenPull { number: number; title: string; openedAt: number }
+export interface PullReading { repository: string; pulls: OpenPull[] | null }
+// 제목은 저장소에 PR을 올린 누구나 쓸 수 있는 글이다. 공개 검사에 걸리면 싣지 않고, 꾸밈과 링크로 읽히지 않게 푼다.
+function pullTitle(title: string, policy: Policy): string {
+  const plain = title.replace(/[\p{C}\s]+/gu, ' ').trim();
+  if (!plain || freeTextRisk(plain, policy) !== null) return '';
+  return `(${bounded(plain, 80).replace(/[\\*_~`|<>[\]]/g, mark => `\\${mark}`).replace(/:\/\//g, ':// ')})`;
+}
+export function pullPart(readings: readonly PullReading[], policy: Policy, now: number, zone: string): NotePart {
+  const unread = readings.filter(reading => !reading.pulls).map(reading => reading.repository);
+  const open = readings.flatMap(({ repository, pulls }) => (pulls ?? []).map(pull => ({ repository, ...pull })))
+    .sort((a, b) => a.openedAt - b.openedAt);
+  if (!open.length && !unread.length) return EMPTY;
+  const since = (openedAt: number) => { const days = daysBetween(openedAt, now, zone); return days < 1 ? '오늘' : days === 1 ? '어제' : `${days}일 전`; };
+  const items = open.map(pull => `${pull.repository} #${pull.number}${pullTitle(pull.title, policy)}, ${since(pull.openedAt)}부터 열려 있어요.`);
+  return { review: open.length, check: 0, unread: unread.length, told: true,
+    text: listed('기다리는 PR', count => `${count}개가 열려 있어요.`, items, unread.length ? [BRIEFING_TEXT.pullsUnread(unread.join(', '))] : []) };
+}
+
+// since가 null이면 살펴본 시간보다 먼저 울리기 시작했고, until이 null이면 아직 울린다.
+export interface NightAlert { label: string; since: number | null; until: number | null }
+export interface NightAlerts { named: NightAlert[]; others: { count: number; ringing: number } }
+export function alertPart(night: NightAlerts | null, zone: string): NotePart {
+  if (!night) return { ...EMPTY, unread: 1, told: true, text: `→ 밤사이: ${BRIEFING_TEXT.alertsUnread}` };
+  const { others } = night;
+  if (!night.named.length && !others.count) return EMPTY;
+  const order = (alert: NightAlert) => alert.until === null ? 0 : 1;
+  const named = [...night.named].sort((a, b) => order(a) - order(b) || (a.since ?? 0) - (b.since ?? 0));
+  const items = named.map(({ label, since, until }) => {
+    const from = since === null ? null : hourMinute(since, zone), to = until === null ? null : hourMinute(until, zone);
+    if (from === null) return to === null ? `${label} 경보가 밤새 울리고 있어요.` : `밤새 울리던 ${label} 경보가 ${to}에 풀렸어요.`;
+    if (to === null) return `${from}에 ${label} 경보가 울렸고 아직 풀리지 않았어요.`;
+    return from === to ? `${from}에 ${label} 경보가 잠깐 울렸다가 풀렸어요.` : `${from}에 ${label} 경보가 울렸고 ${to}에 풀렸어요.`;
+  });
+  return { review: 0, check: named.filter(alert => alert.until === null).length + others.ringing, unread: 0, told: true,
+    text: listed('밤사이', count => `경보가 ${count}개 있었어요.`, items, others.count ? [BRIEFING_TEXT.otherAlerts(others.count)] : []) };
+}
+
+// unsure는 읽었지만 정상인지 가를 수 없는 것, unread는 읽지 못한 것이다. note는 글이 나갈 때만 덧붙인다.
+export interface Checked { label: string; state: 'ok' | 'problem' | 'unsure' | 'unread'; text: string; note?: string | undefined; lastReadAt: number | null }
+export function checkedPart(checked: readonly Checked[], zone: string): NotePart {
+  const of = (state: Checked['state']) => checked.filter(item => item.state === state);
+  const problems = of('problem'), unsure = of('unsure'), unread = of('unread');
+  const fine = [...new Set(of('ok').map(item => item.label))].filter(label => !checked.some(item => item.label === label && item.state !== 'ok'));
+  const sentences = [
+    ...[...problems, ...unsure].map(item => item.text),
+    ...unread.map(item => `${topic(item.label)} 확인하지 못했어요.${item.lastReadAt === null ? ''
+      : ` ${BRIEFING_TEXT.lastRead(`${monthDay(item.lastReadAt, zone)} ${hourMinute(item.lastReadAt, zone)}`)}`}`),
+    ...(fine.length ? [`${topic(both(fine))} 정상이에요.`] : []),
+    ...checked.flatMap(item => item.note ? [item.note] : []),
+  ];
+  const unknown = unsure.length + unread.length;
+  return { review: 0, check: problems.length, unread: unknown, told: problems.length + unknown > 0,
+    text: sentences.length ? `→ 살펴본 것: ${sentences.join(' ')}` : null };
+}
+
+// 글이 오지 않은 날은 "전할 것이 없던 날"과 "보내지 못한 날"이 똑같이 보인다. 그래서 보내지 못한 날은 다음 글에 알린다.
+export function deliveryPart(failures: readonly string[], late: string | null): NotePart {
+  const sentences = [...failures, ...(late ? [late] : [])];
+  return { ...EMPTY, told: failures.length > 0, text: sentences.length ? `→ 글 배달: ${sentences.join(' ')}` : null };
+}
+
+// 첫 줄은 관리자가 할 일의 수다. null이면 전할 것이 없는 날이라 보내지 않는다.
+export function dailyNote(parts: readonly NotePart[]): string | null {
+  if (!parts.some(part => part.told)) return null;
+  const sum = (key: 'review' | 'check' | 'unread') => parts.reduce((total, part) => total + part[key], 0);
+  const review = sum('review'), check = sum('check'), unread = sum('unread');
+  const counts = [...(review ? [`봐 주실 PR이 ${review}개`] : []), ...(check ? [`확인해 주실 것이 ${check}개`] : [])].join(', ');
+  const head = counts ? unread ? BRIEFING_TEXT.todoWithUnread(counts, unread) : BRIEFING_TEXT.todo(counts)
+    : unread ? BRIEFING_TEXT.onlyUnread(unread) : BRIEFING_TEXT.nothingToDo;
+  return [head, ...parts.flatMap(part => part.text === null ? [] : [part.text])].join('\n\n');
+}

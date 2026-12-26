@@ -8,7 +8,6 @@ import { BriefingScheduler } from '../src/briefing.js';
 import type { Observation } from '../src/briefing.js';
 import { BACKUP_STALE_MS, CERT_QUERIES, RESTORE_ANNOTATIONS, backupSource, briefingSources, certificateSource, restoreCheck,
   scheduledJobSource } from '../src/briefing-observations.js';
-import type { MemoryService } from '../src/memory.js';
 import type { ReadTransport } from '../src/read.js';
 import { encodeObservation, grafanaTransport, kubernetesTransport } from '../src/read-transports.js';
 import { fixture, localDatabase } from './helpers.js';
@@ -60,13 +59,12 @@ function mock(replies: Record<string, Reply>) {
 const healthyBackups = () => ({ items: [backup('pg-daily-1', 'completed', NOW - 19 * HOUR - 3000, NOW - 19 * HOUR)] });
 const readBackup = (replies: Record<string, Reply>) => backupSource(mock(replies), now, { namespace: 'database', cluster: 'pg' }).read();
 
-test('[T20 B5] 백업 정상: 고정 경로 둘만 읽고 관측 시각은 읽은 시각, 복원 기록이 없으면 복원 검증은 미확인', async () => {
+test('[T20 B5] 백업 정상: 고정 경로 둘만 읽고 관측 시각은 읽은 시각, 복원 기록이 없으면 덧붙이는 말로만 알림', async () => {
   const k8s = mock({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: healthyBackups() });
   const source = backupSource(k8s, now, { namespace: 'database', cluster: 'pg' });
   assert.equal(source.kind, 'backup');
   const value = await source.read();
-  assert.deepEqual(value, { observedAt: NOW, status: 'ok', summary: '마지막 성공 백업 19시간 전 · WAL 아카이브 정상', restoreVerifiedAt: null,
-    restoreCheck: { status: 'unknown', passAt: null, failedAt: null, staleDays: null, issue: null } });
+  assert.deepEqual(value, { observedAt: NOW, status: 'ok', summary: '', note: '백업을 되살려 본 기록은 아직 없어요.' });
   assert.deepEqual(k8s.seen.sort(), [BACKUPS_PATH, CLUSTER_PATH].sort());
 });
 
@@ -74,39 +72,37 @@ test('[T20 B5] 백업 오래됨·빈 결과·최근 실패·WAL 아카이브 실
   const stale = await readBackup({ [CLUSTER_PATH]: cluster(),
     [BACKUPS_PATH]: { items: [backup('old', 'completed', NOW - BACKUP_STALE_MS - HOUR, NOW - BACKUP_STALE_MS - HOUR + 1000)] } });
   assert.equal(stale.status, 'problem');
-  assert.match(stale.summary, /마지막 성공 백업 26시간 전\(26시간 기준 초과\)/);
+  assert.equal(stale.summary, '마지막으로 성공한 백업이 26시간 전이에요(기준 26시간).');
 
   const empty = await readBackup({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { items: [] } });
-  assert.deepEqual([empty.status, empty.summary], ['problem', '완료된 백업 없음']);
+  assert.deepEqual([empty.status, empty.summary], ['problem', '완료된 백업이 없어요.']);
 
   const failed = await readBackup({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { items: [
     backup('pg-daily-1', 'completed', NOW - 25 * HOUR - 3000, NOW - 25 * HOUR),
     // 오류 원문에는 저장소 주소가 섞일 수 있다. 요약에 나오면 안 된다.
     backup('pg-daily-2', 'failed', NOW - HOUR, undefined, { error: 'upload to s3://fixture-bucket/path failed' })] } });
   assert.equal(failed.status, 'problem');
-  assert.match(failed.summary, /최근 백업 실패\(pg-daily-2\)/);
-  assert.match(failed.summary, /마지막 성공 백업 25시간 전/);
+  assert.equal(failed.summary, '가장 최근 백업이 실패했어요.');
   assert.doesNotMatch(failed.summary, /s3:|fixture-bucket|path/);
 
   const running = await readBackup({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { items: [...healthyBackups().items,
     backup('pg-daily-2', 'running', NOW - 60_000)] } });
   assert.equal(running.status, 'ok', '진행 중 백업은 문제로 보지 않음');
 
-  for (const [conditions, expected] of [
-    [[{ type: 'ContinuousArchiving', status: 'False' }], /WAL 아카이브 실패/],
-    [[], /WAL 아카이브 상태 없음/],
-    [[{ type: 'ContinuousArchiving', status: 'True' }, { type: 'LastBackupSucceeded', status: 'False' }], /클러스터가 마지막 백업 실패를 보고/],
+  for (const [conditions, status, summary] of [
+    [[{ type: 'ContinuousArchiving', status: 'False' }], 'problem', '백업 뒤에 바뀐 내용을 보관하지 못하고 있어요.'],
+    [[], 'unsure', '백업 뒤에 바뀐 내용을 보관하고 있는지 확인하지 못했어요.'],
+    [[{ type: 'ContinuousArchiving', status: 'True' }, { type: 'LastBackupSucceeded', status: 'False' }], 'problem', '가장 최근 백업이 실패했어요.'],
   ] as const) {
     const value = await readBackup({ [CLUSTER_PATH]: cluster([...conditions]), [BACKUPS_PATH]: healthyBackups() });
-    assert.equal(value.status, 'problem');
-    assert.match(value.summary, expected);
+    assert.deepEqual([value.status, value.summary], [status, summary]);
   }
 
   // 라벨 선택이 무시된 응답이어도 다른 클러스터의 성공 백업으로 정상이 되지 않는다.
   const other = backup('other', 'completed', NOW - HOUR, NOW - HOUR + 1000);
   other.spec.cluster.name = 'other-pg';
   const foreign = await readBackup({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { items: [other] } });
-  assert.deepEqual([foreign.status, foreign.summary], ['problem', '완료된 백업 없음']);
+  assert.deepEqual([foreign.status, foreign.summary], ['problem', '완료된 백업이 없어요.']);
 });
 
 test('[T20 B5] 백업 읽기 실패·권한 없음·모양이 틀린 응답은 관측을 내지 않음(throw)', async () => {
@@ -123,17 +119,16 @@ test('[T20 B5] 백업 읽기 실패·권한 없음·모양이 틀린 응답은 �
 
 test('[T20 B5] 예약 작업: 빈 목록·정상·실패·중지·실행 기록 없음·멈춘 실행·읽기 실패', async () => {
   const read = (reply: Reply, jobs: unknown[] = []) => scheduledJobSource(mock({ [CRONJOBS_PATH]: reply, [JOBS_PATH]: { items: jobs } }), now).read();
-  assert.deepEqual(await read({ items: [] }), { observedAt: NOW, status: 'ok', summary: '등록된 CronJob 없음' });
+  assert.deepEqual(await read({ items: [] }), { observedAt: NOW, status: 'ok', summary: '' });
   const backupDone = job('a-valkey-backup', NOW - 2 * HOUR, complete(NOW - 2 * HOUR + 1000, NOW - 2 * HOUR + 30_000));
   const reportRun = job('a-report', NOW - 60_000, runningRun(NOW - 59_000));
   const fine = await read({ items: [
     cronjob('a-valkey-backup', { lastScheduleTime: iso(NOW - 2 * HOUR), lastSuccessfulTime: iso(NOW - 2 * HOUR + 30_000) }),
     cronjob('a-report', { lastScheduleTime: iso(NOW - 60_000), lastSuccessfulTime: iso(NOW - DAY), active: [ref(reportRun)] }),
   ] }, [backupDone, reportRun]);
-  // 마지막 회차가 아직 실행 중인 CronJob은 성공으로 세지 않고 실행 중으로 따로 적는다.
-  assert.deepEqual([fine.status, fine.summary], ['ok', 'CronJob 2개 중 마지막 실행 성공 1개, 실행 중 1개']);
+  assert.deepEqual([fine.status, fine.summary], ['ok', '']);
   const done = await read({ items: [cronjob('a-valkey-backup', { lastScheduleTime: iso(NOW - 2 * HOUR) })] }, [backupDone]);
-  assert.deepEqual([done.status, done.summary], ['ok', 'CronJob 1개 마지막 실행 성공']);
+  assert.deepEqual([done.status, done.summary], ['ok', '']);
   const stuckRun = job('stuck', NOW - DAY - HOUR, runningRun(NOW - DAY - HOUR + 1000));
   const bad = await read({ items: [
     cronjob('failed', { lastScheduleTime: iso(NOW - HOUR), lastSuccessfulTime: iso(NOW - DAY) }),
@@ -145,10 +140,14 @@ test('[T20 B5] 예약 작업: 빈 목록·정상·실패·중지·실행 기록 
   ] }, [job('failed', NOW - HOUR, failedRun(NOW - HOUR + 1000)), job('never-succeeded', NOW - HOUR, failedRun(NOW - HOUR + 1000)),
     stuckRun, job('ok', NOW - HOUR, complete(NOW - HOUR + 1000, NOW - HOUR + 2000))]);
   assert.equal(bad.status, 'problem');
-  assert.equal(bad.summary, 'CronJob 6개 중 확인 필요 5개: app-a/failed(마지막 실행 실패), app-a/never-succeeded(마지막 실행 실패), '
-    + 'app-a/paused(일시 중지), app-a/never-ran(실행 기록 없음), app-a/stuck(24시간 넘게 실행 중)');
+  assert.equal(bad.summary, '예약 작업 failed, never-succeeded의 마지막 실행이 실패했어요. 예약 작업 stuck의 실행이 24시간 넘게 끝나지 않았어요. '
+    + '예약 작업 never-ran의 마지막 결과는 확인하지 못했어요.');
+  assert.equal(bad.note, '멈춰 둔 예약 작업이 1개 있어요.');
+  // 멈춰 둔 것만 있으면 할 일도, 확인하지 못한 것도 아니다.
+  const paused = await read({ items: [cronjob('paused', {}, true)] });
+  assert.deepEqual([paused.status, paused.summary, paused.note], ['ok', '', '멈춰 둔 예약 작업이 1개 있어요.']);
   const many = await read({ items: Array.from({ length: 7 }, (_, i) => cronjob(`job-${i}`, {})) });
-  assert.match(many.summary, /CronJob 7개 중 확인 필요 7개: .*job-4\(실행 기록 없음\) 외 2개$/);
+  assert.deepEqual([many.status, many.summary], ['unsure', '예약 작업 job-0, job-1, job-2, job-3, job-4 외 2개의 마지막 결과는 확인하지 못했어요.']);
   await assert.rejects(read(new Error('read_http_403')), /read_http_403/);
   await assert.rejects(read({ items: [{ metadata: { name: 'x' } }] }));
 });
@@ -162,20 +161,20 @@ test('[T20 B5 fix] Allow 동시 실행: 새 회차가 예약돼도 오래 실행
     [JOBS_PATH]: { items: jobs } }), now).read();
   const oldJob = job('allow', oldAt, runningRun(oldAt + 1000)), newJob = job('allow', newAt, runningRun(newAt + 1000));
   const stuck = await read([oldJob, newJob], [ref(oldJob), ref(newJob)]);
-  assert.deepEqual([stuck.status, stuck.summary], ['problem', 'CronJob 1개 중 확인 필요 1개: app-a/allow(24시간 넘게 실행 중)']);
+  assert.deepEqual([stuck.status, stuck.summary], ['problem', '예약 작업 allow의 실행이 24시간 넘게 끝나지 않았어요.']);
 
   // 시작 시각을 읽을 수 없으면 장기 실행 여부를 정상으로 두지 않는다.
   const noStart = job('allow', oldAt, {});
   const unknown = await read([noStart, newJob], [ref(noStart), ref(newJob)]);
-  assert.deepEqual([unknown.status, unknown.summary], ['problem', 'CronJob 1개 중 확인 필요 1개: app-a/allow(실행 중 Job 시작 시각 미확인)']);
+  assert.deepEqual([unknown.status, unknown.summary], ['unsure', '예약 작업 allow의 마지막 결과는 확인하지 못했어요.']);
   const missing = await read([newJob], [ref(oldJob), ref(newJob)]);
-  assert.deepEqual([missing.status, missing.summary], ['problem', 'CronJob 1개 중 확인 필요 1개: app-a/allow(실행 중 Job 시작 시각 미확인)']);
+  assert.deepEqual([missing.status, missing.summary], ['unsure', '예약 작업 allow의 마지막 결과는 확인하지 못했어요.']);
   // uid가 다른 같은 이름 Job(지워졌다 다시 만든 Job)은 active 항목과 연결하지 않는다.
   const recreated = { ...oldJob, metadata: { ...oldJob.metadata, uid: 'uid-other' } };
-  assert.equal((await read([recreated, newJob], [ref(oldJob), ref(newJob)])).status, 'problem');
+  assert.equal((await read([recreated, newJob], [ref(oldJob), ref(newJob)])).status, 'unsure');
 
   const fresh = await read([newJob], [ref(newJob)]);
-  assert.deepEqual([fresh.status, fresh.summary], ['ok', 'CronJob 1개 중 마지막 실행 성공 0개, 실행 중 1개']);
+  assert.deepEqual([fresh.status, fresh.summary], ['ok', '']);
   await assert.rejects(scheduledJobSource(mock({ [CRONJOBS_PATH]: { items: [cronjob('allow', { lastScheduleTime: iso(newAt) })] },
     [JOBS_PATH]: new Error('read_http_403') }), now).read(), /read_http_403/);
 });
@@ -187,30 +186,31 @@ test('[T20 B5 fix] 마지막 회차: 이전 회차의 늦은 성공이 마지막
   const status = { lastScheduleTime: iso(t11), lastSuccessfulTime: iso(t10 + 70 * 60_000) };
   const read = (jobs: unknown[]) => scheduledJobSource(mock({ [CRONJOBS_PATH]: { items: [cronjob('report', status)] },
     [JOBS_PATH]: { items: jobs } }), now).read();
+  const UNKNOWN_RESULT = ['unsure', '예약 작업 report의 마지막 결과는 확인하지 못했어요.'];
   const job10 = job('report', t10, complete(t10 + 1000, t10 + 70 * 60_000));
   const failed = await read([job10, job('report', t11, failedRun(t11 + 1000))]);
-  assert.deepEqual([failed.status, failed.summary], ['problem', 'CronJob 1개 중 확인 필요 1개: app-a/report(마지막 실행 실패)']);
+  assert.deepEqual([failed.status, failed.summary], ['problem', '예약 작업 report의 마지막 실행이 실패했어요.']);
 
   // 마지막 회차 Job이 이력 정리로 없으면 성공을 확정하지 않는다.
   const gone = await read([job10]);
-  assert.deepEqual([gone.status, gone.summary], ['problem', 'CronJob 1개 중 확인 필요 1개: app-a/report(마지막 회차 Job 없음 · 결과 미확인)']);
+  assert.deepEqual([gone.status, gone.summary], UNKNOWN_RESULT);
   // 같은 예약 시각이어도 다른 CronJob이나 이전 CronJob(uid 다름)의 Job은 연결하지 않는다.
   const foreign = await read([job10, job('other', t11, complete(t11, t11 + 1000)),
     job('report', t11, complete(t11, t11 + 1000), { name: 'report-old', ownerUid: 'uid-old' })]);
-  assert.match(foreign.summary, /report\(마지막 회차 Job 없음 · 결과 미확인\)/);
+  assert.deepEqual([foreign.status, foreign.summary], UNKNOWN_RESULT);
   // 끝나지도, 실행 중이지도 않은 Job(조건 없음, 시작 시각 없음)은 결과 미확인이다.
   const pending = await read([job10, job('report', t11, {})]);
-  assert.match(pending.summary, /report\(마지막 회차 결과 미확인\)/);
+  assert.deepEqual([pending.status, pending.summary], UNKNOWN_RESULT);
 
   // 마지막 회차가 Complete=True일 때만 성공. annotation이 없으면 컨트롤러 이름 규칙으로 연결한다.
   const ok = await read([job10, job('report', t11, complete(t11 + 1000, t11 + 60_000))]);
-  assert.deepEqual([ok.status, ok.summary], ['ok', 'CronJob 1개 마지막 실행 성공']);
+  assert.deepEqual([ok.status, ok.summary], ['ok', '']);
   const byName = await read([job10, job('report', t11, complete(t11 + 1000, t11 + 60_000), { annotation: false })]);
-  assert.deepEqual([byName.status, byName.summary], ['ok', 'CronJob 1개 마지막 실행 성공']);
+  assert.deepEqual([byName.status, byName.summary], ['ok', '']);
   // annotation이 다른 회차를 가리키면 이름이 맞아도 연결하지 않는다.
   const wrong = job('report', t11, complete(t11 + 1000, t11 + 60_000), { annotation: false });
   Object.assign(wrong.metadata, { annotations: { 'batch.kubernetes.io/cronjob-scheduled-timestamp': iso(t10) } });
-  assert.equal((await read([wrong])).status, 'problem');
+  assert.equal((await read([wrong])).status, 'unsure');
 });
 
 // 진입점이 넘길 객체(kubernetesTransport 반환값)로 실제 HTTP 경로·SA 토큰·권한 없음 응답을 본다.
@@ -251,86 +251,68 @@ test('[T20 B5] briefingSources: 읽기 transport의 연결로 고정 경로를 G
   seen = [];
   serve({ [CRONJOBS_PATH]: { items: [cronjob('a-report', { lastScheduleTime: iso(NOW - HOUR) })] },
     [JOBS_PATH]: { items: [job('a-report', NOW - HOUR, complete(NOW - HOUR + 1000, NOW - HOUR + 2000))] } });
-  assert.equal((await sources[1]!.read()).summary, 'CronJob 1개 마지막 실행 성공');
+  assert.equal((await sources[1]!.read()).status, 'ok');
   assert.deepEqual(seen.map(s => [s.method, s.url]), [['GET', CRONJOBS_PATH], ['GET', JOBS_PATH]]);
   serve({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: 403, [CRONJOBS_PATH]: 403 });
   for (const source of sources) await assert.rejects(source.read(), /read_http_403/);
   await kubernetes.close();
 });
 
-test('[T20 B5] 브리핑 문구: 미확인·확인 필요가 정상으로 바뀌지 않고 인증서는 연결 없음으로 남음', async () => {
+const SLOT = Date.UTC(2027, 0, 15, 23, 50);
+// 실제 원본으로 하루치 글을 만든다. 글이 없으면(보내지 않은 날) null이다.
+async function daily(sources: (now: () => number) => ReturnType<typeof briefingSources>) {
   const f = await fixture(database.db);
   await database.pg.exec('TRUNCATE outbox,schedules,briefing_runs,briefing_copies,briefing_observations RESTART IDENTITY CASCADE');
-  const memory = { recheckDue: async () => ({ items: [], total: 0 }), live: async () => true } as unknown as MemoryService;
-  const kubernetes = transport();
-  const sources = briefingSources({ kubernetes }, f.now);
-  const scheduler = new BriefingScheduler(f.store, f.gate, memory, sources, { time: '08:50', timezone: 'Asia/Seoul' });
+  const scheduler = new BriefingScheduler(f.store, f.gate, { observations: sources(f.now), pulls: [], alerts: { read: async () => ({ named: [], others: { count: 0, ringing: 0 } }) } },
+    { time: '08:50', timezone: 'Asia/Seoul' });
   await scheduler.ensure();
-  const at = (ts: number) => { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(); };
-  const contents = async () => (await database.db.query<{ payload: { content: string } }>(
-    "SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%' ORDER BY created_at,page_index")).rows.map(r => r.payload.content);
-  const slot = Date.UTC(2027, 0, 15, 23, 50);
+  return { f, async day(n: number): Promise<string | null> {
+    f.advance(SLOT + n * DAY - f.now()); f.policy.confirmedAt = f.now();
+    const outcome = await scheduler.tick();
+    if (outcome === 'quiet') return null;
+    assert.equal(outcome, 'enqueued');
+    const { content } = (await database.db.query<{ payload: { content: string } }>(
+      "SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%' ORDER BY created_at DESC,page_index LIMIT 1")).rows[0]!.payload;
+    // 보내 두지 않으면 다음 날 글에 "보내지 못했어요"가 붙는다.
+    while (await f.publisher.deliver());
+    return content;
+  } };
+}
 
-  // 1회차: 백업 정상, CronJob 없음.
-  serve({ [CLUSTER_PATH]: cluster(), [CRONJOBS_PATH]: { items: [] },
-    [BACKUPS_PATH]: { items: [backup('b1', 'completed', slot - 10 * HOUR - 3000, slot - 10 * HOUR)] } });
-  at(slot); assert.equal(await scheduler.tick(), 'enqueued');
-  const first = (await contents())[0]!;
-  assert.match(first, /PostgreSQL 백업\(pg\): 정상 · 마지막 성공 백업 10시간 전 · WAL 아카이브 정상 · 관측 01-16 08:50 · 복원 검증 기록 없음\(미확인\) · CLI 기록 기준, 백업 성공과 별개/);
-  assert.match(first, /예약 작업\(CronJob\): 정상 · 등록된 CronJob 없음/);
-  assert.match(first, /- 인증서: 연결된 조회 없음 · 미확인/);
-  assert.doesNotMatch(first, /- 없음\(아래 관측 기준\)/);
+test('[T20 B5] 글: 읽지 못한 것·문제·연결하지 않은 종류가 정상으로 바뀌지 않음', async () => {
+  const kubernetes = transport();
+  const { day } = await daily(now => briefingSources({ kubernetes }, now));
+  const backups = { items: [backup('b1', 'completed', SLOT - 10 * HOUR - 3000, SLOT - 10 * HOUR)] };
 
-  // 2회차: 권한 없음(403). 마지막 정상 수집 시각과 미확인, 정상 문구 없음.
+  // 1일째: 백업과 예약 작업은 정상이고 인증서는 연결하지 않았다.
+  serve({ [CLUSTER_PATH]: cluster(), [CRONJOBS_PATH]: { items: [] }, [BACKUPS_PATH]: backups });
+  assert.equal(await day(0), '**확인된 할 일은 없지만, 확인하지 못한 것이 1개 있어요.**\n\n'
+    + '→ 살펴본 것: 인증서는 확인하지 못했어요. 백업과 예약 작업은 정상이에요. 백업을 되살려 본 기록은 아직 없어요.');
+
+  // 2일째: 권한 없음(403). 마지막으로 읽은 때를 함께 적고 정상이라고 하지 않는다.
   serve({ [CLUSTER_PATH]: 403, [BACKUPS_PATH]: 403, [CRONJOBS_PATH]: 403 });
-  at(slot + DAY); assert.equal(await scheduler.tick(), 'enqueued');
-  const second = (await contents())[1]!;
-  assert.match(second, /PostgreSQL 백업\(pg\): 읽기 불가 · 마지막 정상 수집 01-16 08:50 · 미확인/);
-  assert.match(second, /예약 작업\(CronJob\): 읽기 불가 · 마지막 정상 수집 01-16 08:50 · 미확인/);
-  assert.doesNotMatch(second, /정상 ·/);
+  assert.equal(await day(1), '**확인된 할 일은 없지만, 확인하지 못한 것이 3개 있어요.**\n\n'
+    + '→ 살펴본 것: 백업은 확인하지 못했어요. 마지막으로 읽은 때는 1월 16일 08:50이에요. '
+    + '예약 작업은 확인하지 못했어요. 마지막으로 읽은 때는 1월 16일 08:50이에요. 인증서는 확인하지 못했어요.');
 
-  // 3회차: 백업이 26시간을 넘음, CronJob 실패. 확인 필요이고 정상 문구 없음.
-  serve({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { items: [backup('b1', 'completed', slot - 10 * HOUR - 3000, slot - 10 * HOUR)] },
-    [CRONJOBS_PATH]: { items: [cronjob('a-valkey-backup', { lastScheduleTime: iso(slot + 2 * DAY - HOUR) })] },
-    [JOBS_PATH]: { items: [job('a-valkey-backup', slot + 2 * DAY - HOUR, failedRun(slot + 2 * DAY - HOUR + 1000))] } });
-  at(slot + 2 * DAY); assert.equal(await scheduler.tick(), 'enqueued');
-  const third = (await contents())[2]!;
-  assert.match(third, /PostgreSQL 백업\(pg\): 확인 필요 · 마지막 성공 백업 58시간 전\(26시간 기준 초과\)/);
-  assert.match(third, /예약 작업\(CronJob\): 확인 필요 · CronJob 1개 중 확인 필요 1개: app-a\/a-valkey-backup\(마지막 실행 실패\)/);
-  assert.doesNotMatch(third, /정상 ·/);
-  for (const content of [first, second, third]) assert.doesNotMatch(content, /127\.0\.0\.1|\/apis\/|fixture-sa-token/);
+  // 3일째: 백업이 밀리고 예약 작업이 실패했다.
+  serve({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: backups,
+    [CRONJOBS_PATH]: { items: [cronjob('a-valkey-backup', { lastScheduleTime: iso(SLOT + 2 * DAY - HOUR) })] },
+    [JOBS_PATH]: { items: [job('a-valkey-backup', SLOT + 2 * DAY - HOUR, failedRun(SLOT + 2 * DAY - HOUR + 1000))] } });
+  assert.equal(await day(2), '**확인해 주실 것이 2개 있어요. 확인하지 못한 것도 1개 있어요.**\n\n'
+    + '→ 살펴본 것: 마지막으로 성공한 백업이 58시간 전이에요(기준 26시간). 예약 작업 a-valkey-backup의 마지막 실행이 실패했어요. '
+    + '인증서는 확인하지 못했어요. 백업을 되살려 본 기록은 아직 없어요.');
   await kubernetes.close();
 });
 
-test('[T20 B5] 일부 종류만 연결하면 나머지 종류를 연결 없음·미확인으로 적음(관측 결과가 모두 정상이어도)', async () => {
-  const f = await fixture(database.db);
-  await database.pg.exec('TRUNCATE outbox,schedules,briefing_runs,briefing_copies,briefing_observations RESTART IDENTITY CASCADE');
-  const memory = { recheckDue: async () => ({ items: [], total: 0 }), live: async () => true } as unknown as MemoryService;
-  const ok: Observation = { observedAt: 0, status: 'ok', summary: '정상 요약' };
-  const scheduler = new BriefingScheduler(f.store, f.gate, memory,
-    [{ id: 'jobs', label: 'jobs', kind: 'scheduled_job', read: async () => ({ ...ok, observedAt: f.now() }) }], { time: '08:50', timezone: 'Asia/Seoul' });
-  await scheduler.ensure();
-  f.advance(Date.UTC(2027, 0, 15, 23, 50) - f.now()); f.policy.confirmedAt = f.now();
-  assert.equal(await scheduler.tick(), 'enqueued');
-  const content = (await database.db.query<{ payload: { content: string } }>("SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%'")).rows[0]!.payload.content;
-  assert.match(content, /■ 확인 필요\n- 백업·인증서: 연결된 조회 없음 · 미확인\n■ 관측 결과\n- jobs: 정상 · 정상 요약/);
-  assert.match(content, /- 작업 레인: 상태 미확인 · 실행 중 0건 · 질문 대기 0건 · 모델 대기 0건 · unknown 0건 · 도구 승인 대기: 지원 안 함/);
-});
-
 test('[T20 B5 fix2] 시계가 작성 시작과 원본 읽기 사이에 지나가도 방금 읽은 관측을 읽기 불가로 버리지 않음', async () => {
-  const f = await fixture(database.db);
-  await database.pg.exec('TRUNCATE outbox,schedules,briefing_runs,briefing_copies,briefing_observations RESTART IDENTITY CASCADE');
-  const memory = { recheckDue: async () => ({ items: [], total: 0 }), live: async () => true } as unknown as MemoryService;
   // 실제 Date.now처럼 원본이 읽는 사이에 1ms가 지난다. 원본은 읽은 시각을 관측 시각으로 낸다.
-  const scheduler = new BriefingScheduler(f.store, f.gate, memory, [{ id: 'jobs', label: 'jobs', kind: 'scheduled_job',
-    read: async () => { f.advance(1); return { observedAt: f.now(), status: 'ok', summary: '정상 요약' }; } }],
-  { time: '08:50', timezone: 'Asia/Seoul' });
-  await scheduler.ensure();
-  f.advance(Date.UTC(2027, 0, 15, 23, 50) - f.now()); f.policy.confirmedAt = f.now();
-  assert.equal(await scheduler.tick(), 'enqueued');
-  const content = (await database.db.query<{ payload: { content: string } }>("SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%'")).rows[0]!.payload.content;
-  assert.match(content, /- jobs: 정상 · 정상 요약/);
-  assert.doesNotMatch(content, /jobs: 읽기 불가/);
+  let advance = () => {};
+  const { f, day } = await daily(now => [{ id: 'jobs', label: '예약 작업', kind: 'scheduled_job',
+    read: async () => { advance(); return { observedAt: now(), status: 'ok', summary: '' }; } }]);
+  advance = () => f.advance(1);
+  const content = await day(0);
+  assert.ok(content?.includes('예약 작업은 정상이에요.'), String(content));
 });
 
 // T24 인증서 원본. 가짜 Grafana transport가 집계 질의마다 값(없으면 빈 결과)을 돌려준다.
@@ -352,14 +334,14 @@ function grafanaFake(values: CertValues) {
 const seconds = (ts: number) => ts / 1000;
 const healthyCerts = (extra: CertValues = {}): CertValues =>
   ({ count: 2, earliest: seconds(NOW + 79 * DAY + HOUR), ready: 2, age: 30, ...extra });
-const readCert = (values: CertValues, zone?: string) =>
-  certificateSource({ transport: grafanaFake(values).transport, datasource: 'victoriametrics' }, now, zone).read();
+const readCert = (values: CertValues) =>
+  certificateSource({ transport: grafanaFake(values).transport, datasource: 'victoriametrics' }, now).read();
 
 test('[T24] 인증서 정상: 집계 질의 4개만 메트릭 datasource로 보내고 관측 시각은 읽은 시각', async () => {
   const fake = grafanaFake(healthyCerts());
-  const source = certificateSource({ transport: fake.transport, datasource: 'victoriametrics' }, now, 'Asia/Seoul');
-  assert.deepEqual([source.id, source.label, source.kind], ['certificate:cert-manager', '인증서(cert-manager)', 'certificate']);
-  assert.deepEqual(await source.read(), { observedAt: NOW, status: 'ok', summary: '2개 모두 Ready · 가장 이른 만료 2027-04-05(79일)' });
+  const source = certificateSource({ transport: fake.transport, datasource: 'victoriametrics' }, now);
+  assert.deepEqual([source.id, source.label, source.kind], ['certificate:cert-manager', '인증서', 'certificate']);
+  assert.deepEqual(await source.read(), { observedAt: NOW, status: 'ok', summary: '' });
   assert.deepEqual(fake.seen.map(r => r.query).sort(), Object.values(CERT_QUERIES).sort());
   // 계약 1의 질의 문자열 그대로. 가장 이른 만료는 발급 전 인증서(만료 값 0)를 뺀다.
   assert.deepEqual({ ...CERT_QUERIES }, {
@@ -372,27 +354,27 @@ test('[T24] 인증서 정상: 집계 질의 4개만 메트릭 datasource로 보�
   assert.equal((await readCert(healthyCerts({ earliest: seconds(NOW + 7 * DAY), age: 600 }))).status, 'ok');
 });
 
-test('[T24] 인증서 확인 필요: 만료 임박·만료됨·Ready 부족·오래됨·0개', async () => {
-  const cases: [CertValues, string][] = [
-    [healthyCerts({ earliest: seconds(NOW + 6 * DAY + HOUR) }), '만료 임박(7일 미만) · 가장 이른 만료 2027-01-22(6일)'],
-    [healthyCerts({ earliest: seconds(NOW - HOUR) }), '만료된 인증서 있음 · 가장 이른 만료 2027-01-15(만료됨)'],
-    [healthyCerts({ ready: 1 }), 'Ready 아님 1개(전체 2개) · 가장 이른 만료 2027-04-05(79일)'],
+test('[T24] 인증서: 만료 임박·만료됨·준비 안 됨은 문제, 값이 없거나 오래되거나 맞지 않으면 확인하지 못한 것', async () => {
+  const none = '인증서 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.';
+  const cases: [CertValues, Observation['status'], string][] = [
+    [healthyCerts({ earliest: seconds(NOW + 6 * DAY + HOUR) }), 'problem', '6일 뒤에 만료되는 인증서가 있어요.'],
+    [healthyCerts({ earliest: seconds(NOW + HOUR) }), 'problem', '하루 안에 만료되는 인증서가 있어요.'],
+    [healthyCerts({ earliest: seconds(NOW - HOUR) }), 'problem', '만료된 인증서가 있어요.'],
+    [healthyCerts({ ready: 1 }), 'problem', '인증서 2개 가운데 1개가 준비되지 않았어요.'],
     // Ready 0개는 빈 결과로 온다(== 1 필터). 0개로 본다.
-    [healthyCerts({ ready: undefined }), 'Ready 아님 2개(전체 2개) · 가장 이른 만료 2027-04-05(79일)'],
-    [healthyCerts({ ready: 3 }), 'Ready 수 불일치(Ready 3, 전체 2) · 가장 이른 만료 2027-04-05(79일)'],
-    [healthyCerts({ age: 601 }), '지표 오래됨 10분(10분 기준 초과) · 가장 이른 만료 2027-04-05(79일)'],
-    [healthyCerts({ ready: 1, age: 3600, earliest: seconds(NOW + DAY) }),
-      '만료 임박(7일 미만), Ready 아님 1개(전체 2개), 지표 오래됨 60분(10분 기준 초과) · 가장 이른 만료 2027-01-16(1일)'],
+    [healthyCerts({ ready: undefined }), 'problem', '인증서 2개 가운데 2개가 준비되지 않았어요.'],
+    [healthyCerts({ ready: 3 }), 'unsure', '인증서의 수가 서로 맞지 않아 모두 준비됐는지 확인하지 못했어요.'],
+    [healthyCerts({ age: 601 }), 'unsure', '인증서 상태가 10분 전 값이라 지금은 어떤지 확인하지 못했어요.'],
+    [healthyCerts({ ready: 1, age: 3600, earliest: seconds(NOW + DAY) }), 'problem',
+      '1일 뒤에 만료되는 인증서가 있어요. 인증서 2개 가운데 1개가 준비되지 않았어요. 인증서 상태가 60분 전 값이라 지금은 어떤지 확인하지 못했어요.'],
     // 수집 대상이 사라져 시계열이 없을 때도 0개다. 정상으로 두지 않는다.
-    [{}, '인증서 지표 0개(cert-manager 수집·인증서 확인 필요)'],
-    [{ count: 0 }, '인증서 지표 0개(cert-manager 수집·인증서 확인 필요)'],
-    // 발급 전 인증서 1개(만료 값 0, Ready 아님) + 정상 1개. min은 0을 빼므로 정상 인증서의 만료가 잡히고 Ready 수 불일치로 확인 필요.
-    [healthyCerts({ count: 2, ready: 1 }), 'Ready 아님 1개(전체 2개) · 가장 이른 만료 2027-04-05(79일)'],
-    // 모두 발급 전이면 min(> 0) 결과가 빈다. throw하지 않고 만료 시각 없음으로 확인 필요.
-    [healthyCerts({ count: 1, ready: undefined, earliest: undefined }), '만료 시각 없음, Ready 아님 1개(전체 1개)'],
-    [healthyCerts({ earliest: undefined }), '만료 시각 없음'],
+    [{}, 'unsure', none],
+    [{ count: 0 }, 'unsure', none],
+    // 모두 발급 전이면 min(> 0) 결과가 빈다. throw하지 않고 만료 시각이 없다고 말한다.
+    [healthyCerts({ count: 1, ready: undefined, earliest: undefined }), 'problem',
+      '만료 시각이 정해진 인증서가 하나도 없어요. 인증서 1개 가운데 1개가 준비되지 않았어요.'],
   ];
-  for (const [values, summary] of cases) assert.deepEqual(await readCert(values), { observedAt: NOW, status: 'problem', summary });
+  for (const [values, status, summary] of cases) assert.deepEqual(await readCert(values), { observedAt: NOW, status, summary });
 });
 
 test('[T24] 인증서 질의 실패·응답 모양 오류는 관측을 내지 않음(throw)', async () => {
@@ -427,14 +409,14 @@ test('[T24] 인증서: /read의 Grafana transport로 POST /api/ds/query, 같은 
   };
   const grafana = grafanaTransport({ base, token: 'fixture-grafana-token', datasources: { victoriametrics: 'metrics', victorialogs: 'logs' } });
   const source = certificateSource({ transport: grafana, datasource: 'victoriametrics' }, now);
-  assert.deepEqual(await source.read(), { observedAt: NOW, status: 'ok', summary: '1개 모두 Ready · 가장 이른 만료 2027-02-14(30일)' });
+  assert.deepEqual(await source.read(), { observedAt: NOW, status: 'ok', summary: '' });
   assert.equal(seen.length, 4);
   assert.ok(seen.every(s => s.method === 'POST' && s.url === '/api/ds/query' && s.auth === 'Bearer fixture-grafana-token'));
   assert.deepEqual(bodies.map(b => b.queries[0]!.expr).sort(), Object.values(CERT_QUERIES).sort());
   assert.ok(bodies.every(b => b.queries[0]!.datasource.uid === 'victoriametrics' && b.queries[0]!.instant === true && b.to === String(NOW)));
   // 시계열 없음(빈 frames)은 0개다.
   values[CERT_QUERIES.count] = undefined;
-  assert.equal((await source.read()).summary, '인증서 지표 0개(cert-manager 수집·인증서 확인 필요)');
+  assert.equal((await source.read()).status, 'unsure');
   status = 500;
   await assert.rejects(source.read(), /read_http_500/);
   // 메트릭 datasource가 아닌 이름은 요청 없이 실패한다.
@@ -448,7 +430,7 @@ test('[T24] briefingSources: Grafana 설정이 없으면 인증서 원본을 만
   assert.deepEqual(briefingSources({ kubernetes }, now).map(s => s.kind), ['backup', 'scheduled_job']);
   assert.deepEqual(briefingSources({ kubernetes, certificates: undefined }, now).map(s => s.kind), ['backup', 'scheduled_job']);
   const certificates = { transport: grafanaFake({}).transport, datasource: 'victoriametrics' };
-  assert.deepEqual(briefingSources({ kubernetes, certificates }, now, 'Asia/Seoul').map(s => s.id),
+  assert.deepEqual(briefingSources({ kubernetes, certificates }, now).map(s => s.id),
     ['backup:database/pg', 'certificate:cert-manager', 'scheduled_job:cronjobs']);
 });
 
@@ -515,87 +497,45 @@ test('[T24] 복원 검증 기록 오류(JSON·스키마·uid 불일치·미래 �
   assert.deepEqual(issue(records('{bad', record('fail', NOW - HOUR))), ['problem', null, 'format']);
 });
 
-test('[T24] 백업 원본: 복원 기록을 Cluster 응답에서 읽고, 기록 오류·실패여도 백업 판정은 그대로', async () => {
+test('[T24] 백업 원본: 되살리기 실패·오래됨은 할 일, 기록 오류는 확인하지 못한 것, 기록 없음은 덧붙이는 말', async () => {
   const read = (annotations: unknown, uid?: string, conditions?: { type: string; status: string }[]) =>
     readBackup({ [CLUSTER_PATH]: annotated(annotations, uid, conditions), [BACKUPS_PATH]: healthyBackups() });
-  const passAt = NOW - 2 * DAY;
-  const ok = await read(records(record('pass', passAt), record('pass', passAt)));
-  assert.deepEqual([ok.status, ok.summary, ok.restoreVerifiedAt, ok.restoreCheck?.status],
-    ['ok', '마지막 성공 백업 19시간 전 · WAL 아카이브 정상', passAt, 'verified']);
-  for (const annotations of [records('{bad'), records(record('pass', NOW + DAY)), 'not-an-object', [1, 2], null,
-    records(record('pass', passAt), record('fail', NOW - HOUR)), records(record('pass', NOW - 200 * DAY))]) {
-    const value = await read(annotations);
-    assert.deepEqual([value.status, value.summary], ['ok', '마지막 성공 백업 19시간 전 · WAL 아카이브 정상'], JSON.stringify(annotations));
+  const passAt = NOW - 2 * DAY, passed = record('pass', passAt);
+  const none = '백업을 되살려 본 기록은 아직 없어요.';
+  const broken = '백업은 정상이에요. 백업을 되살려 본 기록이 잘못돼 있어 확인하지 못했어요.';
+  const cases: [unknown, Observation['status'], string, string?][] = [
+    [records(passed, passed), 'ok', ''],
+    [{}, 'ok', '', none],
+    [records(passed, record('fail', NOW - 3 * HOUR)), 'problem', '백업은 정상이에요. 백업을 되살려 보는 시험이 3시간 전에 실패했어요.'],
+    [records(record('pass', NOW - 200 * DAY)), 'problem', '백업은 정상이에요. 백업을 되살려 본 지 200일이 지났어요(기준 100일).'],
+    [records('{bad'), 'unsure', broken],
+    [records(record('pass', NOW + DAY)), 'unsure', broken],
+    ['not-an-object', 'unsure', broken],
+  ];
+  for (const [annotations, status, summary, note] of cases) {
+    assert.deepEqual(await read(annotations), { observedAt: NOW, status, summary, ...(note ? { note } : {}) }, JSON.stringify(annotations));
   }
-  assert.equal((await read(records(record('pass', passAt)), 'uid-other')).restoreVerifiedAt, null);
-  // 백업이 확인 필요면 복원 기록이 통과여도 확인 필요 그대로다.
-  const failing = await read(records(record('pass', passAt)), UID, [{ type: 'ContinuousArchiving', status: 'False' }]);
-  assert.deepEqual([failing.status, failing.restoreVerifiedAt], ['problem', passAt]);
-  assert.match(failing.summary, /WAL 아카이브 실패/);
+  // 지웠다 다시 만들기 전 데이터베이스의 기록은 지금 데이터베이스의 기록이 아니다.
+  assert.deepEqual(await read(records(passed), 'uid-other'), { observedAt: NOW, status: 'ok', summary: '', note: none });
+  // 백업이 문제면 되살리기에 통과했어도 문제다.
+  const failing = await read(records(passed), UID, [{ type: 'ContinuousArchiving', status: 'False' }]);
+  assert.deepEqual([failing.status, failing.summary], ['problem', '백업 뒤에 바뀐 내용을 보관하지 못하고 있어요.']);
 });
 
-test('[T24] 브리핑 사본: 인증서·복원 검증 문구(CLI 기록 기준)와 기록 오류에도 백업 정상 유지', async () => {
-  const f = await fixture(database.db);
-  await database.pg.exec('TRUNCATE outbox,schedules,briefing_runs,briefing_copies,briefing_observations RESTART IDENTITY CASCADE');
-  const memory = { recheckDue: async () => ({ items: [], total: 0 }), live: async () => true } as unknown as MemoryService;
+test('[T24] 글: 세 원본이 모두 정상인 날은 보내지 않고, 되살리기 실패와 인증서 만료 임박은 보냄', async () => {
   let annotations: unknown = {};
-  let certs: CertValues = {};
-  const kubernetes = { get: async (path: string) => {
+  let certs = healthyCerts();
+  const { day } = await daily(now => briefingSources({ certificates: { datasource: 'victoriametrics',
+    transport: { query: request => grafanaFake(certs).transport.query(request) } }, kubernetes: { get: async (path: string) => {
     if (path === CLUSTER_PATH) return annotated(annotations);
-    if (path === BACKUPS_PATH) return { items: [backup('b1', 'completed', f.now() - 10 * HOUR - 3000, f.now() - 10 * HOUR)] };
+    if (path === BACKUPS_PATH) return { items: [backup('b1', 'completed', now() - 10 * HOUR - 3000, now() - 10 * HOUR)] };
     if (path === CRONJOBS_PATH) return { items: [] };
     throw new Error('read_http_404');
-  } };
-  const transport: ReadTransport = { query: request => grafanaFake(certs).transport.query(request) };
-  const sources = briefingSources({ kubernetes, certificates: { transport, datasource: 'victoriametrics' } }, f.now, 'Asia/Seoul');
-  const scheduler = new BriefingScheduler(f.store, f.gate, memory, sources, { time: '08:50', timezone: 'Asia/Seoul' });
-  await scheduler.ensure();
-  const slot = Date.UTC(2027, 0, 15, 23, 50);
-  const tick = async (day: number) => {
-    f.advance(slot + day * DAY - f.now()); f.policy.confirmedAt = f.now();
-    assert.equal(await scheduler.tick(), 'enqueued');
-    return (await database.db.query<{ payload: { content: string } }>(
-      "SELECT payload FROM outbox WHERE message_key LIKE 'briefing:%' ORDER BY created_at DESC,page_index LIMIT 1")).rows[0]!.payload.content;
-  };
-  const tail = ' · CLI 기록 기준, 백업 성공과 별개';
-  const backupOk = 'PostgreSQL 백업(pg): 정상 · 마지막 성공 백업 10시간 전 · WAL 아카이브 정상 · 관측 01-16 08:50';
-
-  // 1회차: 통과 기록, 인증서 정상. 확인 필요 없음.
-  annotations = records(record('pass', slot - 2 * DAY), record('pass', slot - 2 * DAY));
-  certs = healthyCerts();
-  const first = await tick(0);
-  assert.match(first, /■ 확인 필요\n- 없음\(아래 관측 기준\)\n■ 관측 결과\n/);
-  assert.ok(first.includes(`- ${backupOk} · 복원 검증 통과 01-14 08:50${tail}`), first);
-  assert.ok(first.includes('- 인증서(cert-manager): 정상 · 2개 모두 Ready · 가장 이른 만료 2027-04-05(79일) · 관측 01-16 08:50'), first);
-  assert.doesNotMatch(first, /인증서: 연결된 조회 없음/);
-
-  // 2회차: 통과보다 새 실패, 인증서 만료 임박. 백업 판정은 정상으로 보이되 확인 필요 쪽에 적는다.
-  annotations = records(record('pass', slot - 2 * DAY), record('fail', slot + DAY - 3 * HOUR));
-  certs = healthyCerts({ earliest: seconds(slot + DAY + 6 * DAY + HOUR) });
-  const second = await tick(1);
-  assert.ok(second.includes('- PostgreSQL 백업(pg): 백업 정상 · 마지막 성공 백업 10시간 전 · WAL 아카이브 정상 · 관측 01-17 08:50'
-    + ` · 확인 필요: 최근 복원 검증 실패 01-17 05:50(마지막 통과 01-14 08:50)${tail}`), second);
-  assert.ok(second.includes('- 인증서(cert-manager): 확인 필요 · 만료 임박(7일 미만) · 가장 이른 만료 2027-01-23(6일) · 관측 01-17 08:50'), second);
-  assert.doesNotMatch(second, /■ 관측 결과\n- PostgreSQL/);
-
-  // 3회차: 통과가 100일을 넘음, 인증서 질의 실패(읽기 불가·미확인).
-  annotations = records(record('pass', slot + 2 * DAY - 101 * DAY));
-  certs = healthyCerts({ count: new Error('grafana_query_failed') });
-  const third = await tick(2);
-  assert.match(third, new RegExp(`백업 정상 · .* · 확인 필요: 복원 검증 오래됨 101일\\(마지막 통과 \\d\\d-\\d\\d 08:50\\)${tail}`));
-  assert.match(third, /- 인증서\(cert-manager\): 읽기 불가 · 마지막 정상 수집 01-17 08:50 · 미확인/);
-
-  // 4회차: 기록 JSON 오류. 복원 검증만 미확인이고 백업은 정상(관측 결과)에 남는다.
-  annotations = records('{broken');
-  certs = healthyCerts();
-  const fourth = await tick(3);
-  assert.match(fourth, new RegExp(`■ 관측 결과\\n- PostgreSQL 백업\\(pg\\): 정상 · .* · 복원 검증 기록 확인 불가\\(JSON·스키마 오류\\) · 미확인${tail}`));
-
-  // 5회차: 기록 없음, uid 불일치(다른 Cluster의 기록), 미래 시각.
-  annotations = {};
-  assert.ok((await tick(4)).includes(` · 복원 검증 기록 없음(미확인)${tail}`));
-  annotations = records(record('pass', slot).replace(UID, 'uid-other'));
-  assert.ok((await tick(5)).includes(` · 복원 검증 기록 확인 불가(클러스터 uid 불일치) · 미확인${tail}`));
-  annotations = records(record('pass', slot + 30 * DAY));
-  assert.ok((await tick(6)).includes(` · 복원 검증 기록 확인 불가(미래 시각) · 미확인${tail}`));
+  } } }, now));
+  // 되살려 본 기록이 없다는 말만으로는 보내지 않는다.
+  assert.equal(await day(0), null);
+  annotations = records(record('pass', SLOT - 2 * DAY), record('fail', SLOT + DAY - 3 * HOUR));
+  certs = healthyCerts({ earliest: seconds(SLOT + DAY + 6 * DAY + HOUR) });
+  assert.equal(await day(1), '**확인해 주실 것이 2개 있어요.**\n\n→ 살펴본 것: 백업은 정상이에요. 백업을 되살려 보는 시험이 3시간 전에 실패했어요. '
+    + '6일 뒤에 만료되는 인증서가 있어요. 예약 작업은 정상이에요.');
 });

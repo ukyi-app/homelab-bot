@@ -6,10 +6,10 @@ import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { DELETION_MESSAGE, MemoryNotReady, MemoryRejected, MemoryService } from '../src/memory.js';
 import type { DeletionEntry, DeletionLedger, DocumentSource, MemoryInput } from '../src/memory.js';
-import { BRIEFING, BRIEFING_TEXT, BriefingScheduler, latestSlot, nextSlot } from '../src/briefing.js';
+import { BRIEFING, BriefingScheduler, latestSlot, nextSlot } from '../src/briefing.js';
 import type { BriefingConfig, Observation, ObservationSource } from '../src/briefing.js';
+import { BRIEFING_TEXT } from '../src/daily-note.js';
 import { Store } from '../src/store.js';
-import { recordAccount } from '../src/model-accounts.js';
 import { localDatabase, fixture, event, thread } from './helpers.js';
 import { closeLedgers, faultyIo, initLedger, ledgerAt, openLedger } from './ledger-fixture.js';
 
@@ -74,8 +74,19 @@ function at(ts: number) { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(
 const doc = (name: string) => ({ type: 'document' as const, uri: `repo://allowed/${name}`, revision: 'fixture-rev' });
 const config = (statement: string, extra: Partial<MemoryInput> = {}): MemoryInput => ({ kind: 'configuration', statement,
   sources: [doc('design.md')], observedAt: f.now(), recheckAt: f.now() + DAY, ...extra } as MemoryInput);
-function scheduler(sources: ObservationSource[] = [], options: { store?: Store; memory?: MemoryService; config?: BriefingConfig } = {}) {
-  return new BriefingScheduler(options.store ?? f.store, f.gate, options.memory ?? memory, sources, options.config ?? seoul);
+// 원본을 하나도 주지 않은 예약기는 모두 확인하지 못한 것이 되어 날마다 글을 보낸다. 일정과 중복 방지를 보는 시험이 이 성질을 쓴다.
+const observing = (observations: ObservationSource[] = []) => ({ observations, pulls: [] });
+function scheduler(observations: ObservationSource[] = [], options: { config?: BriefingConfig } = {}) {
+  return new BriefingScheduler(f.store, f.gate, observing(observations), options.config ?? seoul);
+}
+// 지금 글에는 기억이 실리지 않는다. 기억을 싣던 글이 발송함에 남은 채 올라온 배치를 만들어 memory.ts의 사본 정리를 본다.
+async function enqueueWithMemories(statements: string[], db = database.db, g = f) {
+  const carrying = source('carrying', 'backup', async () => ({ observedAt: g.now(), status: 'problem', summary: statements.join(' ') }));
+  assert.equal(await new BriefingScheduler(new Store(db, g.now), g.gate, observing([carrying]), seoul).tick(), 'enqueued');
+  const stored = (await rows('memories', db)).filter(row => statements.includes(row.statement));
+  assert.equal(stored.length, statements.length);
+  await db.query(`UPDATE briefing_copies SET memory_ids=$1 WHERE message_key=(SELECT message_key FROM briefing_copies ORDER BY created_at DESC LIMIT 1)`,
+    [JSON.stringify(stored.map(row => `${row.id}@${row.created_at}`))]);
 }
 const source = (id: string, kind: ObservationSource['kind'], read: () => Promise<Observation>): ObservationSource => ({ id, label: id, kind, read });
 async function briefings(db = database.db) {
@@ -348,7 +359,7 @@ test('DATA-02 삭제는 파생 브리핑에 반영: 대기 중은 막고, 이미
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() + 1 };
   const first = await memory.remember('fixture-owner', notifications, config('브리핑에 실린 첫 기억', due));
   const s = scheduler(); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'enqueued');
+  at(SLOT); await enqueueWithMemories(['브리핑에 실린 첫 기억']);
   assert.match((await briefings())[0]!.payload.content, /브리핑에 실린 첫 기억/);
   const blocked = await memory.delete('fixture-owner', notifications, first.id);
   assert.deepEqual([blocked.status, blocked.publishedCopies], ['deleted', 0]);
@@ -356,7 +367,7 @@ test('DATA-02 삭제는 파생 브리핑에 반영: 대기 중은 막고, 이미
   assert.equal(pending!.state, 'blocked'); assert.doesNotMatch(pending!.payload.content, /첫 기억/);
   await f.publisher.deliver(); assert.equal(f.rest.messages.length, 0);
   const second = await memory.remember('fixture-owner', notifications, config('브리핑에 실린 둘째 기억', { ...due, recheckAt: f.now() + 1 }));
-  at(SLOT + DAY); assert.equal(await s.tick(), 'enqueued');
+  at(SLOT + DAY); await enqueueWithMemories(['브리핑에 실린 둘째 기억']);
   await f.publisher.deliver(); assert.equal(f.rest.messages.length, 1);
   const published = await memory.delete('fixture-owner', notifications, second.id);
   assert.deepEqual([published.status, published.publishedCopies], ['deleted', 1]);
@@ -376,7 +387,7 @@ test('BRIEF-01 시간대: 08:50 Asia/Seoul에 한 번, UTC 08:50·08:49:59에는
   at(SLOT); assert.equal(await s.tick(), 'enqueued'); assert.equal(await s.tick(), 'idle');
   const [row] = await briefings();
   assert.equal(row!.idempotency_key, 'briefing:daily-briefing:2027-01-16');
-  assert.match(row!.payload.content, /^\[일일 브리핑\] 2027-01-16 08:50 Asia\/Seoul/);
+  assert.match(row!.payload.content, /^\*\*확인된 할 일은 없지만, 확인하지 못한 것이 4개 있어요\.\*\*\n\n→ 밤사이: /);
   await f.publisher.deliver();
   assert.equal(f.rest.messages[0]!.channel, 'fixture-notifications');
   assert.equal(Number((await rows('schedules'))[0]!.next_run), SLOT + DAY);
@@ -408,24 +419,23 @@ test('BRIEF-01 재시작: 보낸 회차는 다시 만들지 않고, 작성 중 �
   let local = await localDatabase(`${path}/db`);
   try {
     let g = await fixture(local.db);
-    const open = async () => { const m = new MemoryService(local.db, g.gate, ledger, documents, g.now); await m.open(); return m; };
-    const make = (db: Database, m: MemoryService) => new BriefingScheduler(new Store(db, g.now), g.gate, m, [], seoul);
-    await make(local.db, await open()).ensure();
+    const make = (db: Database) => new BriefingScheduler(new Store(db, g.now), g.gate, observing(), seoul);
+    await make(local.db).ensure();
     const move = (ts: number) => { g.advance(ts - g.now()); g.policy.confirmedAt = g.now(); };
     move(SLOT);
-    const crashing = make(faulty(local.db, sql => sql.includes("SET state='enqueued'")), await open());
+    const crashing = make(faulty(local.db, sql => sql.includes("SET state='enqueued'")));
     await assert.rejects(crashing.tick(), /injected_db_failure/);
     assert.deepEqual((await rows('briefing_runs', local.db)).map(r => r.state), ['composing']);
     await local.pg.close(); local = await localDatabase(`${path}/db`); g = await fixture(local.db); move(SLOT + 1000);
-    let s = make(local.db, await open()); await s.ensure();
+    let s = make(local.db); await s.ensure();
     assert.equal(await s.tick(), 'idle');
     move(SLOT + BRIEFING.leaseMs + 1000);
     assert.equal(await s.tick(), 'enqueued');
     await local.pg.close(); local = await localDatabase(`${path}/db`); g = await fixture(local.db); move(SLOT + BRIEFING.leaseMs + 5000);
-    s = make(local.db, await open()); await s.ensure();
+    s = make(local.db); await s.ensure();
     assert.equal(await s.tick(), 'idle');
     assert.equal((await briefings(local.db)).length, 1);
-    assert.match((await briefings(local.db))[0]!.payload.content, /^\[일일 브리핑\] 2027-01-16 08:50/);
+    assert.equal((await briefings(local.db))[0]!.idempotency_key, 'briefing:daily-briefing:2027-01-16');
   } finally { await local.pg.close(); await rm(path, { recursive: true, force: true }); }
 });
 test('BRIEF-01 며칠 중단 뒤에는 밀린 회차를 몰아 보내지 않고 최신 한 건에 누락·지연 표시', async () => {
@@ -435,157 +445,21 @@ test('BRIEF-01 며칠 중단 뒤에는 밀린 회차를 몰아 보내지 않고 
   const all = await briefings();
   assert.equal(all.length, 1);
   assert.equal(all[0]!.idempotency_key, 'briefing:daily-briefing:2027-01-19');
-  assert.match(all[0]!.payload.content, /지연 발송: 예정 08:50, 작성 01-19 09:20/);
-  assert.ok(all[0]!.payload.content.includes(BRIEFING_TEXT.missed('01-16, 01-17, 01-18')), all[0]!.payload.content);
+  assert.ok(all[0]!.payload.content.includes('이 글은 08:50에 보낼 예정이었는데 09:20에 썼어요.'), all[0]!.payload.content);
+  assert.ok(all[0]!.payload.content.includes('→ 글 배달: 1월 16일, 1월 17일, 1월 18일 글은 보내지 못했어요.'), all[0]!.payload.content);
   // 보낸 회차는 누락이 아니다. 보내지 않은 채 12시간이 지나면 누락으로 바뀐다.
   await f.publisher.deliver();
   at(SLOT + 4 * DAY + BRIEFING.skipAfterMs + 1);
   assert.equal(await s.tick(), 'idle');
   assert.deepEqual((await rows('briefing_runs')).filter(r => r.slot_date === '2027-01-20').map(r => [r.state, r.reason]), [['missed', 'too_late']]);
   at(SLOT + 5 * DAY); assert.equal(await s.tick(), 'enqueued');
-  assert.match((await briefings())[1]!.payload.content, /누락: 01-20 브리핑/);
+  assert.match((await briefings())[1]!.payload.content, /1월 20일 글은 보내지 못했어요/);
 });
-test('BRIEF-01 모델 비상 중지 중에도 브리핑은 정확히 한 번 나가고 중지 상태를 안내', async () => {
+test('BRIEF-01 모델 비상 중지 중에도 글은 정확히 한 번 나감', async () => {
   await database.db.query("INSERT INTO controls VALUES ('scheduler','true'),('scheduler_emergency','true')");
   const s = scheduler(); await s.ensure();
   at(SLOT); assert.equal(await s.tick(), 'enqueued'); assert.equal(await s.tick(), 'idle');
-  const [row] = await briefings();
-  assert.match(row!.payload.content, /모델 호출: 중지\(비상 중지\)/);
   assert.equal((await briefings()).length, 1);
-});
-test('C10 스위치 두 판: 모델 호출 중지 줄은 꺼지면 /model-status를, 켜지면 \'/\' 이름 없이 homelab bot CLI를 안내', async () => {
-  await database.db.query("INSERT INTO controls VALUES ('scheduler','true'),('scheduler_emergency','true')");
-  const slash = scheduler();
-  await slash.ensure();
-  at(SLOT); assert.equal(await slash.tick(), 'enqueued');
-  const off = (await briefings())[0]!.payload.content;
-  assert.ok(off.includes(BRIEFING_TEXT.modelStopped.slash('비상 중지')), off);
-  assert.match(off, /\/model-status/);
-  const colleague = scheduler([], { config: { ...seoul, colleague: true } });
-  at(SLOT + DAY); assert.equal(await colleague.tick(), 'enqueued');
-  const on = (await briefings())[1]!.payload.content;
-  assert.ok(on.includes(BRIEFING_TEXT.modelStopped.colleague('비상 중지')), on);
-  assert.ok(on.includes('`homelab bot` CLI'), on);
-  // 켜짐 판 브리핑 전체에 '/' 명령 이름과 기억 명령 이름이 없다(AC-11).
-  assert.doesNotMatch(on, /(^|[\s(`'"])\/[a-z]|memory-(save|search|correct|exclude|delete)|model-status/);
-});
-// C36 F-5(AC-15, 결정 7): 모델 멈춤 중 브리핑은 Discord에 나가므로 자리 비움만 적는다. 원인(한도·인증·결제)과 '/' 이름은
-// 두 판 모두 없다. 결제는 jobs.wait_reason이 model_limit이고 멈춤 기록의 kind로만 가른다.
-const PAUSES = { rate_limit: 'model_limit', auth_expired: 'auth_expired', billing: 'model_limit' } as const;
-async function pausedJob(id: string, kind: keyof typeof PAUSES, type = 'chat') {
-  await database.db.query(`INSERT INTO events(id,provider,delivery_id,semantic_key,actor_id,scope,received_at,payload)
-    VALUES ($1,'discord',$1,$1,'fixture-owner','{}',0,'{}')`, [id]);
-  await database.db.query(`INSERT INTO jobs(id,event_id,type,owner_id,target,revision,budget,state,wait_reason,priority,available_at,created_at)
-    VALUES ($1,$1,$2,'fixture-owner','{}','{}','{}','waiting_user',$3,20,0,0)`, [id, type, PAUSES[kind]]);
-  await database.db.query(`INSERT INTO model_pauses(job_id,kind,retry_at,paused_at) VALUES ($1,$2,$3,0)`, [id, kind, kind === 'billing' ? null : 1]);
-}
-const CAUSE = /한도|인증 만료|인증 대기|결제|billing|rate.?limit|auth_expired/i;
-const SLASH = /(^|[\s(`'"])\/[a-z]/;
-for (const kind of Object.keys(PAUSES) as (keyof typeof PAUSES)[]) {
-  test(`C36 F-5 모델 멈춤(${kind}) 중 브리핑은 두 판 모두 원인·'/' 이름 없이 자리 비움만 적는다`, async () => {
-    await database.db.query("INSERT INTO controls VALUES ('scheduler','true')");
-    await pausedJob('fixture-paused-chat', kind);
-    await pausedJob('fixture-paused-task', kind, 'task');
-    const slash = scheduler();
-    await slash.ensure();
-    at(SLOT); assert.equal(await slash.tick(), 'enqueued');
-    const colleague = scheduler([], { config: { ...seoul, colleague: true } });
-    at(SLOT + DAY); assert.equal(await colleague.tick(), 'enqueued');
-    const [off, on] = (await briefings()).map(row => row.payload.content);
-    for (const content of [off!, on!]) {
-      assert.ok(content.includes('- 모델 호출: 자리 비움'), content);
-      assert.ok(content.includes('2건'), content);
-      assert.doesNotMatch(content, CAUSE);
-      assert.doesNotMatch(content, SLASH);
-      assert.doesNotMatch(content, /비상/);
-    }
-  });
-}
-test('C36 F-5 비상 정지는 모델 멈춤과 따로 지금처럼 보이고, 같이 있으면 원인 없이 자리 비움 줄이 따로 붙는다', async () => {
-  await database.db.query("INSERT INTO controls VALUES ('scheduler','true'),('scheduler_emergency','true')");
-  await pausedJob('fixture-paused', 'rate_limit');
-  const slash = scheduler();
-  await slash.ensure();
-  at(SLOT); assert.equal(await slash.tick(), 'enqueued');
-  const off = (await briefings())[0]!.payload.content;
-  assert.ok(off.includes(BRIEFING_TEXT.modelStopped.slash('비상 중지')), off);
-  assert.ok(off.includes('- 모델 호출: 자리 비움'), off);
-  assert.doesNotMatch(off, CAUSE);
-});
-// AC-17: 한도 경고로 PR 리뷰를 미루는 동안 대기열의 PR 리뷰 건수를 브리핑에 적는다. 미루지 않을 때는 줄이 없다.
-test('AC-17 리뷰를 미루는 동안 브리핑에 미룬 PR 리뷰 건수가 나오고, 미루지 않으면 그 줄이 없다', async () => {
-  const review = async (id: string, state: string) => {
-    await database.db.query(`INSERT INTO events(id,provider,delivery_id,semantic_key,actor_id,scope,received_at,payload)
-      VALUES ($1,'github',$1,$1,'fixture-owner','{}',0,'{}')`, [id]);
-    await database.db.query(`INSERT INTO jobs(id,event_id,type,owner_id,target,revision,budget,state,priority,available_at,created_at)
-      VALUES ($1,$1,'review','fixture-owner','{}','{}','{}',$2,20,0,0)`, [id, state]);
-  };
-  await review('fixture-review-1', 'queued');
-  await review('fixture-review-2', 'queued');
-  await review('fixture-review-3', 'succeeded');
-  const briefing = scheduler();
-  await briefing.ensure();
-  at(SLOT); assert.equal(await briefing.tick(), 'enqueued');
-  const none = (await briefings())[0]!.payload.content;
-  assert.ok(!none.includes(BRIEFING_TEXT.reviewsDeferred(2)), none);
-
-  await f.store.observeRateLimit({ event: { status: 'allowed_warning', resetsAt: Math.floor((SLOT + DAY + 3_600_000) / 1000) } }, null);
-  at(SLOT + DAY); assert.equal(await briefing.tick(), 'enqueued');
-  const deferred = (await briefings())[1]!.payload.content;
-  assert.ok(deferred.includes(BRIEFING_TEXT.reviewsDeferred(2)), deferred);
-});
-// AC-19: 등록된 구독 토큰마다 만료(발급 뒤 1년) 30일 전부터 계정 이름과 남은 날수가 나오고, 30일보다 많이 남으면 나오지 않는다.
-test('AC-19 토큰 만료 알림: 만료 30일 안의 구독 토큰마다 계정 이름과 남은 날수가 나오고 30일보다 많이 남으면 없다', async () => {
-  // SLOT은 2027-01-15T23:50:00Z다. 발급 뒤 1년이 만료다.
-  await recordAccount(database.db, 'soon', 'subscription', Date.UTC(2026, 1, 5));            // 만료 2027-02-05 00:00Z, 20일 10분
-  await recordAccount(database.db, 'edge', 'subscription', Date.UTC(2026, 1, 14, 23, 50));   // 만료 정확히 30일 뒤
-  await recordAccount(database.db, 'far', 'subscription', Date.UTC(2026, 1, 15));             // 30일 10분 뒤
-  await recordAccount(database.db, 'today', 'subscription', Date.UTC(2026, 0, 16, 3));        // 3시간 10분 뒤
-  await recordAccount(database.db, 'gone', 'subscription', Date.UTC(2026, 0, 10));            // 이미 만료
-  await recordAccount(database.db, 'credit', 'api', Date.UTC(2026, 0, 10));                   // API 크레딧은 만료일이 없다
-  const briefing = scheduler();
-  await briefing.ensure();
-  at(SLOT); assert.equal(await briefing.tick(), 'enqueued');
-  const content = (await briefings())[0]!.payload.content;
-  for (const line of ['- Claude 토큰(soon)이 20일 뒤 만료돼요.', '- Claude 토큰(edge)이 30일 뒤 만료돼요.',
-    '- Claude 토큰(today)이 하루 안에 만료돼요.', '- Claude 토큰(gone)이 만료됐어요. 새 토큰을 등록해 주세요.'])
-    assert.ok(content.includes(line), `${line}\n${content}`);
-  assert.doesNotMatch(content, /Claude 토큰\((far|credit)\)/);
-  // 하루 뒤에는 far도 30일 안으로 들어온다(29일 10분 → 29일).
-  at(SLOT + DAY); assert.equal(await briefing.tick(), 'enqueued');
-  assert.ok((await briefings())[1]!.payload.content.includes('- Claude 토큰(far)이 29일 뒤 만료돼요.'));
-});
-test('BRIEF-01 읽기 불가·오래된 관측은 미확인, 정상은 현재 관측일 때만, 복원 검증은 백업 성공과 구분', async () => {
-  let certificate: Observation | Error = new Error('read_failed');
-  const sources = [
-    source('backup', 'backup', async () => ({ observedAt: f.now() - 60_000, status: 'ok', summary: 'DB 백업 03:00 성공' })),
-    source('certificate', 'certificate', async () => { if (certificate instanceof Error) throw certificate; return certificate; }),
-    source('jobs', 'scheduled_job', async () => ({ observedAt: f.now() - 2 * 3_600_000, status: 'ok', summary: '예약 작업 정상' })),
-    source('malformed', 'scheduled_job', async () => ({ observedAt: f.now(), status: 'ok', summary: 42 }) as unknown as Observation),
-    source('fractional', 'scheduled_job', async () => ({ observedAt: f.now() - 0.5, status: 'ok', summary: '초 단위 소수 시각' })),
-  ];
-  const s = scheduler(sources); await s.ensure();
-  at(SLOT); await s.tick();
-  const first = (await briefings())[0]!.payload.content;
-  assert.match(first, /backup: 정상 · DB 백업 03:00 성공 · 관측 01-16 08:49 · 복원 검증 미확인\(백업 성공과 별개\)/);
-  assert.match(first, /certificate: 읽기 불가 · 마지막 정상 수집 없음 · 미확인/);
-  assert.match(first, /jobs: 오래된 관측\(관측 01-16 06:50\) · 현재 상태 미확인/);
-  assert.doesNotMatch(first, /jobs: 정상/);
-  assert.match(first, /malformed: 읽기 불가 · 마지막 정상 수집 없음 · 미확인/);
-  assert.match(first, /fractional: 읽기 불가 · 마지막 정상 수집 없음 · 미확인/);
-  assert.match(first, /- 작업 레인: 상태 미확인 · 실행 중 0건 · 질문 대기 0건 · 모델 대기 0건 · unknown 0건 · 도구 승인 대기: 지원 안 함/);
-  assert.doesNotMatch(first, /연결 전\(T18\)/);
-  certificate = { observedAt: SLOT + DAY - 1000, status: 'problem', summary: '14일 뒤 만료' };
-  at(SLOT + DAY); await s.tick();
-  assert.match((await briefings())[1]!.payload.content, /certificate: 확인 필요 · 14일 뒤 만료/);
-  certificate = new Error('read_failed');
-  at(SLOT + 2 * DAY); await s.tick();
-  assert.match((await briefings())[2]!.payload.content, /certificate: 읽기 불가 · 마지막 정상 수집 01-17 08:49 · 미확인/);
-  const empty = scheduler(); await database.db.query('DELETE FROM schedules'); await empty.ensure();
-  at(SLOT + 3 * DAY); await empty.tick();
-  const none = (await briefings())[3]!.payload.content;
-  assert.match(none, /백업·인증서·예약 작업: 연결된 조회 없음 · 미확인/);
-  assert.doesNotMatch(none, /정상 ·/);
 });
 test('BRIEF-01 전달 실패는 다음 브리핑에 알리고 실패한 회차를 다시 보내지 않음', async () => {
   const s = scheduler(); await s.ensure();
@@ -594,16 +468,10 @@ test('BRIEF-01 전달 실패는 다음 브리핑에 알리고 실패한 회차�
   await f.publisher.deliver();
   assert.equal((await briefings())[0]!.state, 'blocked');
   at(SLOT + DAY); assert.equal(await s.tick(), 'enqueued');
-  assert.ok((await briefings())[1]!.payload.content.includes(BRIEFING_TEXT.previousBlocked('01-16')));
+  assert.ok((await briefings())[1]!.payload.content.includes(BRIEFING_TEXT.previousBlocked('1월 16일')));
   await f.publisher.deliver(); await f.publisher.deliver();
   assert.equal(f.rest.messages.length, 1);
   assert.deepEqual((await briefings()).map(b => b.state), ['blocked', 'sent']);
-});
-test('BRIEF-01 기억 원장 재적용 전에는 브리핑의 기억 칸을 미확인으로 두고 나머지는 보냄', async () => {
-  const closed = new MemoryService(database.db, f.gate, ledger, documents, f.now);
-  const s = scheduler([], { memory: closed }); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'enqueued');
-  assert.match((await briefings())[0]!.payload.content, /삭제 원장 재적용 전이라 조회하지 않음 · 미확인/);
 });
 
 test('MEM-01 저장 제외는 이미 저장한 기억도 다음 접근부터 검색·브리핑에서 뺌', async () => {
@@ -633,28 +501,11 @@ test('BRIEF-01 알림 채널 설정이 바뀌면 다음 회차는 현재 정책�
   assert.equal((await rows('schedules'))[0]!.scope.channel, 'fixture-briefing-next');
   assert.ok((await rows('audit')).some(a => a.kind === 'briefing_target_updated'));
 });
-test('DATA-02 브리핑 작성 중 지운 기억은 큐에 들어가지 않고 다시 작성함', async () => {
-  const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() + 1 };
-  const gone = await memory.remember('fixture-owner', notifications, config('작성 중 지울 기억', due));
-  await memory.remember('fixture-owner', notifications, config('작성 중 남을 기억', due));
-  let deleted: Awaited<ReturnType<MemoryService['delete']>> | undefined;
-  const deleting = source('deleting', 'backup', async () => {
-    deleted ??= await memory.delete('fixture-owner', notifications, gone.id);
-    return { observedAt: f.now(), status: 'ok', summary: '백업 정상' };
-  });
-  const s = scheduler([deleting]); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'deferred');
-  assert.deepEqual([deleted!.status, deleted!.publishedCopies], ['deleted', 0]);
-  assert.equal((await briefings()).length, 0);
-  assert.equal(await s.tick(), 'enqueued');
-  const [row] = await briefings();
-  assert.doesNotMatch(row!.payload.content, /작성 중 지울 기억/); assert.match(row!.payload.content, /작성 중 남을 기억/);
-});
 test('DATA-02 게시자가 잡았지만 아직 보내지 않은 브리핑은 삭제 뒤 보내지 않음', async () => {
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() + 1 };
   const stored = await memory.remember('fixture-owner', notifications, config('잡힌 브리핑의 기억', due));
-  const s = scheduler(); await s.ensure();
-  at(SLOT); await s.tick();
+  await scheduler().ensure();
+  at(SLOT); await enqueueWithMemories(['잡힌 브리핑의 기억']);
   const claimed = (await f.store.claimDelivery())!;
   assert.equal(claimed.state, 'sending');
   const result = await memory.delete('fixture-owner', notifications, stored.id);
@@ -680,8 +531,8 @@ test('DATA-02 끊긴 조각이 있는 원장에 동시 append해도 확정된 �
 test('DATA-02 발송을 시작한 브리핑이 429로 대기열에 돌아와도 삭제 뒤에는 다시 보내지 않음', async () => {
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() + 1 };
   const stored = await memory.remember('fixture-owner', notifications, config('발송 중 지운 기억', due));
-  const s = scheduler(); await s.ensure();
-  at(SLOT); await s.tick();
+  await scheduler().ensure();
+  at(SLOT); await enqueueWithMemories(['발송 중 지운 기억']);
   const claimed = (await f.store.claimDelivery())!;
   assert.equal(await f.store.dispatchDelivery(claimed), 'dispatched');
   const result = await memory.delete('fixture-owner', notifications, stored.id);
@@ -730,30 +581,28 @@ test('DATA-02 [rev-t20 P1] 원장 디렉터리 fsync를 확인하지 못하면 �
     assert.equal((await rows('memories'))[0]!.status, 'deleted');
   } finally { await rm(ledgerDir, { recursive: true, force: true }); }
 });
-test('DATA-02 [rev-t20 P2-1] 큐에 넣은 브리핑 뒤 정정하면 옛 진술은 보내지 않고 새 진술로 다시 작성', async () => {
+test('DATA-02 [rev-t20 P2-1] 큐에 넣은 브리핑 뒤 정정하면 옛 진술은 보내지 않고 그 기억 없이 다시 작성', async () => {
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() };
   const old = await memory.remember('fixture-owner', notifications, config('정정 전 진술', due));
   const s = scheduler(); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'enqueued');
+  at(SLOT); await enqueueWithMemories(['정정 전 진술']);
   await memory.correct('fixture-owner', notifications, [old.id], config('정정 후 진술', { ...due, recheckAt: f.now() }), '문서 확인');
   await s.tick();
   for (let i = 0; i < 3; i++) await f.publisher.deliver();
   assert.equal(f.rest.messages.length, 1);
   assert.doesNotMatch(f.rest.messages[0]!.body.content, /정정 전 진술/);
-  assert.match(f.rest.messages[0]!.body.content, /정정 후 진술/);
 });
 test('DATA-02 [rev-t20 P2-1] 큐에 넣은 브리핑 뒤 출처를 저장 제외하면 그 기억은 보내지 않음', async () => {
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() };
   await memory.remember('fixture-owner', notifications, config('제외할 문서의 기억', { ...due, sources: [doc('excluded.md')] }));
   await memory.remember('fixture-owner', notifications, config('남길 문서의 기억', due));
   const s = scheduler(); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'enqueued');
+  at(SLOT); await enqueueWithMemories(['제외할 문서의 기억', '남길 문서의 기억']);
   await memory.exclude('fixture-owner', notifications, 'document:repo://allowed/excluded.md');
   await s.tick();
   for (let i = 0; i < 3; i++) await f.publisher.deliver();
   assert.equal(f.rest.messages.length, 1);
   assert.doesNotMatch(f.rest.messages[0]!.body.content, /제외할 문서의 기억/);
-  assert.match(f.rest.messages[0]!.body.content, /남길 문서의 기억/);
 });
 test('BRIEF-01 [rev-t20 P2-2] 재시작 때 보내지 못한 지난 회차는 막고 최신 한 건만 보냄', async () => {
   const s = scheduler(); await s.ensure();
@@ -763,8 +612,8 @@ test('BRIEF-01 [rev-t20 P2-2] 재시작 때 보내지 못한 지난 회차는 �
   assert.equal(await restarted.tick(), 'enqueued');
   for (let i = 0; i < 5; i++) await f.publisher.deliver();
   assert.equal(f.rest.messages.length, 1);
-  assert.match(f.rest.messages[0]!.body.content, /^\[일일 브리핑\] 2027-01-19/);
-  assert.match(f.rest.messages[0]!.body.content, /누락: 01-16, 01-17, 01-18/);
+  assert.match(f.rest.messages[0]!.body.content, /1월 16일, 1월 17일, 1월 18일 글은 보내지 못했어요/);
+  assert.equal((await briefings()).find(b => b.state === 'sent')!.idempotency_key, 'briefing:daily-briefing:2027-01-19');
   assert.equal((await briefings()).find(b => b.idempotency_key.endsWith('2027-01-16'))!.state, 'blocked');
 });
 test('BRIEF-01 [rev-t20 P2-2] 12시간 넘게 보내지 못한 회차는 다음 회차 전이라도 보내지 않음', async () => {
@@ -860,9 +709,9 @@ test('DATA-02 [rev-t20c P1] 삭제 전 백업 복원·최신 회차 대기 브�
     const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: g.now() };
     let service = new MemoryService(local.db, g.gate, fault.make(), documents, g.now); await service.open();
     const secret = await service.remember('fixture-owner', notifications, config('복원되면 안 될 비공개 기억', due));
-    await new BriefingScheduler(new Store(local.db, g.now), g.gate, service, [], seoul).ensure();
+    await new BriefingScheduler(new Store(local.db, g.now), g.gate, observing(), seoul).ensure();
     move(SLOT);
-    assert.equal(await new BriefingScheduler(new Store(local.db, g.now), g.gate, service, [], seoul).tick(), 'enqueued');
+    await enqueueWithMemories(['복원되면 안 될 비공개 기억'], local.db, g);
     await local.pg.close(); await cp(`${path}/db`, `${path}/backup`, { recursive: true });
     local = await localDatabase(`${path}/db`); g = await fixture(local.db); move(SLOT + 1000);
     service = new MemoryService(local.db, g.gate, fault.make(), documents, g.now); await service.open();
@@ -873,7 +722,7 @@ test('DATA-02 [rev-t20c P1] 삭제 전 백업 복원·최신 회차 대기 브�
     // 문서의 정상 기동 순서: 원장 재적용 → 예약 확인 → tick → 게시자.
     const restored = new MemoryService(local.db, g.gate, fault.make(), documents, g.now);
     assert.deepEqual(await restored.open(), { entries: 1, applied: 0 });
-    const s = new BriefingScheduler(new Store(local.db, g.now), g.gate, restored, [], seoul);
+    const s = new BriefingScheduler(new Store(local.db, g.now), g.gate, observing(), seoul);
     await s.ensure(); await s.tick();
     for (let i = 0; i < 3; i++) await g.publisher.deliver();
     assert.ok(g.rest.messages.every(m => !m.body.content.includes('복원되면 안 될 비공개 기억')));
@@ -907,7 +756,7 @@ test('DATA-02 [자체 G1] 원장 기록 실패로 삭제가 미완료여도 이�
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() };
   const stored = await memory.remember('fixture-owner', notifications, config('삭제 요청 중인 기억', due));
   const s = scheduler(); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'enqueued');
+  at(SLOT); await enqueueWithMemories(['삭제 요청 중인 기억']);
   ledger.appendFails = 'before';
   assert.equal((await memory.delete('fixture-owner', notifications, stored.id)).status, 'pending');
   await s.tick();
@@ -919,12 +768,11 @@ test('DATA-02 [자체 G2] 원장을 읽지 못해 기억 기능이 닫혀도 기
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() };
   await memory.remember('fixture-owner', notifications, config('원장 확인 전 숨길 기억', due));
   const s = scheduler(); await s.ensure();
-  at(SLOT); assert.equal(await s.tick(), 'enqueued');
+  at(SLOT); await enqueueWithMemories(['원장 확인 전 숨길 기억']);
   ledger.readFails = true;
   const closed = new MemoryService(database.db, f.gate, ledger, documents, f.now);
   await assert.rejects(closed.open(), /ledger_down/);
-  const restarted = scheduler([], { memory: closed });
-  await restarted.tick();
+  await scheduler().tick();
   for (let i = 0; i < 3; i++) await f.publisher.deliver();
   assert.ok(f.rest.messages.every(m => !m.body.content.includes('원장 확인 전 숨길 기억')));
 });
@@ -959,7 +807,7 @@ test('MEM-01 [rev-t20d P2] 충돌이 생긴 뒤 한쪽을 저장 제외하면 �
   assert.ok((await flags('82')).includes('conflict'));
 });
 // --- 접근 불가 기억이 앞을 채우는 검색과 다른 결정자의 결정 확인 회귀 시험 ---
-test('AUTH-02 [rev-pr8 P2-1] 서비스 권한을 철회한 기억이 앞을 채워도 검색·재확인 브리핑은 접근 가능한 기억을 돌려줌', async () => {
+test('AUTH-02 [rev-pr8 P2-1] 서비스 권한을 철회한 기억이 앞을 채워도 검색·재확인 목록은 접근 가능한 기억을 돌려줌', async () => {
   const due = (extra: Partial<MemoryInput>) => ({ access: ['fixture-notifications'], classification: 'safe_summary' as const, ...extra });
   f.policy.services = ['fixture-service', 'retired-service'];
   const base = f.now();
@@ -974,12 +822,6 @@ test('AUTH-02 [rev-pr8 P2-1] 서비스 권한을 철회한 기억이 앞을 채�
   const found = await memory.search('fixture-owner', notifications, '공지');
   const recheck = await memory.recheckDue('fixture-owner', notifications);
   assert.deepEqual([found.map(m => m.id), recheck.items.map(m => m.id), recheck.total], [[kept.id], [kept.id], 1]);
-  const s = scheduler();
-  assert.equal(await s.ensure(), 'enabled');
-  at(SLOT); await s.tick();
-  const [sent] = await briefings();
-  assert.ok(sent!.payload.content.includes('공지 백업 경로'));
-  assert.ok(!sent!.payload.content.includes('철회 서비스'));
 });
 test('AUTH-02 [rev-pr8 P2-1] guild가 바뀐 기억이 앞을 채워도 검색은 접근 가능한 기억을 돌려줌', async () => {
   const kept = await memory.remember('fixture-owner', thread, config('길드 무관 대시보드'));
@@ -1113,8 +955,7 @@ test('BRIEF-01 [T20 예약 해제] 다시 켜도 끈 회차는 보내지 않고 
   at(SLOT + DAY); assert.equal(await s.tick(), 'enqueued');
   await drain();
   assert.equal(f.rest.messages.length, 1);
-  assert.match(f.rest.messages[0]!.body.content, /^\[일일 브리핑\] 2027-01-17/);
-  assert.deepEqual((await briefings()).map(b => b.state), ['blocked', 'sent']);
+  assert.deepEqual((await briefings()).map(b => [b.idempotency_key.slice(-10), b.state]), [['2027-01-16', 'blocked'], ['2027-01-17', 'sent']]);
 });
 test('BRIEF-01 [T20 예약 해제] 작성 중에 예약을 끄면 큐에 넣지 않음', async () => {
   let toggled = false;

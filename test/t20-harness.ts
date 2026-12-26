@@ -93,7 +93,9 @@ export async function boot(db: Database, config: PublisherConfig, trace: Trace, 
     publisher = await startPublisher(config, { db, discord: rest, gatewayUrl: async () => ({ url: gw.url }),
       allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: '/nonexistent', caFile: null },
       ports: { app: 0, alerts: 0 }, idleMs: 20, identifySpacingMs: 250, registerDelaysMs: [0], heartbeatEveryMs: 60_000,
-      stopTimeoutMs: 3000, t20Backoff: () => 50, ledgerReopenMs: 100, memoryResumeMs: 100, briefingTickMs: 100,
+      stopTimeoutMs: 3000,
+      // 하루 글의 PR 원본은 공개 주소를 부른다. 시험은 바깥에 나가지 않는다.
+      send: async () => { throw new Error('fixture_offline'); }, t20Backoff: () => 50, ledgerReopenMs: 100, memoryResumeMs: 100, briefingTickMs: 100,
       log: (event, detail) => trace.push(event, detail), ...deps });
   } catch (error) { await gw.close(); throw error; }
   return { publisher, rest, gw, close: async () => { await publisher.stop(); await gw.close(); } };
@@ -132,8 +134,7 @@ export async function stageBriefing(db: Database, config: PublisherConfig, time:
   const store = new Store(db, () => clock);
   // 정책 확인 시각이 기동 시각이라 과거 시계로는 정책을 못 읽는다. 작성용으로만 확인 시각을 앞당긴다.
   const gate = PolicyGate.fixed({ ...config.policy, confirmedAt: 0 }, db, () => clock);
-  const memory = new MemoryService(db, gate, closedLedger, { check: async () => 'inaccessible' }, () => clock);
-  const scheduler = new BriefingScheduler(store, gate, memory, [], { time, timezone: 'UTC' });
+  const scheduler = new BriefingScheduler(store, gate, { observations: [], pulls: [] }, { time, timezone: 'UTC' });
   if (await scheduler.ensure() !== 'enabled') throw new Error('stage_ensure');
   clock = now - daysAgo * DAY - 300_000;
   if (await scheduler.tick() !== 'enqueued') throw new Error('stage_tick');
