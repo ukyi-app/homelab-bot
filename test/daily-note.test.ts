@@ -276,6 +276,11 @@ test('밤사이 경보: 조회한 창 밖의 시각이 하나라도 오면 풀�
   }
   const stale = span('fixture-internal-alert', 'warning', kst(2, 0), kst(3, 0)).map(series => ({ ...series, at: FROM - HOUR }));
   await assert.rejects(readNight([...heartbeat, ...stale]), /unexpected_metric/);
+  // 창 앞의 여유 안이어도, 한 질의의 길이보다 멀리 떨어진 표본들은 같은 질의의 답이 아니다.
+  await assert.rejects(readNight([...span('Watchdog', 'none', FROM + 20_000, SLOT - 20_000),
+    ...span('HomelabBotOutboxUnknown', 'warning', FROM - 50_000, FROM - 50_000)]), /unexpected_metric/);
+  await assert.rejects(readNight(span('Watchdog', 'none', FROM - 30_001, SLOT - 30_000)), /unexpected_metric/);
+  assert.deepEqual(await readNight(span('Watchdog', 'none', FROM - 30_000, SLOT - 30_000)), quietNight);
   // 저장소가 창을 30초 앞으로 옮겨 읽어도 늘 울리는 경보의 첫 표본은 이번 질의의 답이다.
   assert.deepEqual(await readNight(span('Watchdog', 'none', FROM - 30_000, SLOT - 45_000)), quietNight);
 });

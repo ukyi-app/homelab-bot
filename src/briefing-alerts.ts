@@ -34,10 +34,12 @@ const LEAD_MS = 60_000;
 // 할 일이 아닌 심각도. 심각도가 아예 없는 표본은 응답이 모자란 것으로 본다.
 const NOT_ALERTING: readonly string[] = ['none', 'info'];
 
+// 질의의 길이(초). 표본 검사도 이 값을 쓴다.
+const rangeSeconds = (from: number, to: number) => Math.ceil((to - from) / 1000);
 // tfirst_over_time·tlast_over_time은 MetricsQL이다. 창 안의 첫 표본과 마지막 표본의 시각(초)을 준다.
 export function alertsQuery(from: number, to: number): string {
   const edge = (name: string, pick: string, rollup: string) =>
-    `label_set(${pick}(${rollup}(ALERTS{alertstate="firing"}[${Math.ceil((to - from) / 1000)}s])) by (alertname,severity), "edge", "${name}")`;
+    `label_set(${pick}(${rollup}(ALERTS{alertstate="firing"}[${rangeSeconds(from, to)}s])) by (alertname,severity), "edge", "${name}")`;
   return `${edge('first', 'min', 'tfirst_over_time')} or ${edge('last', 'max', 'tlast_over_time')}`;
 }
 
@@ -47,17 +49,21 @@ export function alertSource(metrics: { series: SeriesReader; datasource: string 
     const spans = new Map<string, { name: string; first?: number; last?: number }>();
     // 창 밖의 시각은 이 질의에서 나올 수 없는 값이라, 그것으로 풀렸다고 말하지 않는다.
     const inWindow = (at: number) => pastTime(at, to) && at >= from - LEAD_MS;
+    let earliest = Infinity, latest = -Infinity;
     for (const { labels, value, at: answeredAt } of await metrics.series({ datasource: metrics.datasource, query: alertsQuery(from, to), from, to,
       signal: AbortSignal.timeout(ALERTS_TIMEOUT_MS) })) {
       const { alertname: name, severity, edge } = labels;
       const at = Math.round(value * 1000);
       if (!name || !severity || (edge !== 'first' && edge !== 'last') || !inWindow(at) || !inWindow(answeredAt)) throw new Error('unexpected_metric');
+      earliest = Math.min(earliest, at); latest = Math.max(latest, at);
       if (name !== HEARTBEAT && NOT_ALERTING.includes(severity)) continue;
       const key = JSON.stringify([name, severity]), span = spans.get(key) ?? { name };
       if (span[edge] !== undefined) throw new Error('unexpected_metric');
       span[edge] = at;
       spans.set(key, span);
     }
+    // 저장소가 창을 옮겨 읽어도 길이는 그대로다. 표본이 그보다 멀리 떨어져 있으면 한 번의 질의에서 나온 답이 아니다.
+    if (latest - earliest > rangeSeconds(from, to) * 1000) throw new Error('unexpected_metric');
     const alerts = new Map<string, { first: number; last: number }>();
     for (const { name, first, last } of spans.values()) {
       if (first === undefined || last === undefined || first > last) throw new Error('unexpected_metric');
