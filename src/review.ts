@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
+import { RepositoryBlocked, isWriteBlocked } from './blocked-repositories.js';
 import { DEFAULTS, Denied, PolicyUnavailable, WorkerRejected } from './contracts.js';
 import type { Job, Scope } from './contracts.js';
 import { CHAT_TASK_TEXT as T } from './chat-task-text.js';
@@ -420,12 +421,15 @@ export class ReviewRequests implements ReviewRequestPort {
     const refused = (reason: ReviewRequestRefusal) => ({ outcome: 'refused', reason }) as const;
     if (repository.split('/')[0]!.toLowerCase() !== REVIEW_REQUEST_ORGANIZATION) return refused('outside_organization');
     if (!REPO_NAME.test(repository)) return refused('not_found');
+    // 리뷰도 PR에 글을 쓰는 일이라 변경 PR과 같은 저장소를 막는다. 게시에서 반드시 거절되므로 PR을 읽고 모델을 돌리기 전에 답한다.
+    if (isWriteBlocked(repository, null)) return refused('write_blocked');
     let context: ReviewContext;
     try { context = await this.policy.current(); } catch (error) {
       if (error instanceof PolicyUnavailable) return refused('unavailable');
       throw error;
     }
     const listed = context.review.repositories.find(r => r.fullName.toLowerCase() === repository.toLowerCase());
+    if (listed && isWriteBlocked(listed.fullName, listed.id)) return refused('write_blocked');
     let repo: ReviewTarget, pr: PullRequest, comparison: string;
     try {
       const found = listed ?? await this.targets.repository(repository);
@@ -440,6 +444,7 @@ export class ReviewRequests implements ReviewRequestPort {
       comparison = context.review.comparison === 'base_head' ? pr.base.sha : Sha.parse(listed
         ? await this.reader.mergeBase(repo.fullName, pr.base.sha, pr.head.sha) : await this.targets.mergeBase(repo, pr.base.sha, pr.head.sha));
     } catch (error) {
+      if (error instanceof RepositoryBlocked) return refused('write_blocked');
       // 조회 실패면 모델 작업을 만들지 않는다. 원인은 답에 싣지 않는다.
       return refused(error instanceof GitHubError && error.status === 404 ? 'not_found' : 'unavailable');
     }

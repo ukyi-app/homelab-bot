@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { ArtifactManifestSchema, BranchNameSchema, ChangePathSchema, CommandIdSchema, RepoIdSchema, RevisionSchema, validateArtifactFiles } from './change-contracts.js';
 import type { ArtifactFile, ArtifactManifest } from './change-contracts.js';
 import { CiPolicySchema } from './change-ci-policy.js';
+import { repositoryKey } from './blocked-repositories.js';
 
 // 첫 blob 전의 전체 후보 검사다. 네트워크를 모른다. 입력은 고정 API base tree, 전체 결과 manifest, 변경 바이트, 정책이다.
 // Git 객체 SHA 계산도 여기 둔다. 게시 전에 T0·T1·H를 스스로 계산해 대조한다. 작업공간의 .git·모델이 준 SHA를 믿지 않는다.
@@ -56,7 +57,26 @@ const PROTECTED_NAMES = new Set(['agents.md', 'claude.md', 'codeowners', '.gitmo
   '.npmrc', '.pypirc', '.netrc', '.git-credentials', '.dockercfg', 'credentials', 'credentials.json', 'auth.json', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'kubeconfig']);
 const PROTECTED_NAME_PATTERNS = [/^\.gitleaks/, /^\.env(\.|$)/, /\.(pem|key|p12|pfx|jks|keystore)$/, /^service-account.*\.json$/, /^secrets?\.ya?ml$/];
 const fold = (path: string) => path.normalize('NFKC').toLowerCase();
-export function isProtectedPath(path: string): boolean {
+// 저장소마다 더하는 보호 경로다(소문자, 뿌리 기준). 디렉터리면 그 아래 전부, 파일이면 그 파일이다.
+// homelab은 올리브의 한계를 정하는 선언이 앱 선언과 한 저장소에 있어 경로로 가른다.
+// platform/root는 올리브 값이 다른 구성 요소의 값과 한 파일에 섞여 있어 디렉터리째 막는다.
+// 함정: 이름을 적은 경로만 막는다. homelab에 올리브의 한계를 정하는 폴더나 뿌리 설정 파일이 새로 생기면 여기에 더해야 한다.
+const REPOSITORY_PROTECTED_PATHS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['ukyi-app/homelab', Object.freeze([
+    ...['olive', 'olive-o10m', 'sandbox', 'root', 'bot-slot', 'external-secrets', 'charts', 'argocd', 'appsets', 'namespaces', 'observability', 'cnpg', 'cloudflared', 'tailscale'].map(name => `platform/${name}`),
+    'apps/homelab-bot', 'data/homelab-bot', 'infra', 'host', 'tools', 'cli',
+    'package.json', 'bun.lock', 'bunfig.toml', 'renovate.json', '.tool-versions', '.gitignore',
+  ])],
+]);
+// 저장소를 모르면(null) 모든 저장소의 목록으로 본다. 모른다는 이유로 좁아지지 않는다.
+const repositoryPaths = (repository: string | null): readonly string[] =>
+  repository === null ? [...REPOSITORY_PROTECTED_PATHS.values()].flat() : REPOSITORY_PROTECTED_PATHS.get(repositoryKey(repository)) ?? [];
+// 게시 전 검사, writer, 자체 리뷰가 모두 이 함수로 판정한다. repository를 필수로 받아 저장소 목록을 빠뜨린 호출이 컴파일되지 않게 한다.
+export function isProtectedPath(path: string, repository: string | null): boolean {
+  const folded = fold(path);
+  return isCommonProtected(path) || repositoryPaths(repository).some(item => folded === item || folded.startsWith(`${item}/`));
+}
+function isCommonProtected(path: string): boolean {
   const segments = fold(path).split('/');
   const name = segments.at(-1)!;
   return segments.some(segment => PROTECTED_DIRS.has(segment)) || PROTECTED_NAMES.has(name) || PROTECTED_NAME_PATTERNS.some(pattern => pattern.test(name));
@@ -101,7 +121,7 @@ export function compilePathPolicy(allowedGlobs: readonly string[], deniedGlobs: 
   if (allowed.includes(null) || denied.includes(null)) return { ok: false, reason: 'policy_glob_invalid' };
   const rules = allowed as CompiledRule[];
   // 공통 거부와 겹치는 허용은 설정 실수다. 조용히 무시하지 않는다.
-  if (rules.some(rule => isProtectedPath(rule.kind === 'exact' ? rule.path : rule.prefix))) return { ok: false, reason: 'policy_glob_invalid' };
+  if (rules.some(rule => isCommonProtected(rule.kind === 'exact' ? rule.path : rule.prefix))) return { ok: false, reason: 'policy_glob_invalid' };
   return { ok: true, policy: { allowed: rules, denied: denied as CompiledRule[] } };
 }
 // 허용은 글자 그대로, 금지는 접어서 비교한다. 대소문자를 안 가리는 파일 시스템에서 같은 파일이면 금지가 이겨야 한다.
@@ -109,9 +129,9 @@ const deniedMatches = (rule: CompiledRule, path: string) => rule.kind === 'exact
 export const pathAllowed = (policy: CompiledPathPolicy, path: string): boolean =>
   policy.allowed.some(rule => matches(rule, path)) && !policy.denied.some(rule => deniedMatches(rule, path));
 // task 계약의 allowedPaths·forbiddenPaths로 내린다. 게시 서버의 최종 검사가 원래 의미로 다시 본다.
-export function taskPathRules(policy: CompiledPathPolicy): { allowedPaths: string[]; forbiddenPaths: string[] } {
+export function taskPathRules(policy: CompiledPathPolicy, repository: string): { allowedPaths: string[]; forbiddenPaths: string[] } {
   return { allowedPaths: policy.allowed.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix),
-    forbiddenPaths: [...policy.denied.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix), ...COMMON_DENY_SUMMARY] };
+    forbiddenPaths: [...policy.denied.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix), ...COMMON_DENY_SUMMARY, ...repositoryPaths(repository)] };
 }
 
 // RUNTIME_POLICIES의 change.repositories 한 항목이다. B5가 policy.ts에서 이 스키마로 읽는다.
@@ -152,7 +172,7 @@ const GENERAL_MODES = new Set(['100644', '100755']);
 const byBytes = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 // 전체를 먼저 판정하고 계획을 하나 돌려준다. 호출자는 이 계획으로만 blob·tree를 보낸다. 앞 파일만 올리고 뒤에서 멈추는 경로가 없다.
-export function inspectCandidate(input: { base: BaseTreeSnapshot; manifest: ArtifactManifest; files: readonly ArtifactFile[]; policies: readonly CompiledPathPolicy[] }): InspectResult {
+export function inspectCandidate(input: { repository: string; base: BaseTreeSnapshot; manifest: ArtifactManifest; files: readonly ArtifactFile[]; policies: readonly CompiledPathPolicy[] }): InspectResult {
   const { base, files, policies } = input;
   const parsed = ArtifactManifestSchema.safeParse(input.manifest);
   if (!parsed.success) return { ok: false, reason: 'manifest_invalid' };
@@ -208,7 +228,7 @@ export function inspectCandidate(input: { base: BaseTreeSnapshot; manifest: Arti
     if ((folded.get(name)?.length ?? 0) > 1 || foldedParents.has(name) || parentsOf(name).some(parent => folded.has(parent))) return { ok: false, reason: 'path_collision', path: entry.path };
   }
   // rename은 deleted+added로 나타나 두 쪽이 모두 여기를 지난다. 보호 판정이 허용 목록보다 먼저다.
-  for (const entry of changed) if (isProtectedPath(entry.path)) return { ok: false, reason: 'protected_path', path: entry.path };
+  for (const entry of changed) if (isProtectedPath(entry.path, input.repository)) return { ok: false, reason: 'protected_path', path: entry.path };
   for (const entry of changed) {
     if (!policies.every(policy => pathAllowed(policy, entry.path))) return { ok: false, reason: 'path_not_allowed', path: entry.path };
   }

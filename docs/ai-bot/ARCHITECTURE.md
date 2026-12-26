@@ -1938,11 +1938,15 @@ requested → admitted → authoring → snapshot_ready → verifying → review
 
 writer의 `PATCH git/refs`는 위의 변경 브랜치 fast-forward 한 줄뿐이고(C26) 강제 갱신은 없다. `PATCH pulls`는 없다. 병합·`/merges`·dispatch·update-branch·GraphQL·리뷰 API·DELETE도 없다. PR 리뷰 읽기와 안내 리뷰 게시는 writer가 아니라 리뷰 App(`github-review-io.ts`)이 한다(§6 리뷰 행). `github-app.ts`의 리뷰 allowlist와 writer는 `TokenResponse`·`grantedExactly`만 공유한다.
 
+**쓰지 않는 저장소.** 목록과 비교는 `src/blocked-repositories.ts` 한 곳에 있다. 이름과 GitHub 저장소 ID 가운데 하나만 맞아도 막는다. 그래서 이름을 바꾸거나 같은 이름으로 다시 만들어도 막힌다. writer는 토큰 발급·쓰기·읽기 앞의 `resolve`에서 `repository_denied`로 끝내고, 변경 저장소 정책도 없는 것으로 답해 접수에서 닫는다. 리뷰 App은 자동 리뷰와 안내 리뷰 게시를 막고, 말로 한 리뷰 요청은 PR을 읽기 전에 거절한다. 읽기는 막지 않는다. 정책이 그 저장소를 허용해도 막는다. 정책에 ID가 있으면 토큰을 받기 전에 막는다. 정책 목록 밖의 리뷰 요청은 토큰 응답에서야 ID를 알므로, 요청한 이름이 목록에 없고 ID만 맞으면 메타데이터 읽기 토큰이 한 번 발급되고 쓰지 않은 채 버려진다. 토큰 응답의 이름·ID 짝이 정책과 다르면 두 App 모두 그 토큰을 쓰지 않는다.
+
 **토큰.** contents `{contents:'write'}`, PR `{contents:'read',pull_requests:'write'}` 두 종류다. 캐시 키는 change ID·generation·저장소·설치·scope이고 closure 안에만 있다. 만료 5분 전부터 새로 받는다. 쓰기 토큰은 첫 쓰기 때 발급하므로 공개 검사가 끝나기 전에는 존재하지 않는다. mutation은 401이어도 다시 보내지 않는다.
 
 **선행 읽기는 자격이 없다.** `preflight`는 토큰 경로에 닿지 못하는 익명 GET이다. 그래서 "모든 공개 검사 뒤 토큰 발급"이 구조로 지켜진다. 함정 셋: 대상이 공개 저장소여야 하고(비공개면 404로 닫힌다), 익명 호출 한도가 IP당 시간 60회이며(넘으면 공개 효과 없이 미룬다), 익명 응답은 짧게 캐시될 수 있다. 캐시 때문에 첫 blob 전 base 대조는 방금 움직인 base를 놓칠 수 있고, 그 경우에도 ref 전·PR 전후의 PR 토큰 읽기가 잡는다.
 
 **정책 컴파일.** `compilePathPolicy`가 한 곳에서 glob을 컴파일한다. 받는 모양은 `디렉터리/**`(그 아래 전부, 디렉터리 자체는 아님)와 정확한 파일 경로 둘뿐이고, `*`·`?`·`{}`·`[]`·`!`, `**` 단독, 공통 거부와 겹치는 허용은 컴파일 실패다. 허용은 글자 그대로, 금지와 공통 거부는 NFKC·소문자로 접어 비교한다. 작업 정책은 prefix 비교라 뜻이 달라, `taskPathRules`가 `src/**`→`src`로 내리고 최종 판정은 게시 서버가 원래 의미로 다시 한다. 저장소 정책과 brief 규칙을 교차 적용한다.
+
+**보호 경로.** 게시 전 검사, writer, 자체 리뷰가 모두 `isProtectedPath` 하나로 판정한다. 어느 저장소에나 적용하는 공통 거부에 저장소별 보호 경로(`REPOSITORY_PROTECTED_PATHS`, 디렉터리와 뿌리 파일)를 더한다. 목록에 이름을 적은 경로만 막으므로, 그 저장소에 새로 생긴 폴더는 목록에 더해야 보호된다. 저장소를 모르면 모든 저장소의 목록을 적용한다. 공통 거부와 겹치는 허용은 컴파일 실패지만, 저장소별 경로와 겹치는 허용(`platform/**` 등)은 컴파일되고 그 안의 변경만 `protected_path`로 막힌다.
 
 **첫 blob 전 검사 순서.** 정책·승인·artifact 대조(네트워크 없음) → base head = B → commit B의 tree = T0 → T0 잎 읽기 → `inspectCandidate` → `scanPublicPayload` → CI 판정 → 브랜치 head 대조. `inspectCandidate`는 T0 잎을 다시 해시해 빠진 잎이 없음을 입증하고, manifest의 kind를 T0와 대조하고, T1을 계산하고, 경로 비정규·충돌을 거부한 뒤 보호 경로와 허용 목록을 보고 바이트를 대조한다. 결과로 나온 계획으로만 blob·tree를 보낸다.
 

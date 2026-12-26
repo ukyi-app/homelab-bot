@@ -82,6 +82,17 @@ test('T19 B3 게시: 전체 검사가 첫 blob 전에 끝난다. 허용 파일 �
   }
 });
 
+test('게시: homelab의 보호 디렉터리는 저장소 정책과 승인 문구가 허용해도 첫 쓰기 전에 막힌다', async () => {
+  const { env, close } = await setup();
+  try {
+    env.github.repoFullName = 'ukyi-app/homelab';
+    env.policy.current = { ...env.policy.current!, fullName: 'ukyi-app/homelab', allowedPaths: ['src/**', 'infra/**'] };
+    const key = await env.approve([{ path: 'src/a.ts', kind: 'modified' }, { path: 'infra/github/rulesets.tf', kind: 'added' }], { brief: { allowedPaths: ['src/**', 'infra/**'] } });
+    assert.deepEqual(await env.publisher.publish(key), { kind: 'blocked', reason: 'protected_path' });
+    noWrites(env);
+  } finally { await close(); }
+});
+
 test('T19 B3 게시: 선행 읽기는 자격 없이 끝나고 토큰 발급은 그 뒤다', async () => {
   const { env, close } = await setup();
   try {

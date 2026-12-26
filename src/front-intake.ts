@@ -1,6 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
-import { ALIVE_TEXT, PlainLookup, plainLookup } from './plain-lookup.js';
+import { waitingInputs } from './front-input-jobs.js';
+import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
 import type { ReadAdapter } from './read.js';
@@ -77,6 +78,8 @@ export function mentionCall(input: Pick<EventInput, 'mention' | 'replyTo' | 'bot
   if (!bot) return false;
   return !hasMention(input.text, bot) || hasMention(outsideRenderedQuotes(input.text), bot);
 }
+// 다른 글을 가리키는 글인지(누구의 글에든 단 답장, 인용).
+const pointsElsewhere = (input: Pick<EventInput, 'reply'>, quoted: readonly string[]): boolean => quoted.length > 0 || input.reply === true;
 // 호출 판정의 인용은 Discord가 인용으로 그리는 줄(줄 머리 `> `, `>>> `부터 글 끝, 띄어쓰기 필수)만이다. 띄어쓰기 없는 `>` 줄은
 // 화면에 일반 글로 보여 그 줄의 멘션은 부름이다. 요청 글 분리(splitQuotes)는 그 줄도 자료로 내리는 보수적 규칙을 그대로 쓴다.
 function outsideRenderedQuotes(text: string): string {
@@ -134,7 +137,7 @@ export class FrontIntake {
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }
-    // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절 말고는 조회도 하지 않고 고정 안내 한 줄이다.
+    // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절과 하는 일을 묻는 말(status) 말고는 조회도 하지 않고 고정 안내 한 줄이다.
     // 원장을 읽지 못해도 닫힌 쪽으로 보지만, 정지가 적힌 것은 아니라 정지 문구 대신 일반 "받을 수 없음"으로 답하고 로그를 남긴다.
     // 기록이 없거나 마지막 정지가 풀렸으면 원장이 없던 때와 같다.
     const ledger = action ? undefined : await readStopLedger(this.store.db);
@@ -142,9 +145,11 @@ export class FrontIntake {
     // 값·원문은 싣지 않는다. 실제 정지와 읽기 실패를 관리자가 가를 유일한 신호다.
     if (closed === 'unreadable') this.log('stop_ledger_unreadable');
     // 관리 요청이 먼저다. 조회 표는 인용 밖 요청 글만 본다.
-    const lookup = action || closed ? undefined : plainLookup(request);
+    const asked = action ? undefined : plainLookup(request);
+    // 하는 일을 묻는 말은 접수가 닫혀도 답한다. 다른 글을 가리키면 그 글에 대한 물음일 수 있어 보통 말로 넘긴다.
+    const lookup = asked && (asked.view === 'status' ? !pointsElsewhere(input, quoted) : !closed) ? asked : undefined;
     // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
-    const answer = lookup && await this.answer(input.actor, input.scope, lookup);
+    const answer = lookup && await this.answer(input.actor, input.scope, lookup, closed);
     const reply = answer && !('unanswered' in answer) ? answer : undefined;
     const alertOf = input.scope.kind === 'thread' ? this.alertOf : undefined;
     const context = [...(alertOf ? [{ kind: 'alert' as const, read: () => alertOf(input.scope) }] : []),
@@ -158,16 +163,17 @@ export class FrontIntake {
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
-      payload: { kind: 'message', channel: input.scope.channel, content: action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : closed ? FRONT_TEXT.unavailable : submitted ? FRONT_TEXT.accepted : reply?.content ?? FRONT_TEXT.unavailable,
+      payload: { kind: 'message', channel: input.scope.channel, content: reply?.content ?? (action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : submitted ? FRONT_TEXT.accepted : FRONT_TEXT.unavailable),
         classification: 'safe_summary', replyTo: input.id } });
     if (action) return { outcome: 'admin_refused', action, request, quoted };
-    if (closed) return { outcome: 'intake_closed', reason: closed, request, quoted };
+    if (closed && !lookup) return { outcome: 'intake_closed', reason: closed, request, quoted };
     if (submitted) return { outcome: 'submitted', request, quoted };
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
   }
   // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).
   // 살아 있는지는 외부 조회가 없어 기한과 상관없이 바로 답한다. 정지 원장은 부른 쪽이 먼저 봤다.
-  private async answer(actor: string, scope: Scope, lookup: Lookup): Promise<LookupAnswer> {
+  private async answer(actor: string, scope: Scope, lookup: Lookup, closed?: 'stopped' | 'unreadable'): Promise<LookupAnswer> {
+    if (lookup.view === 'status') return { content: await this.status(actor, scope, closed), services: [] };
     if (!lookup.target) return { content: ALIVE_TEXT[this.olive?.intake() ?? 'off'], services: [] };
     const cutoff = this.cutoff;
     if (!cutoff) return this.lookups.answer(actor, scope, lookup.target);
@@ -182,5 +188,17 @@ export class FrontIntake {
     });
     try { return await Promise.race([pending, stopping]); }
     finally { cutoff.removeEventListener('abort', onAbort); }
+  }
+  // 부탁을 받을 수 없는 상태면 그 까닭을 앞에 둔다. 기록을 읽지 못한 것을 "없음"으로 답하지 않는다.
+  private async status(actor: string, scope: Scope, closed?: 'stopped' | 'unreadable'): Promise<string> {
+    const intake = this.olive?.intake() ?? 'off';
+    const lead = closed === 'stopped' ? FRONT_TEXT.stopped : closed ? FRONT_TEXT.unavailable : intake === 'open' ? undefined : ALIVE_TEXT[intake];
+    let body: string;
+    try { body = statusText(await waitingInputs(this.store.db, { actorId: actor, channelId: scope.channel }, this.store.now())); }
+    catch (error) {
+      this.log('front_status_unreadable', { error: error instanceof Error ? error.name : 'unknown' });
+      body = STATUS_UNREADABLE;
+    }
+    return lead ? `${lead} ${body}` : body;
   }
 }

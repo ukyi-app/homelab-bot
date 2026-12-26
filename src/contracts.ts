@@ -38,6 +38,8 @@ export interface EventInput {
   botUser?: string;
   // owner가 답장한 봇 자신의 글 ID. 참조 글 작성자가 봇일 때만 채운다. 본문은 outbox의 게시 확정 본문에서 읽는다.
   replyTo?: string;
+  // Discord의 답장 기능으로 쓴 글. 답장 상대가 누구든, 참조 글이 지워졌거나 빠졌어도 참이다(replyTo는 봇 글일 때만 있다).
+  reply?: true;
 }
 export interface Job {
   id: string; event_id: string; conversation_id: string; type: 'chat' | 'task' | 'read';
