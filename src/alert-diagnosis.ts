@@ -238,8 +238,9 @@ export class AlertDiagnosis {
     if (!claimed) return false;
     const records = storedAlerts(claimed.alerts);
     if (!records) return this.#settle(pinned, 'malformed');
-    const submitted = await desk.submit({ messageId: pinned.message_id!, actorId, scope, source: 'alert', request: ALERT_DIAGNOSIS_REQUEST,
-      quoted: records.map(alertRecordText), stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0 });
+    // 경보는 관리자가 옮겨 온 글이 아니라 현관의 기록이라 quoted로 넘기지 않는다. 어느 칸에 담을지는 접수대가 입력의 판에 맞춰 정한다.
+    const submitted = await desk.submit({ messageId: pinned.message_id!, actorId, scope, source: 'alert', request: ALERT_DIAGNOSIS_REQUEST, quoted: [],
+      context: records.map(record => ({ kind: 'alert', read: async () => alertRecordText(record) })), stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0 });
     if (submitted === 'accepted') return this.#settle(pinned, null);
     // 접수대가 받지 않았다고 답했다. 표시를 이번에 세웠을 때만 되돌린다: 앞선 시도가 남긴 표시라면 그 입력이 들어갔는지 여전히 모른다.
     if (!pinned.sending) await db.query("UPDATE alert_diagnoses SET sending = false WHERE korea_day = $1 AND seq = $2 AND state = 'reserved'", [pinned.korea_day, pinned.seq]);

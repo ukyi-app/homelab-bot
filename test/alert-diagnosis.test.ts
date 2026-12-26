@@ -15,6 +15,7 @@ import { inputBody, inputByMessage } from '../src/front-input-jobs.js';
 import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
+import type { FrontRawBytesVersion } from '../src/front-raw-bytes.js';
 import { parseInputSubmit } from '../src/olive-control-inputs.js';
 import { commitRelease, commitStop, prepareRelease, prepareStop } from '../src/stop-ledger.js';
 import { Store } from '../src/store.js';
@@ -47,7 +48,7 @@ function group(name: string, { severity = 'critical', namespace, status = 'firin
 }
 
 type Log = { event: string; fields?: Record<string, unknown> };
-async function parts(db: Database, options: { diagnose?: boolean; start?: number } = {}) {
+async function parts(db: Database, options: { diagnose?: boolean; start?: number; version?: FrontRawBytesVersion } = {}) {
   const f = await fixture(db, { start: options.start ?? START });
   const logs: Log[] = [];
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
@@ -62,7 +63,7 @@ async function parts(db: Database, options: { diagnose?: boolean; start?: number
   // 봇 프로세스 하나. 다시 부르면 같은 DB와 Discord에 새로 뜬 봇이다.
   const bot = async () => {
     const store = new Store(db, f.now);
-    const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
+    const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 1, clearInterval: () => {} }, options.version);
     desk.attach({ agreed: () => link.agreed, kickInputs: () => {} });
     desk.start();
     for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
@@ -88,7 +89,7 @@ async function parts(db: Database, options: { diagnose?: boolean; start?: number
   });
   return { notices, db, f, logs, link, puts, bot, rows, inputs, seats, names, results, lines };
 }
-async function setup(options: { diagnose?: boolean; start?: number } = {}) {
+async function setup(options: { diagnose?: boolean; start?: number; version?: FrontRawBytesVersion } = {}) {
   const { db, pg } = await localDatabase();
   opened.push(pg);
   const h = await parts(db, options);
@@ -122,6 +123,19 @@ test('심각 경보가 울리면 그 경보 글에 달릴 감독 입력 하나�
   // 스레드에는 경보 글뿐이다. "부탁을 받았어요" 같은 안내는 관리자의 말에만 단다.
   assert.deepEqual(h.lines(), ['AdGuardDown 경보가 울렸어요. (심각, 네임스페이스 dns)']);
   assert.deepEqual(await h.seats(), [{ korea_day: koreaDay(START), seq: 1, state: 'submitted', reason: null }]);
+});
+
+test('입력의 판: 자동 진단의 경보 기록은 판 1이면 quoted, 판 2면 record에 울린 차례대로 들고, 판을 주지 않으면 판 1이다', async () => {
+  const records = `["${RECORD}\\n경보 12-24 21:30 울림: AdGuardDown, 심각","${RECORD}\\n경보 12-24 21:31 울림: CloudflaredTunnelDown, 심각, 네임스페이스 edge"]`;
+  for (const [version, bytes] of [[undefined, `{"v":1,"request":"${ALERT_DIAGNOSIS_REQUEST}","quoted":${records}}`], [1, `{"v":1,"request":"${ALERT_DIAGNOSIS_REQUEST}","quoted":${records}}`],
+    [2, `{"v":2,"request":"${ALERT_DIAGNOSIS_REQUEST}","quoted":[],"record":${records}}`]] as const) {
+    const h = await setup(version && { version });
+    await h.now().ingress.receive(group('AdGuardDown'));
+    h.f.advance(MINUTE);
+    await h.now().ingress.receive(group('CloudflaredTunnelDown', { namespace: 'edge' }));
+    await h.now().pump();
+    assert.deepEqual(h.puts, [bytes], String(version));
+  }
 });
 
 test('경고, 풀림, 되풀이 알림, post 스위치에서는 진단이 없고 자리도 쓰지 않는다', async () => {
@@ -500,10 +514,11 @@ test('접수대에 건네는 중이거나 건넨 뒤 결과를 모르면 싣지 
   await h.now().ingress.receive(group('AdGuardDown'));
   await h.now().post();
   const stored = async () => JSON.stringify((await h.rows<{ alerts: unknown }>('SELECT alerts FROM alert_diagnoses'))[0]!.alerts);
-  const sent: string[][] = [];
+  const sent: unknown[][] = [];
   // 건네는 사이에 다른 경보가 오고, 그 시도는 결과를 모른 채 끝난다.
   const dying = new AlertDiagnosis({ db: h.db, gate: h.f.gate, store: h.now().store, now: h.f.now, log: () => {}, desk: { submit: async message => {
-    sent.push([...message.quoted]);
+    assert.deepEqual(message.quoted, []);
+    sent.push(await Promise.all(message.context!.map(source => source.read(new AbortController().signal))));
     await h.now().ingress.receive(group('CloudflaredTunnelDown'));
     throw new Error('connection_lost');
   } } });
