@@ -415,15 +415,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       catch (error) { log('recovery_guard_failed', errorInfo(error)); await pause(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))); }
     }
   };
-  let leftCards = config.frontApproval !== true;
   const barrier = async () => {
     for (let attempt = 0; !stop.signal.aborted; attempt++) {
-      try {
-        // 꺼진 봇은 기동마다 한 번, 첫 말을 받기 전에 켜져 있을 때 남은 확인 카드를 닫는다. 열린 카드가 없으면 쓰는 행이 없다.
-        if (leftCards) { const closed = await closeLeftCards(deps.db, now()); leftCards = false; if (closed) log('front_approval_left_cards', { closed }); }
-        log('recovery_barrier', { conversations: await recovery.barrier() });
-        return;
-      }
+      try { log('recovery_barrier', { conversations: await recovery.barrier() }); return; }
       catch (error) { log('recovery_barrier_failed', errorInfo(error)); await pause(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))); }
     }
   };
@@ -745,7 +739,21 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const purged = await external.links.purge();
     if (purged.events || purged.connections) log('external_task_purged', purged);
   });
-  gateway.start();
+  // 확인 카드를 끈 봇은 켜져 있을 때 남은 카드를 닫은 뒤에만 Discord에 붙는다. 끈 봇은 무시한 말을 적어 두지 않으므로, 카드를 남긴 채 말을 받으면
+  // 다시 켠 봇이 그 말을 처음 온 것으로 본다. 닫지 못하면 붙지 않고 다시 하며, 그사이 종료되면 붙지 않고 끝난다. 열린 카드가 없으면 쓰는 행이 없다.
+  const connect = async () => {
+    for (let attempt = 0; config.frontApproval !== true && !stop.signal.aborted; attempt++) {
+      try {
+        const closed = await closeLeftCards(deps.db, now());
+        if (closed) log('front_approval_left_cards', { closed });
+        break;
+      }
+      catch (error) { log('front_approval_left_cards_failed', errorInfo(error)); await pause(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))); }
+    }
+    if (!stop.signal.aborted) gateway.start();
+  };
+  // 기다리지 않는다. 닫기를 다시 하는 동안에도 경보·webhook 수신과 /readyz는 열려 있다.
+  loops.push(connect());
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).

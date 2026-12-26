@@ -182,7 +182,7 @@ async function closeCard(db: Db, cardJobId: string, reason: CardBlock | 'deleted
   await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = $2, settled_at = $3 WHERE card_job_id = $1 AND state IN ('waiting','approved')", [cardJobId, reason, now]);
 }
 
-// 꺼진 봇이 말을 받기 전에 부른다. 꺼진 봇은 카드의 낱말을 적지 않으므로, 그 글이 다시 켠 뒤 또 들어와도 승인할 카드가 없게 남은 카드를 닫는다.
+// 꺼진 봇이 Discord에 붙기 전에 부른다. 꺼진 봇은 카드의 낱말을 적지 않으므로, 그 글이 다시 켠 뒤 또 들어와도 승인할 카드가 없게 남은 카드를 닫는다.
 export async function closeLeftCards(db: Db, now: number): Promise<number> {
   return (await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = 'switched_off', settled_at = $1 WHERE state IN ('waiting','approved') RETURNING card_job_id", [now])).rows.length;
 }
