@@ -261,6 +261,23 @@ test('작업자 목록: 허용 범위와 겹치는 보호 경로만 한 번씩 �
   assert.equal(forbiddenFor(['src/**'], numbered('src', 64)).length, 64);
 });
 
+test('작업자 목록: 상위 경로가 이미 막는 하위 경로는 싣지도 세지도 않는다', () => {
+  const roots = (dir: string, count: number) => Array.from({ length: count }, (_, i) => `${dir}/private${i}`);
+  const platform = HOMELAB_DIRS.filter(dir => dir.startsWith('platform/'));
+  // 정책의 폴더가 보호 경로 14개를 덮는다. 덮인 것까지 세면 65개와 78개다.
+  assert.deepEqual(forbiddenFor(['docs/**', 'platform/**'], ['platform/**', ...numbered('docs', 50)]), ['platform', ...roots('docs', 50)]);
+  assert.equal(forbiddenFor(['docs/**', 'platform/**'], ['platform/**', ...numbered('docs', 63)]).length, 64);
+  // 보호 폴더가 정책의 파일을 덮는다. 덮인 것까지 세면 65개다.
+  const reverse = forbiddenFor(['platform/**'], ['platform/olive/values.yaml', ...numbered('platform', 50)]);
+  assert.deepEqual([...reverse].sort(), [...roots('platform', 50), ...platform].sort());
+  assert.equal(reverse.length, 64);
+  // 적은 순서와 깊이에 상관없이 가장 위만 남는다.
+  assert.deepEqual(forbiddenFor(['docs/**'], ['docs/a/b/c.md', 'docs/a/**', 'docs/a/b/**', 'docs/z.md']), ['docs/a', 'docs/z.md']);
+  // 작업자는 이름의 앞부분만 같은 이웃과 대소문자가 다른 경로를 막지 않으므로 빼면 열린다.
+  assert.deepEqual(forbiddenFor(['docs/**'], ['docs/a/**', 'docs/ab/**', 'docs/a.md', 'docs/A/x.md']), ['docs/a', 'docs/ab', 'docs/a.md', 'docs/A/x.md']);
+  assert.deepEqual([...forbiddenFor(['platform/**'], ['PLATFORM/**'])].sort(), ['PLATFORM', ...platform].sort());
+});
+
 test('작업자 목록: 줄여도 상한을 넘으면 정책을 읽을 때 까닭과 함께 거절한다', () => {
   const load = (deniedPaths: string[]) => loadRuntimePolicy(JSON.stringify({ revision: 'r', owner: 'o', guild: 'g', conversationChannel: 'c', notificationChannel: 'n', dmEnabled: false, services: [],
     change: { repositories: [repositoryPolicy(), { ...repositoryPolicy(), repoId: 4343, fullName: HOMELAB, allowedPaths: ['platform/**'], deniedPaths }] } }), 1);
@@ -268,7 +285,9 @@ test('작업자 목록: 줄여도 상한을 넘으면 정책을 읽을 때 까�
   const room = 64 - inside;
   const fits = load([...numbered('platform', room), 'platform/olive/**']).change!.repositories[1]!;
   assert.equal(TaskProjectSchema.parse(changeTaskProject(fits, 'r1')).forbiddenPaths.length, 64);
-  assert.throws(() => load(numbered('platform', room + 1)), { message: 'runtime_policies_invalid: change.repositories.1.deniedPaths.over_worker_limit_with_protected' });
+  const over = { message: 'runtime_policies_invalid: change.repositories.1.deniedPaths.over_worker_limit_with_protected' };
+  assert.throws(() => load(numbered('platform', room + 1)), over);
+  assert.throws(() => load(['platform/olive/values.yaml', ...numbered('platform', room + 1)]), over, '덮인 파일을 빼도 65개다');
 });
 
 test('게시 전 검사: 허용 범위 밖이라 작업자 목록에서 빠진 보호 경로도 모두 protected_path로 거절한다', () => {

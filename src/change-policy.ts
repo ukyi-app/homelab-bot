@@ -4,7 +4,7 @@ import { ArtifactManifestSchema, BranchNameSchema, ChangePathSchema, CommandIdSc
 import type { ArtifactFile, ArtifactManifest } from './change-contracts.js';
 import { CiPolicySchema } from './change-ci-policy.js';
 import { repositoryKey } from './blocked-repositories.js';
-import { TASK_LIMITS } from './task-contracts.js';
+import { TASK_LIMITS, matchesTaskPath } from './task-contracts.js';
 
 // 첫 blob 전의 전체 후보 검사다. 네트워크를 모른다. 입력은 고정 API base tree, 전체 결과 manifest, 변경 바이트, 정책이다.
 // Git 객체 SHA 계산도 여기 둔다. 게시 전에 T0·T1·H를 스스로 계산해 대조한다. 작업공간의 .git·모델이 준 SHA를 믿지 않는다.
@@ -131,11 +131,13 @@ export const pathAllowed = (policy: CompiledPathPolicy, path: string): boolean =
 const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 // task 계약의 allowedPaths·forbiddenPaths로 내린다. 게시 서버의 최종 검사가 원래 의미로 다시 본다.
 // 작업자는 허용 범위 밖을 어차피 거절하고 목록의 길이에 상한이 있어, 보호 경로는 허용 범위와 겹치는 것만 싣는다. 공통 보호 이름을 여는 허용은 컴파일되지 않아 싣지 않는다.
+// 상위 경로가 목록에 있으면 작업자가 그 아래를 모두 막으므로 하위 경로는 싣지 않는다. 막는 범위는 그대로다.
 // 함정: 이 목록은 줄인 것이라 게시 판정에 쓰면 안 된다. 게시 전 검사와 writer는 isProtectedPath로 전체를 본다.
 export function taskPathRules(policy: CompiledPathPolicy, repository: string): { allowedPaths: string[]; forbiddenPaths: string[] } {
   const allowedPaths = policy.allowed.map(rootOf);
   const reachable = repositoryPaths(repository).filter(item => allowedPaths.some(path => overlaps(fold(path), item)));
-  return { allowedPaths, forbiddenPaths: [...new Set([...policy.denied.map(rootOf), ...reachable])] };
+  const forbidden = [...new Set([...policy.denied.map(rootOf), ...reachable])];
+  return { allowedPaths, forbiddenPaths: forbidden.filter(path => !forbidden.some(parent => parent !== path && matchesTaskPath(path, parent))) };
 }
 
 // RUNTIME_POLICIES의 change.repositories 한 항목이다. B5가 policy.ts에서 이 스키마로 읽는다.
@@ -157,6 +159,7 @@ export const ChangeRepositoryPolicySchema = z.strictObject({
   const compiled = compilePathPolicy(policy.allowedPaths, policy.deniedPaths);
   if (!compiled.ok) { context.addIssue({ code: 'custom', message: 'policy_glob_invalid' }); return; }
   // 넘는 채로 받으면 작업 요청마다 거절된다. 기동 오류에는 경로만 실려(loadRuntimePolicy) 까닭을 경로 끝에 고정 코드로 적는다.
+  // 다른 정책 오류처럼 변경 스위치가 꺼져 있어도 거절한다. 미루면 정책을 고친 때가 아니라 스위치를 켠 때에야 드러난다.
   if (taskPathRules(compiled.policy, policy.fullName).forbiddenPaths.length > TASK_LIMITS.paths) {
     context.addIssue({ code: 'custom', path: ['deniedPaths', 'over_worker_limit_with_protected'], message: 'worker_forbidden_paths_limit' });
   }
