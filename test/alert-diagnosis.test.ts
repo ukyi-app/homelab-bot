@@ -126,9 +126,13 @@ test('심각 경보가 울리면 그 경보 글에 달릴 감독 입력 하나�
 });
 
 test('입력의 판: 자동 진단의 경보 기록은 판 1이면 quoted, 판 2면 record에 울린 차례대로 들고, 판을 주지 않으면 판 1이다', async () => {
+  // 부탁은 두 판에서 같은 글이고, 기록이 드는 칸만 다르다. 그래서 글을 여기 그대로 적어 칸 이름("인용")으로 돌아가면 실패하게 한다.
+  const request = '관리자가 쓴 말이 아니라, 심각 경보가 울려서 현관이 자동으로 맡기는 진단이에요. 함께 보낸 현관 기록의 경보가 왜 울렸는지 진단해서 알려 주세요. '
+    + '경보가 여럿이면 함께 봐 주세요. 그사이 풀렸어도 왜 울렸는지 끝까지 봐 주세요.';
+  assert.ok(RECORD.startsWith('[현관 기록:'));
   const records = `["${RECORD}\\n경보 12-24 21:30 울림: AdGuardDown, 심각","${RECORD}\\n경보 12-24 21:31 울림: CloudflaredTunnelDown, 심각, 네임스페이스 edge"]`;
-  for (const [version, bytes] of [[undefined, `{"v":1,"request":"${ALERT_DIAGNOSIS_REQUEST}","quoted":${records}}`], [1, `{"v":1,"request":"${ALERT_DIAGNOSIS_REQUEST}","quoted":${records}}`],
-    [2, `{"v":2,"request":"${ALERT_DIAGNOSIS_REQUEST}","quoted":[],"record":${records}}`]] as const) {
+  for (const [version, bytes] of [[undefined, `{"v":1,"request":"${request}","quoted":${records}}`], [1, `{"v":1,"request":"${request}","quoted":${records}}`],
+    [2, `{"v":2,"request":"${request}","quoted":[],"record":${records}}`]] as const) {
     const h = await setup(version && { version });
     await h.now().ingress.receive(group('AdGuardDown'));
     h.f.advance(MINUTE);

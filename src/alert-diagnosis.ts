@@ -21,8 +21,9 @@ export { ALERT_DIAGNOSIS, koreaDay } from './alert-diagnosis-limits.js';
 export const ALERT_DIAGNOSIS_TICK_MS = 5_000;
 
 // 감독에 보내는 부탁. 함정: 본체는 request를 관리자의 말로 읽고 출처(source)를 보지 못한다. 관리자가 쓴 말이 아니라는 것을 글이 밝혀야 한다.
+// 경보 기록이 드는 칸은 입력의 판마다 달라(front-context.ts) 칸이 아니라 기록의 머리글("현관 기록")로 가리킨다.
 export const ALERT_DIAGNOSIS_REQUEST = '관리자가 쓴 말이 아니라, 심각 경보가 울려서 현관이 자동으로 맡기는 진단이에요. '
-  + '인용에 있는 현관 기록의 경보가 왜 울렸는지 진단해서 알려 주세요. 경보가 여럿이면 함께 봐 주세요. 그사이 풀렸어도 왜 울렸는지 끝까지 봐 주세요.';
+  + '함께 보낸 현관 기록의 경보가 왜 울렸는지 진단해서 알려 주세요. 경보가 여럿이면 함께 봐 주세요. 그사이 풀렸어도 왜 울렸는지 끝까지 봐 주세요.';
 
 // 새로 울렸지만 경보 글이 앞 글과 같아 다시 나가지 않을 때, 진단의 답이 달릴 글.
 export const ALERT_DIAGNOSIS_ANCHOR = '같은 이름의 심각 경보가 새로 울려서 진단을 맡길게요.';
