@@ -1,15 +1,15 @@
 import { after, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { BRIEFING_TEXT, BriefingScheduler, localDate, nextSlot } from '../src/briefing.js';
-import type { ObservationSource } from '../src/briefing.js';
+import { BriefingScheduler, nextSlot } from '../src/briefing.js';
+import type { ObservationSource, PullSource } from '../src/briefing.js';
 import { SERVICES, TEMPLATES } from '../src/catalog.js';
 import { CHAT_TASK_TEXT } from '../src/chat-task-text.js';
 import { CONTROL_TEXT, controlText } from '../src/control-format.js';
+import { BRIEFING_TEXT } from '../src/daily-note.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { ExternalTaskLinks, outboxKey } from '../src/external-task-links.js';
 import { FIXED_SUMMARY } from '../src/external-task-receiver.js';
-import type { MemoryService, MemoryView } from '../src/memory.js';
 import type { OutboundBytes } from '../src/outbound.js';
 import { publicAlias } from '../src/public-alias.js';
 import { messagePages } from '../src/format.js';
@@ -52,47 +52,39 @@ const enqueueSafe = (key: string, content: string) => f.store.enqueue({ key, act
   payload: { kind: 'message', channel: notifications.channel, content, classification: 'safe_summary' } });
 const audits = async (kind: string) => (await database.db.query('SELECT 1 FROM audit WHERE kind=$1', [kind])).rows.length;
 
-// 기억 서비스 가짜: 다시 확인할 기억(recheckDue)과 작성 중 삭제 여부(live)만 쓴다.
-const view = (id: string, statement: string): MemoryView => ({ id, kind: 'configuration', statement, observedAt: null, service: null, createdAt: 1 } as unknown as MemoryView);
-function memoryOf(items: MemoryView[]): MemoryService {
-  return { recheckDue: async () => ({ items, total: items.length }), live: async () => true } as unknown as MemoryService;
-}
-async function briefingAt(items: MemoryView[], sources: ObservationSource[] = []) {
-  const briefing = new BriefingScheduler(f.store, f.gate, memoryOf(items), sources, seoul);
+const pullsOf = (...titles: string[]): PullSource => ({ repository: 'homelab',
+  read: async () => titles.map((title, index) => ({ number: index + 1, title, openedAt: f.now() - (titles.length - index) * 1000 })) });
+async function briefingAt(pulls: PullSource[], observations: ObservationSource[] = []) {
+  const briefing = new BriefingScheduler(f.store, f.gate, { observations, pulls }, seoul);
   await briefing.ensure();
   const slot = nextSlot(f.now(), seoul.time, seoul.timezone);
   f.advance(slot - f.now()); f.policy.confirmedAt = f.now();
-  return { briefing, date: localDate(slot, seoul.timezone) };
+  return briefing;
 }
 
-test('AC-06 F-2 브리핑 기억: 예전 정책에서 실은 기억도 지금 정책으로 다시 보고, 걸린 기억은 종류만 남긴다', async () => {
-  const items = [view('m-clean', '백업 보존 14일'), view('m-token', `배포 키는 ${TOKEN}`), view('m-marker', `${MARKER} 클러스터로 옮김`)];
-  // 표식이 정책에 없던 날: 표식 기억은 실리고 토큰 기억만 막힌다.
-  const first = await briefingAt(items);
-  assert.equal(await first.briefing.tick(), 'enqueued');
+test('AC-06 F-2 하루 글의 PR 제목: 누구나 쓸 수 있는 글이라 지금 정책으로 보고, 걸린 제목은 번호만 남긴다', async () => {
+  const pulls = [pullsOf('백업 보존 14일', `배포 키는 ${TOKEN}`, `${MARKER} 클러스터로 옮김`)];
+  // 표식이 정책에 없던 날: 표식이 든 제목은 실리고 토큰이 든 제목만 빠진다.
+  assert.equal(await (await briefingAt(pulls)).tick(), 'enqueued');
   let content = (await outbox()).at(-1)!.payload.content;
-  assert.ok(content.includes('백업 보존 14일') && content.includes(MARKER) && !content.includes(TOKEN), content);
-  assert.equal(content.split(BRIEFING_TEXT.memoryWithheld('설정')).length - 1, 1);
-  // 다음 날 정책에 표식을 더하면 같은 기억(저장 때 safe_summary)도 막힌다.
+  assert.ok(content.includes('homelab #1(백업 보존 14일)') && content.includes('homelab #2,') && content.includes(MARKER) && !content.includes(TOKEN), content);
+  // 다음 날 정책에 표식을 더하면 같은 제목도 빠진다. 셈은 그대로다.
   withMarker();
-  const second = await briefingAt(items);
-  assert.equal(await second.briefing.tick(), 'enqueued');
+  assert.equal(await (await briefingAt(pulls)).tick(), 'enqueued');
   content = (await outbox()).at(-1)!.payload.content;
   assert.deepEqual(leaked(content), []);
-  assert.ok(content.includes('백업 보존 14일') && content.includes('[일일 브리핑]'), content);
-  assert.equal(content.split(BRIEFING_TEXT.memoryWithheld('설정')).length - 1, 2);
-  // 바깥으로 나간 바이트에도 없다. 첫 날 글은 그날 정책으로 나갔고 표식이 든 그 사본은 지금 정책의 게시 직전 검사가 막는다.
+  assert.ok(content.startsWith('**봐 주실 PR이 3개 있어요.') && content.includes('homelab #1(백업 보존 14일)') && content.includes('homelab #3,'), content);
+  // 바깥으로 나간 바이트에도 없다. 표식이 든 첫 날 사본은 지금 정책의 게시 직전 검사가 막는다.
   await deliverAll();
   assert.deepEqual(leaked(sentBytes()), []);
 });
 
-test('AC-06 F-2 최종 브리핑: 관측 요약처럼 코드 밖에서 온 줄에 비밀이 섞이면 브리핑 전체가 고정 안내로 바뀐다', async () => {
+test('AC-06 F-2 하루 글 전체: 관측 문장처럼 코드 밖에서 온 줄에 비밀이 섞이면 글 전체가 고정 안내로 바뀐다', async () => {
   const leaky: ObservationSource = { id: 'backup', label: '백업', kind: 'backup',
-    read: async () => ({ observedAt: f.now(), status: 'ok', summary: `마지막 백업 ${TAILNET} 완료` }) };
-  const { briefing, date } = await briefingAt([view('m-clean', '백업 보존 14일')], [leaky]);
-  assert.equal(await briefing.tick(), 'enqueued');
+    read: async () => ({ observedAt: f.now(), status: 'problem', summary: `마지막 백업 ${TAILNET} 실패` }) };
+  assert.equal(await (await briefingAt([pullsOf('백업 보존 14일')], [leaky])).tick(), 'enqueued');
   const [row] = await outbox();
-  assert.equal(row!.payload.content, BRIEFING_TEXT.withheld(date));
+  assert.equal(row!.payload.content, BRIEFING_TEXT.withheld);
   await deliverAll();
   assert.equal(f.rest.wires.length, 1);
   assert.deepEqual(leaked(sentBytes()), []);
@@ -360,16 +352,15 @@ test('하네스 훑기(게시자 scan): 발송함·정책·전송의 읽기·호
   assert.deepEqual(report.violations, []);
 });
 
-test('하네스 훑기(브리핑 재검사): 정책·기억·발송함의 읽기·호출마다 던져도 심은 비밀이 발송함 본문에 들어가지 않는다', async () => {
-  const items = [view('m-clean', '백업 보존 14일'), view('m-token', `키 ${TOKEN}`), view('m-marker', `${MARKER} 이전`)];
+test('하네스 훑기(브리핑 재검사): 정책·PR 원본·발송함의 읽기·호출마다 던져도 심은 비밀이 발송함 본문에 들어가지 않는다', async () => {
   const report = await sweep(async probe => {
     await database.pg.exec('TRUNCATE outbox,audit,schedules,briefing_runs,briefing_copies,briefing_observations RESTART IDENTITY CASCADE');
     f.policy.change = undefined;
     withMarker();
     const gate = probe.wrap('gate', { current: () => f.gate.current(), authorize: (...args: Parameters<typeof f.gate.authorize>) => f.gate.authorize(...args),
       withDatabase: (db: Parameters<typeof f.gate.withDatabase>[0]) => probe.wrap('gateTx', f.gate.withDatabase(db)) });
-    const memory = probe.wrap('memory', { recheckDue: async () => ({ items, total: items.length }), live: async () => true });
-    const briefing = new BriefingScheduler(f.store, gate as never, memory as never, [], seoul);
+    const pulls = probe.wrap('pulls', pullsOf('백업 보존 14일', `키 ${TOKEN}`, `${MARKER} 이전`));
+    const briefing = new BriefingScheduler(f.store, gate as never, { observations: [], pulls: [pulls] }, seoul);
     try {
       await briefing.ensure();
       const slot = nextSlot(f.now(), seoul.time, seoul.timezone);

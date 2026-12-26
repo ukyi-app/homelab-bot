@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { Agent } from 'undici';
 import { z } from 'zod';
 import type { ReadTransport } from './read.js';
+import { pastTime, wholeResponse } from './whole-reading.js';
 
 // 읽기 transport 둘(Grafana, Kubernetes API). 원본 응답을 ReadAdapter가 받는 관측 JSON({observedAt, rows})으로 투영한다.
 // 각 transport는 ReadAdapter의 AbortSignal을 fetch에 넘겨 5초 시간 초과 때 실제 요청을 끊는다.
@@ -30,9 +31,11 @@ async function limited(response: Response, limit = RESPONSE_LIMIT_BYTES): Promis
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
-async function call(send: typeof fetch, url: string, init: RequestInit & { dispatcher?: Agent }): Promise<unknown> {
+export async function call(send: typeof fetch, url: string, init: RequestInit & { dispatcher?: Agent },
+  whole: (response: Response) => boolean = () => true): Promise<unknown> {
   const response = await send(url, { ...init, redirect: 'error' });
   if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error(`read_http_${response.status}`); }
+  if (!whole(response)) { await response.body?.cancel().catch(() => {}); throw new Error('read_incomplete'); }
   return limited(response);
 }
 // 행 수와 바이트 상한을 넘지 않게 뒤에서부터 덜어 낸다. 첫 행(상태·건수)은 남긴다.
@@ -108,6 +111,42 @@ export function grafanaTransport(options: { base: string; token: string; datasou
   } };
 }
 
+// 하루 글의 메트릭 instant 질의. 위 transport는 라벨을 버리고 빈 칸을 건너뛰지만, 여기서는 하나라도 모자라면 던진다.
+// 라벨은 부르는 쪽이 아는 것만 골라 쓴다.
+const SeriesFrame = z.object({
+  schema: z.object({ fields: z.array(z.object({ type: z.string().optional(), labels: z.record(z.string(), z.string()).nullish() })) }),
+  data: z.object({ values: z.array(z.array(z.unknown())) }),
+});
+const SeriesResponse = z.object({ results: z.object({ A: z.object({ status: z.number().optional(), error: z.string().optional(),
+  frames: z.array(SeriesFrame).optional() }) }) });
+export interface Series { labels: Record<string, string>; value: number; at: number }
+export type SeriesReader = (request: { datasource: string; query: string; from: number; to: number; signal: AbortSignal }) => Promise<Series[]>;
+export function grafanaSeries(options: { base: string; token: string; send?: typeof fetch }): SeriesReader {
+  const send = options.send ?? fetch;
+  const base = options.base.replace(/\/$/, '');
+  return async ({ datasource, query, from, to, signal }) => {
+    const { A } = SeriesResponse.parse(await call(send, `${base}/api/ds/query`, { method: 'POST', signal,
+      headers: { authorization: bearer(options.token), 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ from: String(from), to: String(to), queries: [{ refId: 'A', datasource: { uid: datasource }, expr: query,
+        instant: true, range: false, format: 'time_series' }] }) }, wholeResponse)).results;
+    if (A.error || (A.status !== undefined && A.status !== 200)) throw new Error('grafana_query_failed');
+    return (A.frames ?? []).flatMap(({ schema: { fields }, data }) => {
+      // 칸이 없는 프레임은 결과가 없다는 답이다. 칸이 있는데 값이나 시각이 비면 일부만 받은 것이다.
+      if (!fields.length) return [];
+      const times = data.values[fields.findIndex(field => field.type === 'time')] ?? [];
+      const series = fields.flatMap((field, index) => {
+        if (field.type !== 'number') return [];
+        const values = data.values[index] ?? [];
+        const value = values.at(-1), at = times[values.length - 1];
+        if (typeof value !== 'number' || !Number.isFinite(value) || !pastTime(at, to)) throw new Error('unexpected_metric');
+        return [{ labels: field.labels ?? {}, value, at }];
+      });
+      if (!series.length) throw new Error('unexpected_metric');
+      return series;
+    });
+  };
+}
+
 const Workload = z.object({ metadata: z.object({ name: z.string(), namespace: z.string(), generation: z.number().int().optional() }),
   spec: z.object({ replicas: z.number().int().nonnegative().optional() }).optional(),
   status: z.object({ observedGeneration: z.number().int().optional(), readyReplicas: z.number().int().optional(),
@@ -126,7 +165,8 @@ export const SERVICE_ACCOUNT = Object.freeze({
 // Kubernetes API GET(D8·D9: in-cluster SA bot-reader). 읽기 transport와 브리핑 관측(src/briefing-observations.ts)이 같은
 // 연결 풀을 쓴다. path는 호출하는 쪽이 고정 모양으로만 만든다(사용자 입력을 넣지 않는다).
 // 토큰은 kubelet이 갈아 끼우므로 요청마다 다시 읽는다. CA는 처음 쓸 때 읽어 연결 풀을 만든다.
-export interface KubernetesClient { get(path: string, signal: AbortSignal): Promise<unknown>; close(): Promise<void> }
+// whole은 응답이 전부인지 가르는 검사다. 주지 않으면 성공 응답을 그대로 읽는다.
+export interface KubernetesClient { get(path: string, signal: AbortSignal, whole?: (response: Response) => boolean): Promise<unknown>; close(): Promise<void> }
 export function kubernetesClient(options: { base: string; tokenFile: string; caFile: string | null; send?: typeof fetch;
   readText?: (path: string) => Promise<string> }): KubernetesClient {
   const send = options.send ?? fetch;
@@ -136,11 +176,11 @@ export function kubernetesClient(options: { base: string; tokenFile: string; caF
   const agent = () => dispatcher ??= options.caFile === null ? Promise.resolve(undefined)
     : readText(options.caFile).then(ca => new Agent({ connect: { ca } })).catch(error => { dispatcher = undefined; throw error; });
   return {
-    async get(path, signal) {
+    async get(path, signal, whole) {
       const token = (await readText(options.tokenFile)).trim();
       if (!token || /\s/.test(token)) throw new Error('service_account_token');
       return call(send, `${base}${path}`, { method: 'GET', signal, dispatcher: await agent(),
-        headers: { authorization: bearer(token), accept: 'application/json' } });
+        headers: { authorization: bearer(token), accept: 'application/json' } }, whole);
     },
     async close() { const current = await dispatcher?.catch(() => undefined); await current?.close().catch(() => {}); },
   };

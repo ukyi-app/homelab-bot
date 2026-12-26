@@ -319,6 +319,8 @@ const ALLOWED: Record<string, number> = {
   "github-writer.ts: exchange('POST'": 1,
   'github-writer.ts: api.github.com': 1,
   'read-transports.ts: api.github.com': 1,
+  // 하루 글의 기다리는 PR: 자격 없이 공개 저장소의 PR 목록을 GET한다. 본문이 없다.
+  'briefing-pulls.ts: api.github.com': 1,
   'repository-base.ts: api.github.com': 1,
   'task-policy.ts: api.github.com': 1,
   // 글이 없는 Discord 쓰기: 👀·반응(@me), typing, '/' 명령 동기화(F5). 기본 URL은 discordHttpApi 한 곳.
@@ -334,7 +336,8 @@ const ALLOWED: Record<string, number> = {
   "change-review.ts: method: 'POST'": 2,
   "change-assembly.ts: method: 'POST'": 1,
   "main.ts: method: 'POST'": 1,
-  "read-transports.ts: method: 'POST'": 1,
+  // 둘 다 Grafana 조회(POST /api/ds/query)다. 질의가 본문에 실려 POST일 뿐 저장하거나 고치는 요청이 아니다: /read와 하루 글.
+  "read-transports.ts: method: 'POST'": 2,
   "external-task-receiver.ts: method: 'POST'": 1,
   // 모델 API 중계의 업스트림 호출(고정 모델 API 호스트, 경로 허용 목록·본문 검사를 지난 요청만). Discord·GitHub 쓰기가 아니다.
   "model-relay.ts: method: 'POST'": 1,

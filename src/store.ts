@@ -690,7 +690,9 @@ export class Store {
       ON CONFLICT (key) DO UPDATE SET value=to_jsonb(GREATEST(controls.value::bigint,$1::bigint))`,
     [this.now() + Math.max(1000, error.retryAfterMs), error.global ? 'discord_global_after' : `discord_channel_after:${channel}`]);
   }
-  async claimDelivery(): Promise<Delivery | undefined> {
+  // dailyNotes가 거짓이면 켜진 예약의 하루 글을 고르지 않는다. 그 글을 보낼지 막을지는 예약을 켠 봇이 정한다.
+  // 꺼진 예약의 사본은 고른다. 게시자가 막아 끝내지 않으면(DiscordPublisher.scheduled) 대기 행으로 남는다.
+  async claimDelivery(dailyNotes = true): Promise<Delivery | undefined> {
     return this.db.transaction(async tx => {
       // 실행기는 WHERE 조건 순서를 보장하지 않아 key 비교 전에 다른 키의 boolean(scheduler 등)을 bigint로 바꾸다 22023이 난다.
       // CASE 안에서만 형 변환하면 숫자가 아닌 값은 평가되지 않는다.
@@ -705,7 +707,9 @@ export class Store {
           AND previous.page_index<o.page_index AND previous.state<>'sent')
         AND NOT EXISTS (SELECT 1 FROM outbox dep WHERE dep.message_key=o.payload->>'after'
           AND dep.state IN ('pending','sending','unknown'))
-        ORDER BY o.created_at,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now()])).rows[0];
+        AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM briefing_copies c JOIN schedules s ON s.id=c.schedule_id AND s.enabled
+          WHERE c.message_key=o.message_key))
+        ORDER BY o.created_at,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
       if (!row) return;
       return (await tx.query<Delivery>(`UPDATE outbox SET state='sending',attempt=attempt+1,dispatch_started=false,
         lease_until=$2,lease_token=$3 WHERE id=$1 RETURNING *`, [row.id, this.now() + DEFAULTS.leaseMs, randomUUID()])).rows[0];
