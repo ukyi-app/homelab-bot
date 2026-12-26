@@ -28,6 +28,9 @@ const HEARTBEAT = 'Watchdog';
 const SLACK_MS = 180_000;
 // 창의 첫 표본이 이보다 가까우면 창보다 먼저 울리기 시작한 것이다.
 const EDGE_MS = 120_000;
+// 창의 시작보다 이만큼 이른 표본까지는 이번 질의의 답이다. VictoriaMetrics는 지금에 가까운 instant 질의의 창을
+// -search.latencyOffset(기본 30초)만큼 앞으로 옮겨 읽는다. 여유가 없으면 늘 울리는 HEARTBEAT의 첫 표본부터 창 밖이 된다.
+const LEAD_MS = 60_000;
 // 할 일이 아닌 심각도. 심각도가 아예 없는 표본은 응답이 모자란 것으로 본다.
 const NOT_ALERTING: readonly string[] = ['none', 'info'];
 
@@ -42,11 +45,13 @@ export function alertSource(metrics: { series: SeriesReader; datasource: string 
   return { async read(from, to) {
     // 질의가 이름과 심각도로 묶으므로 그 단위로 시작과 끝이 하나씩 있어야 한다. 이름만으로 합치면 다른 경보의 끝이 빈자리를 메운다.
     const spans = new Map<string, { name: string; first?: number; last?: number }>();
-    for (const { labels, value } of await metrics.series({ datasource: metrics.datasource, query: alertsQuery(from, to), from, to,
+    // 창 밖의 시각은 이 질의에서 나올 수 없는 값이라, 그것으로 풀렸다고 말하지 않는다.
+    const inWindow = (at: number) => pastTime(at, to) && at >= from - LEAD_MS;
+    for (const { labels, value, at: answeredAt } of await metrics.series({ datasource: metrics.datasource, query: alertsQuery(from, to), from, to,
       signal: AbortSignal.timeout(ALERTS_TIMEOUT_MS) })) {
       const { alertname: name, severity, edge } = labels;
       const at = Math.round(value * 1000);
-      if (!name || !severity || (edge !== 'first' && edge !== 'last') || !pastTime(at, to)) throw new Error('unexpected_metric');
+      if (!name || !severity || (edge !== 'first' && edge !== 'last') || !inWindow(at) || !inWindow(answeredAt)) throw new Error('unexpected_metric');
       if (name !== HEARTBEAT && NOT_ALERTING.includes(severity)) continue;
       const key = JSON.stringify([name, severity]), span = spans.get(key) ?? { name };
       if (span[edge] !== undefined) throw new Error('unexpected_metric');

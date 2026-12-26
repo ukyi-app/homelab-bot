@@ -270,6 +270,16 @@ test('밤사이 경보: 늘 울리는 경보가 안 보이거나 늦게 나타�
   }
 });
 
+test('밤사이 경보: 조회한 창 밖의 시각이 하나라도 오면 풀렸다고 하지 않고 읽지 못함', async () => {
+  for (const [first, last] of [[FROM - 11 * HOUR, FROM - 10 * HOUR], [FROM - 2 * MINUTE, SLOT - 30_000], [kst(2, 0), SLOT + 1000]] as const) {
+    await assert.rejects(readNight([...heartbeat, ...span('fixture-internal-alert', 'warning', first, last)]), /unexpected_metric/);
+  }
+  const stale = span('fixture-internal-alert', 'warning', kst(2, 0), kst(3, 0)).map(series => ({ ...series, at: FROM - HOUR }));
+  await assert.rejects(readNight([...heartbeat, ...stale]), /unexpected_metric/);
+  // 저장소가 창을 30초 앞으로 옮겨 읽어도 늘 울리는 경보의 첫 표본은 이번 질의의 답이다.
+  assert.deepEqual(await readNight(span('Watchdog', 'none', FROM - 30_000, SLOT - 45_000)), quietNight);
+});
+
 test('밤사이 경보: 쉬운 이름의 표는 경보 스레드의 허용 표와 같은 이름을 갖고 공개 검사를 지남', () => {
   assert.deepEqual(Object.keys(ALERT_LABELS).sort(), [...ALERT_THREAD_NAMES].sort());
   for (const label of Object.values(ALERT_LABELS)) assert.equal(assembledRisk(label, f.policy), null, label);
