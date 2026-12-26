@@ -6,7 +6,7 @@ import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { FrontIntake } from '../src/front-intake.js';
-import { INPUT_RETENTION_MS, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
+import { PASSED_OVER_AFTER_MS, INPUT_RETENTION_MS, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskIntake, FrontRawPort } from '../src/front-olive-desk.js';
 import { PLAIN_LOOKUPS, plainLookup } from '../src/plain-lookup.js';
@@ -22,7 +22,8 @@ const other: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixtur
 const START = Date.UTC(2026, 11, 26, 12, 30);
 const HOUR = 3_600_000;
 const NONE = '제 기록으로는 지금 답을 기다리는 부탁이 없어요. 이미 답한 부탁을 올리브가 이어서 하고 있는지는 여기서 알 수 없어요.';
-const ONE = '제 기록으로는 아직 답이 없는 부탁이 1개 있어요. 12월 26일 21:30에 들어왔어요.';
+const ONE = '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 1개 있어요. 12월 26일 21:30에 들어왔어요.';
+const ALERT = '경보가 와서 맡긴 진단 가운데 답을 기다리거나 답을 보내는 중인 것이 1개 있어요.';
 let ids = 7000;
 const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
   ({ id: String(ids++), actor: OWNER, scope: chat, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
@@ -47,19 +48,19 @@ async function setup() {
     return contentOf(message.id);
   };
   // 입력 한 행. outcome을 주면 감독이 그렇게 확정한 것이다.
-  const input = async (options: { outcome?: 'queued' | 'refused' | 'lapsed'; actor?: string; scope?: Scope; source?: 'admin' | 'alert'; at?: number; receivedAt?: number } = {}) => {
+  const input = async (options: { outcome?: 'queued' | 'refused' | 'lapsed'; actor?: string; scope?: Scope; source?: 'admin' | 'alert'; at?: number; receivedAt?: number; settledAt?: number } = {}) => {
     const jobId = randomUUID();
     const at = options.at ?? f.now();
     assert.equal(await insertInput(db, { messageId: String(ids++), scope: options.scope ?? chat, actorId: options.actor ?? OWNER, sourceRef: `front-raw/${randomUUID()}`,
       sourceDigest: 'a'.repeat(64), receivedAt: options.receivedAt ?? at, stopGeneration: 0, source: options.source }, at, jobId), true);
-    if (options.outcome) assert.equal(await settleJob(db, 'front_input_jobs', jobId, options.outcome, at), true);
+    if (options.outcome) assert.equal(await settleJob(db, 'front_input_jobs', jobId, options.outcome, options.settledAt ?? at), true);
     return jobId;
   };
-  const answer = async (inputJobId: string, outcome: 'open' | 'posted' | 'refused', purpose: 'answer' | 'start' = 'answer') => {
+  const answer = async (inputJobId: string, outcome: 'open' | 'posted' | 'refused', purpose: 'answer' | 'start' = 'answer', at = f.now()) => {
     const open = outcome === 'open';
     await db.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,'
       + "deadline_at,next_attempt_at,state,outcome,settled_at) VALUES ($1,'reply_candidate',$2,$3,$2,$4,0,1,$5,$6,$5,$7,$8,$9)",
-    [randomUUID(), 'b'.repeat(64), inputJobId, purpose, f.now(), f.now() + INPUT_RETENTION_MS, open ? 'open' : 'confirmed', open ? null : outcome, open ? null : f.now()]);
+    [randomUUID(), 'b'.repeat(64), inputJobId, purpose, at, at + INPUT_RETENTION_MS, open ? 'open' : 'confirmed', open ? null : outcome, open ? null : at]);
   };
   const stop = (phase: string) => db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,$2,$3)', [phase, 'cli', f.now()]);
   return { db, f, desk, logs, front, build, ask, input, answer, stop, contentOf };
@@ -163,7 +164,8 @@ test('기록의 상태마다의 글: 확인 전, 맡김, 답 도착, 끝남', as
     ['취소를 적음', async h => insertCancel(h.db, { inputJobId: await h.input({ outcome: 'queued' }), messageId: String(ids++) }, h.f.now()), NONE],
     ['만료 직전', async h => { await h.input({ outcome: 'queued' }); h.f.advance(INPUT_RETENTION_MS - 1); }, ONE],
     ['만료', async h => { await h.input({ outcome: 'queued' }); h.f.advance(INPUT_RETENTION_MS); }, NONE],
-    ['경보 진단만', h => h.input({ outcome: 'queued', source: 'alert' }), `${NONE} 경보가 와서 맡긴 진단 1개는 아직 답이 없어요.`],
+    ['경보 진단만', h => h.input({ outcome: 'queued', source: 'alert' }), `${NONE} ${ALERT}`],
+    ['경보 진단의 첫 답 뒤 둘째 답이 도착', async h => { const id = await h.input({ outcome: 'queued', source: 'alert' }); await h.answer(id, 'posted'); await h.answer(id, 'open'); }, `${NONE} ${ALERT}`],
   ];
   for (const [name, arrange, text] of cases) {
     const h = await setup();
@@ -179,8 +181,80 @@ test('여럿이면 수와 가장 오래된 때를 말하고, 그때는 앞말에
   await h.input({ outcome: 'queued', at: START - HOUR });
   await h.input();
   await h.answer(await h.input({ outcome: 'queued' }), 'open');
-  assert.equal(await h.ask(), '제 기록으로는 아직 답이 없는 부탁이 4개 있어요. 가장 오래된 것은 12월 26일 19:30에 들어왔어요.'
+  assert.equal(await h.ask(), '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 4개 있어요. 가장 오래된 것은 12월 26일 19:30에 들어왔어요.'
     + ' 그중 1개는 올리브가 받았는지 아직 확인되지 않았어요. 그중 1개는 답이 도착했고 보내는 일이 아직 끝나지 않았어요.');
+});
+
+const passedText = (at: string, n = 1) => `답하지 못하고 다음 부탁으로 넘어간 부탁이 ${n}개 있어요. ${at}에 들어왔어요.`;
+const AGAIN = '맡긴 일이 따로 돌고 있는지는 여기서 알 수 없어요. 아직 답이 필요하면 다시 물어봐 주세요.';
+const PASSED = `제 기록으로는 ${passedText('12월 26일 21:30')} ${AGAIN}`;
+const ARRIVED = '이 부탁은 답이 도착했고 보내는 일이 아직 끝나지 않았어요.';
+
+test('뒤의 부탁들에 답이 나간 뒤에도 답이 없는 앞의 부탁은 기다리는 것과 섞지 않고 다음 부탁으로 넘어갔다고 말한다', async () => {
+  const h = await setup();
+  // 부탁 23개에 답이 온 것이 21개(그 가운데 둘은 보내지 못함)이고, 답이 없는 둘은 첫째와 열다섯째다.
+  for (let i = 0; i < 23; i++) {
+    const at = START - (46 - 2 * i) * HOUR;
+    const id = await h.input({ outcome: 'queued', at, settledAt: at + 1000 });
+    if (i !== 0 && i !== 14) await h.answer(id, i === 5 || i === 9 ? 'refused' : 'posted', 'answer', at + 60_000);
+  }
+  const passed = '12월 24일 23:30부터 12월 26일 03:30 사이';
+  assert.equal(await h.ask(), `제 기록으로는 ${passedText(passed, 2)} ${AGAIN}`);
+  // 지금 진단이 도는 부탁과 답을 보내는 중인 부탁은 기다리는 쪽에 그대로 있고, 가장 오래된 때도 그 가운데서 고른다.
+  await h.input({ outcome: 'queued' });
+  await h.answer(await h.input({ outcome: 'queued' }), 'open');
+  assert.equal(await h.ask(), '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 2개 있어요. 가장 오래된 것은 12월 26일 21:30에 들어왔어요.'
+    + ` 그중 1개는 답이 도착했고 보내는 일이 아직 끝나지 않았어요. ${passedText(passed, 2)} ${AGAIN}`);
+});
+
+test('뒤의 답이 닿고 10분이 되는 때부터 앞의 부탁을 넘어갔다고 말하고, 그 뒤 앞의 답이 도착하면 그 말을 거둔다', async () => {
+  const h = await setup();
+  const first = await h.input({ outcome: 'queued', settledAt: START + 1000 });
+  const later = await h.input({ outcome: 'queued', at: START + 60_000, settledAt: START + 61_000 });
+  await h.answer(later, 'posted', 'answer', START + 120_000);
+  h.f.advance(120_000 + 10 * 60_000 - 1);
+  assert.equal(await h.ask(), ONE);
+  h.f.advance(1);
+  assert.equal(await h.ask(), PASSED);
+  h.f.advance(1000);
+  await h.answer(first, 'open');
+  assert.equal(await h.ask(), `${ONE} ${ARRIVED}`);
+  await h.db.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'posted', settled_at = $2 WHERE input_job_id = $1", [first, h.f.now()]);
+  assert.equal(await h.ask(), NONE);
+});
+
+test('넘어갔다고 말하는 것은 접수가 확정된 뒤에 온 다른 부탁의 답이 닿고 여유가 지났을 때뿐이다', async () => {
+  type H = Awaited<ReturnType<typeof setup>>;
+  // 앞의 부탁은 21:30에 받아 1초 뒤 접수가 확정됐고, 뒤의 부탁은 1분 뒤에 받았다.
+  const first = (h: H, options: Parameters<H['input']>[0] = {}) => h.input({ outcome: 'queued', settledAt: START + 1000, ...options });
+  const later = async (h: H, options: Parameters<H['input']>[0] = {}) => h.input({ outcome: 'queued', at: START + 60_000, ...options });
+  const answered = async (h: H, id: string) => { await h.answer(id, 'posted', 'answer', START + 120_000); h.f.advance(120_000 + PASSED_OVER_AFTER_MS); };
+  const TWO = '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 2개 있어요. 가장 오래된 것은 12월 26일 21:30에 들어왔어요.';
+  const cases: [string, (h: H) => Promise<unknown>, string][] = [
+    ['진단이 이틀째 돌고 뒤에 온 부탁이 없음', async h => { await first(h); h.f.advance(48 * HOUR); }, ONE],
+    ['뒤의 부탁도 줄에서 기다림', async h => { await first(h); await later(h); h.f.advance(48 * HOUR); }, TWO],
+    ['뒤의 부탁에 시작 글만 옴', async h => { await first(h); await h.answer(await later(h), 'refused', 'start', START + 120_000); h.f.advance(48 * HOUR); }, TWO],
+    // 접수 답을 놓쳐 다시 실은 부탁은 먼저 받았어도 감독의 줄에서는 뒤일 수 있다.
+    ['접수가 뒤의 부탁을 받은 뒤에야 확정됨', async h => { await first(h, { settledAt: START + 90_000 }); await answered(h, await later(h)); }, ONE],
+    ['접수가 뒤의 부탁보다 먼저 확정됐지만 뒤의 부탁을 받은 때보다는 늦음', async h => {
+      await first(h, { settledAt: START + 60_000 }); await answered(h, await later(h, { settledAt: START + 100_000 })); }, ONE],
+    ['접수가 확정되지 않음', async h => { await h.input(); await answered(h, await later(h)); }, `${ONE} 이 부탁은 올리브가 받았는지 아직 확인되지 않았어요.`],
+    ['다른 사람의 뒤의 부탁에 답이 옴', async h => { await first(h); await answered(h, await later(h, { actor: 'fixture-other' })); }, PASSED],
+    ['뒤에 맡긴 경보 진단에 답이 옴', async h => { await first(h); await answered(h, await later(h, { source: 'alert' })); }, PASSED],
+    ['다른 대화에서 맡긴 것', async h => { await first(h, { scope: other }); await answered(h, await later(h)); },
+      `제 기록으로는 ${passedText('12월 26일 21:30')} 이 부탁은 다른 대화에서 맡기신 거예요. ${AGAIN}`],
+    ['취소를 적음', async h => { await insertCancel(h.db, { inputJobId: await first(h), messageId: String(ids++) }, h.f.now()); await answered(h, await later(h)); }, NONE],
+    ['만료', async h => { await first(h); await answered(h, await later(h)); h.f.advance(INPUT_RETENTION_MS); }, NONE],
+    ['경보 진단은 가르지 않음', async h => { await first(h, { source: 'alert' }); await answered(h, await later(h)); }, `${NONE} ${ALERT}`],
+    ['경보 진단을 기다리는 동안 앞의 부탁이 넘어감', async h => { await first(h); await h.input({ outcome: 'queued', source: 'alert' }); await answered(h, await later(h)); },
+      `제 기록으로는 ${ALERT} ${passedText('12월 26일 21:30')} ${AGAIN}`],
+  ];
+  for (const [name, arrange, text] of cases) {
+    const h = await setup();
+    await arrange(h);
+    assert.equal(await h.ask(), text, name);
+    for (const pg of opened.splice(0)) await pg.close();
+  }
 });
 
 test('다른 사람의 부탁은 세지 않고, 같은 사람이 다른 대화에서 맡긴 것은 수로만 말하며, 채널 이름·ID는 싣지 않는다', async () => {
@@ -192,7 +266,7 @@ test('다른 사람의 부탁은 세지 않고, 같은 사람이 다른 대화�
   assert.equal(await h.ask(), `${ONE} 이 부탁은 다른 대화에서 맡기신 거예요.`);
   await h.input({ outcome: 'queued' });
   const text = (await h.ask())!;
-  assert.equal(text, '제 기록으로는 아직 답이 없는 부탁이 2개 있어요. 가장 오래된 것은 12월 26일 21:30에 들어왔어요. 그중 1개는 다른 대화에서 맡기신 거예요.');
+  assert.equal(text, '제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 2개 있어요. 가장 오래된 것은 12월 26일 21:30에 들어왔어요. 그중 1개는 다른 대화에서 맡기신 거예요.');
   assert.doesNotMatch(text, /fixture/);
 });
 

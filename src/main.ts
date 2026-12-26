@@ -8,8 +8,10 @@ import { alertContext } from './alert-threads.js';
 import { AlertIngress } from './alerts.js';
 import { presenceOf, showAway } from './away.js';
 import { BriefingScheduler } from './briefing.js';
-import type { ObservationSource } from './briefing.js';
+import type { BriefingSources, ObservationSource } from './briefing.js';
+import { alertSource } from './briefing-alerts.js';
 import { briefingSources } from './briefing-observations.js';
+import { pullSources } from './briefing-pulls.js';
 import { ARGOCD_APPLICATIONS, GRAFANA_DATASOURCES, SERVICES, TEMPLATES } from './catalog.js';
 import { ClaudeTaskBridge } from './claude-task-bridge.js';
 import { assembleChange, assembleChangeReview, changeCommandHandler, changePrecondition, guardedTaskCommands, workerRouteAnswers } from './change-assembly.js';
@@ -63,7 +65,8 @@ import type { OliveLinkPorts } from './olive-link.js';
 import { loadOliveLinkMaterial } from './olive-link-config.js';
 import { PolicyGate } from './policy.js';
 import { ReadAdapter } from './read.js';
-import { SERVICE_ACCOUNT, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
+import { SERVICE_ACCOUNT, grafanaSeries, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
+import { repositoryBaseReader } from './repository-base.js';
 import { githubReviewIO, policyRepositories } from './github-review-io.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { GitHubIngress, RestrictedGitHub, ReviewDisabled, ReviewPolicySchema, ReviewPolicySource, ReviewPublisher, ReviewQueue,
@@ -247,7 +250,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
-      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs }) : undefined;
+      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined, policy: () => gate.current(), log, send, shutdown: stop.signal }) }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
@@ -325,15 +328,14 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const memory = new MemoryService(deps.db, gate, ledger, deps.documents ?? githubDocuments({ send }), now);
     // 관측 원본: 백업(CNPG, 복원 검증 기록 포함)·인증서(cert-manager 지표)·예약 작업(CronJob).
     // kubernetes는 읽기 transport와 같은 연결(SA 토큰·CA)이고 닫기는 종료의 kubernetes.close()가 맡는다.
-    // 인증서는 /read와 같은 Grafana transport·자격·메트릭 datasource를 쓴다. 설정이 비면 인증서 원본을 만들지 않는다.
-    const metrics = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
-    const certificates = config.grafana.url && config.grafana.token && metrics ? { transport: grafana, datasource: metrics } : undefined;
-    const observations: ObservationSource[] = deps.observations
-      ?? briefingSources({ kubernetes, certificates }, now, config.briefing?.timezone);
-    const briefing = new BriefingScheduler(store, gate, memory, observations,
-      { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null, colleague: config.colleagueEnabled === true },
-      { gate: () => taskGate.open ? { open: true, routed: taskIntake.routed, intakeOpen: taskIntake.open } : taskGate,
-        ...(external ? { externalConnections: () => external.links.activeCount() } : {}) });
+    // 인증서와 경보는 /read와 같은 Grafana 자격·메트릭 datasource를 쓴다. 설정이 비면 두 원본을 만들지 않는다.
+    const datasource = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
+    const metrics = config.grafana.url && config.grafana.token && datasource
+      ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
+    const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, certificates: metrics }, now), pulls: pullSources(send),
+      alerts: metrics && alertSource(metrics) };
+    const briefing = new BriefingScheduler(store, gate, sources,
+      { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
   })() : undefined;
   let briefingEnabled = false;
@@ -641,7 +643,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history), publisher: new DiscordPublisher(store, gate, protocol) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing)) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;

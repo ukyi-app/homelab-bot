@@ -10,7 +10,7 @@ import type {
   CandidateChunkReply, CandidateFetchOutcome, Envelope, GenerationAuthority, Party, VerifyContext, VerifyOutcome,
 } from '../src/olive-control.js';
 
-// 입력·이벤트, 출력, 후보 내용, 입력 원문 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
+// 입력·이벤트, 출력, 후보 내용, 입력 원문, 저장소 기준 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
 const KEYS: Record<Party, { publicKey: KeyObject; privateKey: KeyObject }> = {
   'front-door': generateKeyPairSync('ed25519'),
   supervisor: generateKeyPairSync('ed25519'),
@@ -83,7 +83,7 @@ const OUTPUTS: [string, Record<string, unknown>][] = [
 
 // ---- 동작마다 통과하는 본문과 방향 ----
 
-test('묶음 동작 열여덟: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
+test('묶음 동작 스물: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
   const lookups = (action: string, body: Record<string, unknown>) => () => ({ action, job: null, body });
   const cases: [Party, string, unknown, Partial<VerifyContext>][] = [
     ['front-door', 'input_submit', SUBMIT, {}],
@@ -113,8 +113,12 @@ test('묶음 동작 열여덟: 바른 쪽이 서명하면 통과해 nonce를 한
     ['front-door', 'source_chunk', {
       in_reply_to: uuidOf(33), ...SOURCE_FETCH, piece: { state: 'chunk', total: 1, chunk_b64url: 'YQ' },
     }, { awaiting: lookups('source_fetch', SOURCE_FETCH) }],
+    ['supervisor', 'base_lookup', { repository: 'a/b' }, {}],
+    ['front-door', 'base_reply', {
+      in_reply_to: uuidOf(34), repository: 'a/b', base: { state: 'unavailable', reason: 'read_failed' },
+    }, { awaiting: lookups('base_lookup', { repository: 'a/b' }) }],
   ];
-  assert.equal(cases.length, 18);
+  assert.equal(cases.length, 20);
   const covered = new Set(cases.map(([, action]) => action));
   for (const [name, spec] of ACTIONS) if (spec.bundle !== 'common' && spec.bundle !== 'stop') assert.ok(covered.has(name), name);
   for (const [sender, action, body, over] of cases) {
@@ -593,6 +597,32 @@ test('가장 큰 원문 조각의 봉투도 바이트 틀(64KiB) 안에 든다',
   });
   const size = Buffer.byteLength(JSON.stringify(env), 'utf8');
   assert.ok(size <= MAX_MESSAGE_BYTES, String(size));
+});
+
+// ---- 저장소 기준 ----
+
+test('저장소 기준: 묻기는 저장소 이름 꼴만 받는다', () => {
+  const ask = (body: unknown) => judge('supervisor', 'base_lookup', body);
+  for (const repository of ['a/b', 'example-org/.github', 'example-org/a..b', 'A'.repeat(39) + '/' + 'b'.repeat(100)]) assert.equal(ask({ repository }), 'ok', repository);
+  for (const repository of ['', 'a', 'a/', '/b', 'a/.', 'a/..', 'a/b/c', 'a/b?x', 'a/b#x', 'a%2Fb', 'a/b ', 'a/b\n', '-a/b', 'a.b/c', 'https://github.com/a/b', 'A'.repeat(40) + '/b', 'a/' + 'b'.repeat(101), null, ['a/b']]) {
+    assert.equal(ask({ repository }), 'seal:body_malformed', JSON.stringify(repository));
+  }
+  for (const field of ['ref', 'branch', 'commit', 'base_url']) assert.equal(ask({ repository: 'a/b', [field]: 'main' }), 'seal:unknown_field', field);
+});
+
+test('저장소 기준: 답은 기준이거나 닫힌 까닭이고, 물은 저장소를 글자까지 되풀이해야 한다', () => {
+  const pinned = { state: 'pinned', repository_id: 1, commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+  const reply = (base: unknown, awaited: unknown = { repository: 'a/b' }, action = 'base_lookup') => judge('front-door', 'base_reply',
+    { in_reply_to: uuidOf(90), repository: 'a/b', base }, { awaiting: () => ({ action, job: null, body: awaited }) as never });
+  assert.equal(reply(pinned), 'ok');
+  assert.equal(reply({ ...pinned, repository_id: Number.MAX_SAFE_INTEGER }), 'ok');
+  for (const bad of [{ repository_id: 0 }, { repository_id: 1.5 }, { repository_id: '1' }, { commit: 'a'.repeat(39) }, { commit: 'A'.repeat(40) }, { tree: 'b'.repeat(64) }, { state: 'unknown' }]) {
+    assert.equal(reply({ ...pinned, ...bad }), 'seal:body_malformed', JSON.stringify(bad));
+  }
+  assert.equal(reply({ state: 'unavailable', reason: 'rate_limited' }), 'seal:body_malformed');
+  assert.equal(reply({ state: 'unavailable', reason: 'read_failed', status: 403 }), 'seal:unknown_field');
+  for (const awaited of [{ repository: 'A/b' }, { repository: 'a/c' }, {}, null]) assert.equal(reply(pinned, awaited), 'reply_mismatch', JSON.stringify(awaited));
+  assert.equal(reply(pinned, { repository: 'a/b' }, 'source_fetch'), 'reply_mismatch');
 });
 
 // ---- 실행 세대 받기 ----

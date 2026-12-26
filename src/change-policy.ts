@@ -4,6 +4,7 @@ import { ArtifactManifestSchema, BranchNameSchema, ChangePathSchema, CommandIdSc
 import type { ArtifactFile, ArtifactManifest } from './change-contracts.js';
 import { CiPolicySchema } from './change-ci-policy.js';
 import { repositoryKey } from './blocked-repositories.js';
+import { TASK_LIMITS, matchesTaskPath } from './task-contracts.js';
 
 // 첫 blob 전의 전체 후보 검사다. 네트워크를 모른다. 입력은 고정 API base tree, 전체 결과 manifest, 변경 바이트, 정책이다.
 // Git 객체 SHA 계산도 여기 둔다. 게시 전에 T0·T1·H를 스스로 계산해 대조한다. 작업공간의 .git·모델이 준 SHA를 믿지 않는다.
@@ -74,15 +75,13 @@ const repositoryPaths = (repository: string | null): readonly string[] =>
 // 게시 전 검사, writer, 자체 리뷰가 모두 이 함수로 판정한다. repository를 필수로 받아 저장소 목록을 빠뜨린 호출이 컴파일되지 않게 한다.
 export function isProtectedPath(path: string, repository: string | null): boolean {
   const folded = fold(path);
-  return isCommonProtected(path) || repositoryPaths(repository).some(item => folded === item || folded.startsWith(`${item}/`));
+  return isCommonProtected(folded) || repositoryPaths(repository).some(item => folded === item || folded.startsWith(`${item}/`));
 }
-function isCommonProtected(path: string): boolean {
-  const segments = fold(path).split('/');
+function isCommonProtected(folded: string): boolean {
+  const segments = folded.split('/');
   const name = segments.at(-1)!;
   return segments.some(segment => PROTECTED_DIRS.has(segment)) || PROTECTED_NAMES.has(name) || PROTECTED_NAME_PATTERNS.some(pattern => pattern.test(name));
 }
-// 작업 정책은 뿌리 기준 prefix뿐이라 깊은 위치를 표현하지 못한다. 그래서 prefix로는 뿌리 이름만 내리고 최종 판정은 위 함수가 한다.
-export const COMMON_DENY_SUMMARY: readonly string[] = Object.freeze(['.github', 'AGENTS.md', 'CLAUDE.md', 'CODEOWNERS', '.gitmodules', '.gitattributes', '.pre-commit-config.yaml', '.gitleaks.toml', '.env', '.npmrc']) as readonly string[];
 
 export type PathProblem = 'path_invalid' | 'path_noncanonical';
 export function pathProblem(path: string): PathProblem | null {
@@ -104,6 +103,7 @@ export interface CompiledPathPolicy {
   readonly denied: readonly CompiledRule[];
 }
 export type CompiledRule = { kind: 'exact'; path: string } | { kind: 'tree'; prefix: string };
+const rootOf = (rule: CompiledRule) => rule.kind === 'exact' ? rule.path : rule.prefix;
 const TREE_SUFFIX = '/**';
 function compileRule(glob: string): CompiledRule | null {
   const tree = glob.endsWith(TREE_SUFFIX);
@@ -121,17 +121,23 @@ export function compilePathPolicy(allowedGlobs: readonly string[], deniedGlobs: 
   if (allowed.includes(null) || denied.includes(null)) return { ok: false, reason: 'policy_glob_invalid' };
   const rules = allowed as CompiledRule[];
   // 공통 거부와 겹치는 허용은 설정 실수다. 조용히 무시하지 않는다.
-  if (rules.some(rule => isCommonProtected(rule.kind === 'exact' ? rule.path : rule.prefix))) return { ok: false, reason: 'policy_glob_invalid' };
+  if (rules.some(rule => isCommonProtected(fold(rootOf(rule))))) return { ok: false, reason: 'policy_glob_invalid' };
   return { ok: true, policy: { allowed: rules, denied: denied as CompiledRule[] } };
 }
 // 허용은 글자 그대로, 금지는 접어서 비교한다. 대소문자를 안 가리는 파일 시스템에서 같은 파일이면 금지가 이겨야 한다.
 const deniedMatches = (rule: CompiledRule, path: string) => rule.kind === 'exact' ? fold(rule.path) === fold(path) : fold(path).startsWith(`${fold(rule.prefix)}/`);
 export const pathAllowed = (policy: CompiledPathPolicy, path: string): boolean =>
   policy.allowed.some(rule => matches(rule, path)) && !policy.denied.some(rule => deniedMatches(rule, path));
+const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 // task 계약의 allowedPaths·forbiddenPaths로 내린다. 게시 서버의 최종 검사가 원래 의미로 다시 본다.
+// 작업자는 허용 범위 밖을 어차피 거절하고 목록의 길이에 상한이 있어, 보호 경로는 허용 범위와 겹치는 것만 싣는다. 공통 보호 이름을 여는 허용은 컴파일되지 않아 싣지 않는다.
+// 상위 경로가 목록에 있으면 작업자가 그 아래를 모두 막으므로 하위 경로는 싣지 않는다. 막는 범위는 그대로다.
+// 함정: 이 목록은 줄인 것이라 게시 판정에 쓰면 안 된다. 게시 전 검사와 writer는 isProtectedPath로 전체를 본다.
 export function taskPathRules(policy: CompiledPathPolicy, repository: string): { allowedPaths: string[]; forbiddenPaths: string[] } {
-  return { allowedPaths: policy.allowed.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix),
-    forbiddenPaths: [...policy.denied.map(rule => rule.kind === 'exact' ? rule.path : rule.prefix), ...COMMON_DENY_SUMMARY, ...repositoryPaths(repository)] };
+  const allowedPaths = policy.allowed.map(rootOf);
+  const reachable = repositoryPaths(repository).filter(item => allowedPaths.some(path => overlaps(fold(path), item)));
+  const forbidden = [...new Set([...policy.denied.map(rootOf), ...reachable])];
+  return { allowedPaths, forbiddenPaths: forbidden.filter(path => !forbidden.some(parent => parent !== path && matchesTaskPath(path, parent))) };
 }
 
 // RUNTIME_POLICIES의 change.repositories 한 항목이다. B5가 policy.ts에서 이 스키마로 읽는다.
@@ -150,7 +156,13 @@ export const ChangeRepositoryPolicySchema = z.strictObject({
   internalMarkers: z.array(z.string().min(4).max(256)).max(256),
   ci: CiPolicySchema,
 }).superRefine((policy, context) => {
-  if (!compilePathPolicy(policy.allowedPaths, policy.deniedPaths).ok) context.addIssue({ code: 'custom', message: 'policy_glob_invalid' });
+  const compiled = compilePathPolicy(policy.allowedPaths, policy.deniedPaths);
+  if (!compiled.ok) { context.addIssue({ code: 'custom', message: 'policy_glob_invalid' }); return; }
+  // 넘는 채로 받으면 작업 요청마다 거절된다. 기동 오류에는 경로만 실려(loadRuntimePolicy) 까닭을 경로 끝에 고정 코드로 적는다.
+  // 다른 정책 오류처럼 변경 스위치가 꺼져 있어도 거절한다. 미루면 정책을 고친 때가 아니라 스위치를 켠 때에야 드러난다.
+  if (taskPathRules(compiled.policy, policy.fullName).forbiddenPaths.length > TASK_LIMITS.paths) {
+    context.addIssue({ code: 'custom', path: ['deniedPaths', 'over_worker_limit_with_protected'], message: 'worker_forbidden_paths_limit' });
+  }
 });
 export type ChangeRepositoryPolicy = z.infer<typeof ChangeRepositoryPolicySchema>;
 
