@@ -328,11 +328,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const memory = new MemoryService(deps.db, gate, ledger, deps.documents ?? githubDocuments({ send }), now);
     // 관측 원본: 백업(CNPG, 복원 검증 기록 포함)·인증서(cert-manager 지표)·예약 작업(CronJob).
     // kubernetes는 읽기 transport와 같은 연결(SA 토큰·CA)이고 닫기는 종료의 kubernetes.close()가 맡는다.
-    // 인증서는 /read와 같은 Grafana transport·자격·메트릭 datasource를 쓴다. 설정이 비면 인증서 원본을 만들지 않는다.
-    const metrics = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
-    const certificates = config.grafana.url && config.grafana.token && metrics ? { transport: grafana, datasource: metrics } : undefined;
-    const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, certificates }, now), pulls: pullSources(send),
-      alerts: certificates && alertSource({ series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource: certificates.datasource }) };
+    // 인증서와 경보는 /read와 같은 Grafana 자격·메트릭 datasource를 쓴다. 설정이 비면 두 원본을 만들지 않는다.
+    const datasource = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
+    const metrics = config.grafana.url && config.grafana.token && datasource
+      ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
+    const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, certificates: metrics }, now), pulls: pullSources(send),
+      alerts: metrics && alertSource(metrics) };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };

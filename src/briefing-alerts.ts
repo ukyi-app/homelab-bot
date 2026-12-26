@@ -1,6 +1,7 @@
 import type { AlertSource } from './briefing.js';
 import type { NightAlert } from './daily-note.js';
 import type { SeriesReader } from './read-transports.js';
+import { pastTime } from './whole-reading.js';
 
 // 하루 글의 "밤사이" 원본. vmalert가 vmsingle에 되써 두는 ALERTS 지표를 /read와 같은 Grafana 자격으로 읽는다.
 // 봇의 경보 수신 기록(incidents)은 쓰지 않는다: 경보 스레드 스위치가 꺼져 있으면 이름이 남지 않아 경보가 없던 밤과 가를 수 없다.
@@ -21,13 +22,14 @@ export const ALERT_LABELS: Readonly<Record<string, string>> = Object.freeze({
 const ALERTS_TIMEOUT_MS = 8000;
 // 늘 울리는 경보(homelab vmalert core.yaml). 이것이 보여야 다른 경보가 없다는 말이 성립한다.
 const HEARTBEAT = 'Watchdog';
-// 평가 주기 30초에 저장과 질의의 지연을 더한 여유. 마지막 표본이 이보다 가까우면 아직 울리는 것으로 본다.
-const RINGING_MS = 180_000;
+// 평가 주기 30초에 저장과 질의의 지연을 더한 여유. 창의 앞뒤에서 HEARTBEAT가 이보다 오래 없으면 그동안의 경보는 모른다.
+// 경보가 풀렸다는 말도 그 뒤로 이보다 오래 HEARTBEAT가 보였을 때만 한다. 둘이 함께 끊긴 것은 풀린 것이 아니다.
+// 한계: 창 가운데에서 수집이 끊긴 것은 가르지 못한다. 그 사이에 울리고 풀린 경보는 글에 없다.
+const SLACK_MS = 180_000;
 // 창의 첫 표본이 이보다 가까우면 창보다 먼저 울리기 시작한 것이다.
 const EDGE_MS = 120_000;
-// 창의 앞뒤에서 이보다 오래 HEARTBEAT가 없으면 그동안의 경보는 모른다.
-// 한계: 창 가운데에서 수집이 끊긴 것은 가르지 못한다. 그 사이에 울리고 풀린 경보는 글에 없다.
-const GAP_MS = 600_000;
+// 할 일이 아닌 심각도. 심각도가 아예 없는 표본은 응답이 모자란 것으로 본다.
+const NOT_ALERTING: readonly string[] = ['none', 'info'];
 
 // tfirst_over_time·tlast_over_time은 MetricsQL이다. 창 안의 첫 표본과 마지막 표본의 시각(초)을 준다.
 export function alertsQuery(from: number, to: number): string {
@@ -38,26 +40,32 @@ export function alertsQuery(from: number, to: number): string {
 
 export function alertSource(metrics: { series: SeriesReader; datasource: string }): AlertSource {
   return { async read(from, to) {
-    const spans = new Map<string, { first?: number; last?: number }>();
+    // 질의가 이름과 심각도로 묶으므로 그 단위로 시작과 끝이 하나씩 있어야 한다. 이름만으로 합치면 다른 경보의 끝이 빈자리를 메운다.
+    const spans = new Map<string, { name: string; first?: number; last?: number }>();
     for (const { labels, value } of await metrics.series({ datasource: metrics.datasource, query: alertsQuery(from, to), from, to,
       signal: AbortSignal.timeout(ALERTS_TIMEOUT_MS) })) {
       const { alertname: name, severity, edge } = labels;
-      if (!name || (edge !== 'first' && edge !== 'last')) throw new Error('unexpected_metric');
-      if (name !== HEARTBEAT && severity !== 'critical' && severity !== 'warning') continue;
-      const at = value * 1000, span = spans.get(name) ?? {};
-      span[edge] = edge === 'first' ? Math.min(span.first ?? at, at) : Math.max(span.last ?? at, at);
-      spans.set(name, span);
+      const at = Math.round(value * 1000);
+      if (!name || !severity || (edge !== 'first' && edge !== 'last') || !pastTime(at, to)) throw new Error('unexpected_metric');
+      if (name !== HEARTBEAT && NOT_ALERTING.includes(severity)) continue;
+      const key = JSON.stringify([name, severity]), span = spans.get(key) ?? { name };
+      if (span[edge] !== undefined) throw new Error('unexpected_metric');
+      span[edge] = at;
+      spans.set(key, span);
     }
-    const heartbeat = spans.get(HEARTBEAT);
-    if (heartbeat?.first === undefined || heartbeat.last === undefined || heartbeat.first - from > GAP_MS || to - heartbeat.last > GAP_MS) {
-      throw new Error('alerts_unobserved');
+    const alerts = new Map<string, { first: number; last: number }>();
+    for (const { name, first, last } of spans.values()) {
+      if (first === undefined || last === undefined || first > last) throw new Error('unexpected_metric');
+      const seen = alerts.get(name) ?? { first, last };
+      alerts.set(name, { first: Math.min(seen.first, first), last: Math.max(seen.last, last) });
     }
-    spans.delete(HEARTBEAT);
+    const heartbeat = alerts.get(HEARTBEAT);
+    if (!heartbeat || heartbeat.first - from > SLACK_MS || to - heartbeat.last > SLACK_MS) throw new Error('alerts_unobserved');
+    alerts.delete(HEARTBEAT);
     const named: NightAlert[] = [];
     const others = { count: 0, ringing: 0 };
-    for (const [name, { first, last }] of spans) {
-      if (first === undefined || last === undefined) throw new Error('unexpected_metric');
-      const ringing = to - last <= RINGING_MS;
+    for (const [name, { first, last }] of alerts) {
+      const ringing = heartbeat.last - last <= SLACK_MS;
       if (Object.hasOwn(ALERT_LABELS, name)) named.push({ label: ALERT_LABELS[name]!, since: first - from <= EDGE_MS ? null : first, until: ringing ? null : last });
       else { others.count++; if (ringing) others.ringing++; }
     }

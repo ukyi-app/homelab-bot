@@ -8,8 +8,8 @@ import { BriefingScheduler } from '../src/briefing.js';
 import type { Observation } from '../src/briefing.js';
 import { BACKUP_STALE_MS, CERT_QUERIES, RESTORE_ANNOTATIONS, backupSource, briefingSources, certificateSource, restoreCheck,
   scheduledJobSource } from '../src/briefing-observations.js';
-import type { ReadTransport } from '../src/read.js';
-import { encodeObservation, grafanaTransport, kubernetesTransport } from '../src/read-transports.js';
+import { grafanaSeries, kubernetesTransport } from '../src/read-transports.js';
+import type { SeriesReader } from '../src/read-transports.js';
 import { fixture, localDatabase } from './helpers.js';
 
 // 브리핑 관측 어댑터(B5). 가짜 Kubernetes API 응답만 쓴다. 실제 클러스터에는 연결하지 않는다.
@@ -140,16 +140,37 @@ test('[T20 B5] 예약 작업: 빈 목록·정상·실패·중지·실행 기록 
   ] }, [job('failed', NOW - HOUR, failedRun(NOW - HOUR + 1000)), job('never-succeeded', NOW - HOUR, failedRun(NOW - HOUR + 1000)),
     stuckRun, job('ok', NOW - HOUR, complete(NOW - HOUR + 1000, NOW - HOUR + 2000))]);
   assert.equal(bad.status, 'problem');
-  assert.equal(bad.summary, '예약 작업 failed, never-succeeded의 마지막 실행이 실패했어요. 예약 작업 stuck의 실행이 24시간 넘게 끝나지 않았어요. '
-    + '예약 작업 never-ran의 마지막 결과는 확인하지 못했어요.');
+  assert.equal(bad.summary, '예약 작업 2개의 마지막 실행이 실패했어요. 예약 작업 1개의 실행이 24시간 넘게 끝나지 않았어요. '
+    + '예약 작업 1개의 마지막 결과는 확인하지 못했어요.');
   assert.equal(bad.note, '멈춰 둔 예약 작업이 1개 있어요.');
   // 멈춰 둔 것만 있으면 할 일도, 확인하지 못한 것도 아니다.
   const paused = await read({ items: [cronjob('paused', {}, true)] });
   assert.deepEqual([paused.status, paused.summary, paused.note], ['ok', '', '멈춰 둔 예약 작업이 1개 있어요.']);
   const many = await read({ items: Array.from({ length: 7 }, (_, i) => cronjob(`job-${i}`, {})) });
-  assert.deepEqual([many.status, many.summary], ['unsure', '예약 작업 job-0, job-1, job-2, job-3, job-4 외 2개의 마지막 결과는 확인하지 못했어요.']);
+  assert.deepEqual([many.status, many.summary], ['unsure', '예약 작업 7개의 마지막 결과는 확인하지 못했어요.']);
   await assert.rejects(read(new Error('read_http_403')), /read_http_403/);
   await assert.rejects(read({ items: [{ metadata: { name: 'x' } }] }));
+});
+
+test('온전히 읽었다고 볼 수 없으면 정상이 아님: 다음 쪽이 남은 목록, 미래 시각, 결과를 모르는 백업, 멈춰 둔 채 도는 Job', async () => {
+  const paged = { items: [], metadata: { continue: 'next' } };
+  await assert.rejects(readBackup({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { ...healthyBackups(), ...{ metadata: paged.metadata } } }), /next_page/);
+  const jobs = (cron: unknown, list: unknown = { items: [] }) => scheduledJobSource(mock({ [CRONJOBS_PATH]: cron, [JOBS_PATH]: list }), now).read();
+  await assert.rejects(jobs(paged), /next_page/);
+  await assert.rejects(jobs({ items: [cronjob('a', { lastScheduleTime: iso(NOW - HOUR) })] }, paged), /next_page/);
+
+  const future = await readBackup({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: { items: [backup('b', 'completed', NOW - HOUR, NOW + DAY)] } });
+  assert.deepEqual([future.status, future.summary], ['unsure', '백업을 마친 시각이 잘못된 기록이 있어 마지막으로 성공한 때를 확인하지 못했어요.']);
+  const unknown = await readBackup({ [BACKUPS_PATH]: healthyBackups(),
+    [CLUSTER_PATH]: cluster([{ type: 'ContinuousArchiving', status: 'True' }, { type: 'LastBackupSucceeded', status: 'Unknown' }]) });
+  assert.deepEqual([unknown.status, unknown.summary], ['unsure', '가장 최근 백업의 결과는 확인하지 못했어요.']);
+
+  for (const [started, status, summary] of [[NOW - 25 * HOUR, 'problem', '예약 작업 1개의 실행이 24시간 넘게 끝나지 않았어요.'],
+    [NOW + HOUR, 'unsure', '예약 작업 1개의 마지막 결과는 확인하지 못했어요.'], [NOW - HOUR, 'ok', '']] as const) {
+    const run = job('paused', NOW - 25 * HOUR, runningRun(started));
+    const value = await jobs({ items: [cronjob('paused', { lastScheduleTime: iso(NOW - 25 * HOUR), active: [ref(run)] }, true)] }, { items: [run] });
+    assert.deepEqual([value.status, value.summary], [status, summary]);
+  }
 });
 
 // concurrencyPolicy Allow면 새 회차마다 lastScheduleTime이 갱신된다. 예약 시각이 아니라
@@ -161,14 +182,14 @@ test('[T20 B5 fix] Allow 동시 실행: 새 회차가 예약돼도 오래 실행
     [JOBS_PATH]: { items: jobs } }), now).read();
   const oldJob = job('allow', oldAt, runningRun(oldAt + 1000)), newJob = job('allow', newAt, runningRun(newAt + 1000));
   const stuck = await read([oldJob, newJob], [ref(oldJob), ref(newJob)]);
-  assert.deepEqual([stuck.status, stuck.summary], ['problem', '예약 작업 allow의 실행이 24시간 넘게 끝나지 않았어요.']);
+  assert.deepEqual([stuck.status, stuck.summary], ['problem', '예약 작업 1개의 실행이 24시간 넘게 끝나지 않았어요.']);
 
   // 시작 시각을 읽을 수 없으면 장기 실행 여부를 정상으로 두지 않는다.
   const noStart = job('allow', oldAt, {});
   const unknown = await read([noStart, newJob], [ref(noStart), ref(newJob)]);
-  assert.deepEqual([unknown.status, unknown.summary], ['unsure', '예약 작업 allow의 마지막 결과는 확인하지 못했어요.']);
+  assert.deepEqual([unknown.status, unknown.summary], ['unsure', '예약 작업 1개의 마지막 결과는 확인하지 못했어요.']);
   const missing = await read([newJob], [ref(oldJob), ref(newJob)]);
-  assert.deepEqual([missing.status, missing.summary], ['unsure', '예약 작업 allow의 마지막 결과는 확인하지 못했어요.']);
+  assert.deepEqual([missing.status, missing.summary], ['unsure', '예약 작업 1개의 마지막 결과는 확인하지 못했어요.']);
   // uid가 다른 같은 이름 Job(지워졌다 다시 만든 Job)은 active 항목과 연결하지 않는다.
   const recreated = { ...oldJob, metadata: { ...oldJob.metadata, uid: 'uid-other' } };
   assert.equal((await read([recreated, newJob], [ref(oldJob), ref(newJob)])).status, 'unsure');
@@ -186,10 +207,10 @@ test('[T20 B5 fix] 마지막 회차: 이전 회차의 늦은 성공이 마지막
   const status = { lastScheduleTime: iso(t11), lastSuccessfulTime: iso(t10 + 70 * 60_000) };
   const read = (jobs: unknown[]) => scheduledJobSource(mock({ [CRONJOBS_PATH]: { items: [cronjob('report', status)] },
     [JOBS_PATH]: { items: jobs } }), now).read();
-  const UNKNOWN_RESULT = ['unsure', '예약 작업 report의 마지막 결과는 확인하지 못했어요.'];
+  const UNKNOWN_RESULT = ['unsure', '예약 작업 1개의 마지막 결과는 확인하지 못했어요.'];
   const job10 = job('report', t10, complete(t10 + 1000, t10 + 70 * 60_000));
   const failed = await read([job10, job('report', t11, failedRun(t11 + 1000))]);
-  assert.deepEqual([failed.status, failed.summary], ['problem', '예약 작업 report의 마지막 실행이 실패했어요.']);
+  assert.deepEqual([failed.status, failed.summary], ['problem', '예약 작업 1개의 마지막 실행이 실패했어요.']);
 
   // 마지막 회차 Job이 이력 정리로 없으면 성공을 확정하지 않는다.
   const gone = await read([job10]);
@@ -300,7 +321,7 @@ test('[T20 B5] 글: 읽지 못한 것·문제·연결하지 않은 종류가 정
     [CRONJOBS_PATH]: { items: [cronjob('a-valkey-backup', { lastScheduleTime: iso(SLOT + 2 * DAY - HOUR) })] },
     [JOBS_PATH]: { items: [job('a-valkey-backup', SLOT + 2 * DAY - HOUR, failedRun(SLOT + 2 * DAY - HOUR + 1000))] } });
   assert.equal(await day(2), '**확인해 주실 것이 2개 있어요. 확인하지 못한 것도 1개 있어요.**\n\n'
-    + '→ 살펴본 것: 마지막으로 성공한 백업이 58시간 전이에요(기준 26시간). 예약 작업 a-valkey-backup의 마지막 실행이 실패했어요. '
+    + '→ 살펴본 것: 마지막으로 성공한 백업이 58시간 전이에요(기준 26시간). 예약 작업 1개의 마지막 실행이 실패했어요. '
     + '인증서는 확인하지 못했어요. 백업을 되살려 본 기록은 아직 없어요.');
   await kubernetes.close();
 });
@@ -315,31 +336,30 @@ test('[T20 B5 fix2] 시계가 작성 시작과 원본 읽기 사이에 지나가
   assert.ok(content?.includes('예약 작업은 정상이에요.'), String(content));
 });
 
-// T24 인증서 원본. 가짜 Grafana transport가 집계 질의마다 값(없으면 빈 결과)을 돌려준다.
+// T24 인증서 원본. 가짜 Grafana가 집계 질의마다 값(없으면 빈 결과)을 돌려준다.
 type Metric = number | number[] | undefined | Error;
 type CertValues = Partial<Record<keyof typeof CERT_QUERIES, Metric>>;
 function grafanaFake(values: CertValues) {
-  const seen: Parameters<ReadTransport['query']>[0][] = [];
-  const transport: ReadTransport = { async query(request) {
+  const seen: Parameters<SeriesReader>[0][] = [];
+  const series: SeriesReader = async request => {
     seen.push(request);
     const key = (Object.keys(CERT_QUERIES) as (keyof typeof CERT_QUERIES)[]).find(k => CERT_QUERIES[k] === request.query);
     assert.ok(key, `모르는 질의 ${request.query}`);
     const value = values[key];
     if (value instanceof Error) throw value;
-    const rows = value === undefined ? [] : (Array.isArray(value) ? value : [value]).map(v => ({ value: v }));
-    return encodeObservation(request.to, rows, request);
-  } };
-  return { seen, transport };
+    return value === undefined ? [] : (Array.isArray(value) ? value : [value]).map(v => ({ labels: {}, value: v, at: request.to }));
+  };
+  return { seen, series };
 }
 const seconds = (ts: number) => ts / 1000;
 const healthyCerts = (extra: CertValues = {}): CertValues =>
   ({ count: 2, earliest: seconds(NOW + 79 * DAY + HOUR), ready: 2, age: 30, ...extra });
 const readCert = (values: CertValues) =>
-  certificateSource({ transport: grafanaFake(values).transport, datasource: 'victoriametrics' }, now).read();
+  certificateSource({ series: grafanaFake(values).series, datasource: 'victoriametrics' }, now).read();
 
 test('[T24] 인증서 정상: 집계 질의 4개만 메트릭 datasource로 보내고 관측 시각은 읽은 시각', async () => {
   const fake = grafanaFake(healthyCerts());
-  const source = certificateSource({ transport: fake.transport, datasource: 'victoriametrics' }, now);
+  const source = certificateSource({ series: fake.series, datasource: 'victoriametrics' }, now);
   assert.deepEqual([source.id, source.label, source.kind], ['certificate:cert-manager', '인증서', 'certificate']);
   assert.deepEqual(await source.read(), { observedAt: NOW, status: 'ok', summary: '' });
   assert.deepEqual(fake.seen.map(r => r.query).sort(), Object.values(CERT_QUERIES).sort());
@@ -349,14 +369,14 @@ test('[T24] 인증서 정상: 집계 질의 4개만 메트릭 datasource로 보�
     earliest: 'min(certmanager_certificate_expiration_timestamp_seconds > 0)',
     ready: 'count(certmanager_certificate_ready_status{condition="True"} == 1)',
     age: 'max(time() - timestamp(certmanager_certificate_expiration_timestamp_seconds))' });
-  assert.ok(fake.seen.every(r => r.datasource === 'victoriametrics' && r.to === NOW && r.signal instanceof AbortSignal && r.limit === 2));
+  assert.ok(fake.seen.every(r => r.datasource === 'victoriametrics' && r.to === NOW && r.signal instanceof AbortSignal));
   // 경계: 만료까지 정확히 7일, 신선도 정확히 600초는 정상이다.
   assert.equal((await readCert(healthyCerts({ earliest: seconds(NOW + 7 * DAY), age: 600 }))).status, 'ok');
 });
 
 test('[T24] 인증서: 만료 임박·만료됨·준비 안 됨은 문제, 값이 없거나 오래되거나 맞지 않으면 확인하지 못한 것', async () => {
   const none = '인증서 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.';
-  const cases: [CertValues, Observation['status'], string][] = [
+  const cases: [CertValues, Observation['status'], string, true?][] = [
     [healthyCerts({ earliest: seconds(NOW + 6 * DAY + HOUR) }), 'problem', '6일 뒤에 만료되는 인증서가 있어요.'],
     [healthyCerts({ earliest: seconds(NOW + HOUR) }), 'problem', '하루 안에 만료되는 인증서가 있어요.'],
     [healthyCerts({ earliest: seconds(NOW - HOUR) }), 'problem', '만료된 인증서가 있어요.'],
@@ -366,7 +386,7 @@ test('[T24] 인증서: 만료 임박·만료됨·준비 안 됨은 문제, 값�
     [healthyCerts({ ready: 3 }), 'unsure', '인증서의 수가 서로 맞지 않아 모두 준비됐는지 확인하지 못했어요.'],
     [healthyCerts({ age: 601 }), 'unsure', '인증서 상태가 10분 전 값이라 지금은 어떤지 확인하지 못했어요.'],
     [healthyCerts({ ready: 1, age: 3600, earliest: seconds(NOW + DAY) }), 'problem',
-      '1일 뒤에 만료되는 인증서가 있어요. 인증서 2개 가운데 1개가 준비되지 않았어요. 인증서 상태가 60분 전 값이라 지금은 어떤지 확인하지 못했어요.'],
+      '1일 뒤에 만료되는 인증서가 있어요. 인증서 2개 가운데 1개가 준비되지 않았어요. 인증서 상태가 60분 전 값이라 지금은 어떤지 확인하지 못했어요.', true],
     // 수집 대상이 사라져 시계열이 없을 때도 0개다. 정상으로 두지 않는다.
     [{}, 'unsure', none],
     [{ count: 0 }, 'unsure', none],
@@ -374,7 +394,9 @@ test('[T24] 인증서: 만료 임박·만료됨·준비 안 됨은 문제, 값�
     [healthyCerts({ count: 1, ready: undefined, earliest: undefined }), 'problem',
       '만료 시각이 정해진 인증서가 하나도 없어요. 인증서 1개 가운데 1개가 준비되지 않았어요.'],
   ];
-  for (const [values, status, summary] of cases) assert.deepEqual(await readCert(values), { observedAt: NOW, status, summary });
+  for (const [values, status, summary, alsoUnsure] of cases) {
+    assert.deepEqual(await readCert(values), { observedAt: NOW, status, summary, ...(alsoUnsure ? { alsoUnsure } : {}) });
+  }
 });
 
 test('[T24] 인증서 질의 실패·응답 모양 오류는 관측을 내지 않음(throw)', async () => {
@@ -385,12 +407,9 @@ test('[T24] 인증서 질의 실패·응답 모양 오류는 관측을 내지 �
   await assert.rejects(readCert(healthyCerts({ age: undefined })), /unexpected_metric/);
   await assert.rejects(readCert(healthyCerts({ count: 1.5 })), /unexpected_metric/);
   await assert.rejects(readCert(healthyCerts({ ready: -1 })), /unexpected_metric/);
-  // transport가 관측 JSON이 아닌 것을 돌려주면 모양 오류다.
-  const broken: ReadTransport = { query: async () => new TextEncoder().encode('{"rows":"x"}') };
-  await assert.rejects(certificateSource({ transport: broken, datasource: 'victoriametrics' }, now).read());
 });
 
-test('[T24] 인증서: /read의 Grafana transport로 POST /api/ds/query, 같은 토큰·datasource uid, HTTP 오류는 throw', async () => {
+test('[T24] 인증서: /read와 같은 Grafana에 POST /api/ds/query, 같은 토큰·datasource uid, HTTP 오류는 throw', async () => {
   const values: Record<string, number | undefined> = { [CERT_QUERIES.count]: 1, [CERT_QUERIES.earliest]: seconds(NOW + 30 * DAY),
     [CERT_QUERIES.ready]: 1, [CERT_QUERIES.age]: 12 };
   const bodies: { from: string; to: string; queries: { datasource: { uid: string }; expr: string; instant: boolean }[] }[] = [];
@@ -404,11 +423,11 @@ test('[T24] 인증서: /read의 Grafana transport로 POST /api/ds/query, 같은 
       if (status !== 200) return json(res, { message: 'fixture' }, status);
       const value = values[body.queries[0]!.expr];
       json(res, { results: { A: { status: 200, frames: value === undefined ? [] : [{
-        schema: { fields: [{ name: 'Time', type: 'time' }, { name: 'Value', type: 'number' }] }, data: { values: [[NOW], [value]] } }] } } });
+        schema: { fields: [{ name: 'Time', type: 'time' }, { name: 'Value', type: 'number' }] }, data: { values: [[frameAt], [value]] } }] } } });
     });
   };
-  const grafana = grafanaTransport({ base, token: 'fixture-grafana-token', datasources: { victoriametrics: 'metrics', victorialogs: 'logs' } });
-  const source = certificateSource({ transport: grafana, datasource: 'victoriametrics' }, now);
+  let frameAt = NOW;
+  const source = certificateSource({ series: grafanaSeries({ base, token: 'fixture-grafana-token' }), datasource: 'victoriametrics' }, now);
   assert.deepEqual(await source.read(), { observedAt: NOW, status: 'ok', summary: '' });
   assert.equal(seen.length, 4);
   assert.ok(seen.every(s => s.method === 'POST' && s.url === '/api/ds/query' && s.auth === 'Bearer fixture-grafana-token'));
@@ -417,19 +436,19 @@ test('[T24] 인증서: /read의 Grafana transport로 POST /api/ds/query, 같은 
   // 시계열 없음(빈 frames)은 0개다.
   values[CERT_QUERIES.count] = undefined;
   assert.equal((await source.read()).status, 'unsure');
+  // 두 시간 전에 만든 응답이면 그 시각이 관측 시각이고 지금의 정상이 아니다.
+  values[CERT_QUERIES.count] = 1; frameAt = NOW - 2 * HOUR;
+  const old = await source.read();
+  assert.deepEqual([old.observedAt, old.status], [frameAt, 'unsure']);
   status = 500;
   await assert.rejects(source.read(), /read_http_500/);
-  // 메트릭 datasource가 아닌 이름은 요청 없이 실패한다.
-  seen = [];
-  await assert.rejects(certificateSource({ transport: grafana, datasource: 'victorialogs-missing' }, now).read(), /unsupported_query/);
-  assert.equal(seen.length, 0);
 });
 
 test('[T24] briefingSources: Grafana 설정이 없으면 인증서 원본을 만들지 않고, 있으면 백업 다음에 둠', () => {
   const kubernetes = mock({});
   assert.deepEqual(briefingSources({ kubernetes }, now).map(s => s.kind), ['backup', 'scheduled_job']);
   assert.deepEqual(briefingSources({ kubernetes, certificates: undefined }, now).map(s => s.kind), ['backup', 'scheduled_job']);
-  const certificates = { transport: grafanaFake({}).transport, datasource: 'victoriametrics' };
+  const certificates = { series: grafanaFake({}).series, datasource: 'victoriametrics' };
   assert.deepEqual(briefingSources({ kubernetes, certificates }, now).map(s => s.id),
     ['backup:database/pg', 'certificate:cert-manager', 'scheduled_job:cronjobs']);
 });
@@ -493,6 +512,8 @@ test('[T24] 복원 검증 기록 오류(JSON·스키마·uid 불일치·미래 �
   assert.deepEqual(issue(records(record('pass', NOW + 60_000))), ['unknown', null, 'future']);
   // 통과가 유효하고 last만 틀리면 통과는 그대로 두고 사유를 남긴다. 틀린 last를 실패로 치지 않는다.
   assert.deepEqual(issue(records(pass, '{bad')), ['verified', NOW - DAY, 'format']);
+  // 앞 데이터베이스의 통과 기록이 깨진 마지막 시도를 가리지 않는다.
+  assert.deepEqual(issue(records(pass, '{bad'), 'uid-other'), ['unknown', null, 'format']);
   // pass가 틀려도 유효한 새 실패는 확인 필요로 남는다.
   assert.deepEqual(issue(records('{bad', record('fail', NOW - HOUR))), ['problem', null, 'format']);
 });
@@ -526,7 +547,7 @@ test('[T24] 글: 세 원본이 모두 정상인 날은 보내지 않고, 되살�
   let annotations: unknown = {};
   let certs = healthyCerts();
   const { day } = await daily(now => briefingSources({ certificates: { datasource: 'victoriametrics',
-    transport: { query: request => grafanaFake(certs).transport.query(request) } }, kubernetes: { get: async (path: string) => {
+    series: request => grafanaFake(certs).series(request) }, kubernetes: { get: async (path: string) => {
     if (path === CLUSTER_PATH) return annotated(annotations);
     if (path === BACKUPS_PATH) return { items: [backup('b1', 'completed', now() - 10 * HOUR - 3000, now() - 10 * HOUR)] };
     if (path === CRONJOBS_PATH) return { items: [] };

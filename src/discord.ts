@@ -24,6 +24,7 @@ import type { ChangeQuestionPress } from './change-question.js';
 import { moveReactions, ReactionSync, recordReceived, settleReactions } from './reactions.js';
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import { discordScan } from './public-check.js';
+import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
 import { LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
@@ -794,13 +795,13 @@ export class DiscordPublisher {
     }
     return policy;
   }
-  // 예약 브리핑 사본은 그 예약이 지금 켜져 있을 때만 보낸다. 예약 끄기가 막지 못한 행(발송 중에 끈 뒤 429로 돌아온 행)을 여기서 막는다.
+  // 예약 브리핑 사본은 그 예약이 지금 켜져 있고 예정 시각에서 skipAfterMs가 지나지 않았을 때만 보낸다. 예약 끄기가 막지 못한 행(발송 중에 끈 뒤 429로 돌아온 행)을 여기서 막는다.
   // 이 확인 뒤에 끄기가 끝나도 발송 전 sending은 끄기가 blocked로 바꾸고 dispatch 표시가 lost로 실패한다.
   // reconcile(unknown 확인)에는 걸지 않는다. 보냈을 수 있는 행을 blocked로 바꾸면 안 된다.
   private async scheduled(row: Delivery): Promise<void> {
-    const copy = (await this.store.db.query<{ enabled: boolean | null }>(`SELECT s.enabled FROM briefing_copies c
-      LEFT JOIN schedules s ON s.id=c.schedule_id WHERE c.message_key=$1`, [row.message_key])).rows[0];
-    if (copy && !copy.enabled) throw new Denied();
+    const copy = (await this.store.db.query<{ enabled: boolean | null; slot_at: string | number | null }>(`SELECT s.enabled,r.slot_at FROM briefing_copies c
+      LEFT JOIN schedules s ON s.id=c.schedule_id LEFT JOIN briefing_runs r ON r.schedule_id=c.schedule_id AND r.slot_date=c.slot_date WHERE c.message_key=$1`, [row.message_key])).rows[0];
+    if (copy && (!copy.enabled || (copy.slot_at !== null && this.store.now() - Number(copy.slot_at) > BRIEFING.skipAfterMs))) throw new Denied();
   }
   async deliver(): Promise<boolean> {
     const row = await this.store.claimDelivery();

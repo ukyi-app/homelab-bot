@@ -7,6 +7,8 @@ import { BRIEFING, BriefingScheduler, NOTHING_TO_TELL } from '../src/briefing.js
 import type { BriefingConfig, BriefingSources, Observation } from '../src/briefing.js';
 import { alertPart, checkedPart, dailyNote, deliveryPart, pullPart } from '../src/daily-note.js';
 import type { NightAlerts, OpenPull } from '../src/daily-note.js';
+import { DiscordRejected } from '../src/contracts.js';
+import { PAGE_SIZE } from '../src/format.js';
 import { assembledRisk } from '../src/public-check.js';
 import { grafanaSeries } from '../src/read-transports.js';
 import type { Series } from '../src/read-transports.js';
@@ -65,7 +67,7 @@ test('하루 글: 할 일이 있는 날은 첫 줄에 수를 세고 PR, 밤사�
       '- homelab #412(Update \\*vmsingle\\* to v1.2 \\[link\\](https:// example.com)), 3일 전부터 열려 있어요.',
       '- homelab-bot #208(이미지 버전을 올림), 오늘부터 열려 있어요.'].join('\n'),
     ['→ 밤사이: 경보가 2개 있었어요.', '- 02:10에 앱 재시작 반복 경보가 울렸고 아직 풀리지 않았어요.', '- 23:40에 AdGuard 멈춤 경보가 울렸고 23:45에 풀렸어요.',
-      '이 글이 설명하지 못하는 경보가 1개 있었어요. Telegram에서 확인해 주세요.'].join('\n'),
+      '이 글이 설명하지 못하는 경보가 1개 있었고 모두 풀렸어요.'].join('\n'),
     '→ 살펴본 것: 예약 작업 report의 마지막 실행이 실패했어요. 백업과 인증서는 정상이에요.',
   ].join('\n\n')]);
   assert.equal(await scheduler.tick(), 'idle');
@@ -134,8 +136,8 @@ test('하루 글: 줄마다 다섯 개까지 적고 나머지는 수로, 글 배
   assert.equal(part.review, 7);
   assert.equal(part.text!.split('\n').length, 7);
   assert.ok(part.text!.includes('homelab #1(') && part.text!.endsWith('- 그 밖에 2개'), part.text!);
-  assert.equal(dailyNote([deliveryPart([], '늦었어요.')]), null);
-  assert.equal(dailyNote([deliveryPart(['1월 15일 글은 보내지 못했어요.'], null)]), '**오늘은 하실 일이 없어요.**\n\n→ 글 배달: 1월 15일 글은 보내지 못했어요.');
+  assert.equal(dailyNote(() => [deliveryPart([], '늦었어요.')]), null);
+  assert.equal(dailyNote(() => [deliveryPart(['1월 15일 글은 보내지 못했어요.'], null)]), '**오늘은 하실 일이 없어요.**\n\n→ 글 배달: 1월 15일 글은 보내지 못했어요.');
   assert.equal(checkedPart([], ZONE).text, null);
   assert.equal(alertPart(quietNight, ZONE).text, null);
   const long = alertPart({ named: [{ label: '서버 디스크 부족', since: null, until: null }], others: { count: 0, ringing: 0 } }, ZONE);
@@ -155,9 +157,64 @@ test('하루 글: 시각이 없거나 틀린 봇은 같은 DB의 다른 봇이 �
   assert.equal(await enabled.tick(), 'enqueued');
 });
 
+test('하루 글: 두 시간 전 정상, 숫자 요약, 소수 시각은 정상이 아니라 확인하지 못한 것', async () => {
+  for (const [index, bad] of [{ observedAt: -2 * HOUR }, { summary: 42 }, { observedAt: -0.5 }].entries()) {
+    const sources = sourcesOf(fine());
+    const observations = sources.observations.map(source => source.kind !== 'certificate' ? source : { ...source, read: async () =>
+      ({ status: 'ok', summary: '', ...bad, observedAt: f.now() + (bad.observedAt ?? 0) }) as Observation });
+    const scheduler = new BriefingScheduler(f.store, f.gate, { ...sources, observations }, { time: '08:50', timezone: ZONE });
+    await scheduler.ensure();
+    at(SLOT + index * DAY); assert.equal(await scheduler.tick(), 'enqueued');
+    const content = (await notes()).at(-1)!;
+    assert.ok(content.includes('인증서는 확인하지 못했어요.') && content.includes('백업과 예약 작업은 정상이에요.'), content);
+    while (await f.publisher.deliver());
+  }
+});
+
+test('하루 글: 길어도 한 통이고, 이모지를 반으로 자르지 않으며, 확인하지 못한 것과 배달 안내가 남음', async () => {
+  const world = fine();
+  world.pulls.homelab = Array.from({ length: 6 }, (_, i) => ({ number: 10_000 + i, title: '_'.repeat(80), openedAt: SLOT - 40 * DAY }));
+  world.pulls['homelab-bot'] = [{ number: 1, title: `${'a'.repeat(59)}😀${'z'.repeat(25)}`, openedAt: SLOT - 41 * DAY }];
+  world.night = { named: Array.from({ length: 6 }, () => ({ label: ALERT_LABELS.AdGuardTailnetQueriesMissing!, since: kst(2, 0), until: kst(3, 0) })), others: { count: 1, ringing: 1 } };
+  world.observed.backup = { status: 'problem', summary: '가'.repeat(300), alsoUnsure: true };
+  const scheduler = await start(world);
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  const [content, ...rest] = await notes();
+  assert.equal(rest.length, 0);
+  assert.ok(content!.length <= PAGE_SIZE && !/\p{Cs}/u.test(content!), String(content!.length));
+  assert.ok(content!.startsWith('**봐 주실 PR이 7개, 확인해 주실 것이 2개 있어요. 확인하지 못한 것도 1개 있어요.**'), content);
+  assert.ok(content!.endsWith('→ 글 배달: 1월 16일 글은 보내지 못했어요.'), content);
+});
+
+test('하루 글: 누락을 알리던 글도 전해지지 않으면 전해질 때까지 두 날을 모두 알림', async () => {
+  const scheduler = await start(fine());
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  f.rest.rateLimit = new DiscordRejected(403);
+  await f.publisher.deliver();
+  at(SLOT + 2 * DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  assert.ok((await notes()).at(-1)!.endsWith('→ 글 배달: 1월 16일 글은 보내지 못했어요. 1월 17일 글은 전해 드리지 못했어요.'));
+  while (await f.publisher.deliver());
+  at(SLOT + 3 * DAY); assert.equal(await scheduler.tick(), 'quiet');
+});
+
+test('하루 글: 읽거나 발송을 기다리는 동안 12시간이 지나면 보내지 않음', async () => {
+  const world = fine();
+  world.pulls.homelab = [{ number: 1, title: '열린 PR', openedAt: SLOT }];
+  const sources = sourcesOf(world);
+  const slow = { ...sources, pulls: sources.pulls.map(source => ({ ...source, read: () => { f.advance(1000); return source.read(); } })) };
+  const scheduler = new BriefingScheduler(f.store, f.gate, slow, { time: '08:50', timezone: ZONE });
+  await scheduler.ensure();
+  at(SLOT + BRIEFING.skipAfterMs - 1000); assert.equal(await scheduler.tick(), 'idle');
+  assert.deepEqual([await notes(), await runs()], [[], [{ slot_date: '2027-01-16', state: 'missed', reason: 'too_late' }]]);
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  at(SLOT + DAY + BRIEFING.skipAfterMs + 1);
+  while (await f.publisher.deliver());
+  assert.equal(f.rest.messages.length, 0);
+});
+
 // --- 밤사이 경보 원본 ---
 const FROM = SLOT - BRIEFING.nightMs;
-const sample = (alertname: string, severity: string, edge: 'first' | 'last', ts: number): Series => ({ labels: { alertname, severity, edge }, value: ts / 1000 });
+const sample = (alertname: string, severity: string, edge: 'first' | 'last', ts: number): Series => ({ labels: { alertname, severity, edge }, value: ts / 1000, at: SLOT });
 const span = (alertname: string, severity: string, first: number, last: number) => [sample(alertname, severity, 'first', first), sample(alertname, severity, 'last', last)];
 const heartbeat = span('Watchdog', 'none', FROM + 20_000, SLOT - 20_000);
 const readNight = (series: Series[]) => alertSource({ datasource: 'victoriametrics', series: async () => series }).read(FROM, SLOT);
@@ -177,7 +234,13 @@ test('밤사이 경보: 울린 때와 풀린 때, 아직 울림, 창보다 먼�
 test('밤사이 경보: 늘 울리는 경보가 안 보이거나 늦게 나타나거나 끊겼으면 경보 없음이 아니라 읽지 못함', async () => {
   for (const series of [[], span('Watchdog', 'none', FROM + 11 * MINUTE, SLOT), span('Watchdog', 'none', FROM, SLOT - 11 * MINUTE),
     span('AdGuardDown', 'critical', kst(2, 0), kst(3, 0))]) await assert.rejects(readNight(series), /alerts_unobserved/);
-  await assert.rejects(readNight([...heartbeat, sample('AdGuardDown', 'critical', 'first', kst(2, 0))]), /unexpected_metric/);
+  // 경보와 함께 5분 전에 끊긴 수집은 "풀렸어요"의 근거가 아니다.
+  await assert.rejects(readNight([...span('Watchdog', 'none', FROM + 20_000, SLOT - 5 * MINUTE), ...span('AdGuardDown', 'critical', kst(6, 50), SLOT - 5 * MINUTE)]), /alerts_unobserved/);
+  const first = sample('AdGuardDown', 'critical', 'first', kst(2, 0));
+  for (const partial of [[first], [first, sample('AdGuardDown', 'warning', 'last', kst(3, 0))],
+    span('AdGuardDown', '', kst(2, 0), kst(3, 0)), span('AdGuardDown', 'critical', kst(2, 0), SLOT + MINUTE)]) {
+    await assert.rejects(readNight([...heartbeat, ...partial]), /unexpected_metric/);
+  }
 });
 
 test('밤사이 경보: 쉬운 이름의 표는 경보 스레드의 허용 표와 같은 이름을 갖고 공개 검사를 지남', () => {
@@ -203,6 +266,12 @@ test('밤사이 경보: Grafana에 instant 질의 하나를 보내고 라벨이 
   assert.ok(alertsQuery(FROM, SLOT).includes('ALERTS{alertstate="firing"}[43200s]'));
   result = { status: 400, error: 'bad query' };
   await assert.rejects(source.read(FROM, SLOT), /grafana_query_failed/);
+  result = { status: 206, frames: heartbeat.map(({ labels, value }) => frame(labels, value)) };
+  await assert.rejects(source.read(FROM, SLOT), /grafana_query_failed/);
+  const partial = frame({ alertname: 'AdGuardDown', severity: 'critical', edge: 'first' }, 0);
+  partial.data.values[1] = [];
+  result = { status: 200, frames: [...heartbeat.map(({ labels, value }) => frame(labels, value)), partial] };
+  await assert.rejects(source.read(FROM, SLOT), /unexpected_metric/);
   result = { status: 200, frames: [] };
   await assert.rejects(source.read(FROM, SLOT), /alerts_unobserved/);
 });
@@ -224,6 +293,8 @@ test('기다리는 PR: 자격 없이 공개 저장소의 열린 PR만 읽고 초
     [() => new Response('{}', { status: 403 }), /read_http_403/],
     [() => Response.json(Array.from({ length: 100 }, (_, i) => item(i + 1))), /too_many_pulls/],
     [() => Response.json([item(1, { base: { repo: { full_name: 'other/repo' } } })]), /unexpected_repository/],
+    [() => Response.json([], { status: 206 }), /read_incomplete/],
+    [() => Response.json([item(1)], { headers: { link: '<https://api.github.com/page2>; rel="next"' } }), /read_incomplete/],
     [() => Response.json({ message: 'x' }), /./],
   ] as const) { reply = bad; await assert.rejects(source!.read(), reason); }
 });

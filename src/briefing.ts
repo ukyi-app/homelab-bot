@@ -8,6 +8,7 @@ import { bounded } from './format.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { assembledRisk } from './public-check.js';
 import type { Store } from './store.js';
+import { pastTime } from './whole-reading.js';
 import { hourMinute, localDate, parts, zonedTime } from './zoned-time.js';
 
 export { localDate, zonedTime };
@@ -23,8 +24,9 @@ export const NOTHING_TO_TELL = 'nothing_to_tell';
 // 시각·시간대는 실제 설정에서만 온다. 비어 있으면 자동 발송하지 않는다.
 export interface BriefingConfig { time: string | null; timezone: string | null }
 // summary는 그대로 글에 실리는 해요체 문장이고, 정상(ok)이면 빈 글이다. unsure는 읽었지만 정상인지 가를 수 없는 것이다.
+// alsoUnsure는 문제 말고 가를 수 없는 것도 있다는 뜻이다.
 // note는 할 일도 아니고 확인하지 못한 것도 아니지만 글이 나갈 때 함께 알릴 문장이다.
-export interface Observation { observedAt: number; status: 'ok' | 'problem' | 'unsure'; summary: string; note?: string }
+export interface Observation { observedAt: number; status: 'ok' | 'problem' | 'unsure'; summary: string; alsoUnsure?: true; note?: string }
 export interface ObservationSource {
   id: string; label: string; kind: 'backup' | 'certificate' | 'scheduled_job'; read(): Promise<Observation>;
 }
@@ -66,7 +68,7 @@ const target = (policy: Policy): Scope => ({ guild: policy.guild, channel: polic
 const OBSERVED: Record<ObservationSource['kind'], string> = { backup: '백업', certificate: '인증서', scheduled_job: '예약 작업' };
 // bigint 열에 들어가므로 정수 ms만 받는다. 형식이 틀린 관측은 읽기 불가로 다룬다.
 function valid(value: Observation, now: number): boolean {
-  return Number.isSafeInteger(value?.observedAt) && value.observedAt <= now && ['ok', 'problem', 'unsure'].includes(value.status)
+  return pastTime(value?.observedAt, now) && ['ok', 'problem', 'unsure'].includes(value.status)
     && typeof value.summary === 'string' && (value.note === undefined || typeof value.note === 'string');
 }
 function deadline<T>(work: Promise<T>, ms: number): Promise<T> {
@@ -179,7 +181,7 @@ export class BriefingScheduler {
           VALUES ($1,$2,$3,'composing',$4,$4) ON CONFLICT DO NOTHING`, [schedule.id, date, slot, now]);
         await tx.query('UPDATE schedules SET next_run=$2 WHERE id=$1', [schedule.id, shift(slot, 1, time, zone)]);
       }
-      if (now - slot > BRIEFING.skipAfterMs) {
+      if (this.expired(slot)) {
         await tx.query(`UPDATE briefing_runs SET state='missed',reason='too_late',lease_token=NULL,lease_until=NULL,updated_at=$3
           WHERE schedule_id=$1 AND slot_date=$2 AND state='composing'`, [schedule.id, date, now]);
         return;
@@ -224,14 +226,14 @@ export class BriefingScheduler {
         if (latest.owner !== owner || latest.guild !== scope.guild || latest.notificationChannel !== scope.channel) throw new StaleBriefing();
         const current = await this.gate.withDatabase(tx).authorize(owner, scope);
         const zone = schedule.timezone;
-        const note = dailyNote([pullPart(pulls, current, this.store.now(), zone), alertPart(night, zone), checkedPart(checked, zone),
+        const skip = async (reason: string) => (await tx.query(`UPDATE briefing_runs SET state='missed',reason=$4,lease_token=NULL,lease_until=NULL,updated_at=$5
+          WHERE schedule_id=$1 AND slot_date=$2 AND lease_token=$3 AND state='composing' AND lease_until>$5 RETURNING slot_date`,
+        [schedule.id, claim.date, claim.token, reason, this.store.now()])).rows.length > 0;
+        // 원본을 읽는 동안 기한이 지날 수 있다.
+        if (this.expired(claim.slot)) { await skip('too_late'); return 'idle'; }
+        const note = dailyNote(shown => [pullPart(pulls, current, this.store.now(), zone, shown), alertPart(night, zone, shown), checkedPart(checked, zone),
           deliveryPart(failures, this.late(claim))]);
-        if (note === null) {
-          const quiet = (await tx.query(`UPDATE briefing_runs SET state='missed',reason=$4,lease_token=NULL,lease_until=NULL,updated_at=$5
-            WHERE schedule_id=$1 AND slot_date=$2 AND lease_token=$3 AND state='composing' AND lease_until>$5 RETURNING slot_date`,
-          [schedule.id, claim.date, claim.token, NOTHING_TO_TELL, this.store.now()])).rows.length;
-          return quiet ? 'quiet' : 'idle';
-        }
+        if (note === null) return await skip(NOTHING_TO_TELL) ? 'quiet' : 'idle';
         // 표식을 읽지 못하면 PolicyUnavailable로 미룬다(작성한 글을 검사 없이 넣지 않는다).
         const content = assembledRisk(note, current) === null ? note : BRIEFING_TEXT.withheld;
         // 다시 작성한 회차(기억이 든 옛 사본을 memory.ts가 막은 경우)는 새 멱등 키를 쓴다. 막은 이전 사본과 겹치지 않게 한다.
@@ -265,34 +267,29 @@ export class BriefingScheduler {
     });
     return 'blocked';
   }
+  private expired(slot: number): boolean { return this.store.now() - slot > BRIEFING.skipAfterMs; }
   private late(claim: Claim): string | null {
     const now = this.store.now(), zone = claim.schedule.timezone;
     return now - claim.slot > BRIEFING.lateMs ? BRIEFING_TEXT.late(claim.time, hourMinute(now, zone)) : null;
   }
-  // 지난 글 가운데 보내지 못했거나 전해졌는지 모르는 것. 다시 보내지 않고 알리기만 한다.
+  // 모든 쪽이 전해진 마지막 글 뒤로 보내지 못했거나 전해졌는지 모르는 날. 그 안내를 실은 글도 전해지지 않았을 수 있어 마지막 글까지만 보지 않는다.
+  // 다시 보내지 않고 알리기만 한다. 발송함 행이 없으면 끝나고 정리된 글이다.
   private async failures(claim: Claim): Promise<string[]> {
-    const id = claim.schedule.id;
-    const day = (date: string) => { const [, month, dayOfMonth] = date.split('-').map(Number); return `${month}월 ${dayOfMonth}일`; };
-    const previous = (await this.db.query<{ slot_date: string; slot_at: string | number; outbox_key: string }>(`SELECT slot_date,slot_at,outbox_key
-      FROM briefing_runs WHERE schedule_id=$1 AND state='enqueued' AND slot_at<$2 ORDER BY slot_at DESC LIMIT 1`, [id, claim.slot])).rows[0];
-    const skipped = (await this.db.query<{ slot_date: string }>(`SELECT slot_date FROM briefing_runs
-      WHERE schedule_id=$1 AND slot_at<$2 AND slot_at>$3 AND state IN ('missed','blocked') AND reason IS DISTINCT FROM $4 ORDER BY slot_at`,
-    [id, claim.slot, previous ? Number(previous.slot_at) : 0, NOTHING_TO_TELL])).rows;
-    const lines: string[] = [];
-    if (skipped.length) {
-      const dates = skipped.map(row => day(row.slot_date));
+    const rows = (await this.db.query<{ slot_date: string; state: string; pages: string | null }>(`SELECT r.slot_date,r.state,
+        (SELECT string_agg(o.state,',') FROM outbox o WHERE o.message_key=r.outbox_key) AS pages
+      FROM briefing_runs r WHERE r.schedule_id=$1 AND r.slot_at<$2 AND r.state<>'composing' AND r.reason IS DISTINCT FROM $3
+        AND r.slot_at>COALESCE((SELECT max(d.slot_at) FROM briefing_runs d WHERE d.schedule_id=$1 AND d.slot_at<$2 AND d.state='enqueued'
+          AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_key=d.outbox_key AND o.state<>'sent')),0)
+      ORDER BY r.slot_at`, [claim.schedule.id, claim.slot, NOTHING_TO_TELL])).rows;
+    const outcome = ({ state, pages }: (typeof rows)[number]) => state !== 'enqueued' ? 'missed'
+      : pages?.includes('blocked') ? 'previousBlocked' : pages?.includes('unknown') ? 'previousUnknown' : 'previousPending';
+    return (['missed', 'previousBlocked', 'previousUnknown', 'previousPending'] as const).flatMap(kind => {
+      const dates = rows.filter(row => outcome(row) === kind).map(row => { const [, month, day] = row.slot_date.split('-').map(Number); return `${month}월 ${day}일`; });
+      if (!dates.length) return [];
       // 누락 기록은 중단 한 번에 최대 maxMissed회라 그 이상은 하한으로만 말한다.
       const more = dates.length > 7 ? ` 외 ${dates.length - 7}일${dates.length >= BRIEFING.maxMissed ? ' 이상' : ''}` : '';
-      lines.push(BRIEFING_TEXT.missed(`${dates.slice(0, 7).join(', ')}${more}`));
-    }
-    if (previous) {
-      const states = (await this.db.query<{ state: string }>('SELECT state FROM outbox WHERE message_key=$1', [previous.outbox_key])).rows.map(row => row.state);
-      const date = day(previous.slot_date);
-      if (states.includes('blocked')) lines.push(BRIEFING_TEXT.previousBlocked(date));
-      else if (states.includes('unknown')) lines.push(BRIEFING_TEXT.previousUnknown(date));
-      else if (states.some(state => state === 'pending' || state === 'sending')) lines.push(BRIEFING_TEXT.previousPending(date));
-    }
-    return lines;
+      return [BRIEFING_TEXT[kind](`${dates.slice(0, 7).join(', ')}${more}`)];
+    });
   }
   private pulls(): Promise<PullReading[]> {
     return Promise.all(this.sources.pulls.map(async source => ({ repository: source.repository, pulls: await attempt(() => source.read()) ?? null })));
@@ -318,7 +315,7 @@ export class BriefingScheduler {
       const lastReadAt = last == null ? null : Number(last);
       if (!observation || now - observation.observedAt > BRIEFING.freshMs) checked.push({ label: source.label, state: 'unread', text: '', lastReadAt });
       else checked.push({ label: source.label, state: observation.status, text: bounded(observation.summary.replace(/\s+/g, ' ').trim(), 400),
-        note: observation.note, lastReadAt });
+        alsoUnsure: observation.alsoUnsure, note: observation.note, lastReadAt });
     }
     return [...checked, ...Object.entries(OBSERVED).filter(([kind]) => !observations.some(source => source.kind === kind))
       .map(([, label]) => ({ label, state: 'unread' as const, text: '', lastReadAt: null }))];
