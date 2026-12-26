@@ -645,7 +645,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, discord: protocol, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, approvals !== undefined) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;

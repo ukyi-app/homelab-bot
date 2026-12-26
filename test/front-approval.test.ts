@@ -10,6 +10,7 @@ import { Denied, DiscordRejected } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { MIGRATIONS, appliedMigrations, migrate, migrationVersion } from '../src/database.js';
+import { DiscordPublisher } from '../src/discord.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { APPROVAL, FrontApprovals, approvalMessage, cardWord, noteCandidate, spendApproval } from '../src/front-approval.js';
 import type { ApprovalCandidate, ApprovalMessage, CardRequest } from '../src/front-approval.js';
@@ -66,6 +67,7 @@ async function open(options: { approvals?: boolean } = {}) {
   // 부를 때마다 새로 만든다. 다시 뜬 봇처럼 기억이 DB에만 있다.
   const approvals = () => new FrontApprovals({ db, store: f.store, discord, now: f.now, log });
   const front = () => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, options.approvals === false ? undefined : approvals());
+  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true);
   const message = (text: string, extra: Partial<EventInput> = {}): EventInput => ({ id: String(++ids), actor: OWNER, scope: thread, kind: 'message', text, botUser: BOT, ...extra });
   const say = async (text: string, extra: Partial<EventInput> = {}) => {
     const input = message(text, extra);
@@ -76,7 +78,7 @@ async function open(options: { approvals?: boolean } = {}) {
     await insertInput(db, { messageId, scope, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0 }, f.now());
     return (await inputByMessage(db, messageId))!.jobId;
   };
-  const deliver = async () => { while (await f.publisher.deliver()) { /* 발송함을 비운다 */ } };
+  const deliver = async () => { while (await publisher.deliver()) { /* 발송함을 비운다 */ } };
   // 카드 하나를 실제 발송 길로 띄운다. id는 카드 글의 Discord ID다.
   const card = async (extra: Partial<CardRequest> = {}, scope: Scope = thread) => {
     const request: CardRequest = { cardJobId: randomUUID(), inputJobId: extra.inputJobId ?? await ask(scope), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main',
@@ -434,6 +436,16 @@ test('꺼짐: 카드가 기다리는 DB에서도 "올려"는 보통 말이고, �
   const on = await open();
   await on.say('안녕', { mention: true });
   assert.deepEqual(on.queries.filter(sql => sql.includes('front_approval')), []);
+});
+
+test('꺼진 봇은 켜져 있을 때 발송함에 남긴 카드를 보내지 않고 닫으며, 다른 글은 그대로 보낸다', async () => {
+  const h = await open();
+  const request = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] };
+  assert.deepEqual(await h.approvals().open(request, h.f.policy), { opened: true });
+  await h.f.store.enqueue({ key: 'fixture:plain', actor: OWNER, scope: thread, revision: h.f.policy.revision, payload: { kind: 'message', channel: thread.channel, content: '보통 글', classification: 'safe_summary' } });
+  while (await h.f.publisher.deliver()) { /* 발송함을 비운다 */ }
+  assert.deepEqual(h.f.rest.messages.map(m => m.body.content.split('\n')[0]), ['보통 글']);
+  assert.deepEqual((await h.db.query("SELECT state, dispatch_started FROM outbox WHERE starts_with(idempotency_key, 'approval-card:')")).rows, [{ state: 'blocked', dispatch_started: false }]);
 });
 
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',

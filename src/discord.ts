@@ -25,7 +25,7 @@ import { moveReactions, ReactionSync, recordReceived, settleReactions } from './
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import { discordScan } from './public-check.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { LaneClosed } from './store.js';
+import { APPROVAL_CARD_KEY, LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -762,7 +762,9 @@ export function threadTitle(text: string): string {
 export const REACTION_WAIT_MS = 1000;
 export class DiscordPublisher {
   private readonly reactions: ReactionSync;
-  constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog) {
+  constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog,
+    // 확인 카드에 대한 말을 받는가(FRONT_APPROVAL).
+    private readonly approvalCards = false) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -816,6 +818,8 @@ export class DiscordPublisher {
     try {
       const policy = await this.authorized(row);
       await this.scheduled(row);
+      // 켜져 있을 때 발송함에 남긴 카드를 끈 뒤에 보내면, 답해도 아무 일이 없는 카드가 뜬다.
+      if (!this.approvalCards && row.idempotency_key.startsWith(APPROVAL_CARD_KEY)) throw new Denied();
       // 켜짐 때 저장한 버튼 글을 스위치를 끈 게시 서버가 보낸다(AC-23). 지금 스위치로 다시 고르고, 꺼짐 판이 없는 글은 막는다.
       if (!this.store.colleague) {
         // 여러 쪽 글의 버튼은 마지막 쪽에만 있다. 앞 쪽도 같은 글(message_key)의 버튼으로 판단해야 동료 전용 글의 앞 쪽이 새지 않는다.
