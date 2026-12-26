@@ -319,6 +319,7 @@ const ALLOWED: Record<string, number> = {
   "github-writer.ts: exchange('POST'": 1,
   'github-writer.ts: api.github.com': 1,
   'read-transports.ts: api.github.com': 1,
+  'repository-base.ts: api.github.com': 1,
   'task-policy.ts: api.github.com': 1,
   // 글이 없는 Discord 쓰기: 👀·반응(@me), typing, '/' 명령 동기화(F5). 기본 URL은 discordHttpApi 한 곳.
   "discord-protocol.ts: request('PUT'": 2,
