@@ -140,7 +140,7 @@ test('답장이라는 표시는 이 물음만 가른다: 취소 낱말·관리 �
     for (const text of ['취소', '아니', '비상 정지 풀어', '살아 있어?', '배포 봐 줘', '배포 봐 줘\n> 옮긴 줄']) outcomes.push(await front.receive(say(text, { id: String(id++), ...reply })));
     const rows = (await h.db.query('SELECT idempotency_key, payload::text AS payload FROM outbox ORDER BY idempotency_key')).rows;
     assert.deepEqual(outcomes.map(o => o.outcome), ['cancel', 'cancel', 'admin_refused', 'lookup', 'submitted', 'submitted']);
-    assert.equal(rows.length, 6);
+    assert.equal(rows.length, 4);
     seen.push({ outcomes, calls, rows });
   }
   assert.deepEqual(seen[1], seen[0]);

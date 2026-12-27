@@ -1,6 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { waitingInputs } from './front-input-jobs.js';
+import { ACCEPTED_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -23,8 +24,8 @@ export const FRONT_TEXT = Object.freeze({
   adminOnly: '그건 `homelab` CLI에서 해 주세요.',
   unavailable: '지금은 부탁을 받을 수 없어요.',
   stopped: '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.',
-  // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다.
-  accepted: '부탁을 받았어요.',
+  // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다. 보통은 👀로 알리고 이 글은 대신할 때만 나간다.
+  accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻).
   cancelled: '마지막 부탁의 취소를 적었어요.',
   nothingToCancel: '취소할 부탁이 없어요.',
@@ -168,14 +169,15 @@ export class FrontIntake {
       ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
         stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0,
         ...(context.length ? { context } : {}) }) === 'accepted' : false;
+    // 접수는 글 대신 반응으로 알린다. 반응할 말은 접수대가 입력과 함께 적었고, 여기서는 Discord를 기다리지 않는다(front-reactions.ts).
+    if (submitted) return { outcome: 'submitted', request, quoted };
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
-      payload: { kind: 'message', channel: input.scope.channel, content: reply?.content ?? (action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : submitted ? FRONT_TEXT.accepted : FRONT_TEXT.unavailable),
+      payload: { kind: 'message', channel: input.scope.channel, content: reply?.content ?? (action ? FRONT_TEXT.adminOnly : closed === 'stopped' ? FRONT_TEXT.stopped : FRONT_TEXT.unavailable),
         classification: 'safe_summary', replyTo: input.id } });
     if (action) return { outcome: 'admin_refused', action, request, quoted };
     if (closed && !lookup) return { outcome: 'intake_closed', reason: closed, request, quoted };
-    if (submitted) return { outcome: 'submitted', request, quoted };
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
   }
   // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).
