@@ -174,9 +174,9 @@ async function setup(options: { withoutRef?: boolean } = {}) {
       assert.equal((await front.receive(message)).outcome, 'cancel');
       return message.id;
     },
-    // 관리자의 화면: 부탁의 반응, 취소 말의 반응, 취소 말에 답장한 글.
+    // 관리자의 화면: 부탁의 반응, 취소 말의 반응, 취소 말에 답장해 게시된 글.
     screen: async (asked: string, cancelled: string) => [api.marks(asked), api.marks(cancelled),
-      (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE payload->>'replyTo' = $1", [cancelled])).rows.map(row => row.content)],
+      (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE payload->>'replyTo' = $1 AND state = 'sent'", [cancelled])).rows.map(row => row.content)],
     cancelRows: async () => (await db.query<{ value: Record<string, unknown> }>("SELECT value FROM controls WHERE key LIKE 'front-cancel-mark:%' ORDER BY key")).rows.map(row => row.value),
     async publish(): Promise<void> { for (let i = 0; i < 20 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } },
     reconcile: () => publisher.reconcile(),
@@ -1501,6 +1501,90 @@ test('취소를 적다가 실패하면 까닭을 글 하나로 알리고, 적혔
     assert.deepEqual(await h.screen(next, again), CANCELLED, fault);
     await opened.pop()!.pg.close();
   }
+});
+
+// 취소를 적지 못했다는 글이 발송함에 막 들어간 때. 이 글의 POST에는 limit이 돌려준 오류를 준다. tries는 그 POST가 닿은 시각이다.
+async function unwrittenNotice(limit: () => Error | undefined) {
+  const h = await setup();
+  const id = await h.ask();
+  const message = h.say('취소');
+  await brokenFront(h, breaking(h.db, 'write')).receive(message);
+  const at = h.f.now();
+  const tries: number[] = [];
+  h.api.before = call => {
+    if (call !== post(CANCEL_FAILED_TEXT.unwritten, message.id)) return;
+    tries.push(h.f.now() - at);
+    const error = limit();
+    if (error) throw error;
+  };
+  return { h, tries, since: () => h.f.now() - at,
+    // 넣은 지 ms가 될 때까지 1초마다 한 바퀴 게시한다.
+    until: async (ms: number) => { while (h.f.now() - at < ms) { h.f.advance(1_000); await h.publish(); } },
+    shown: async () => (await h.screen(id, message.id))[2],
+    state: async () => (await h.db.query<{ state: string }>('SELECT state FROM outbox WHERE idempotency_key = $1', [`front:${message.id}`])).rows[0]!.state };
+}
+const MINUTE = 60_000;
+
+test('취소를 적지 못했다는 글은 429가 세 번을 넘어도 기다렸다가, 풀리면 한 번만 나간다', async () => {
+  for (const global of [false, true]) {
+    let left = 5;
+    const n = await unwrittenNotice(() => left-- > 0 ? new RateLimited(20_000, global, 'fixture') : undefined);
+    await n.h.publish();
+    assert.deepEqual([n.tries, await n.shown()], [[0], []], String(global));
+    await n.until(10 * MINUTE);
+    assert.deepEqual([n.tries.length, await n.shown()], [6, [CANCEL_FAILED_TEXT.unwritten]], String(global));
+    // Discord가 알려 준 시각보다 먼저 다시 보내지 않는다.
+    assert.ok(n.tries.every((time, i) => i === 0 || time - n.tries[i - 1]! >= 20_000), n.tries.join());
+    await n.until(70 * MINUTE);
+    assert.deepEqual([n.tries.length, n.h.api.posted.length], [6, 1], String(global));
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('취소를 적지 못했다는 글은 넣은 지 1시간이 되면 제한이 풀려도 나가지 않고 닫힌다', async () => {
+  // 제한이 1시간 앞에 풀리면 나간다. 한 번 받은 제한이 1시간을 넘어도, 봇이 그동안 보내지 못했어도 닫는다.
+  const cases: [string, (since: () => number) => Error | undefined, number, string][] = [
+    ['1시간 앞에 풀림', since => since() < 55 * MINUTE ? new RateLimited(20_000, false, 'fixture') : undefined, 0, 'sent'],
+    ['1시간 넘게 이어짐', since => since() < 60 * MINUTE ? new RateLimited(20_000, false, 'fixture') : undefined, 0, 'blocked'],
+    ['한 번의 긴 제한', since => since() < MINUTE ? new RateLimited(90 * MINUTE, false, 'fixture') : undefined, 0, 'blocked'],
+    ['긴 전체 제한', since => since() < MINUTE ? new RateLimited(90 * MINUTE, true) : undefined, 0, 'blocked'],
+    ['1시간 뒤에야 처음 집음', () => undefined, 60 * MINUTE, 'blocked'],
+  ];
+  for (const [name, limit, idle, state] of cases) {
+    let since = (): number => 0;
+    const n = await unwrittenNotice(() => limit(since));
+    since = n.since;
+    n.h.f.advance(idle);
+    await n.h.publish();
+    await n.until(100 * MINUTE);
+    assert.deepEqual([await n.state(), await n.shown()], [state, state === 'sent' ? [CANCEL_FAILED_TEXT.unwritten] : []], name);
+    assert.ok(n.tries.every(time => time < 60 * MINUTE), name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('429를 기다리던 글도 응답을 잃으면 결과 모름으로 남고 다시 보내지 않는다', async () => {
+  let left = 4;
+  const n = await unwrittenNotice(() => left-- > 0 ? new RateLimited(1_000, false, 'fixture') : undefined);
+  n.h.api.loseResponse = true;
+  await n.until(10 * MINUTE);
+  assert.deepEqual([await n.state(), n.tries.length, n.h.api.posted.length], ['unknown', 5, 1]);
+});
+
+test('취소를 적지 못했다는 글이 429를 기다리는 동안 같은 채널의 다른 글은 제한이 풀리는 대로 나가고, 다른 안내의 상한은 세 번 그대로다', async () => {
+  const n = await unwrittenNotice(() => new RateLimited(2 * MINUTE, false, 'fixture'));
+  const { h } = n;
+  await h.publish();
+  await h.f.store.enqueue({ key: 'fixture-later', actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: '뒤의 글', classification: 'safe_summary' } });
+  await n.until(2 * MINUTE);
+  assert.deepEqual([n.tries, h.api.posted.map(row => row.content.split('\n')[0])], [[0], ['뒤의 글']]);
+  // 접수 글은 답보다 늦게 나오면 새 부탁을 받은 것으로 읽힌다. 오래 붙들지 않는다.
+  const id = await h.ask();
+  h.api.take();
+  h.api.before = call => { if (!call.startsWith('PUT ✅')) throw call.startsWith('PUT') ? new DiscordRejected(403) : new RateLimited(1_000, false, 'fixture'); };
+  await h.react();
+  for (let i = 0; i < 10; i++) { await h.publish(); h.f.advance(5_000); }
+  assert.deepEqual(h.api.take().filter(call => call === post(FRONT_TEXT.accepted, id)), Array.from({ length: 3 }, () => post(FRONT_TEXT.accepted, id)));
 });
 
 test('취소를 적지 못한 사이 같은 대화에 접수된 자동 진단은 거두지 않는다', async () => {
