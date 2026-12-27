@@ -151,16 +151,10 @@ export class DiscordProtocol implements DiscordRest {
     return this.api.request(method, path, body);
   }
   async findDelivery(channel: string, marker: string, kind: 'message' | 'thread', from?: string): Promise<{ id: string } | undefined> {
-    // 메시지에서 여는 스레드는 그 메시지에 이미 스레드가 달렸는지(message.thread)로 대조한다.
+    // 메시지에서 여는 스레드는 그 메시지에 이미 스레드가 달렸는지(message.thread)로 대조한다. 원문이 지워졌으면 404가 그대로 올라간다.
     if (kind === 'thread' && from !== undefined) {
-      try {
-        const message = SourceSchema.parse(await this.api.request('GET', `/channels/${part(channel)}/messages/${part(from)}`));
-        return message.id === from && message.thread ? { id: message.thread.id } : undefined;
-      } catch (error) {
-        if (!(error instanceof DiscordRejected) || error.status !== 404) throw error;
-        // 메시지를 지워도 거기서 연 스레드는 남고, 그 ID는 메시지의 ID와 같다. 스레드도 없으면 404가 그대로 올라간다.
-        return (await this.channel(from)).parent_id === channel ? { id: from } : undefined;
-      }
+      const message = SourceSchema.parse(await this.api.request('GET', `/channels/${part(channel)}/messages/${part(from)}`));
+      return message.id === from && message.thread ? { id: message.thread.id } : undefined;
     }
     if (kind === 'thread') {
       const c = await this.channel(channel);
@@ -178,6 +172,15 @@ export class DiscordProtocol implements DiscordRest {
       if (messages.length < 100) return;
       before = messages[messages.length - 1]!.id;
     }
+  }
+  async openedFrom(channel: string, message: string): Promise<string | undefined> {
+    const absent = (error: unknown): undefined => { if (!(error instanceof DiscordRejected) || error.status !== 404) throw error; };
+    const source = await this.api.request('GET', `/channels/${part(channel)}/messages/${part(message)}`).then(raw => SourceSchema.parse(raw), absent);
+    if (source && source.id !== message) throw new Denied();
+    if (source) return source.thread?.id;
+    // 글을 지워도 거기서 연 스레드는 남고, 그 ID는 글의 ID와 같다.
+    const thread = await this.channel(message).catch(absent);
+    return thread?.parent_id === channel ? message : undefined;
   }
   // after 뒤부터 until까지 이 봇이 올린 글. webhook 글, 고친 글, 시스템 글, 전달 글은 뺀다. take는 요청마다 먼저 부르고 거짓이면 멈춘다.
   // after를 주면 Discord는 그 뒤의 가장 가까운 글부터 한 쪽을 준다. 쪽 안의 차례에는 기대지 않는다.

@@ -207,7 +207,7 @@ test('T16b 진입점 8081: 경보 수신은 Discord 연결 전에도 저장, 그
   assert.equal((await post('/alerts')).status, 202);
   assert.equal(await count('incidents'), 1);
   const rows = (await database.db.query<{ state: string; idempotency_key: string }>('SELECT state,idempotency_key FROM outbox')).rows;
-  assert.deepEqual(rows.map(row => [row.state, row.idempotency_key.split(':')[0]]), [['pending', 'incident-post'], ['pending', 'incident']]);
+  assert.equal(rows.length, 1); assert.equal(rows[0]!.state, 'pending'); assert.match(rows[0]!.idempotency_key, /^incident:/);
   assert.equal(gw.connections.length, 0); assert.equal(rest.calls.length, 0);
 });
 

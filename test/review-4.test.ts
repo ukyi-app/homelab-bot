@@ -27,9 +27,6 @@ async function enqueue(key = 'delivery', content = '확인된 요약') {
   await f.store.enqueue({ key, actor: f.policy.owner, scope: thread, revision: f.policy.revision,
     payload: { kind: 'message', channel: thread.channel, content, classification: 'safe_summary' } });
 }
-const threadRow = async () => (await rows('outbox')).find(row => row.payload.kind === 'thread')!;
-const inThreads = () => f.rest.messages.filter(m => f.rest.threads.some(t => t.id === m.channel));
-const drain = async () => { while (await f.publisher.deliver()) { /* 보낼 것이 없을 때까지 */ } };
 function alert(fingerprint = 'first') {
   return { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint, labels: { service: service.id, severity: 'warning' } }] };
 }
@@ -40,20 +37,19 @@ for (const cause of ['policy', '429']) for (const same of [false, true]) {
     await ingress.receive(alert());
     if (cause === 'policy') {
       const channel = f.policy.notificationChannel; f.policy.notificationChannel = 'changed-notifications';
-      await drain(); f.policy.notificationChannel = channel;
+      await f.publisher.deliver(); f.policy.notificationChannel = channel;
     } else {
-      await f.publisher.deliver();
       const create = f.rest.createThread.bind(f.rest);
       f.rest.createThread = async () => { throw new RateLimited(1000); };
       for (let attempt = 0; attempt < 3; attempt++) { await f.publisher.deliver(); f.advance(1000); }
       f.rest.createThread = create;
     }
-    assert.equal((await threadRow()).state, 'blocked');
+    assert.equal((await rows('outbox'))[0]!.state, 'blocked');
     await ingress.receive(alert(same ? 'first' : 'second'));
-    assert.equal((await rows('outbox')).length, 4);
-    assert.equal(new Set((await rows('outbox')).map(row => row.idempotency_key)).size, 4);
-    await drain();
-    assert.equal(f.rest.threads.length, 1); assert.equal(inThreads().length, 1);
+    assert.equal((await rows('outbox')).length, 2);
+    assert.equal(new Set((await rows('outbox')).map(row => row.idempotency_key)).size, 2);
+    await f.publisher.deliver(); await f.publisher.deliver();
+    assert.equal(f.rest.threads.length, 1); assert.equal(f.rest.messages.length, 1);
     assert.ok((await rows('incidents'))[0]!.conversation_id);
   });
 }
@@ -61,7 +57,7 @@ for (const state of ['pending', 'sending', 'unknown']) test(`4314215604 ${state}
   const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert());
   await database.db.query('UPDATE outbox SET state=$1', [state]);
   await ingress.receive(alert('second')); await ingress.receive(alert());
-  assert.equal((await rows('outbox')).length, 2); assert.equal((await rows('events')).length, 1);
+  assert.equal((await rows('outbox')).length, 1); assert.equal((await rows('events')).length, 1);
 });
 
 test('4314215621 HTTP global 429 범위를 보존하고 생략 시 route 범위', async () => {
@@ -257,14 +253,14 @@ test('4314215673 기존 job 재수락은 queue full에서도 기존 ID 반환·�
 });
 
 test('4314215604 기존 스레드 요약도 blocked 뒤 같은 fingerprint를 새 세대로 전달', async () => {
-  const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert()); await f.publisher.deliver(); await f.publisher.deliver();
-  await database.db.query("UPDATE outbox SET state='blocked' WHERE idempotency_key LIKE 'incident-summary:%'");
+  const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert()); await f.publisher.deliver();
+  await database.db.query("UPDATE outbox SET state='blocked' WHERE payload->>'kind'='message'");
   // Existing rows regain their latest delivery reference during upgrade.
   await database.db.query('UPDATE incidents SET delivery_key=NULL');
   await database.pg.exec(await readFile('migrations/005_delivery_order.sql', 'utf8'));
   await ingress.receive(alert()); await ingress.receive(alert());
   assert.equal((await rows('outbox')).filter(row => row.state === 'pending').length, 1);
-  await f.publisher.deliver(); assert.equal(inThreads().length, 1); assert.equal(f.rest.threads.length, 1);
+  await f.publisher.deliver(); assert.equal(f.rest.messages.length, 1); assert.equal(f.rest.threads.length, 1);
   await ingress.receive(alert()); assert.equal(await f.publisher.deliver(), false);
 });
 test('4314215621 전역 대기 중 새 ACK 요청은 남은 창을 연장하지 않음', async () => {
@@ -296,16 +292,16 @@ test('4314215667 모델 실행 중 연속 read도 둘 다 관측(read 레인 분
 });
 
 test('4314215604 경보 thread 확정 중 summary 실패는 원자적 rollback 뒤 대조로 복구', async () => {
-  const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert()); await f.publisher.deliver();
+  const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert());
   const transaction = database.db.transaction.bind(database.db); let fail = true;
   database.db.transaction = (fn, deadline) => transaction(tx => fn({ ...tx, query: async <T>(sql: string, params?: unknown[]) => {
     if (fail && sql.includes('INSERT INTO outbox')) { fail = false; throw new Error('summary_write_failed'); }
     return tx.query<T>(sql, params);
   } }), deadline);
   try { await f.publisher.deliver(); } finally { database.db.transaction = transaction; }
-  assert.equal((await threadRow()).state, 'unknown'); assert.equal((await rows('incidents'))[0]!.conversation_id, null);
-  await ingress.receive(alert('next')); assert.equal((await rows('outbox')).length, 2);
+  assert.equal((await rows('outbox'))[0]!.state, 'unknown'); assert.equal((await rows('incidents'))[0]!.conversation_id, null);
+  await ingress.receive(alert('next')); assert.equal((await rows('outbox')).length, 1);
   await f.publisher.reconcile(); await f.publisher.deliver();
-  assert.equal(f.rest.threads.length, 1); assert.equal(inThreads().length, 1);
+  assert.equal(f.rest.threads.length, 1); assert.equal(f.rest.messages.length, 1);
   assert.ok((await rows('outbox')).every(row => row.state === 'sent'));
 });

@@ -472,22 +472,19 @@ test('R07 동일 경보 폭주는 사건 하나·모델 0회', async () => {
   const alerts = new AlertIngress(f.store, f.gate);
   const input = { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'fixture-fingerprint', labels: { service: service.id, severity: 'critical' } }] };
   for (let i = 0; i < 50; i++) await alerts.receive(input);
-  // 채널 글 하나와 거기서 열 스레드 하나.
-  assert.equal((await rows('incidents')).length, 1); assert.equal((await rows('outbox')).length, 2);
+  assert.equal((await rows('incidents')).length, 1); assert.equal((await rows('outbox')).length, 1);
   assert.equal((await rows('incidents'))[0]!.count, 50); assert.equal(f.requests.length, 0);
 });
 test('R07 스레드 생성 전 상태 변경은 최신 요약, 재발은 새 알림', async () => {
   const alerts = new AlertIngress(f.store, f.gate);
   const alert = { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'fixture-fingerprint', labels: { service: service.id, severity: 'warning' } }] };
   await alerts.receive(alert); await alerts.receive({ ...alert, status: 'resolved' });
-  await f.publisher.deliver(); await f.publisher.deliver(); await f.publisher.deliver();
-  // 채널 글은 받은 때의 글이고, 스레드의 첫 글이 최신이다.
-  assert.match(f.rest.messages[0]!.body.content, /firing/);
-  assert.deepEqual([f.rest.messages[1]!.channel, /resolved/.test(f.rest.messages[1]!.body.content)], [f.rest.threads[0]!.id, true]);
+  await f.publisher.deliver(); await f.publisher.deliver();
+  assert.match(f.rest.messages[0]!.body.content, /resolved/);
   await alerts.receive(alert); await f.publisher.deliver();
   await alerts.receive({ ...alert, status: 'resolved' }); await f.publisher.deliver();
   await alerts.receive(alert); await f.publisher.deliver();
-  assert.equal(f.rest.threads.length, 1); assert.equal(f.rest.messages.length, 5);
+  assert.equal(f.rest.threads.length, 1); assert.equal(f.rest.messages.length, 4);
 });
 test('OPS-01 비상 중단은 새 모델 호출을 차단하고 수신은 계속 저장', async () => {
   await queued();

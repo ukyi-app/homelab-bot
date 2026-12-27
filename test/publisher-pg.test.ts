@@ -89,7 +89,7 @@ test('T16b 실제 PostgreSQL: 진입점은 실제 풀로 /readyz 200(DB 쓰기),
       assert.equal((await fetch(`http://127.0.0.1:${p.ports.app}/readyz`)).status, 200);
       const alert = { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'f1', labels: { service: 'homelab-bot', severity: 'warning' } }] };
       assert.equal((await fetch(`http://127.0.0.1:${p.ports.alerts}/alerts`, { method: 'POST', body: JSON.stringify(alert) })).status, 202);
-      assert.equal((await db.query<{ count: string }>('SELECT count(*) FROM outbox')).rows[0]!.count, '2');
+      assert.equal((await db.query<{ count: string }>('SELECT count(*) FROM outbox')).rows[0]!.count, '1');
     } finally { await p.stop(); }
     await assert.rejects(fetch(`http://127.0.0.1:${p.ports.app}/readyz`));
   } finally { await d.close(); }

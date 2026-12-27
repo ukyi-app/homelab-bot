@@ -76,7 +76,7 @@ test('ref를 끈 봇: 채널 글, 스레드 이름, 스레드의 글 어디에�
   h.f.rest.loseResponse = true;
   await publisher.deliver();
   assert.deepEqual([h.posted(), h.lines(), h.f.rest.threads.length], [['AdGuardDown 경보가 울렸어요. (심각)'], [], 1]);
-  await publisher.reconcile();
+  h.f.advance(DEFAULTS.retryDelayMs);
   while (await publisher.deliver()) { /* 보낼 것이 없을 때까지 */ }
   assert.deepEqual(h.f.rest.messages.map(m => m.body.content), ['AdGuardDown 경보가 울렸어요. (심각)', 'AdGuardDown 경보가 울렸어요. (심각)']);
   assert.deepEqual(h.f.rest.threads.map(t => t.body.name), ['AdGuardDown, 심각']);
@@ -103,15 +103,15 @@ test('네임스페이스가 Kubernetes 이름의 꼴이 아니면 그 값만 빼
   for (const name of ALERT_THREAD_NAMES) assert.ok(`${name}, 심각, ${'n'.repeat(63)}`.length <= 100, name);
 });
 
-test('꺼짐: 이름만 있는 경보는 버리고, service 경보는 건수 글을 채널에 올린 뒤 "경보" 스레드를 연다', async () => {
+test('꺼짐: 이름만 있는 경보는 지금처럼 버리고, service 경보의 글과 스레드 이름은 그대로다', async () => {
   const h = await setup(false);
   await h.receive({ name: 'AdGuardDown', severity: 'critical' });
   assert.equal(await h.count('outbox'), 0);
   assert.deepEqual((await h.db.query('SELECT kind, detail FROM audit')).rows, [{ kind: 'alert_ignored', detail: { count: 1, reason: 'unsupported_labels' } }]);
   await h.receive({ name: 'AdGuardDown', labels: { service: service.id } });
   assert.deepEqual(h.lines(), ['경보 firing: 1건이에요. 원문은 게시하지 않았어요. 복원할 수 있는지는 아직 확인하지 않았어요.']);
-  assert.deepEqual(h.posted(), h.lines());
-  assert.deepEqual(h.f.rest.threads.map(t => t.body.name), ['경보']);
+  assert.deepEqual(h.posted(), []);
+  assert.match(h.f.rest.threads[0]!.body.name, /^homelab-[0-9a-f]{24}$/);
   const [event] = (await h.db.query<{ payload: object }>('SELECT payload FROM events')).rows;
   assert.deepEqual(Object.keys(event!.payload).sort(), ['command', 'group', 'services', 'text']);
   assert.deepEqual(h.logs, []);
@@ -211,15 +211,15 @@ test('대체 스레드의 생성이 거절되면: 기다리던 풀림은 지워�
   assert.deepEqual([h.later(), h.refused.length], [[[h.f.rest.threads[1]!.id, FIRED]], 1]);
 });
 
-test('대체 스레드의 생성 응답을 잃은 사이에 풀리면: 대조가 찾은 그 스레드에 풀림이 나가고 스레드를 더 만들지 않는다', async () => {
+test('대체 스레드의 생성 응답을 잃은 사이에 풀리면: 이미 열린 그 스레드에 풀림이 나가고 스레드를 더 만들지 않는다', async () => {
   const h = await replacing();
   await h.f.publisher.deliver();
   h.f.rest.loseResponse = true;
   await h.drain();
-  assert.ok((await h.states()).includes('unknown'));
+  assert.deepEqual([(await h.states()).sort(), h.f.rest.threads.length], [['pending', 'sent'], 2]);
   await h.receive({ ...ADGUARD, status: 'resolved' });
   assert.deepEqual([h.later(), h.refused.length], [[], 1]);
-  await h.f.publisher.reconcile();
+  h.f.advance(DEFAULTS.retryDelayMs);
   await h.drain();
   assert.equal(h.f.rest.threads.length, 2);
   assert.deepEqual([h.later(), h.refused.length], [[[h.f.rest.threads[1]!.id, RESOLVED]], 1]);
@@ -232,7 +232,7 @@ test('풀린 뒤 24시간 동안 대체 스레드를 찾지 못해 버려지면:
   delete (h.f.rest as { createThread?: unknown }).createThread;
   await h.receive({ ...ADGUARD, status: 'resolved' });
   h.f.advance(DEFAULTS.unknownDeliveryMs);
-  await h.f.publisher.reconcile();
+  await h.drain();
   assert.ok((await h.states()).includes('blocked'));
   await h.receive({ ...ADGUARD, status: 'resolved' });
   assert.deepEqual([h.f.rest.threads.length, h.later(), h.refused.length], [1, [], 1]);

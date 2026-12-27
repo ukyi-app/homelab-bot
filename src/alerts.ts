@@ -25,8 +25,6 @@ const AlertSchema = z.object({
 export const ALERT_TEXT = Object.freeze({
   relayed: (status: string, count: number) => `경보 ${status}: ${count}건이에요. 원문은 게시하지 않았어요. 복원할 수 있는지는 아직 확인하지 않았어요.`,
 });
-// 스레드 행의 키에서 그 스레드를 여는 채널 글의 키.
-const postKeyOf = (threadKey: string) => `incident-post:${threadKey}`;
 export class AlertIngress {
   // named: 경보 스레드 스위치(config.alertThreads). 켜면 service 라벨 대신 이름 허용 표로 고르고 글에 이름을 싣는다.
   // diagnose: 새로 울린 심각 경보에 자동 진단의 자리를 쓴다(alert-diagnosis.ts). named일 때만 본다.
@@ -64,7 +62,10 @@ export class AlertIngress {
       // Serialize a group's first thread and repeats without executing a model.
       await tx.query(`INSERT INTO incidents(group_key,status,fingerprint,count,updated_at) VALUES ($1,$2,'',0,$3) ON CONFLICT DO NOTHING`, [key, alert.status, this.store.now()]);
       const old = (await tx.query<{ status: string; fingerprint: string; conversation_id: string | null; count: number; delivery_key: string | null }>('SELECT * FROM incidents WHERE group_key=$1 FOR UPDATE', [key])).rows[0]!;
-      const previous = (await tx.query<{ state: string }>('SELECT state FROM outbox WHERE idempotency_key=$1', [old.delivery_key])).rows[0];
+      // unopened: 막힌 것이 스레드 행이다. gone: 스레드 안의 글을 Discord가 404로 거절했다(게시자가 감사에 적는다).
+      const previous = (await tx.query<{ state: string; unopened: boolean; gone: boolean }>(`SELECT state, payload->>'kind'='thread' AS unopened,
+        state='blocked' AND EXISTS (SELECT 1 FROM audit a WHERE a.kind='discord_delivery_rejected' AND a.subject=outbox.id AND a.detail->>'status'='404') AS gone
+        FROM outbox WHERE idempotency_key=$1`, [old.delivery_key])).rows[0];
       // Unknown may already exist remotely; reconcile it rather than create a duplicate thread.
       const pendingThread = (await tx.query<{ id: string; idempotency_key: string; payload: { content: string } }>(`SELECT o.id,o.idempotency_key,o.payload FROM outbox o
         JOIN events e ON e.id=o.payload->>'content' WHERE e.payload->>'group'=$1
@@ -85,9 +86,11 @@ export class AlertIngress {
         });
         return;
       }
-      // 관리자가 스레드를 지우면 그리로 가는 글은 계속 막힌다. 앞 글이 막혔으면 새 스레드를 연다.
+      // 관리자가 스레드를 지우면 그리로 가는 글은 계속 막힌다. 그때와 스레드를 열지 못한 때만 새 스레드를 연다.
+      // 글이 다른 까닭(429, 권한)으로 막혔으면 스레드는 살아 있다. 새로 열면 한 경보에 스레드가 둘이 된다.
       // 함정: conversation_id는 새 스레드가 확정될 때까지 지워진 스레드를 가리킨다. 만드는 중이면 그 값을 쓰지 않고 만드는 글에 합친다.
-      const thread = named && (pendingThread || previous?.state === 'blocked') ? null : old.conversation_id;
+      const lost = previous?.state === 'blocked' && (previous.unopened || previous.gone);
+      const thread = named && (pendingThread || lost) ? null : old.conversation_id;
       // 울린 글이 나간 적 없는 경보의 풀림은 새 스레드로 알리지 않는다.
       if (named && alert.status === 'resolved' && !thread && !pendingThread) return;
       // 채널 글을 기다리는 스레드 행은 세지 않는다. 경보 하나가 두 자리를 쓰면 한꺼번에 받는 수가 절반이 된다.
@@ -112,8 +115,7 @@ export class AlertIngress {
       }
       if (pendingThread) {
         await tx.query('UPDATE events SET payload=$2 WHERE id=$1', [pendingThread.payload.content, payload]);
-        // 채널 글도 함께 바꾼다. 앞 알림의 서비스가 정책에서 빠지면 그 글이 막히고, 글이 막히면 합친 경보까지 나가지 못한다.
-        await tx.query('UPDATE outbox SET service_ids=$2 WHERE id=$1 OR message_key=$3', [pendingThread.id, JSON.stringify(services), postKeyOf(pendingThread.idempotency_key)]);
+        await tx.query('UPDATE outbox SET service_ids=$2 WHERE id=$1', [pendingThread.id, JSON.stringify(services)]);
         return;
       }
       const id = randomUUID();
@@ -124,13 +126,15 @@ export class AlertIngress {
         VALUES ($1,'alertmanager',$1,$2,$3,$4,$5,$6,$7)`, [id, `alert:${key}:${fingerprint}:${old.count + 1}`, p.owner,
         JSON.stringify(scope), conversationId, this.store.now(), payload]);
       await tx.query('UPDATE incidents SET delivery_key=$2 WHERE group_key=$1', [key, deliveryKey]);
-      // 채널에 글을 먼저 올리고 그 글에서 스레드를 연다. 그 스레드의 ID는 글의 ID와 같아, 만들기의 응답을 잃어도 이름으로 짐작하지 않고 찾는다.
-      const post = { actor: p.owner, scope, conversation: conversationId, revision: p.revision, services };
-      const postKey = postKeyOf(deliveryKey);
-      await this.store.enqueue({ ...post, key: postKey, payload: { kind: 'message', channel: scope.channel,
-        content: named ? alertPostLine(named.alerts, alert.status) : content, classification: 'safe_summary' } }, tx);
-      await this.store.enqueue({ ...post, key: deliveryKey,
-        payload: { kind: 'thread', channel: scope.channel, content: id, classification: 'safe_summary', after: postKey } }, tx);
+      // 이름을 싣는 경보는 채널에 글을 먼저 올리고 그 글에서 스레드를 연다. 그 스레드의 ID는 글의 ID와 같아, 만들기의 응답을 잃어도 이름으로 짐작하지 않고 찾는다.
+      // 전제: Alertmanager가 alertname과 namespace로 묶어(homelab alertmanager.yml의 group_by) 묶음이 다르면 이 줄도 다르다. 같으면 응답을 잃은 두 글을 가르지 못해
+      // 기한까지 모름으로 남는다. 건수만 싣는 service 경보의 글은 묶음끼리 같을 수 있어 채널 글 없이 표식 이름의 스레드부터 연다.
+      const opening = { actor: p.owner, scope, conversation: conversationId, revision: p.revision, services };
+      const after = named && `incident-post:${deliveryKey}`;
+      if (after) await this.store.enqueue({ ...opening, key: after,
+        payload: { kind: 'message', channel: scope.channel, content: alertPostLine(named.alerts, alert.status), classification: 'safe_summary' } }, tx);
+      await this.store.enqueue({ ...opening, key: deliveryKey,
+        payload: { kind: 'thread', channel: scope.channel, content: id, classification: 'safe_summary', ...(after ? { after } : {}) } }, tx);
     });
     // 커밋된 자리만 적는다.
     if (seat) this.log('alert_diagnosis', { ...seat });

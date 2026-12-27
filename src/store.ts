@@ -30,7 +30,7 @@ export interface Delivery {
     // owner 호출. 작업 질문, 작업 완료·실패, 변경 미리보기, 변경 실패 넷만 켠다. 게시자는 첫 쪽에서 owner 한 사람만 부른다.
     ownerCall?: true;
     // kind=thread: 이 메시지에서 스레드를 연다. owner의 멘션이거나, after가 가리키는 채널 글이다(게시자가 그 글이 나간 뒤 적는다, openFrom).
-    // fromMessage도 after도 없으면 표식 이름의 독립 스레드다('/' 명령, 채널 글 없이 저장된 경보 행).
+    // fromMessage도 after도 없으면 표식 이름의 독립 스레드다('/' 명령, 채널 글 없이 여는 경보).
     fromMessage?: string;
     // 버튼 한 줄. 여러 쪽으로 나뉘는 글이면 마지막 쪽에만 남는다. id는 discord-protocol BUTTONS 표의 custom_id 모양이어야 한다.
     buttons?: OutboxButton[];
@@ -55,6 +55,14 @@ export const FORGET_DONE_KEY = 'front-forget-done:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
+// 채널 글에서 여는 경보 스레드의 행. 글 하나에는 스레드를 하나만 열 수 있어 같은 글에서 다시 열어도 둘이 되지 않는다.
+// 그래서 이 행은 결과를 몰라도 unknown으로 두지 않고 pending으로 돌려 다시 연다. 아래 SQL 조각과 같은 조건이어야 한다.
+export const opensFromPost = (row: Pick<Delivery, 'payload'>): boolean => row.payload.kind === 'thread' && row.payload.after !== undefined;
+const OPENS_FROM_POST = "(payload->>'kind'='thread' AND payload ? 'after')";
+// 채널 글이 닫히면 그 글을 기다리던 스레드 행도 같은 문장에서 닫는다. 따로 닫으면 그 사이의 울림이 닫힐 행에 합쳐져 사라진다.
+// 경보 글을 닫을 수 있는 UPDATE는 changed(message_key, state)로 감싸 이 문장을 뒤에 붙인다.
+const CLOSE_WAITING = `UPDATE outbox waiting SET state='blocked' FROM changed WHERE changed.state='blocked' AND waiting.state='pending'
+  AND waiting.payload->>'kind'='thread' AND waiting.payload->>'after'=changed.message_key`;
 const json = (value: unknown) => JSON.stringify(value);
 // 👀를 달아 둔 일반 메시지에만 반응 행(reactions.ts의 controls `reaction:<event id>`)이 있다. 명령·history 복구에는 없다.
 async function hasReaction(tx: Database, event: string): Promise<boolean> {
@@ -389,11 +397,14 @@ export class Store {
   }
   async retireUnknownDeliveries(): Promise<void> {
     await this.db.transaction(async tx => {
+      // 채널 글에서 여는 스레드 행은 상한과 기한으로 닫기 전에 다시 여는 길로 돌린다. 발송 중에 임대가 끝난 행(expire)과 앞 이미지가 남긴 행이 unknown으로 여기 온다.
+      await tx.query(`UPDATE outbox SET state='pending',dispatch_started=false,available_at=$1,pause_reason=NULL,pause_count=0
+        WHERE state='unknown' AND external_id IS NULL AND ${OPENS_FROM_POST}`, [this.now()]);
       const rows = (await tx.query<{ id: string; available_at: string }>(
         "SELECT id,available_at FROM outbox WHERE state='unknown' AND external_id IS NULL ORDER BY available_at DESC,id FOR UPDATE")).rows;
       for (const [index, row] of rows.entries()) {
         if (index < DEFAULTS.maxUnknownDeliveries && this.now() - Number(row.available_at) < DEFAULTS.unknownDeliveryMs) continue;
-        await tx.query("UPDATE outbox SET state='blocked' WHERE id=$1", [row.id]);
+        await tx.query(`WITH changed AS (UPDATE outbox SET state='blocked' WHERE id=$1 RETURNING message_key,state) ${CLOSE_WAITING}`, [row.id]);
         await tx.query("INSERT INTO audit(kind,subject,detail,created_at) VALUES ('delivery_unresolved_retired',$1,$2,$3)",
           [row.id, json({ reason: index >= DEFAULTS.maxUnknownDeliveries ? 'unknown_capacity' : 'unknown_deadline', resend: false }), this.now()]);
       }
@@ -767,11 +778,12 @@ export class Store {
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.gap) THEN 'gap'
         ELSE 'ok' END AS reason
       FROM outbox o CROSS JOIN LATERAL (SELECT (o.scope->>'kind') || ':' || COALESCE(o.scope->>'guild','direct') || ':' || (o.scope->>'channel') AS id) s
-      WHERE o.id=$1)
-    UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
+      WHERE o.id=$1),
+    changed AS (UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
       state=CASE WHEN gate.reason IN ('revoked','stopped','withdrawn','conversation') THEN 'blocked' ELSE o.state END
     FROM gate WHERE o.id=gate.id AND o.lease_token=$2 AND o.state='sending' AND o.lease_until>$3
-    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY])).rows[0];
+    RETURNING gate.reason,o.message_key,o.state), closed AS (${CLOSE_WAITING})
+    SELECT reason FROM changed`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY])).rows[0];
     if (!result) return 'lost';
     return result.reason === 'ok' ? 'dispatched' : result.reason === 'gap' ? 'gap' : 'blocked';
   }
@@ -796,9 +808,9 @@ export class Store {
       AND payload->>'kind'='message' AND state='sent' LIMIT 1`, [channel, message])).rows.length === 1;
   }
   async deliveryState(row: Delivery, state: string, externalId: string | null = null, delay = 0): Promise<void> {
-    await this.db.query(`UPDATE outbox SET state=$3,external_id=COALESCE($4,external_id),available_at=$5,pause_reason=NULL,pause_count=0,
+    await this.db.query(`WITH changed AS (UPDATE outbox SET state=$3,external_id=COALESCE($4,external_id),available_at=$5,pause_reason=NULL,pause_count=0,
       dispatch_started=CASE WHEN $3='pending' THEN false ELSE dispatch_started END
-      WHERE id=$1 AND lease_token=$2 AND state IN ('sending','unknown')`,
+      WHERE id=$1 AND lease_token=$2 AND state IN ('sending','unknown') RETURNING message_key,state) ${CLOSE_WAITING}`,
       [row.id, row.lease_token, state, externalId, this.now() + delay]);
   }
   async deferConfirmation(row: Delivery): Promise<void> {
@@ -824,26 +836,28 @@ export class Store {
         store.now() + Math.min(DEFAULTS.reconcileSearchMaxMs, DEFAULTS.retryDelayMs * 2 ** (count - 1))]);
     });
   }
-  async pauseDelivery(row: Delivery, reason: string): Promise<void> {
+  // atLeast: 다시 잡기까지의 가장 짧은 간격(429의 retry_after).
+  async pauseDelivery(row: Delivery, reason: string, atLeast = 0): Promise<void> {
     await this.atomic(async store => {
       const previous = (await store.db.query<{ pause_reason: string | null; pause_count: number }>(
         "SELECT pause_reason,pause_count FROM outbox WHERE id=$1 AND lease_token=$2 AND state='sending' FOR UPDATE", [row.id, row.lease_token])).rows[0];
       if (!previous) return;
       const count = previous.pause_reason === reason ? Math.min(previous.pause_count + 1, 7) : 1;
-      const delay = Math.min(60_000, DEFAULTS.retryDelayMs * 2 ** (count - 1));
+      const delay = Math.max(atLeast, Math.min(60_000, DEFAULTS.retryDelayMs * 2 ** (count - 1)));
       await store.db.query(`UPDATE outbox SET state='pending',attempt=GREATEST(0,attempt-1),
         pause_reason=$3,pause_count=$4,available_at=$5,dispatch_started=false WHERE id=$1 AND lease_token=$2`,
       [row.id, row.lease_token, reason, count, store.now() + delay]);
       if (previous.pause_reason !== reason) await store.audit('delivery_paused', row.id, { reason });
     });
   }
-  // after가 가리키는 채널 글의 ID를 스레드 행에 적고 돌려준다. 그 글이 나가지 않았거나 lease를 잃었으면 undefined다.
-  // 보내기 전에 적는다: 만들기의 응답을 잃으면 대조가 이 ID로만 스레드를 찾는다.
-  async openFrom(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<string | undefined> {
-    return (await this.db.query<{ id: string }>(`UPDATE outbox o SET payload=jsonb_set(o.payload,'{fromMessage}',to_jsonb(post.external_id))
+  // after가 가리키는 채널 글의 ID를 스레드 행에 적고, 그 글이 나간 것을 확인한 때(at)와 함께 돌려준다. at은 deliveryState가 sent로 바꾸며 적은 시각이다.
+  // 그 글이 나가지 않았거나 lease를 잃었으면 undefined다. 보내기 전에 적는다: 발송함 대조(admitOutbound)가 이 ID로 목적지를 본다.
+  async openFrom(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<{ id: string; at: number } | undefined> {
+    const post = (await this.db.query<{ id: string; at: string }>(`UPDATE outbox o SET payload=jsonb_set(o.payload,'{fromMessage}',to_jsonb(post.external_id))
       FROM outbox post WHERE o.id=$1 AND o.lease_token=$2 AND o.state='sending' AND o.payload->>'kind'='thread'
       AND post.message_key=o.payload->>'after' AND post.page_index=0 AND post.state='sent' AND post.external_id IS NOT NULL
-      RETURNING post.external_id AS id`, [row.id, row.lease_token])).rows[0]?.id;
+      RETURNING post.external_id AS id,post.available_at AS at`, [row.id, row.lease_token])).rows[0];
+    return post && { id: post.id, at: Number(post.at) };
   }
   async ackNotice(id: string): Promise<void> {
     const event = (await this.db.query<{ actor_id: string; scope: Scope; conversation_id: string;

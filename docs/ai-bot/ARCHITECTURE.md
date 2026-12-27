@@ -429,17 +429,21 @@ outbox UUID별 멱등 키에서 24자 nonce와 게시 marker를 만든다. 응�
 스레드 이름을 제한 조회한다. 못 찾았다고 재게시하지 않는다.
 
 **표식·답장·스레드(C07, AC-12).** 일반 문장의 marker는 끝 줄 Discord 작은 글씨 `-# ref:<marker>`(32자)다. 대조(`hasMarker`)는 이 꼬리와 배포 전 꼬리 `[ref:<marker>]`를 모두 찾는다(배포 순간 unknown으로 남은 옛 글). JSON 본문의 marker 필드 규칙은 그대로다. 본문 상한 1900자에 owner 호출 머리(`<@id> `, 최대 24자)와 꼬리를 더해도 2000자 안이다.
-outbox 페이로드(`Delivery.payload`)에 세 칸이 있다. `replyTo`는 답장할 owner 메시지 ID다. `Store.finish`·`Store.fail`이 그 job을 만든 event가 일반 메시지이고 답과 같은 채널에 있을 때만 채운다(명령에는 답할 메시지가 없고, 채널 멘션은 그 메시지에서 스레드를 열었으니 따로 답장하지 않는다). 게시자는 첫 쪽에만 `message_reference{message_id, fail_if_not_exists:false}`와 `replied_user:false`를 건다. 원문이 지워졌으면 Discord가 일반 글로 게시해 답이 막히지 않는다. `ownerCall`은 작업 브리지(질문·완료·실패)와 `change-runtime`(미리보기·실패)만 켠다. 게시자는 첫 쪽 앞에 `<@owner> `를 붙이고 `users: [owner]`만 허용한다. CHANGE 자식 job의 실패 안내는 부모 변경 실패 알림이 부르므로 켜지 않는다. `fromMessage`(kind=thread)는 채널 멘션 메시지 ID다. 게시자는 `POST /channels/{c}/messages/{m}/threads`로 그 메시지에서 스레드를 열고, 제목은 게시 때 events 원문에서 멘션·채널·역할·이모지·시각 표기와 마크업을 빼고 공백을 줄인 앞 40자(비면 "새 대화")다. 원문 제목을 outbox에 두지 않는 것은 outbox 본문 정리가 그 칸을 모르기 때문이다. 응답 유실 뒤에는 `GET /channels/{c}/messages/{m}`의 `thread`가 있으면 그 스레드로 확정하고 다시 만들지 않는다. 메시지가 지워졌으면(404) 같은 ID의 채널을 읽어 부모 채널까지 맞을 때만 확정한다. '/' 명령은 `homelab-<marker>` 이름의 독립 스레드이고 이름으로 대조한다. 경보는 아래 "경보의 채널 글과 스레드"다.
+outbox 페이로드(`Delivery.payload`)에 세 칸이 있다. `replyTo`는 답장할 owner 메시지 ID다. `Store.finish`·`Store.fail`이 그 job을 만든 event가 일반 메시지이고 답과 같은 채널에 있을 때만 채운다(명령에는 답할 메시지가 없고, 채널 멘션은 그 메시지에서 스레드를 열었으니 따로 답장하지 않는다). 게시자는 첫 쪽에만 `message_reference{message_id, fail_if_not_exists:false}`와 `replied_user:false`를 건다. 원문이 지워졌으면 Discord가 일반 글로 게시해 답이 막히지 않는다. `ownerCall`은 작업 브리지(질문·완료·실패)와 `change-runtime`(미리보기·실패)만 켠다. 게시자는 첫 쪽 앞에 `<@owner> `를 붙이고 `users: [owner]`만 허용한다. CHANGE 자식 job의 실패 안내는 부모 변경 실패 알림이 부르므로 켜지 않는다. `fromMessage`(kind=thread)는 채널 멘션 메시지 ID다. 게시자는 `POST /channels/{c}/messages/{m}/threads`로 그 메시지에서 스레드를 열고, 제목은 게시 때 events 원문에서 멘션·채널·역할·이모지·시각 표기와 마크업을 빼고 공백을 줄인 앞 40자(비면 "새 대화")다. 원문 제목을 outbox에 두지 않는 것은 outbox 본문 정리가 그 칸을 모르기 때문이다. 응답 유실 뒤에는 `GET /channels/{c}/messages/{m}`의 `thread`가 있으면 그 스레드로 확정하고 다시 만들지 않는다. '/' 명령과 `service` 라벨로 고른 경보는 `homelab-<marker>` 이름의 독립 스레드이고 이름으로 대조한다. 이름으로 고른 경보는 아래 "경보의 채널 글과 스레드"다.
 메시지 스레드 ID 규칙 확인(2026-11-10, https://docs.discord.com/developers/resources/channel "Start Thread from Message"): "The id of the created thread will be the same as the id of the source message, and as such a message can only have a single thread created from it." 이미 스레드가 있을 때의 오류 코드는 오류 표(https://docs.discord.com/developers/topics/opcodes-and-status-codes)에 160004로 있지만 HTTP 상태는 적혀 있지 않다. 그래서 대조는 오류 코드가 아니라 메시지의 `thread` 칸(https://docs.discord.com/developers/resources/message, "the thread that was started from this message")으로 한다. 실제 응답 모양과 작은 글씨 표시(`-#`는 개발자 문서에 없고 Discord 앱 마크다운이다)는 S5(C24)에서 본다.
-**경보의 채널 글과 스레드.** 새 경보 묶음은 알림 채널에 한 줄을 먼저 올리고 그 글에서 스레드를 연다. 스레드의 ID는 글의 ID와 같아 이름으로 짐작하지 않는다. 스레드 이름은 `KubePodNotReady, 경고, app` 꼴이고 표식, 번호, 시각이 없다. 전체 경보는 스레드의 첫 글에 있다.
+**경보의 채널 글과 스레드.** 이름으로 고른(`ALERT_THREADS`) 새 경보 묶음은 알림 채널에 한 줄을 먼저 올리고 그 글에서 스레드를 연다. 스레드의 ID는 글의 ID와 같아 이름으로 짐작하지 않는다. 스레드 이름은 `KubePodNotReady, 경고, app` 꼴이고 표식, 번호, 시각이 없다. 전체 경보는 스레드의 첫 글에 있다.
 
 - **행 둘:** 수신 한 트랜잭션이 채널 글(`incident-post:<스레드 키>`)과 스레드(`after` 가 그 글)를 함께 넣는다. 스레드는 글이 확정된 뒤에 잡고, 보내기 전에 글의 ID를 `fromMessage` 에 적는다(`Store.openFrom`).
-- **글이 나가지 못하면** 스레드도 `blocked` 로 닫는다. 다음 알림이 둘을 새로 만든다.
-- **만들기가 400이면** 글을 한 번 읽는다. 사람이 먼저 연 스레드라도 있으면 그것을 쓴다. 없으면 거절로 닫고, 읽지 못하면 거절로 닫지 않는다.
-- **글과 스레드가 둘 다 404면** 없다고 단정하지 않고 결과 모름으로 24시간 둔다.
+- **글이 닫히면** 기다리던 스레드 행도 같은 SQL 문장에서 `blocked` 로 닫는다(`src/store.ts` 의 `CLOSE_WAITING`). 바로 다음 알림이 둘을 새로 만들고, 받는 수에도 남지 않는다.
+- **스레드 행에는 결과 모름이 없다.** 글 하나에는 스레드를 하나만 열 수 있어 같은 글에서 다시 열어도 둘이 되지 않는다. 그래서 응답을 잃거나, 5xx·429를 받거나, 임대가 끝나면 `pending` 으로 돌려 다시 연다. 간격은 1초에서 두 배씩 60초까지이고, 429면 `retry_after` 와 긴 쪽이다. 횟수로 닫지 않는다. 앞 이미지가 `unknown` 으로 남긴 행도 이 길로 돌린다.
+- **만들기가 400이나 404면** 글을 읽는다. 사람이 먼저 연 스레드라도 있으면 그것을 쓴다. 글이 지워졌으면 같은 ID의 채널을 읽어 부모까지 맞을 때 확정한다. 읽지 못하면(403·429·5xx) 닫지 않고 다시 연다.
+- **닫는 것은 셋이다:** 400·404 뒤 읽어 보니 스레드가 없을 때, 만들기가 403일 때, 글이 나간 지 24시간이 지난 뒤 읽어 보니 없을 때. 24시간이 지난 행은 만들지 않고 읽기만 한다. 권한 철회와 공개 검사는 다른 글처럼 보내기 전에 막는다.
+- **ID를 받았는데 DB에 적지 못한 행**은 다른 글처럼 그 ID를 단 `unknown` 이고 대조가 그 ID로 확정한다. 상한과 기한으로 닫지 않는다.
+- **스레드 안의 글이 막히면** 까닭이 404(스레드가 지워짐)일 때만 다음 울림이 글과 스레드를 새로 연다. 429, 403 같은 다른 까닭이면 다음 알림이 같은 스레드로 간다. 까닭은 감사 기록 `discord_delivery_rejected` 의 `status` 로 본다.
 - **스레드를 끝내 열지 못하면** 채널의 한 줄만 남는다. 풀림은 Discord에 나가지 않고 자동 진단은 버린다. 울림 알림이 올 때마다 채널 글이 하나씩 는다(Alertmanager의 되풀이 간격마다, 묶음이 바뀔 때마다).
-- **옛 행:** `after` 가 없는 경보 스레드 행은 표식 이름으로 열고 찾는다. 설정이 아니라 행의 모양으로 가른다.
-- **`service` 라벨로 고른 경보**도 같은 길이다. 스레드 이름은 "경보"이고 채널 글은 건수 글이다. 이 경보는 `ALERT_THREADS` 와 상관없이 나간다.
+- **`service` 라벨로 고른 경보와 옛 행:** `after` 가 없는 경보 스레드 행은 채널 글 없이 표식 이름으로 열고 찾는다. 설정이 아니라 행의 모양으로 가른다.
+- **전제:** Alertmanager가 `alertname` 과 `namespace` 로 묶어(homelab `platform/observability/stack/alertmanager/alertmanager.yml` 의 `group_by`) 묶음이 다르면 채널 글도 다르다. 이 묶기를 바꿔 글이 같아지면, 함께 응답을 잃은 두 글을 가르지 못해 24시간 뒤 새로 올린다. 그때도 다른 묶음의 스레드로는 가지 않는다. `service` 경보의 글은 건수뿐이라 이 전제가 없다.
+- **앞 이미지로 되돌리기:** 앞 이미지는 이 행을 결과 모름으로 두고 24시간 뒤 닫는다. 먼저 `ALERT_THREADS` 를 꺼 새 행을 막고, 열리지 않은 행이 0인 것을 본 뒤 되돌린다. 세는 SQL은 [VERIFICATION](VERIFICATION.md) "경보 글에서 여는 스레드"에 있다.
 
 대조 중 429는 즉시 루프를 중단하고 전역 다음 대조 시각을 DB에 기록한다. 재기동해도
 최소 1초 또는 retry_after 중 긴 쪽을 기다린다. 기존 unknown의 24시간 기한은 연장하지 않는다.
@@ -450,7 +454,7 @@ HTTP 429의 global 필드를 보존하며 true면 controls.discord_global_after�
 외부 생성 ID가 없는 unknown 전달은 별도 **100건/24시간** 한도로 유지하며 초과·만료 시 감사 기록 후 blocked로 닫는다.
 경보 backpressure는 pending/sending만 센다. 채널 글을 기다리는 스레드 행은 세지 않아 경보 하나가 한 자리만 쓴다. 서로 다른 groupKey도 공통 alert_admission 행을
 잠근 뒤 count와 삽입을 한 transaction에서 실행해 동시 경보 수락의 상한 검사를 직렬화한다. unknown 지표 경보 연결은 T16b다. Discord의 exactly-once를 보증하지 않는다.
-경보의 pending/sending/unknown thread는 재사용하고 blocked는 새 수신의 세대 키로 대체한다.
+경보의 pending/sending/unknown thread는 재사용하고 blocked는 새 수신의 세대 키로 대체한다. 이미 열린 thread 안의 글이 blocked면 위 "경보의 채널 글과 스레드"대로 404일 때만 thread를 대체한다.
 incidents.delivery_key가 마지막 전달을 추적하므로 thread 생성 전후 모두 차단 뒤 동일 fingerprint를 다시 수락한다.
 세대는 사건 count를 사용하고 event semantic key도 세대를 포함한다. 원격 생성 여부가 불명인 unknown은 자동 재생성하지 않는다.
 스레드 확정은 alert_admission 잠금을 공유하고 대화·event·incident·요약·sent를 한 transaction으로 갱신한다.
@@ -1542,7 +1546,7 @@ Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_L
 | 전체가 JSON이고 다시 직렬화하면 글자가 달라지는 쪽(`{ "a": 1 }`, `[1e400]`) | 줄을 다는 봇과 같은 바이트로 보낸다(답은 끝의 줄, 발송함은 `{ref,data}`). 견주는 digest가 다시 직렬화한 글의 것이라, 없으면 다른 글과 digest가 같거나 앞 이미지가 잰 digest와 어긋난다 |
 | 다듬으면 빈 쪽 | 줄을 단다. Discord가 공백을 다듬어 빈 글로 거절하면 뒤 쪽과 마지막 쪽의 버튼까지 나가지 못한다 |
 | 다듬으면 표식으로 읽히는 쪽(끝이 지금 꼬리나 옛 `[ref:…]`, 또는 전체가 `{ref,data}` JSON) | 줄을 단다. 옛 글의 `ref:` 를 그대로 옮긴 답이면, 그 `ref:` 를 찾는 옛 행이 이 글을 자기 글로 확정한다 |
-| '/' 스레드와 채널 글 없이 저장된 경보 스레드의 이름에 있는 `homelab-<24자>` | 그대로 둔다. 스레드 만들기에는 nonce가 없어 응답을 잃으면 이름으로만 찾는다 |
+| '/' 스레드와 채널 글 없이 여는 경보 스레드(`service` 경보, 옛 행)의 이름에 있는 `homelab-<24자>` | 그대로 둔다. 스레드 만들기에는 nonce가 없어 응답을 잃으면 이름으로만 찾는다 |
 
 - **줄을 다는 예외는 `needsRef` 하나가 정한다:** 두 발송기가 함께 쓰고, 표식은 찾을 때와 같은 함수로 읽는다. 쪽 나누기, 쪽에 적는 digest, 공백뿐인 답의 처리는 줄을 다는 봇과 같다. 공백뿐인 답은 줄만 보이는 글로 나간다.
 - **찾는 차례:** 이 프로세스가 줄 없이 보낸 글은 `ref:` 로 찾는 조회를 건너뛴다. 이미 받은 nonce가 하나로 짚으면 채널을 읽지 않고 그 글로 확정하고, nonce가 없으면 작성자로 찾는다. 확정 직전의 검사는 같다. 그래서 `ref:` 조회의 GET이 거듭 실패하거나 채널이 429로 쉬는 중이어도 nonce로 확정된다. 줄 없이 보냈는지는 지금 설정이 아니라 마지막으로 보낸 바이트로 안다. 줄을 달고 나간 글과, 다시 떠서 기억이 없는 글은 전처럼 `ref:` 로 먼저 찾는다.

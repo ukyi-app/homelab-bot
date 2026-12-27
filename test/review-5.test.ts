@@ -25,11 +25,10 @@ function alert(services = [service.id], fingerprint = 'fingerprint') {
 }
 const texts = (context: unknown[]) => context.map(value => (value as { text: string }).text);
 
-for (const stage of ['channel-post', 'thread', 'initial-summary', 'repeat']) for (const state of ['pending', 'unknown']) {
+for (const stage of ['thread', 'initial-summary', 'repeat']) for (const state of ['pending', 'unknown']) {
   test(`4314491268 ${stage} ${state} 서비스 철회 시 게시·대조 차단`, async () => {
     const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert([service.id, service.id]));
-    if (stage !== 'channel-post') await f.publisher.deliver();
-    if (stage === 'initial-summary' || stage === 'repeat') await f.publisher.deliver();
+    if (stage !== 'thread') await f.publisher.deliver();
     if (stage === 'repeat') { await f.publisher.deliver(); await ingress.receive(alert([service.id], 'repeat')); }
     const delivery = (await rows('outbox')).find(row => row.state === 'pending')!;
     assert.deepEqual(delivery.service_ids, [service.id]);
@@ -49,26 +48,27 @@ for (const state of ['pending', 'sending', 'unknown']) test(`4314491268 ${state}
   await database.db.query('UPDATE outbox SET state=$1,lease_token=$2,lease_until=$3,dispatch_started=true', [state, randomUUID(), f.now() + 30_000]);
   // The fingerprint string is unchanged; the service is part of the semantic identity.
   await ingress.receive(alert([next, next]));
-  assert.deepEqual((await rows('outbox')).map(row => row.service_ids), [[next], [next]]);
+  assert.equal((await rows('outbox')).length, 1);
+  assert.deepEqual((await rows('outbox'))[0]!.service_ids, [next]);
   assert.deepEqual((await rows('events'))[0]!.payload.services, [next]);
   f.policy.services = [service.id];
   if (state === 'sending') { f.advance(30_001); await f.store.expire(); }
-  if (state === 'pending') { await f.publisher.deliver(); await f.publisher.deliver(); } else await f.publisher.reconcile();
-  assert.deepEqual((await rows('outbox')).map(row => row.state), ['blocked', 'blocked']);
+  if (state === 'pending') await f.publisher.deliver(); else await f.publisher.reconcile();
+  assert.equal((await rows('outbox'))[0]!.state, 'blocked');
 });
 test('4314491268 thread 전송 중 병합해도 새 summary는 최신 서비스 집합 보존', async () => {
   const ingress = new AlertIngress(f.store, f.gate); const next = 'fixture-next-service'; f.policy.services.push(next);
-  await ingress.receive(alert()); await f.publisher.deliver(); const create = f.rest.createThread.bind(f.rest);
+  await ingress.receive(alert()); const create = f.rest.createThread.bind(f.rest);
   f.rest.createThread = async (...args) => { await ingress.receive(alert([next])); return create(...args); };
   await f.publisher.deliver();
-  const summary = (await rows('outbox')).find(row => row.idempotency_key.startsWith('incident-summary:'))!;
+  const summary = (await rows('outbox')).find(row => row.payload.kind === 'message')!;
   assert.deepEqual(summary.service_ids, [next]);
-  f.policy.services = [service.id]; await f.publisher.deliver(); assert.equal(f.rest.messages.filter(m => m.channel === f.rest.threads[0]!.id).length, 0);
+  f.policy.services = [service.id]; await f.publisher.deliver(); assert.equal(f.rest.messages.length, 0);
   assert.equal((await rows('outbox')).find(row => row.id === summary.id)!.state, 'blocked');
 });
 test('4314491268 migration은 복원 불가능한 기존 경보만 차단·감사하고 반복 가능', async () => {
-  const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert()); await f.publisher.deliver(); await f.publisher.deliver();
-  await database.db.query("UPDATE outbox SET service_ids='[]',state='unknown',lease_token=$1 WHERE idempotency_key LIKE 'incident-summary:%'", [randomUUID()]);
+  const ingress = new AlertIngress(f.store, f.gate); await ingress.receive(alert()); await f.publisher.deliver();
+  await database.db.query("UPDATE outbox SET service_ids='[]',state='unknown',lease_token=$1 WHERE payload->>'kind'='message'", [randomUUID()]);
   await f.store.enqueue({ key: 'ordinary', actor: f.policy.owner, scope: thread, revision: f.policy.revision,
     payload: { kind: 'message', channel: thread.channel, content: '일반 요약', classification: 'safe_summary' } });
   const sql = await readFile('migrations/006_alert_services.sql', 'utf8'); await database.pg.exec(sql); await database.pg.exec(sql);
@@ -171,11 +171,11 @@ for (const checkpoint of ['1000', null]) test(`4314491302 after 최근접 페이
 
 test('4314491268 claim 뒤 병합된 서비스도 게시 직전 현재 범위로 재인가', async () => {
   const ingress = new AlertIngress(f.store, f.gate); const next = 'fixture-next-service'; f.policy.services.push(next);
-  await ingress.receive(alert()); await f.publisher.deliver();
+  await ingress.receive(alert());
   const claim = f.store.claimDelivery.bind(f.store);
   f.store.claimDelivery = async () => {
     const claimed = await claim(); await ingress.receive(alert([next])); f.policy.services = [service.id]; return claimed;
   };
   await f.publisher.deliver(); assert.equal(f.rest.threads.length, 0);
-  assert.equal((await rows('outbox')).find(row => row.payload.kind === 'thread')!.state, 'blocked');
+  assert.equal((await rows('outbox'))[0]!.state, 'blocked');
 });

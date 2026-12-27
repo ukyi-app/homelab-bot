@@ -104,8 +104,7 @@ test('4313740749 다른 경보 그룹 동시 수락은 공통 잠금 뒤 count, 
     assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
     assert.equal(results.filter(result => result.status === 'rejected').length, 1);
   } finally { database.db.transaction = transaction; }
-  // 받은 경보 하나는 행이 둘(채널 글, 그 글을 기다리는 스레드)이고 자리는 하나만 쓴다.
-  assert.equal(countChecks, 2); assert.equal((await rows('outbox')).length, 101);
+  assert.equal(countChecks, 2); assert.equal((await rows('outbox')).length, 100);
 });
 for (const explicitFlag of [false, true]) test(`4313740757 부모 채널 urgent 보존 (flag=${explicitFlag})`, async () => {
   await queue('normal');

@@ -78,9 +78,9 @@ export function alertRecordText(record: AlertRecord): string {
 
 // Discord 스레드 이름의 상한(문자).
 const THREAD_NAME_MAX = 100;
-// 이름 없는 경보(service 라벨로 고른 경보)의 스레드 이름. 그 글처럼 경보라는 것만 말하고 라벨은 싣지 않는다.
+// 채널 글에서 여는데 이름이 없는 스레드의 이름. 스위치를 끄면 기다리던 행에 이름 없는 경보가 합쳐질 수 있다(alerts.ts).
 export const ALERT_THREAD_FALLBACK = '경보';
-// 채널 글에서 여는 스레드는 그 글의 ID로 찾으므로 이름에 아무것도 붙이지 않는다. markerName은 채널 글 없이 저장된 행에만 준다:
+// 채널 글에서 여는 스레드는 그 글의 ID로 찾으므로 이름에 아무것도 붙이지 않는다. markerName은 채널 글 없이 여는 행에만 준다:
 // 그런 스레드는 결과를 모르면 이 꼬리로 찾는다(discord-protocol.ts findDelivery).
 export function alertThreadName(record: AlertRecord | undefined, markerName?: string): string {
   const first = record?.alerts[0];
