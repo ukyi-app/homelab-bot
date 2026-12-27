@@ -33,6 +33,8 @@ import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
+import { FrontForgetIntake } from './front-forget-intake.js';
+import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
@@ -279,6 +281,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
   if (config.frontApproval) log('front_approval_mode', { mode: 'on' });
   if (config.frontSentLookup) log('front_sent_lookup_mode', { mode: 'on' });
+  if (config.frontForget) log('front_forget_mode', { mode: 'on' });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
     const response = await send(config.healthchecksUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -362,6 +365,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
+  })() : undefined;
+  // "잊어 줘". 스위치를 켰을 때만 만든다. 받는 쪽은 적고 답하며, 실행기는 원문을 지우고 끝을 정한다. 만들기만 하고 I/O는 없다.
+  let forgetDue = false;
+  const forget = config.frontForget && desk && t20 ? (() => {
+    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
+    return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, finished: (tx, id) => intake.finished(tx, id) }) };
   })() : undefined;
   let briefingEnabled = false;
   health.watchMemory(() => ({ ledger: t20 ? t20.ledger.status().state : 'disabled', briefingEnabled }));
@@ -541,6 +550,25 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       if (memoryOpen || stop.signal.aborted || t20!.ledger.status().state === 'fenced') return;
       await openMemory().catch(error => { log('memory_open_failed', errorInfo(error)); });
     });
+    if (forget) forgetLoop(forget);
+  };
+  // 잊은 말의 원문을 지우는 루프. 종료는 이 루프를 기다린 뒤 원장과 보관소를 닫는다(stop).
+  const forgetLoop = ({ intake, runner }: NonNullable<typeof forget>) => {
+    let last = -Infinity;
+    let reapplied = false;
+    loop('front_forget_tick', async () => {
+      if (!forgetDue && Date.now() - last < FORGET_TICK_MS) return false;
+      forgetDue = false;
+      last = Date.now();
+      // 원장이 열린 뒤 한 번만 부른다. 실패하면 tick이 원장을 다시 읽는다. 원장이 닫혀 있어도 tick은 돈다: 원문 지우기는 원장을 기다리지 않는다.
+      if (memoryOpen && !reapplied) {
+        reapplied = true;
+        try { log('front_forget_reapplied', { ...await runner.reapply() }); }
+        catch (error) { log('front_forget_reapply_failed', errorInfo(error)); }
+      }
+      try { await runner.tick(); } finally { await intake.measure(); }
+      return false;
+    }, false);
   };
   // 리뷰 루프는 조건 (d)와 첫 READY 장벽을 모두 지난 뒤 시작한다. 장벽 전에 슬롯을 잡으면 복구할 대화 메시지보다 리뷰가 먼저 돈다.
   // 게시 대조·게시, PR 재조정, claim은 함께 출발한다. 실행·게시 직전 live 재확인이 있어 셋의 선후가 안전성을 좌우하지 않는다.
@@ -683,7 +711,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -814,7 +842,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? ''));
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? ''));
     oliveLink.start();
     desk?.start();
   }

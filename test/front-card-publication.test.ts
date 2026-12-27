@@ -6,6 +6,7 @@ import type { EventInput } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { APPROVAL, FrontApprovals, closeLeftCards } from '../src/front-approval.js';
+import { recordForget } from '../src/front-forgets.js';
 import { insertCancel } from '../src/front-input-jobs.js';
 import { PUBLICATION_TEXT, PULL_SETTLE_MS } from '../src/front-publication.js';
 import { PUBLICATION_WINDOW_MS } from '../src/front-replies.js';
@@ -103,6 +104,8 @@ test('PR 없이 끝나는 길: 거절, 만료, 늦은 승인, 지워진 카드, 
     ['card_deleted', 'cardDeleted', async x => { await approve(); s.discord.removed.add(x.messageId!); }],
     ['card_withdrawn', 'withdrawn', x => withdraw(s, x.input.jobId)],
     ['card_withdrawn', 'withdrawn', async x => { await approve(); await withdraw(s, x.input.jobId); }],
+    // 잊은 말은 이름표가 취소와 같고, 관리자에게는 잊었다고 말한다.
+    ['card_withdrawn', 'forgotten', x => recordForget(s.db, { inputJobId: x.input.jobId, requestMessageId: nextMessageId() }, s.clock.t)],
     ['card_undelivered', 'cardUndelivered', x => s.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`approval-card:${x.id}`])],
     ['card_switched_off', 'cardSwitchedOff', () => closeLeftCards(s.db, s.clock.t, 'published')],
     ['card_stopped', 'stopped', async () => { await approve(); await prepareStop(s.store, 'fixture_admin'); await commitStop(s.store, 1, 'fixture_admin'); }],

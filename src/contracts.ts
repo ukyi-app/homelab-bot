@@ -42,6 +42,8 @@ export interface EventInput {
   reply?: true;
   // 답장한 글의 ID. Discord가 그 글의 사본을 주지 않아(빠졌거나 지워짐) 쓴 사람을 모를 때만 있다. 확인 카드의 승인만 본다(front-approval.ts).
   replyRef?: string;
+  // 답장한 글의 ID. 쓴 사람이 누구든 있다(봇의 글이면 replyTo와 같다). 잊을 말을 고를 때만 본다(front-forget-intake.ts).
+  replyToMessage?: string;
   // 쓴 뒤에 고친 글. 확인 카드의 승인만 본다(front-approval.ts).
   edited?: true;
 }

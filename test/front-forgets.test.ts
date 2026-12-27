@@ -119,7 +119,7 @@ test('이관 041의 상한은 읽기의 상한과 같다: 적히는 시각은 �
 
 // ---- 찾기와 적기
 
-test('찾기: 관리자의 말이나 그 답 글로 말을 찾고, 다른 대화와 다른 사람의 것은 없다고 하며, 이미 적은 것과 기한이 지난 것을 가른다', async () => {
+test('찾기: 관리자가 쓴 말만 찾고, 올리브의 답과 봇의 글과 경보 글은 봇의 것이라고 하며, 다른 대화와 다른 사람의 것은 없다고 하며, 이미 적은 것과 기한이 지난 것을 가른다', async () => {
   const db = await open();
   const input = await say(db);
   const output = randomUUID();
@@ -129,7 +129,9 @@ test('찾기: 관리자의 말이나 그 답 글로 말을 찾고, 다른 대화
   await db.query("UPDATE front_reply_pages SET state = 'sending', dispatch_started = true");
   await db.query("UPDATE front_reply_pages SET state = 'sent', external_id = '777'");
   const who = { channelId: chat.channel, actorId: OWNER, messageId: input.messageId };
-  for (const messageId of [input.messageId, '777']) assert.deepEqual(await forgetTarget(db, { ...who, messageId }, NOW), { kind: 'input', input }, messageId);
+  assert.deepEqual(await forgetTarget(db, who, NOW), { kind: 'input', input });
+  await insertInput(db, { messageId: '779', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt: NOW, stopGeneration: 0, source: 'alert' }, NOW);
+  for (const messageId of ['777', '779']) assert.deepEqual(await forgetTarget(db, { ...who, messageId }, NOW), { kind: 'ours' }, messageId);
   for (const other of [{ channelId: 'fixture-notifications' }, { actorId: 'someone-else' }, { messageId: '778' }]) {
     assert.deepEqual(await forgetTarget(db, { ...who, ...other }, NOW), { kind: 'none' }, JSON.stringify(other));
   }
@@ -375,8 +377,8 @@ test('입력 행을 잠그고 거둠을 읽는 자리는 모두 lockInput을 쓴
   assert.deepEqual(sources.filter(({ text }) => /front_input_jobs[^;]*? FOR (?:NO KEY )?UPDATE/.test(text)).map(({ name }) => name), ['front-input-jobs.ts']);
 });
 
-test('recordForget을 부르는 운영 코드는 없다', () => {
-  assert.deepEqual(sources.filter(({ text }) => /\brecordForget\(/.test(text.replace('export async function recordForget(', ''))).map(({ name }) => name), []);
+test('recordForget을 부르는 운영 코드는 "잊어 줘"를 받는 쪽 하나다. 바깥 트랜잭션 안에서 부르는 자리가 생기면 시한이 걸리지 않는다', () => {
+  assert.deepEqual(sources.filter(({ text }) => /\brecordForget\(/.test(text.replace('export async function recordForget(', ''))).map(({ name }) => name), ['front-forget-intake.ts']);
 });
 
 // ---- 실제 PostgreSQL: 두 연결의 차례. 잠금을 기다린 문장이 무엇을 보는지는 연결이 하나인 PGlite로 볼 수 없다.

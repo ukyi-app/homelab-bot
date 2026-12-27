@@ -13,6 +13,7 @@ import type { Log } from './log.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
 import type { FrontHistory } from './front-history.js';
 import type { FrontApprovals } from './front-approval.js';
+import type { ForgetHeard, FrontForgetIntake } from './front-forget-intake.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -36,6 +37,10 @@ type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 // "아니 그게 아니라 상태 알려줘"처럼 문장 속 "아니"는 새 부탁이다. 인용 안의 "아니"는 splitQuotes가 요청에서 뗀다.
 const CANCEL = /^(?:아니(?:야|요)?|멈춰(?:요)?|그만(?:해)?|취소(?:해)?(?:\s*(?:줘|주세요))?)[\s.!~]*$/u;
 export const cancelRequest = (request: string): boolean => CANCEL.test(request.trim());
+
+// 답장으로 고른 말을 잊어 달라는 말. 취소와 같이 인용 밖 요청 글 전체가 이 꼴일 때만 맞는다: 지우면 되돌릴 수 없어, 문장 속의 "잊어"는 보통 말이다.
+const FORGET = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:좀\s*)?잊어(?:\s*(?:줘(?:요)?|주세요|버려(?:요)?))?[\s.!~]*$/u;
+export const forgetRequest = (request: string): boolean => FORGET.test(request.trim());
 
 // Discord에서 받지 않는 관리 요청(D-09·D-21·D-28): 비상 정지 걸기·풀기, 계정 전환·등록·삭제, 권한 변경, 자동 진단 끄기.
 // 명시어 뒤에 동작 낱말이 올 때만 맞는다("비상 정지 상태 알려줘"는 아니다). 놓친 말도 모델로 가지 않고 관리 효과는 CLI에만 있어서,
@@ -107,6 +112,8 @@ export type FrontOutcome =
   | { outcome: 'unavailable'; request: string; quoted: string[] }
   | { outcome: 'submitted'; request: string; quoted: string[] }
   | { outcome: 'cancel'; result: 'recorded' | 'already' | 'none'; request: string; quoted: string[] }
+  // 잊어 달라는 말로 끝났다. 답은 front-forget-intake.ts가 넣는다.
+  | { outcome: 'forget'; result: ForgetHeard; request: string; quoted: string[] }
   // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
   | { outcome: 'card'; result: string }
   // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
@@ -119,10 +126,12 @@ export class FrontIntake {
   // alertOf: 그 스레드가 알리는 경보(alert-threads.ts). 경보 스레드 스위치를 켰을 때만 조립이 넘긴다.
   // history: 새 입력에 앞말을 붙이는 쪽. 스위치를 켰을 때만 넘긴다.
   // approvals: 확인 카드에 대한 말을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "올려"는 보통 말이다.
+  // forgets: "잊어 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "잊어 줘"는 보통 말이다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
-    private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>) {
+    private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
+    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -156,6 +165,9 @@ export class FrontIntake {
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }
+    // 잊기도 정지 안내보다 먼저다: 감독은 정지 중에도 받고, 적는 것은 링크와 보관소를 기다리지 않는다. 이 글은 감독 입력으로 배정하지 않는다.
+    const forget = !action && this.forgets && forgetRequest(request) ? await this.forgets.receive(input, policy.revision) : undefined;
+    if (forget) return { outcome: 'forget', result: forget, request, quoted };
     // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절과 하는 일을 묻는 말(status) 말고는 조회도 하지 않고 고정 안내 한 줄이다.
     // 원장을 읽지 못해도 닫힌 쪽으로 보지만, 정지가 적힌 것은 아니라 정지 문구 대신 일반 "받을 수 없음"으로 답하고 로그를 남긴다.
     // 기록이 없거나 마지막 정지가 풀렸으면 원장이 없던 때와 같다.

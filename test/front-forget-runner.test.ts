@@ -493,10 +493,10 @@ test('폴더에는 표식과 하한과 잊지 않은 말의 원문만 남는다'
   for (const dir of Object.values(bed.dirs)) assert.deepEqual(readdirSync(dir).sort(), expected);
 });
 
-test('이 모듈을 가져오는 운영 코드는 없다', () => {
+test('이 모듈을 가져오는 운영 코드는 스위치를 보고 조립하는 진입점 하나다', () => {
   const src = new URL('../../src/', import.meta.url).pathname;
   const callers = readdirSync(src).filter(name => name.endsWith('.ts') && name !== 'front-forget-runner.ts' && readFileSync(src + name, 'utf8').includes("front-forget-runner.js'"));
-  assert.deepEqual(callers, []);
+  assert.deepEqual(callers, ['main.ts']);
 });
 
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
