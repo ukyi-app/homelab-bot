@@ -569,6 +569,26 @@ test('보내지 못했다고 판정한 뒤 다른 연결이 실은 부탁은 닫
   }
 });
 
+test('반응 행을 읽은 뒤 거절이 접수 글을 거뒀으면 옛 표시로 행을 지우지 않는다. 안내가 막히면 접수 글을 한 번 낸다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  h.api.before = call => { if (call.startsWith('PUT')) throw new RateLimited(60_000, false, 'fixture'); };
+  await h.react();
+  h.api.before = () => {};
+  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted]);
+  let once = true;
+  const between: Database = { transaction: h.db.transaction, query: async (sql, params) => {
+    const rows = await h.db.query(sql, params);
+    if (once && sql.startsWith('SELECT key, value')) { once = false; await h.link(); }
+    return rows as never;
+  } };
+  await h.react(h.boot(between));
+  assert.deepEqual(await h.outbox(), [REFUSED_TEXT]);
+  await h.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stop_prepared','cli',$1)", [h.f.now()]);
+  await h.settleAll();
+  assert.deepEqual([h.api.take(), await h.rows()], [[`PUT 👀 ${id}`, post(FRONT_TEXT.accepted, id)], []]);
+});
+
 test('👀가 미뤄진 사이 실패 안내가 나갔으면 접수 글을 뒤늦게 붙이지 않는다', async () => {
   const h = await setup();
   const id = await h.ask();

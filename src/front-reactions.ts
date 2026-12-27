@@ -214,12 +214,13 @@ export class FrontReactions {
   }
 
   // 행을 쥔다. 👀를 달 때는 붙었을 수 있다고 먼저 적는다: 요청 뒤에 죽어도 끝에서 지운다.
-  // 갈래는 행을 읽은 뒤 답 글의 상태를 읽기 전에 적힐 수 있다. 읽은 값 그대로일 때만 쥔다: 옛 갈래와 새 상태를 합치면 실패 안내가 답으로 보인다.
+  // 발송기(noteReplyKind)와 거절 안내(takeBackAck)는 행을 읽은 뒤 입력과 답 글의 상태를 읽기 전에 행을 바꿀 수 있다. 행 전체가 읽은 그대로일 때만 쥔다:
+  // 옛 행과 새 상태를 합치면 실패 안내가 답으로 보이거나, 거둔 접수 글을 알린 것으로 쳐 아무 글도 남지 않는다. 바뀌었으면 다음 바퀴가 새로 판단한다.
   async #claim(message: string, row: Row, adding: boolean): Promise<string | null> {
     const now = this.ports.now();
     const lease = randomUUID();
-    const held = (await this.ports.db.query(`UPDATE controls SET value = value || $4::jsonb WHERE key = $2 AND value->>'eyes' = $3 AND value->'kinds' IS NOT DISTINCT FROM $5::jsonb AND ${DUE} RETURNING key`,
-      [now, KEY + message, row.eyes, JSON.stringify({ next: now + LEASE_MS, lease, ...(adding ? { eyes: 'maybe' } : {}) }), row.kinds ? JSON.stringify(row.kinds) : null])).rows.length === 1;
+    const held = (await this.ports.db.query('UPDATE controls SET value = value || $3::jsonb WHERE key = $1 AND value = $2::jsonb RETURNING key',
+      [KEY + message, JSON.stringify(row), JSON.stringify({ next: now + LEASE_MS, lease, ...(adding ? { eyes: 'maybe' } : {}) })])).rows.length === 1;
     return held ? lease : null;
   }
   // 이 바퀴가 바꾼 칸만 덮는다. kinds는 그 사이 발송기가 더했을 수 있다.
