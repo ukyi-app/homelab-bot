@@ -204,11 +204,11 @@ test('뒤의 부탁들에 답이 나간 뒤에도 답이 없는 앞의 부탁은
   const h = await setup();
   // 부탁 23개에 답이 온 것이 21개(그 가운데 둘은 보내지 못함)이고, 답이 없는 둘은 첫째와 열다섯째다.
   for (let i = 0; i < 23; i++) {
-    const at = START - (46 - 2 * i) * HOUR;
+    const at = START - (23 - i) * HOUR;
     const id = await h.input({ outcome: 'queued', at, settledAt: at + 1000 });
     if (i !== 0 && i !== 14) await h.answer(id, i === 5 || i === 9 ? 'refused' : 'posted', 'answer', at + 60_000);
   }
-  const passed = '12월 24일 23:30부터 12월 26일 03:30 사이';
+  const passed = '12월 25일 22:30부터 12월 26일 12:30 사이';
   assert.equal(await h.ask(), `제 기록으로는 ${passedText(passed, 2)} ${AGAIN}`);
   // 지금 진단이 도는 부탁과 답을 보내는 중인 부탁은 기다리는 쪽에 그대로 있고, 가장 오래된 때도 그 가운데서 고른다.
   await h.input({ outcome: 'queued' });
@@ -233,6 +233,24 @@ test('뒤의 답이 닿고 10분이 되는 때부터 앞의 부탁을 넘어갔�
   assert.equal(await h.ask(), NONE);
 });
 
+test('넘어간 부탁은 받은 지 24시간이 되면 말하지 않고, 기다리는 부탁과 경보 진단의 수는 그대로다', async () => {
+  const h = await setup();
+  await h.input({ outcome: 'queued', settledAt: START + 1000 });
+  await h.input({ outcome: 'queued', at: START + HOUR, settledAt: START + HOUR + 1000 });
+  await h.answer(await h.input({ outcome: 'queued', at: START + 2 * HOUR }), 'posted', 'answer', START + 2 * HOUR);
+  h.f.advance(24 * HOUR - 1);
+  assert.equal(await h.ask(), `제 기록으로는 ${passedText('12월 26일 21:30부터 12월 26일 22:30 사이', 2)} ${AGAIN}`);
+  h.f.advance(1);
+  assert.equal(await h.ask(), `제 기록으로는 ${passedText('12월 26일 22:30')} ${AGAIN}`);
+  h.f.advance(HOUR);
+  assert.equal(await h.ask(), NONE);
+  // 하루가 지났어도 넘어가지 않은 부탁과 경보 진단은 센다.
+  await h.input({ outcome: 'queued', at: START + 3 * HOUR });
+  await h.input({ outcome: 'queued', source: 'alert', at: START + HOUR });
+  h.f.advance(24 * HOUR);
+  assert.equal(await h.ask(), `제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 1개 있어요. 12월 27일 00:30에 들어왔어요. ${ALERT}`);
+});
+
 test('넘어갔다고 말하는 것은 접수가 확정된 뒤에 온 다른 부탁의 답이 닿고 여유가 지났을 때뿐이다', async () => {
   type H = Awaited<ReturnType<typeof setup>>;
   // 앞의 부탁은 21:30에 받아 1초 뒤 접수가 확정됐고, 뒤의 부탁은 1분 뒤에 받았다.
@@ -244,7 +262,7 @@ test('넘어갔다고 말하는 것은 접수가 확정된 뒤에 온 다른 부
     ['진단이 이틀째 돌고 뒤에 온 부탁이 없음', async h => { await first(h); h.f.advance(48 * HOUR); }, ONE],
     ['뒤의 부탁도 줄에서 기다림', async h => { await first(h); await later(h); h.f.advance(48 * HOUR); }, TWO],
     // 시작 글은 그 부탁의 답은 아니지만, 올리브가 앞의 부탁을 지나 그 부탁을 처리했다는 근거다.
-    ['뒤의 부탁에 시작 글만 옴', async h => { await first(h); await h.answer(await later(h), 'refused', 'start', START + 120_000); h.f.advance(48 * HOUR); },
+    ['뒤의 부탁에 시작 글만 옴', async h => { await first(h); await h.answer(await later(h), 'refused', 'start', START + 120_000); h.f.advance(23 * HOUR); },
       `제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 1개 있어요. 12월 26일 21:31에 들어왔어요. ${passedText('12월 26일 21:30')} ${AGAIN}`],
     ['앞의 부탁에 시작 글이 나가고 뒤의 부탁에 답이 옴', async h => { await h.answer(await first(h), 'posted', 'start', START + 30_000); await answered(h, await later(h)); }, ONE],
     // 접수 답을 놓쳐 다시 실은 부탁은 먼저 받았어도 감독의 줄에서는 뒤일 수 있다.

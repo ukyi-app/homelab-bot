@@ -176,6 +176,9 @@ export async function inputById(db: Db, jobId: string): Promise<InputJob | null 
 export const PASSED_OVER_AFTER_MS = 10 * 60_000;
 // 시작 알림 뒤의 답을 기다리는 시간. 지나면 접수 표시는 👀를 거두고 waitingInputs는 세지 않는다. 본체가 결과를 기다리는 가장 긴 시간(변경과 리뷰를 이어서 할 때)보다 길다.
 export const FOLLOW_UP_MS = 2 * 3_600_000;
+// 답 없이 넘어간 말을 하는 일로 알리는 기간. 넘어간 말은 원문이 만료될 때까지 끝나지 않으므로, 가르지 않으면 물을 때마다 며칠 전 말을 되풀이한다.
+// 하루가 지나도 답이 필요하면 관리자가 이미 다시 물었다고 본다.
+const PASSED_OVER_SHOWN_MS = 24 * 3_600_000;
 // 한 사람의 입력 가운데 현관이 아직 답을 끝내지 못한 것의 수. 글·참조·대화 ID는 고르지 않는다.
 // 끝난 것: 취소가 적힘, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
 // 감독은 답 없이 넘어간 입력을 알려 오지 않는다. 그래서 뒤의 입력에 온 답으로 안다: 감독은 받은 차례대로 하나씩 세션에 넣고, 답은 지금 처리하는
@@ -191,7 +194,7 @@ export interface WaitingInputs {
   requests: number; elsewhere: number; unconfirmed: number; arrived: number;
   // 가장 오래된 말을 실제로 받은 때. received_at은 붙인 앞말에 맞춰 당겨질 수 있어 created_at으로 본다.
   oldestAt: number | null;
-  // 관리자의 말 가운데 답 없이 다음 입력으로 넘어간 것. 위의 수에는 들지 않는다. 없으면 null이다.
+  // 관리자의 말 가운데 답 없이 다음 입력으로 넘어간 것. 위의 수에는 들지 않는다. PASSED_OVER_SHOWN_MS 안에 받은 것만 세고, 없으면 null이다.
   passedOver: { requests: number; elsewhere: number; oldestAt: number; newestAt: number } | null;
   // 현관이 스스로 맡긴 경보 진단. 답 없이 넘어간 것을 가르지 않는다.
   alerts: number;
@@ -204,7 +207,7 @@ export async function waitingInputs(db: Db, who: { actorId: string; channelId: s
     + ' answered AS (SELECT max(i.created_at) AS at FROM replies a JOIN front_input_jobs i ON i.job_id = a.input_job_id WHERE a.first_at <= $4),'
     + ' waiting AS MATERIALIZED (SELECT i.source, i.channel_id, i.created_at, a.open IS TRUE AS arrived,'
     + " (i.state = 'open' AND a.input_job_id IS NULL) AS unconfirmed,"
-    + " (i.source = 'admin' AND a.open IS NULL AND a.started IS NOT TRUE AND i.settled_at < (SELECT at FROM answered)) IS TRUE AS passed_over"
+    + " (i.source = 'admin' AND a.open IS NULL AND a.started IS NOT TRUE AND i.settled_at < (SELECT at FROM answered)) IS TRUE AS passed_over, i.created_at > $6 AS recent"
     + ' FROM front_input_jobs i LEFT JOIN replies a ON a.input_job_id = i.job_id'
     + " WHERE i.actor_id = $1 AND i.expires_at > $3 AND (i.state = 'open' OR i.outcome = 'queued') AND a.open IS NOT FALSE"
     + ' AND (a.open IS NOT NULL OR a.started_at IS NULL OR a.started_at > $5)'
@@ -212,9 +215,9 @@ export async function waitingInputs(db: Db, who: { actorId: string; channelId: s
     + " SELECT (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS requests, (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over AND channel_id <> $2))::text AS elsewhere,"
     + " (count(*) FILTER (WHERE source = 'admin' AND unconfirmed))::text AS unconfirmed,"
     + " (count(*) FILTER (WHERE source = 'admin' AND arrived))::text AS arrived, (min(created_at) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS oldest,"
-    + " (count(*) FILTER (WHERE passed_over))::text AS passed_over, (count(*) FILTER (WHERE passed_over AND channel_id <> $2))::text AS passed_elsewhere,"
-    + " (min(created_at) FILTER (WHERE passed_over))::text AS passed_oldest, (max(created_at) FILTER (WHERE passed_over))::text AS passed_newest,"
-    + " (count(*) FILTER (WHERE source = 'alert'))::text AS alerts FROM waiting", [who.actorId, who.channelId, now, now - PASSED_OVER_AFTER_MS, now - FOLLOW_UP_MS])).rows[0];
+    + " (count(*) FILTER (WHERE passed_over AND recent))::text AS passed_over, (count(*) FILTER (WHERE passed_over AND recent AND channel_id <> $2))::text AS passed_elsewhere,"
+    + " (min(created_at) FILTER (WHERE passed_over AND recent))::text AS passed_oldest, (max(created_at) FILTER (WHERE passed_over AND recent))::text AS passed_newest,"
+    + " (count(*) FILTER (WHERE source = 'alert'))::text AS alerts FROM waiting", [who.actorId, who.channelId, now, now - PASSED_OVER_AFTER_MS, now - FOLLOW_UP_MS, now - PASSED_OVER_SHOWN_MS])).rows[0];
   const [requests, elsewhere, unconfirmed, arrived, alerts, passed, passedElsewhere] = [row?.requests, row?.elsewhere, row?.unconfirmed, row?.arrived, row?.alerts,
     row?.passed_over, row?.passed_elsewhere].map(value => count(value, 0));
   const [oldestAt, passedOldest, passedNewest] = [row?.oldest, row?.passed_oldest, row?.passed_newest].map(value => count(value, 0));

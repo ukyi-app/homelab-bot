@@ -778,8 +778,8 @@ test('카드가 없을 때의 "취소"는 마지막 부탁을 취소한다(스�
     const h = await open({ approvals });
     const job = await h.ask();
     const { input, outcome } = await h.say('취소', { mention: true });
-    assert.deepEqual(outcome, { outcome: 'cancel', result: 'recorded', request: '취소', quoted: [] });
-    assert.deepEqual(await h.replies(input.id), [FRONT_TEXT.cancelled]);
+    assert.deepEqual(outcome, { outcome: 'cancel', result: 'marked', request: '취소', quoted: [] });
+    assert.deepEqual(await h.replies(input.id), []);
     assert.deepEqual(await h.cancels(), [job]);
     await h.close();
   }

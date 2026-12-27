@@ -1,11 +1,12 @@
 // 현관이 부탁받은 말에 다는 반응. 받으면 👀, 답의 마지막 쪽이 게시로 확정되면 👀를 지우고 ✅를 단다. 답 없이 끝나면 👀만 지운다.
+// 취소도 글 대신 반응으로 알린다: "취소"라고 쓴 말에 ✅, 거둔 부탁에 🚫.
 // 접수대(front-olive-desk.ts)는 입력과 함께 행 하나만 적고, 반응 요청은 이 모듈의 루프만 보낸다. 그래서 반응이 느리거나 실패해도 부탁이 감독으로 가는 일은 기다리지 않는다.
 // 끝났는지는 옮겨 적지 않고 입력·취소·답 글의 표(033·034)에서 읽는다. 봇이 꺼진 사이나 대조로 확정된 답도 다음 바퀴가 같은 판단으로 정리한다.
 import { randomUUID } from 'node:crypto';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from './contracts.js';
 import type { Database } from './database.js';
 import type { DiscordRest } from './discord.js';
-import { FOLLOW_UP_MS, inputByMessage, inputScope, PASSED_OVER_AFTER_MS } from './front-input-jobs.js';
+import { FOLLOW_UP_MS, inputById, inputByMessage, inputScope, PASSED_OVER_AFTER_MS } from './front-input-jobs.js';
 import type { ControlRow, InputJob } from './front-input-jobs.js';
 import { REPLY_NOTICE_TEXT } from './front-reply-notice.js';
 import { errorInfo } from './log.js';
@@ -14,17 +15,22 @@ import { REACTIONS } from './reactions.js';
 import { STOP_GATED_KEY } from './store.js';
 import type { Store } from './store.js';
 
-export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answered: '✅' });
+// answered는 취소를 적은 "취소" 말에도 단다.
+export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answered: '✅', withdrawn: '🚫' });
 // 👀를 달지 못할 때 대신 내는 접수 글.
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
+// 취소 말에 ✅를 달지 못할 때와 답이 이미 나간 부탁을 취소할 때 내는 글.
+export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
 
 // 행은 controls에 둔다. 함정: 머리를 `reaction:`으로 시작하면 옛 대화 경로의 동기화(reactions.ts)가 자기 행으로 읽는다.
 const KEY = 'front-reaction:';
-// 접수 글의 발송함 키 머리. 말 입구의 고정 안내와 같다(front-intake.ts).
+// 취소 하나가 알릴 것. 앞 판의 봇은 위의 머리로만 행을 찾으므로 이 행을 읽지 않는다: 그 꼴로 읽으면 취소 말에 접수 표시를 달거나 행을 지운다.
+const CANCEL_KEY = 'front-cancel-mark:';
+// 접수 글과 취소 글의 발송함 키 머리. 말 입구의 고정 안내와 같다(front-intake.ts).
 const ACK_KEY = 'front:';
 // 행 하나를 맞추는 동안 쥐는 시간. 요청 둘의 전송 제한보다 길어야 다른 봇이 같은 행을 함께 바꾸지 않는다.
 const LEASE_MS = 30_000;
-// 받은 뒤 이 안에 👀를 달지 못하면 글로 대신한다.
+// 받은 뒤 이 안에 👀(취소 말이면 ✅)를 달지 못하면 글로 대신한다.
 export const MARK_WITHIN_MS = 30_000;
 // 결과를 모르는 실패를 다시 하는 횟수. 끝의 정리는 더 오래 한다: 놓으면 끝난 부탁에 👀가 남는다.
 export const ADD_ATTEMPTS = 3;
@@ -67,6 +73,11 @@ export function replyKind(text: string): ReplyKind {
 // kinds: 보통 답이 아닌 답 글의 작업 ID와 갈래.
 interface Row { channel: string; since: number; next: number; attempt: number; eyes: 'none' | 'maybe' | 'on'; seen?: boolean; told?: boolean; owed?: FallbackReason; kinds?: Record<string, ReplyKind> }
 
+// 취소 말 하나의 행. message는 키에 있고 input은 거둔 부탁의 작업 ID, target은 🚫를 달 말이다. 경보가 맡긴 진단에는 부탁한 말이 없어 null이다.
+// step: text는 글로만 알릴 취소의 글, ack는 취소 말의 ✅, target은 거둔 부탁의 🚫, retract는 글로 대신한 뒤 붙었을 수 있는 ✅를 지우는 것이다. 🚫는 ✅가 붙은 뒤에만 단다:
+// 글로 대신한 취소에 🚫까지 보이면 하나의 취소를 두 번 알린다. maybe는 ✅ 요청을 시작했지만 붙었는지 모른다는 뜻이다.
+interface CancelRow { channel: string; input: string; target: string | null; since: number; next: number; attempt: number; step: 'text' | 'ack' | 'target' | 'retract'; maybe?: boolean }
+
 // 접수한 말의 첫 행. 입력을 새로 넣는 문장이 함께 넣는다(insertInput). 이미 정리한 말이 다시 와도 새 행이 생기지 않는다.
 export function receivedMark(message: { id: string; channel: string }, now: number): ControlRow {
   const row: Row = { channel: message.channel, since: now, next: 0, attempt: 0, eyes: 'none' };
@@ -106,17 +117,20 @@ interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked
 // quiet는 👀만 지우고 행은 남긴다: 목적 칸이 start인 글이 나간 부탁은 두 시간 뒤에도, 답 하나가 막힌 뒤에도 답이 더 올 수 있고, 그때 행이 없으면 ✅를 달 자리가 없다.
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
 
+// 답 글의 갈래를 정한다. 목적 칸으로 시작을 알린 부탁의 뒤 글은 낱말로 시작이라고 보지 않는다: 결과에도 "조사를 시작했을 때"가 들어간다.
+function kindsOf(facts: Facts, row: Pick<Row, 'kinds'> | undefined): { announcedAt: number; kindOf: (reply: Reply) => ReplyKind } {
+  const announcedAt = Math.min(...facts.replies.filter(reply => reply.purpose === 'start' && reply.outcome === 'posted').map(reply => reply.receivedAt));
+  return { announcedAt, kindOf: reply => {
+    if (reply.purpose === 'start') return 'start';
+    const kind = row?.kinds?.[reply.jobId] ?? 'answer';
+    return kind === 'start' && reply.receivedAt >= announcedAt ? 'answer' : kind;
+  } };
+}
 const calledOff = (facts: Facts | undefined): boolean => !facts || facts.revoked || facts.withdrawn;
 function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: number): Goal {
   // 거둔 부탁에는 그사이 게시된 답이 있어도 ✅를 달지 않는다.
   if (!facts || calledOff(facts)) return 'withdrawn';
-  // 목적 칸으로 시작을 알린 부탁의 뒤 글은 낱말로 시작이라고 보지 않는다: 결과에도 "조사를 시작했을 때"가 들어간다.
-  const announcedAt = Math.min(...facts.replies.filter(reply => reply.purpose === 'start' && reply.outcome === 'posted').map(reply => reply.receivedAt));
-  const kindOf = (reply: Reply): ReplyKind => {
-    if (reply.purpose === 'start') return 'start';
-    const kind = row.kinds?.[reply.jobId] ?? 'answer';
-    return kind === 'start' && reply.receivedAt >= announcedAt ? 'answer' : kind;
-  };
+  const { announcedAt, kindOf } = kindsOf(facts, row);
   const open = facts.replies.some(reply => reply.state === 'open');
   // posted는 마지막 쪽까지 sent일 때만 적힌다(front-reply-sender.ts).
   if (!open && facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) === 'answer')) return 'answered';
@@ -129,6 +143,41 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
   // 뒤의 답을 기다릴 까닭은 관리자가 본 시작 알림뿐이다. 게시가 거절된 시작 알림은 막힌 답과 같다.
   const started = facts.replies.filter(reply => reply.outcome === 'posted').map(reply => reply.settledAt ?? 0);
   return started.length && now - Math.max(...started) < FOLLOW_UP_MS ? 'waiting' : over;
+}
+
+// 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다.
+async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promise<Map<string, Facts>> {
+  const rows = (await db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean;
+    reply: string | null; purpose: string; state: string; outcome: string | null; received_at: string; settled_at: string | null }>(
+    "SELECT i.message_id, i.expires_at::text AS expires_at, (i.outcome IS NOT NULL AND i.outcome <> 'queued') AS ended,"
+    + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn,'
+    + ' EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id = i.actor_id) AS revoked,'
+    + ' o.job_id AS reply, o.purpose, o.state, o.outcome, o.received_at::text AS received_at, o.settled_at::text AS settled_at FROM front_input_jobs i'
+    + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'"
+    + ' WHERE i.message_id = ANY($1::text[])', [messages])).rows;
+  const found = new Map<string, Facts>();
+  for (const row of rows) {
+    let facts = found.get(row.message_id);
+    if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, replies: [] });
+    if (row.reply !== null) facts.replies.push({ jobId: row.reply, purpose: row.purpose, state: row.state, outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
+  }
+  return found;
+}
+
+// 취소를 적는 트랜잭션이 취소와 함께 부른다(front-olive-desk.ts). 반응으로 알릴 취소면 true, 답이 이미 나가 글로 알릴 취소면 false다.
+// 글로 알릴 취소도 행을 적는다: 글은 접수대가 바로 넣지만, 그 앞에서 봇이 죽으면 Gateway가 같은 말을 다시 주지 않아 아무것도 남지 않는다.
+// 함정: 반응 행을 잠근 뒤에 답을 읽어야 한다. 아래 루프는 그 행을 쥔 뒤에만 ✅를 단다. 먼저 쥐었으면 게시된 답이 여기서 보이고, 나중이면 ✅ 직전에 취소를 본다.
+// 거꾸로면 ✅가 달린 부탁에 🚫까지 달린다. 입력 행을 잠근 채 불러야 다른 길(#tell, takeBackAck)과 잠그는 차례가 같다.
+// 시작 글이 아닌 게시된 글은 실패 안내여도 나간 답으로 본다: 반응을 정리하면 갈래(kinds)가 행과 함께 사라져, 곧바로 취소했는지에 따라 알리는 꼴이 달라진다.
+export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string }, input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<boolean> {
+  const row = (await tx.query<{ value: Row }>('SELECT value FROM controls WHERE key = $1 FOR UPDATE', [KEY + input.messageId])).rows[0]?.value;
+  const facts = (await readFacts(tx, [input.messageId])).get(input.messageId);
+  if (!facts) throw new Error('front_input_jobs_malformed');
+  const { kindOf } = kindsOf(facts, row);
+  const answered = facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
+  const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack' };
+  await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING', [CANCEL_KEY + cancel.id, JSON.stringify(mark)]);
+  return !answered;
 }
 
 // 접수 글을 낼 자리인가. no: 관리자가 이 부탁의 답 글이나 거절 안내를 봤거나 부탁을 거뒀다. 그 뒤에 온 접수 글은 새 부탁을 받은 것처럼 읽힌다.
@@ -153,7 +202,8 @@ const FALLBACK_REASONS = ['forbidden', 'not_found', 'rejected', 'rate_limited', 
 type FallbackReason = typeof FALLBACK_REASONS[number];
 // 👀는 못 달았어도 끝에 ✅는 달 수 있는 까닭. 그 밖에는 채널이 반응을 거절했거나 이미 끝난 부탁이다.
 const ANSWER_MARK_POSSIBLE: ReadonlySet<FallbackReason> = new Set(['rate_limited', 'unauthorized']);
-const OPS = ['add_received', 'remove_received', 'add_answered'] as const;
+// add_cancelled와 remove_cancelled는 취소 말의 ✅, add_withdrawn은 거둔 부탁의 🚫다.
+const OPS = ['add_received', 'remove_received', 'add_answered', 'add_cancelled', 'remove_cancelled', 'add_withdrawn'] as const;
 type Op = typeof OPS[number];
 const RESULTS = ['ok', 'rejected', 'abandoned'] as const;
 type Result = typeof RESULTS[number];
@@ -166,7 +216,8 @@ export interface FrontReactionPorts {
   now: () => number;
   log: Log;
 }
-interface Held { message: string; row: Row; lease: string }
+interface Held<R extends Row | CancelRow = Row> { key: string; message: string; row: R; lease: string }
+type Rest = Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'>;
 
 export class FrontReactions {
   readonly #fallbacks = new Map<FallbackReason, number>();
@@ -180,19 +231,26 @@ export class FrontReactions {
     const rest = this.ports.discord();
     if (!rest) return false;
     const now = this.ports.now();
-    const rows = (await this.ports.db.query<{ key: string; value: Row }>(`SELECT key, value FROM controls WHERE key LIKE '${KEY}%' AND ${DUE} ORDER BY key`, [now])).rows
-      .map(({ key, value }) => ({ message: key.slice(KEY.length), row: value }));
-    if (!rows.length || await this.ports.store.discordPauseUntil() > now) return false;
-    const facts = await this.#facts(rows.map(({ message }) => message));
+    const due = (await this.ports.db.query<{ key: string; value: Row | CancelRow }>(`SELECT key, value FROM controls WHERE (key LIKE '${KEY}%' OR key LIKE '${CANCEL_KEY}%') AND ${DUE} ORDER BY (value->>'next')::bigint, key`, [now])).rows;
+    if (!due.length || await this.ports.store.discordPauseUntil() > now) return false;
+    const waiting = due.flatMap(({ key }) => key.startsWith(KEY) ? [key.slice(KEY.length)] : []);
+    const facts = waiting.length ? await readFacts(this.ports.db, waiting) : new Map<string, never>();
     await this.#lookPassedOver([...facts].flatMap(([message, { replies }]) => replies.length ? [] : [message]), now);
-    for (const { message, row } of rows) {
+    // 할 때가 먼저 된 말부터 본다. 키 순서로 보면 429를 되풀이해 받는 말 몇이 뒤의 접수와 취소를 계속 밀어낸다.
+    for (const { key, value } of due) {
+      if (key.startsWith(CANCEL_KEY)) {
+        if (await this.#cancelled(rest, key, value as CancelRow)) return true;
+        continue;
+      }
+      const message = key.slice(KEY.length);
+      const row = value as Row;
       const goal = goalOf(facts.get(message), row, this.#passedOver.has(message), now);
       if (goal === 'waiting' && (row.eyes === 'on' || row.told)) continue;
       if (goal === 'quiet' && row.eyes === 'none' && row.told) continue;
       // quiet의 told는 지우기 전에 적는다. 👀를 지우는 사이 새 답이 열려 다시 기다리게 돼도 👀를 또 달지 않는다.
-      const lease = await this.#claim(message, row, goal === 'quiet' ? { told: true } : goal === 'waiting' && !row.owed ? { eyes: 'maybe' } : {});
+      const lease = await this.#claim(key, row, goal === 'quiet' ? { told: true } : goal === 'waiting' && !row.owed ? { eyes: 'maybe' } : {});
       if (lease === null) continue;
-      const held = { message, row, lease };
+      const held = { key, message, row, lease };
       try {
         if (goal === 'waiting') await (row.owed ? this.#tell(held, row.owed, row.eyes) : this.#receive(rest, held));
         // 접수를 알린 적 없이 끝났다. 붙었을 수 있는 👀가 있으면 행이 남아 다음 바퀴가 지운다.
@@ -210,24 +268,6 @@ export class FrontReactions {
       + OPS.flatMap(op => RESULTS.map(result => `homelab_bot_front_reaction_total{op="${op}",result="${result}"} ${this.#results.get(`${op}|${result}`) ?? 0}\n`)).join('');
   }
 
-  // 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다.
-  async #facts(messages: string[]): Promise<Map<string, Facts>> {
-    const rows = (await this.ports.db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean;
-      reply: string | null; purpose: string; state: string; outcome: string | null; received_at: string; settled_at: string | null }>(
-      "SELECT i.message_id, i.expires_at::text AS expires_at, (i.outcome IS NOT NULL AND i.outcome <> 'queued') AS ended,"
-      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn,'
-      + ' EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id = i.actor_id) AS revoked,'
-      + ' o.job_id AS reply, o.purpose, o.state, o.outcome, o.received_at::text AS received_at, o.settled_at::text AS settled_at FROM front_input_jobs i'
-      + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'"
-      + ' WHERE i.message_id = ANY($1::text[])', [messages])).rows;
-    const found = new Map<string, Facts>();
-    for (const row of rows) {
-      let facts = found.get(row.message_id);
-      if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, replies: [] });
-      if (row.reply !== null) facts.replies.push({ jobId: row.reply, purpose: row.purpose, state: row.state, outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
-    }
-    return found;
-  }
   // 답 없이 넘어간 입력은 감독이 알려 오지 않아 뒤의 입력에 온 답 글(시작 글도)로 안다. 판단과 여유는 waitingInputs(front-input-jobs.ts)와 같다.
   async #lookPassedOver(unanswered: string[], now: number): Promise<void> {
     if (!unanswered.length || now - this.#passedOverAt < PASSED_OVER_LOOK_MS) return;
@@ -240,47 +280,103 @@ export class FrontReactions {
   // 행을 쥔다. 👀를 달 때는 붙었을 수 있다고 먼저 적는다: 요청 뒤에 죽어도 끝에서 지운다.
   // 발송기(noteReplyKind)와 거절 안내(takeBackAck)는 행을 읽은 뒤 입력과 답 글의 상태를 읽기 전에 행을 바꿀 수 있다. 행 전체가 읽은 그대로일 때만 쥔다:
   // 옛 행과 새 상태를 합치면 실패 안내가 답으로 보이거나, 거둔 접수 글을 알린 것으로 쳐 아무 글도 남지 않는다. 바뀌었으면 다음 바퀴가 새로 판단한다.
-  async #claim(message: string, row: Row, patch: Partial<Row>): Promise<string | null> {
+  async #claim<R extends Row | CancelRow>(key: string, row: R, patch: Partial<R>): Promise<string | null> {
     const now = this.ports.now();
     const lease = randomUUID();
     const held = (await this.ports.db.query('UPDATE controls SET value = value || $3::jsonb WHERE key = $1 AND value = $2::jsonb RETURNING key',
-      [KEY + message, JSON.stringify(row), JSON.stringify({ next: now + LEASE_MS, lease, ...patch })])).rows.length === 1;
+      [key, JSON.stringify(row), JSON.stringify({ next: now + LEASE_MS, lease, ...patch })])).rows.length === 1;
     return held ? lease : null;
   }
   // 이 바퀴가 바꾼 칸만 덮는다. kinds는 그 사이 발송기가 더했을 수 있다.
-  async #write(held: Held, patch: Partial<Row>, db: Pick<Database, 'query'> = this.ports.db): Promise<boolean> {
+  async #write<R extends Row | CancelRow>(held: Held<R>, patch: Partial<R>, db: Pick<Database, 'query'> = this.ports.db): Promise<boolean> {
     return (await db.query("UPDATE controls SET value = (value - 'lease') || $3::jsonb WHERE key = $1 AND value->>'lease' = $2 RETURNING key",
-      [KEY + held.message, held.lease, JSON.stringify(patch)])).rows.length === 1;
+      [held.key, held.lease, JSON.stringify(patch)])).rows.length === 1;
   }
-  async #drop(held: Held, db: Pick<Database, 'query'> = this.ports.db): Promise<boolean> {
-    return (await db.query("DELETE FROM controls WHERE key = $1 AND value->>'lease' = $2 RETURNING key", [KEY + held.message, held.lease])).rows.length === 1;
+  async #drop(held: Pick<Held, 'key' | 'lease'>, db: Pick<Database, 'query'> = this.ports.db): Promise<boolean> {
+    return (await db.query("DELETE FROM controls WHERE key = $1 AND value->>'lease' = $2 RETURNING key", [held.key, held.lease])).rows.length === 1;
   }
 
   async #receive(rest: Pick<DiscordRest, 'addReaction'>, held: Held): Promise<void> {
     const { row } = held;
     try { await rest.addReaction(row.channel, held.message, FRONT_MARKS.received); } catch (error) {
-      if (error instanceof DiscordRejected) {
-        this.#count('add_received', 'rejected');
-        return this.#tell(held, error.status === 403 ? 'forbidden' : error.status === 404 ? 'not_found' : 'rejected', row.eyes);
-      }
-      // 글은 다른 전송으로 나가므로 반응만 401이면 닿는다. 토큰이 정말 죽었으면 글도 발송함에서 기다린다.
-      if (error instanceof DiscordUnauthorized) return this.#tell(held, 'unauthorized', row.eyes);
-      const now = this.ports.now();
-      if (error instanceof RateLimited) {
-        // 전체 제한에는 대신할 글도 나가지 못한다. 풀린 뒤 👀를 단다.
-        const until = await this.#limited(error);
-        if (!error.global && until > row.since + MARK_WITHIN_MS) return this.#tell(held, 'rate_limited', row.eyes);
-        await this.#write(held, { eyes: row.eyes, next: until });
-        return;
-      }
-      const attempt = row.attempt + 1;
-      const next = now + retryAfter(attempt);
-      if (attempt >= ADD_ATTEMPTS || next > row.since + MARK_WITHIN_MS) return this.#tell(held, 'unknown', 'maybe');
-      await this.#write(held, { attempt, next });
+      const missed = await this.#missed(error, row, 'add_received');
+      const eyes = missed.unsure ? 'maybe' : row.eyes;
+      if (missed.tell) return this.#tell(held, missed.tell, eyes);
+      await this.#write(held, { eyes, attempt: missed.attempt, next: missed.next });
       return;
     }
     this.#count('add_received', 'ok');
     await this.#write(held, { eyes: 'on', seen: true, attempt: 0, next: 0 });
+  }
+
+  // 접수의 👀와 취소 말의 ✅를 달지 못했다. tell은 글로 대신할 까닭이고, 없으면 next에 다시 한다. unsure는 붙었을 수 있다는 뜻이다.
+  async #missed(error: unknown, row: Pick<Row, 'since' | 'attempt'>, op: Op): Promise<{ unsure: boolean; tell: FallbackReason } | { unsure: boolean; tell?: undefined; next: number; attempt: number }> {
+    if (error instanceof DiscordRejected) {
+      this.#count(op, 'rejected');
+      return { unsure: false, tell: error.status === 403 ? 'forbidden' : error.status === 404 ? 'not_found' : 'rejected' };
+    }
+    // 글은 다른 전송으로 나가므로 반응만 401이면 닿는다. 토큰이 정말 죽었으면 글도 발송함에서 기다린다.
+    if (error instanceof DiscordUnauthorized) return { unsure: false, tell: 'unauthorized' };
+    if (error instanceof RateLimited) {
+      // 전체 제한에는 대신할 글도 나가지 못한다. 풀린 뒤 반응을 단다.
+      const until = await this.#limited(error);
+      return !error.global && until > row.since + MARK_WITHIN_MS ? { unsure: false, tell: 'rate_limited' } : { unsure: false, next: until, attempt: row.attempt };
+    }
+    const attempt = row.attempt + 1;
+    const next = this.ports.now() + retryAfter(attempt);
+    return attempt >= ADD_ATTEMPTS || next > row.since + MARK_WITHIN_MS ? { unsure: true, tell: 'unknown' } : { unsure: true, next, attempt };
+  }
+
+  // 취소 하나를 한 걸음 옮긴다. 다른 봇이 쥐었으면 false다. 다시 떠도 같은 걸음부터 한다: 이미 달린 반응을 또 달거나 없는 반응을 지우는 것은 무해하다.
+  // 거둔 부탁의 👀는 그 부탁의 행이 따로 지운다.
+  async #cancelled(rest: Rest, key: string, row: CancelRow): Promise<boolean> {
+    const lease = await this.#claim(key, row, row.step === 'ack' ? { maybe: true } : {});
+    if (lease === null) return false;
+    const held: Held<CancelRow> = { key, message: key.slice(CANCEL_KEY.length), row, lease };
+    try {
+      if (row.step === 'retract') {
+        if (await this.#request(held, 'remove_cancelled', () => rest.removeOwnReaction(row.channel, held.message, FRONT_MARKS.answered), { absent: true })) await this.#drop(held);
+      } else if (await this.#revoked(row.input)) await this.#drop(held);
+      else if (row.step === 'text') await this.#tellCancelled(held, null, false);
+      else if (row.step === 'ack') await this.#acknowledge(rest, held);
+      else if (row.target === null || await this.#request(held, 'add_withdrawn', () => rest.addReaction(row.channel, row.target!, FRONT_MARKS.withdrawn))) await this.#drop(held);
+    } catch (error) { this.ports.log('front_reaction_failed', errorInfo(error)); }
+    return true;
+  }
+  async #acknowledge(rest: Rest, held: Held<CancelRow>): Promise<void> {
+    const { row } = held;
+    try { await rest.addReaction(row.channel, held.message, FRONT_MARKS.answered); } catch (error) {
+      const missed = await this.#missed(error, row, 'add_cancelled');
+      const maybe = missed.unsure || row.maybe === true;
+      if (missed.tell) return this.#tellCancelled(held, missed.tell, maybe);
+      await this.#write(held, { maybe, attempt: missed.attempt, next: missed.next });
+      return;
+    }
+    this.#count('add_cancelled', 'ok');
+    await this.#write(held, { step: 'target', attempt: 0, next: 0 });
+  }
+  // 취소 글을 낸다. 행의 끝과 글을 한 트랜잭션에 적고 키가 접수대의 글과 같아 다시 떠도 한 번만 나간다. reason은 ✅를 대신할 때의 까닭이다.
+  async #tellCancelled(held: Held<CancelRow>, reason: FallbackReason | null, maybe: boolean): Promise<void> {
+    const told = await this.ports.db.transaction(async tx => {
+      const input = await inputById(tx, held.row.input);
+      if (!input) throw new Error('front_input_jobs_malformed');
+      if (!await (maybe ? this.#write(held, { step: 'retract', attempt: 0, next: 0 }, tx) : this.#drop(held, tx))) return false;
+      await this.#enqueue(tx, held.message, input, CANCELLED_TEXT);
+      return true;
+    });
+    if (told && reason) this.#fellBack(reason);
+  }
+  async #revoked(jobId: string): Promise<boolean> {
+    return (await this.ports.db.query('SELECT 1 FROM front_input_jobs i JOIN denied_actors d ON d.actor_id = i.actor_id WHERE i.job_id = $1', [jobId])).rows.length > 0;
+  }
+  // 대신하는 글. 게시자가 보내기 직전에 지금 정책으로 다시 인가하고 판을 덮어쓴다.
+  async #enqueue(tx: Database, message: string, input: InputJob, content: string): Promise<void> {
+    await this.ports.store.enqueue({ key: ACK_KEY + message, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
+      payload: { kind: 'message', channel: input.channelId, content, classification: 'safe_summary', replyTo: message } }, tx);
+  }
+  #fellBack(reason: FallbackReason): void {
+    this.#fallbacks.set(reason, (this.#fallbacks.get(reason) ?? 0) + 1);
+    this.ports.log('front_ack_fallback', { reason });
   }
 
   // 접수 글로 대신한다. 행의 표시와 글을 한 트랜잭션에 적고 글의 키가 말마다 하나라, 다시 떠도 한 번만 나간다. 답이나 안내가 이미 보였으면 표시만 한다.
@@ -301,40 +397,40 @@ export class FrontReactions {
         return false;
       }
       if (!await (done ? this.#drop(held, tx) : this.#write(held, { told: true, eyes, attempt: 0, next: 0 }, tx)) || due === 'no') return false;
-      // 게시자가 보내기 직전에 지금 정책으로 다시 인가하고 판을 덮어쓴다.
-      await this.ports.store.enqueue({ key: ACK_KEY + held.message, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
-        payload: { kind: 'message', channel: input.channelId, content: ACCEPTED_TEXT, classification: 'safe_summary', replyTo: held.message } }, tx);
+      await this.#enqueue(tx, held.message, input, ACCEPTED_TEXT);
       return true;
     });
-    if (!told) return;
-    this.#fallbacks.set(reason, (this.#fallbacks.get(reason) ?? 0) + 1);
-    this.ports.log('front_ack_fallback', { reason });
+    if (told) this.#fellBack(reason);
   }
 
   // 👀를 지우고, 답했으면 ✅를 단 뒤 행을 지운다(quiet면 남긴다). 중간에 죽으면 처음부터 다시 해도 결과가 같다.
-  async #settle(rest: Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'>, held: Held, goal: Exclude<Goal, 'waiting'>): Promise<void> {
+  async #settle(rest: Rest, held: Held, goal: Exclude<Goal, 'waiting'>): Promise<void> {
     const { row, message } = held;
     const quiet = goal === 'quiet';
-    if (row.eyes !== 'none' && !await this.#request(held, 'remove_received', row.eyes, () => rest.removeOwnReaction(row.channel, message, FRONT_MARKS.received), quiet)) return;
+    if (row.eyes !== 'none' && !await this.#request(held, 'remove_received', () => rest.removeOwnReaction(row.channel, message, FRONT_MARKS.received),
+      { patch: { eyes: row.eyes }, absent: row.eyes === 'maybe', keep: quiet })) return;
     if (quiet) { await this.#write(held, { eyes: 'none', attempt: 0, next: 0 }); return; }
     // 👀를 지우는 요청을 기다리는 사이 관리자가 부탁을 거뒀을 수 있다.
-    if (goal === 'answered' && !calledOff((await this.#facts([message])).get(message)) && !await this.#request(held, 'add_answered', 'none', () => rest.addReaction(row.channel, message, FRONT_MARKS.answered))) return;
+    if (goal === 'answered' && !calledOff((await readFacts(this.ports.db, [message])).get(message))
+      && !await this.#request(held, 'add_answered', () => rest.addReaction(row.channel, message, FRONT_MARKS.answered), { patch: { eyes: 'none' } })) return;
     await this.#drop(held);
   }
-  // 다음으로 넘어가도 되면 true. 아니면 다시 할 때(eyes는 그때의 👀)를 적었거나 행을 놓았다. keep이면 횟수를 다 써도 놓지 않고 처음부터 다시 센다.
-  async #request(held: Held, op: Op, eyes: Row['eyes'], send: () => Promise<void>, keep = false): Promise<boolean> {
+  // 다음으로 넘어가도 되면 true. 아니면 다시 할 때(patch도 함께)를 적었거나 행을 놓았다. keep이면 횟수를 다 써도 놓지 않고 처음부터 다시 센다.
+  // absent는 지울 반응이 처음부터 없었을 수 있다는 뜻이다.
+  async #request<R extends Row | CancelRow>(held: Held<R>, op: Op, send: () => Promise<void>, { patch, absent = false, keep = false }: { patch?: Partial<R>; absent?: boolean; keep?: boolean } = {}): Promise<boolean> {
+    const again = (next: number, attempt = held.row.attempt) => this.#write<Row | CancelRow>(held, { ...patch, attempt, next });
     try { await send(); } catch (error) {
       if (error instanceof DiscordRejected) {
-        // 붙었는지 모르던 👀가 없다는 답은 바라던 결과다.
-        this.#count(op, eyes === 'maybe' && error.status === 404 ? 'ok' : 'rejected');
+        // 붙었는지 모르던 반응이 없다는 답은 바라던 결과다.
+        this.#count(op, absent && error.status === 404 ? 'ok' : 'rejected');
         return true;
       }
-      if (error instanceof RateLimited) { await this.#write(held, { eyes, next: await this.#limited(error) }); return false; }
-      if (error instanceof DiscordUnauthorized) { await this.#write(held, { eyes, next: this.ports.now() + UNAUTHORIZED_RETRY_MS }); return false; }
+      if (error instanceof RateLimited) { await again(await this.#limited(error)); return false; }
+      if (error instanceof DiscordUnauthorized) { await again(this.ports.now() + UNAUTHORIZED_RETRY_MS); return false; }
       const attempt = held.row.attempt + 1;
-      if (attempt >= SETTLE_ATTEMPTS && keep) await this.#write(held, { eyes, attempt: 0, next: this.ports.now() + RETRY_MAX_MS });
+      if (attempt >= SETTLE_ATTEMPTS && keep) await again(this.ports.now() + RETRY_MAX_MS, 0);
       else if (attempt >= SETTLE_ATTEMPTS) { this.#count(op, 'abandoned'); await this.#drop(held); }
-      else await this.#write(held, { eyes, attempt, next: this.ports.now() + retryAfter(attempt) });
+      else await again(this.ports.now() + retryAfter(attempt), attempt);
       return false;
     }
     this.#count(op, 'ok');
