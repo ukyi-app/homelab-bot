@@ -365,6 +365,11 @@ live 메시지 하나가 일시 장애(DB·REST·429 등)로 처리되지 못하
 각 statement 및 COMMIT 직전에는 남은 시간 이내로 statement_timeout을 줄이고, 최종 UPDATE 뒤에도
 마감을 검사해 rollback한다. 플랫폼 설계의 PostgreSQL 18.6 계약에 의존한다. DB에서 이미 commit한 뒤
 응답 전달만 늦어진 경우는 늦게 실행된 transaction과 구분하며 수락 여부를 임의로 뒤집지 않는다.
+마감을 준 transaction이 실패하거나 그 세션을 잃으면 까닭과 상관없이 DB 연결을 풀에 돌려주지 않고 버린다. statement_timeout과
+transaction_timeout이 함께 울리면 PostgreSQL이 뒤의 표시를 ROLLBACK 뒤에도 세션에 남겨, 그 연결의 다음 마감 transaction을 일찍
+끊을 수 있어서다. 다음 대여는 새 연결을 연다. 버리는 연결은 서버 세션이 닫힐 때까지 풀의 자리를 쥐어 접속이
+풀 크기를 넘지 않게 하고, 닫힘이 `src/database.ts` 의 `DISCARD_CLOSE_MS` 안에 오지 않으면 끊고 자리를 비운다. 부른 쪽은
+닫힘을 기다리지 않고 원래 오류를 받는다. 마감 없는 transaction은 실패해도 연결을 돌려준다.
 ACK 전에 inbox와 처리 경로를 저장한다. 처리 경로 transaction 안에서 1500ms 마감을 검사하고,
 그 전에 실패하면 ACK하지 않고 `accepted=false`만 남긴다. commit 응답 유실은 실제 commit 여부가
 불확실하므로 수락 상태를 단정하지 않는다. 성공적으로 commit한 뒤 ACK 응답이 유실돼도 이미
