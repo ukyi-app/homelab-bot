@@ -291,26 +291,41 @@ export class PublicReceipts {
 }
 
 // 탐지기는 완전성 증거가 아니다. 출처 label 차단이 우선이고 이 검사는 추가 방어다.
-// 아래 두 목록이나 scanPublicText의 판정을 바꾸면 olive의 사본과 표본도 함께 바꾼다(test/fixtures/olive-public-check/SOURCE.md).
-// 경계는 원문의 앞뒤 글자로 보고, 영문자와 숫자만 낱말로 친다.
+// 아래 목록들이나 scanPublicText의 판정을 바꾸면 olive의 사본과 표본도 함께 바꾼다(test/fixtures/olive-public-check/SOURCE.md).
+// 기본 꼴. 원문과, 문자열 연결로 쪼갠 조각을 이은 글(joinPieces)에서 낱말 경계로 찾는다.
+const PLAIN_SECRETS = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20}/, /\bsk-[A-Za-z0-9_-]{20}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  // 호스트 이름을 끝에서 거꾸로 본다. 앞에서부터 읽으면 하이픈이 많은 긴 글에서 시간이 길이의 제곱으로 는다.
+  /\.ts\.net\b(?<=\b[a-z0-9-]+\.ts\.net)/i, /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
+// 글 꾸밈이나 줄바꿈으로 쪼갠 꼴. tidyJoints를 지난 글에서 찾고, 경계는 영문자와 숫자만 낱말로 친다.
+// 가로 공백과 쉼표는 잇지 않는다. 이으면 명령의 옵션이나 언어 코드 목록 같은 평범한 글이 한 값으로 읽힌다.
 const START = '(?<![A-Za-z0-9])';
 const END = '(?![A-Za-z0-9])';
-// 값의 글자 사이에 낄 수 있는 것: 문자열 연결, 줄바꿈, 글 꾸밈(\x60은 백틱). 점·콜론은 호스트·IP의 글자라 넣지 않는다.
-const GAP = String.raw`["'\x60+,\s\\*~\[\]]*`;
+// 값의 글자 사이에 낄 수 있는 것(\x60은 백틱). 점·콜론은 호스트·IP의 글자라 넣지 않는다.
+const DECORATION = String.raw`"'\x60\\*~\[\]`;
+const INLINE = `[${DECORATION}]*`;
+const WRAPPED = `[${DECORATION}\n]*`;
 // 머리글과 칸 이름을 보는 꼴에는 글 꾸밈만 낀다. 따옴표와 줄바꿈까지 이으면 이름만 적은 평범한 글이 막힌다.
 const MARKUP = String.raw`_*~\x60\\\[\]`;
-const spread = (atoms: Iterable<string>, gap = GAP): string => [...atoms].join(gap);
+const spread = (atoms: Iterable<string>, gap = WRAPPED): string => [...atoms].join(gap);
 const marked = (atoms: string): string => spread(atoms, `[${MARKUP}]*`);
-const run = (atom: string, count: number): string => `(?:${atom}${GAP}){${count - 1}}${atom}`;
-const OCTET = String.raw`\d(?:${GAP}\d){0,2}`;
+// 토큰 하나를 두 꼴로 찾는다. 첫 줄에 값이 여덟 글자 이상 이어지면 꾸밈이나 줄바꿈이 껴도 막는다.
+// 이름_ 뒤에 붙었거나 첫 줄의 값이 그보다 짧으면 숫자가 있을 때만 막는다. 파일·변수 이름과 줄마다 하나씩 적은 목록이 같은 모양이다.
+const token = (prefix: (gap: string) => string, atom: string): RegExp[] => {
+  const value = `(?:${atom}${WRAPPED}){19}${atom}`;
+  const long = `(?=(?:${atom}${INLINE}){8})`;
+  const digit = `(?=[A-Za-z0-9])(?=[A-Za-z_${DECORATION}\n-]{0,40}\\d)`;
+  return [new RegExp(`(?=[gs])(?<![A-Za-z0-9]_*)${prefix(INLINE)}${INLINE}${long}${value}`), new RegExp(`${START}${prefix(WRAPPED)}${WRAPPED}${digit}${value}`)];
+};
+const OCTET = `\\d(?:${WRAPPED}\\d){0,2}`;
 const SHARED = [['6', '[4-9]'], ['[7-9]', '\\d'], ['1', '[01]', '\\d'], ['1', '2', '[0-7]']].map(atoms => spread(atoms)).join('|');
-const SECRET_PATTERNS = [
-  new RegExp(START + spread([`(?:${spread(['g', 'h', '[pousr]'])}|${spread('github_pat')})`, '_', run('[A-Za-z0-9_]', 20)])),
-  new RegExp(START + spread(['s', 'k', '-', run('[A-Za-z0-9_-]', 20)])),
+const DECORATED_SECRETS = [
+  ...token(gap => spread([`(?:${spread(['g', 'h', '[pousr]'], gap)}|${spread('github_pat', gap)})`, '_'], gap), '[A-Za-z0-9_]'),
+  ...token(gap => spread('sk-', gap), '[A-Za-z0-9_-]'),
   new RegExp(spread(['[a-z0-9-]', '\\.', 't', 's', '\\.', 'n', 'e', 't']) + END, 'i'),
   new RegExp(START + spread(['1', '0', '0', '\\.', `(?:${SHARED})`, '\\.', OCTET, '\\.', OCTET]) + END),
   new RegExp(`${marked('-----BEGIN')}[${MARKUP}]* [A-Z ${MARKUP}]*${marked('PRIVATE KEY-----')}`),
-  new RegExp(`${START}${marked('refreshtoken')}[${MARKUP}]*["']\\s*:`),
+  // 앞에 다른 이름이 붙은 칸(has_refresh_token)은 이 칸이 아니다.
+  new RegExp(`r(?<![A-Za-z0-9]_*r)[${MARKUP}]*${marked('efresh_token')}[${MARKUP}]*["']\\s*:`),
 ];
 // 공개 metadata·경로·브랜치에만 쓴다. 코드 안의 숫자·사설 IP까지 막으면 평범한 변경이 막힌다.
 const METADATA_PATTERNS = [/(?<![0-9a-f])\d{17,20}(?![0-9a-f])/, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/, /(?:^|[^A-Za-z0-9_])\/(?:home|Users|root)\//,
@@ -345,8 +360,15 @@ function markerEncodings(marker: string): string[] {
 function decodeUrlEncoding(text: string): string {
   return text.replace(/%[0-9a-f]{2}/gi, match => String.fromCharCode(Number.parseInt(match.slice(1), 16)));
 }
+// 문자열 연결로 쪼갠 토큰을 잇는다. 점·콜론은 남겨 호스트·IP 형태를 유지한다.
+const joinPieces = (text: string) => text.replace(/["'`+,\s\\]+/g, '');
+// 문자열 연결은 따옴표 하나로(머리글의 꾸밈에는 따옴표가 없어 이름만 적은 글을 잇지 않는다), 줄 끝과 들여쓰기는 줄바꿈 하나로 줄인다. 앞뒤 글자의 경계가 남아 꾸민 꼴이 이 글에서 시작점을 찾는다.
+const tidyJoints = (text: string) => text.replace(/["'`]\s*\+\s*["'`]/g, '"').split('\n').map(line => line.trim()).join('\n');
 function hasSecret(text: string): boolean {
-  return readings(text).some(reading => SECRET_PATTERNS.some(pattern => pattern.test(reading)));
+  return readings(text).some(reading => {
+    const joined = joinPieces(reading), tidy = tidyJoints(reading);
+    return PLAIN_SECRETS.some(pattern => pattern.test(reading) || pattern.test(joined)) || DECORATED_SECRETS.some(pattern => pattern.test(tidy));
+  });
 }
 const hasMarker = (text: string, markers: readonly string[]): boolean => markers.length > 0 && readings(text).some(reading => readingHasMarker(reading, markers));
 function readingHasMarker(visible: string, markers: readonly string[]): boolean {

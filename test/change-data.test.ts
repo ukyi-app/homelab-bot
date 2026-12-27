@@ -95,8 +95,17 @@ test('공개 전 검사: 변경 게시와 카드와 리뷰가 같은 기준으�
   }
   assert.ok(held > 1_000);
   for (const text of ['"refresh_token": 1', "{'refresh_token' : 1}", '-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN **PRIVATE** KEY-----', '"_refresh_token_": 1']) for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${text}`);
+  // 숫자가 없는 값도 한 줄 안의 꾸밈과 문자열 연결로는 숨지 못한다. 이름_ 뒤에 붙은 값은 숫자가 있으면 막는다.
+  const letters = `sk-${'abcdefghij'.repeat(3)}`;
+  for (const text of [`값 _${letters}_`, `key ${letters.slice(0, 9)}**${letters.slice(9)}**`, `key "${letters.slice(0, 9)}" + "${letters.slice(9)}"`, `key ${letters.slice(0, 15)}\n  ${letters.slice(15)}`, `backup_${values[2]}`, `backup_${TOKEN}`]) for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${text.slice(0, 12)}`);
   // 낱말의 뒷부분이나 짧은 이름은 값이 아니다.
-  for (const text of ['disk-usage-of-the-longest-volume', '**task-queue-handler-implementation**', '`ghp_` 로 시작한다', 'refresh_token 칸', 'foo.ts 와 .net', '100.72 는 비율', '[문서](docs/a.md) 를 *본다*']) for (const [name, scan] of scans) assert.equal(scan(text), null, `${name}: ${text}`);
+  for (const text of ['disk-usage-of-the-longest-volume', '**task-queue-handler-implementation**', '`ghp_` 로 시작한다', 'refresh_token 칸', 'foo.ts 와 .net', '100.72 는 비율', '[문서](docs/a.md) 를 *본다*',
+    // 운영 답에 흔한 글. 값의 앞머리와 닮은 이름 뒤에 옵션, 목록, 다른 이름이 온다.
+    'ssh -i ~/.ssh/id_ed25519_sk -o StrictHostKeyChecking=yes example.org', 'ssh -i ~/.ssh/id_ecdsa_sk -p 2222 -o ServerAliveInterval=30 node1',
+    '-rw------- 1 u u 411 id_ed25519_sk\n-rw-r--r-- 1 u u 120 id_ed25519_sk.pub', '~/.ssh/id_ed25519_sk\n--------------------\n2026-12-27', 'id_ed25519_sk-homelab-backup-server',
+    '["ru-RU","sk-SK","sl-SI","sv-SE","th-TH","tr-TR","uk-UA"]', 'ru-RU sk-SK sl-SI sv-SE th-TH tr-TR uk-UA', 'ru-RU\nsk-SK\nsl-SI\nsv-SE\nth-TH\ntr-TR\nuk-UA', 'numpy\nsk-learn\nscikit-learn-intelex',
+    'GitHub prefixes ghp_, gho_, ghs_, ghu_, ghr_, github_pat_', 'env: vault_github_pat_for_homelab_bot_repository', 'index.ts, .NET runtime', 'values are 10, 0.70.1.2 and 0.71',
+    '{"has_refresh_token": true}']) for (const [name, scan] of scans) assert.equal(scan(text), null, `${name}: ${text}`);
 });
 
 test('T19 B3 DATA-01: 공개 metadata·경로에는 사용자·내부 식별자를 못 싣는다', () => {
