@@ -342,6 +342,8 @@ test('만들기가 거듭 429를 받아도 제한이 풀릴 때마다 뒤에 온
   const h = await setup();
   h.discord.fates.thread.push(429, 429);
   await h.receive();
+  // 발송함은 먼저 넣은 행부터 집는다.
+  h.f.advance(1);
   await h.receive({ key: 'b', namespace: 'b' });
   h.f.advance(1000);
   await h.step();
