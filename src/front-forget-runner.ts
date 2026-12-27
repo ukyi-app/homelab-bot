@@ -7,7 +7,7 @@ import type { Database } from './database.js';
 import { LedgerError } from './deletion-ledger.js';
 import type { DeletionLedger } from './deletion-ledger.js';
 import { announceForget, countErasures, finishedKey, lastErasure, markErasure, markFinishLogged, pendingErasures, unannouncedForgets, unloggedFinishes } from './front-forgets.js';
-import type { Erasure, ErasurePlace } from './front-forgets.js';
+import type { Erasure, ErasurePlace, FinishedForget } from './front-forgets.js';
 import { FRONT_RAW_REF, FrontRawError, frontRawExpiresAt } from './front-raw-store.js';
 import type { FrontRawStore } from './front-raw-store.js';
 import type { Log } from './log.js';
@@ -52,9 +52,10 @@ export class FrontForgetRunner {
   #running: Promise<ForgetTick> | null = null;
   // reapply와 박자는 한 줄로 돈다. 겹치면 박자가 다시 지울 목록이 차기 전에 끝을 알린다.
   #tail: Promise<unknown> = Promise.resolve();
-  // 원장을 읽어 #unapplied를 채웠는가. 그 전에는 지운 파일이 복원으로 돌아왔는지 몰라 어느 끝도 알리지 않는다.
+  // 원장을 읽어 #unapplied를 채웠는가. 그 전에는 목록이 빈 것이 다시 지울 것이 없다는 뜻이 아니라서 어느 끝도 알리지 않는다.
   #loaded = false;
-  // 지웠어야 하는데 아직 지우지 못한 참조. DB를 되돌려 행이 없으면 다시 할 근거가 이것뿐이다. 여기 있는 말의 부탁은 끝을 알리지 않는다.
+  // 지웠어야 하는데 아직 지우지 못한 참조. DB를 되돌려 행이 없으면 다시 할 근거가 이것뿐이다.
+  // 함정: 이 실행기만 아는 목록이다. 원장을 읽은 뒤 돌아온 파일이나 다른 실행기의 실패는 들어 있지 않으므로, 끝을 알려도 되는지는 이것으로 정하지 않는다.
   readonly #unapplied = new Set<string>();
   #failures = new Map<string, number>();
 
@@ -97,9 +98,14 @@ export class FrontForgetRunner {
     await this.#applyLedger();
     let done = 0;
     for (const row of await this.#next()) if (await this.#erase(row)) done++;
-    // 감독의 답은 링크가 따로 적으므로, 이번에 지운 것이 없어도 끝난 부탁이 있을 수 있다.
-    if (this.#loaded) for (const id of await unannouncedForgets(db, [...this.#unapplied])) await this.#step('finish', () => this.#finish(id));
     for (const id of await unloggedFinishes(db)) await this.#step('finish_ledger', () => this.#logFinish(id));
+    // 감독의 답은 링크가 따로 적으므로, 이번에 지운 것이 없어도 끝난 부탁이 있을 수 있다.
+    // 하나를 알릴 때마다 원장에 적는다. 모아서 적으면 그 사이에 DB를 되돌렸을 때 여러 부탁을 다시 알린다.
+    if (this.#loaded) for (const forget of await unannouncedForgets(db)) {
+      let announced = false;
+      await this.#step('finish', async () => { announced = await this.#finish(forget); });
+      if (announced) await this.#step('finish_ledger', () => this.#logFinish(forget.requestMessageId));
+    }
     const left = await countErasures(db);
     this.#report();
     if (done) this.ports.log('front_forget_erased', { done, left });
@@ -120,10 +126,14 @@ export class FrontForgetRunner {
     return rows;
   }
 
-  async #finish(id: string): Promise<void> {
+  // 이번에 새로 알렸으면 true다. 두 칸이 모두 찬 뒤 돌아온 파일은 DB에 남지 않으므로 알리기 직전에 다시 지운다. 하나라도 지우지 못하면 던지고 알리지 않는다.
+  async #finish({ requestMessageId: id, sourceRefs }: FinishedForget): Promise<boolean> {
     const { db, ledger, now, finished } = this.ports;
+    for (const ref of sourceRefs) await this.#remove(ref);
     const told = await ledger.has(finishedKey(id), FINISH_CREATED_AT);
-    if (await announceForget(db, id, now(), told ? null : finished) && told) this.ports.log('front_forget_finish_known');
+    const first = await announceForget(db, id, now(), told ? null : finished);
+    if (first && told) this.ports.log('front_forget_finish_known');
+    return first && !told;
   }
 
   // 알림을 커밋한 뒤에 적는다. 먼저 적으면 커밋하기 전에 봇이 죽었을 때 알리지 않은 부탁을 알린 것으로 본다.
@@ -137,20 +147,20 @@ export class FrontForgetRunner {
   // 원장이 먼저다: 지운 뒤 적기 전에 DB가 되돌아가면 다시 지울 근거가 없다. 그래도 원장의 실패가 지우기를 막지는 않는다.
   async #erase(row: Erasure): Promise<boolean> {
     const { db, ledger, now } = this.ports;
-    const recorded = row.recorded || await this.#step('ledger', async () => {
+    const record = () => markErasure(db, row.jobId, 'ledger_recorded_at', now());
+    const logged = row.recorded || await this.#step('ledger', async () => {
       // 앞의 append가 답을 잃었거나 행에 적기 전에 봇이 죽었으면 항목이 이미 있다. has는 그 항목의 내구성까지 확인한다.
       if (!await ledger.has(row.sourceRef, row.receivedAt)) await ledger.append({ memoryId: row.sourceRef, createdAt: row.receivedAt, deletedAt: row.forgottenAt });
-      await markErasure(db, row.jobId, 'ledger_recorded_at', now());
+      if (!row.removed) await record();
     });
     // 이미 지운 행도 다시 지운다. 원장에 없던 말이라, 그 파일이 복원으로 돌아왔으면 원장으로는 찾지 못한다.
     const removed = await this.#step('raw', async () => {
-      try { await this.#remove(row.sourceRef); } catch (error) {
-        if (row.removed) this.#unapplied.add(row.sourceRef);
-        throw error;
-      }
+      await this.#remove(row.sourceRef);
       await markErasure(db, row.jobId, 'raw_removed_at', now());
     });
-    return recorded && removed;
+    if (!logged || !removed) return false;
+    // 이미 지운 행은 다시 지운 뒤에만 이 칸을 채운다. 먼저 채우면 두 칸이 모두 차서, 다시 지우지 못한 파일이 있어도 끝난 행이 된다.
+    return !row.removed || this.#step('ledger', record);
   }
 
   async #applyLedger(): Promise<number> {

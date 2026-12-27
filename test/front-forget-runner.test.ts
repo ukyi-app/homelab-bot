@@ -2,7 +2,7 @@ import { after, afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { chmod, cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PGlite } from '@electric-sql/pglite';
@@ -17,7 +17,7 @@ import { openForgets, recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob } from '../src/front-input-jobs.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
-import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_MARKER_FORMAT, FRONT_RAW_MARKER_VERSION, FRONT_RAW_RETENTION_MS, FrontRawStore } from '../src/front-raw-store.js';
+import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_MARKER_FORMAT, FRONT_RAW_MARKER_VERSION, FRONT_RAW_REF, FRONT_RAW_RETENTION_MS, FrontRawStore } from '../src/front-raw-store.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
 import { dropDatabase } from './drop-database.js';
@@ -57,7 +57,15 @@ async function setup(options: { db?: Database } = {}) {
   const files = await initLedger('forget-ledger');
   folders.push(root, files.dir);
   const clock = { t: NOW };
-  const store = new FrontRawStore({ dir: dirs.primary, copyDir: dirs.copy, now: () => clock.t, sameDevice: (a, b) => a.dev === b.dev && a.ino === b.ino, log: () => {} });
+  // 켜면 사본 폴더의 원문 파일을 지우는 것만 EIO로 실패한다.
+  const copyDisk = { stuck: false };
+  const store = new FrontRawStore({ dir: dirs.primary, copyDir: dirs.copy, now: () => clock.t, sameDevice: (a, b) => a.dev === b.dev && a.ino === b.ino, log: () => {}, io: {
+    open, link, rename, readdir: path => readdir(path), lstat: path => lstat(path, { bigint: true }), uid: () => process.getuid!(),
+    unlink: async path => {
+      if (copyDisk.stuck && FRONT_RAW_REF.test(path.replace(`${dirs.copy}/`, 'front-raw/'))) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      await unlink(path);
+    },
+  } });
   stores.push(store);
   const desk = new FrontOliveDesk(db, store, () => clock.t, () => {}, { setInterval: () => 1, clearInterval: () => {} });
   const faults: Faults = {};
@@ -66,7 +74,7 @@ async function setup(options: { db?: Database } = {}) {
   const logs: { event: string; fields?: Record<string, unknown> }[] = [];
   const finished: string[] = [];
   const ports: ForgetPorts = { db, now: () => clock.t, log: (event, fields) => { logs.push({ event, fields }); }, raw: () => desk.eraser(), ledger, finished: async (_tx, id) => { finished.push(id); } };
-  return { db, root, dirs, clock, store, desk, faults, ledger, logs, finished, ports,
+  return { db, root, dirs, clock, copyDisk, store, desk, faults, ledger, logs, finished, ports,
     runner: (over: Partial<ForgetPorts> = {}) => new FrontForgetRunner({ ...ports, ...over }),
     // 원문을 실제로 넣은 입력 하나. copies는 원문에 붙인 앞말이다.
     say: async (copies: readonly InputJob[] = [], at = clock.t): Promise<InputJob> => {
@@ -91,12 +99,16 @@ const unplug = (bed: Bed) => rename(join(bed.dirs.copy, FRONT_RAW_MARKER_FILE), 
 const plug = (bed: Bed) => rename(join(bed.root, 'marker'), join(bed.dirs.copy, FRONT_RAW_MARKER_FILE));
 // 원장에서 원문 참조만. 끝을 알린 기록도 같은 원장에 있다.
 const rawEntries = async (bed: Bed) => (await bed.ledger.entries()).filter(entry => entry.memoryId.startsWith('front-raw/'));
-// 지운 원문 파일을 떠 두었다가 두 폴더에 되돌린다.
+// 지운 원문 파일을 떠 두었다가 두 폴더(또는 고른 폴더)에 되돌린다.
 const backup = async (bed: Bed, input: InputJob) => {
   const id = input.sourceRef.slice('front-raw/'.length);
   for (const role of ['primary', 'copy'] as const) await cp(join(bed.dirs[role], id), join(bed.root, `${role}-${id}`), { preserveTimestamps: true });
-  return async () => { for (const role of ['primary', 'copy'] as const) await cp(join(bed.root, `${role}-${id}`), join(bed.dirs[role], id), { preserveTimestamps: true }); };
+  return async (roles: readonly ('primary' | 'copy')[] = ['primary', 'copy']) => { for (const role of roles) await cp(join(bed.root, `${role}-${id}`), join(bed.dirs[role], id), { preserveTimestamps: true }); };
 };
+// 끝 알림을 조립하는 쪽처럼 받은 트랜잭션으로 발송함에 넣는다.
+const noticing = (db: Database): Partial<ForgetPorts> => ({ db, finished: (tx, id) => new Store(db, () => NOW).enqueue({ key: `notice:${id}`, actor: OWNER, scope: chat, revision: 'at-send',
+  payload: { kind: 'message', channel: 'fixture-chat', content: '잊었어요.', classification: 'safe_summary' } }, tx) });
+const outbox = async (db: Database) => (await db.query<{ key: string; state: string }>("SELECT idempotency_key AS key, state FROM outbox ORDER BY created_at, id")).rows;
 
 test('차례: 원장에 적은 뒤 두 폴더에서 지우고, 감독이 답한 뒤에만 끝을 한 번 알린다. 잊지 않은 말의 원문은 그대로다', async () => {
   const bed = await setup();
@@ -284,6 +296,52 @@ test('복원된 사본: 지웠지만 원장에 적지 못한 말의 파일이 �
   assert.deepEqual([bed.held(input), bed.finished], [0, [request]]);
 });
 
+test('복원된 사본과 실행기 둘: 한쪽이 원장에는 적고 다시 지우지 못하면 행이 열린 채 남아, 다른 쪽도 끝을 알리지 않는다', async () => {
+  const bed = await setup();
+  const input = await bed.say();
+  const request = await bed.forget(input);
+  await bed.answer();
+  const restore = await backup(bed, input);
+  bed.faults.write = 'ENOSPC';
+  await bed.runner().tick();
+  assert.deepEqual([bed.held(input), await bed.row(input)], [0, { removed: true, recorded: false, state: 'confirmed' }]);
+  bed.faults.write = undefined;
+  await restore(['copy']);
+  bed.copyDisk.stuck = true;
+  // 둘 다 원장이 빈 때에 읽어 둔다. 그 뒤 한쪽이 적은 항목을 다른 쪽은 모른다.
+  const runners = [bed.runner(noticing(bed.db)), bed.runner(noticing(bed.db))];
+  for (const runner of runners) assert.deepEqual(await runner.reapply(), { applied: 0, left: 0 });
+  for (const runner of runners) await runner.tick();
+  assert.deepEqual([bed.held(input), await outbox(bed.db)], [1, []]);
+  assert.deepEqual(await bed.row(input), { removed: true, recorded: false, state: 'confirmed' });
+  assert.deepEqual(await rawEntries(bed), [entryOf(input)]);
+  bed.copyDisk.stuck = false;
+  for (const runner of runners) await runner.tick();
+  assert.deepEqual([bed.held(input), await bed.row(input), await outbox(bed.db)], [0, { removed: true, recorded: true, state: 'confirmed' }, [{ key: `notice:${request}`, state: 'pending' }]]);
+  assert.deepEqual(await rawEntries(bed), [entryOf(input)]);
+});
+
+test('복원된 사본과 실행기 둘: 두 칸이 모두 찬 뒤 돌아온 사본을 복원 전에 원장을 읽은 실행기는 몰라도, 알리기 직전에 다시 지우지 못하면 알리지 않는다', async () => {
+  const bed = await setup();
+  const input = await bed.say();
+  const request = await bed.forget(input);
+  const restore = await backup(bed, input);
+  await bed.runner().tick();
+  // 원장에 이미 끝난 항목이 있어도, 이때 다시 지우고 나면 목록에서 빠진다.
+  const early = bed.runner(noticing(bed.db));
+  assert.deepEqual(await early.reapply(), { applied: 0, left: 0 });
+  await restore(['copy']);
+  bed.copyDisk.stuck = true;
+  const late = bed.runner(noticing(bed.db));
+  assert.deepEqual(await late.reapply(), { applied: 0, left: 1 });
+  await bed.answer();
+  for (let i = 0; i < 2; i++) for (const runner of [late, early]) await runner.tick();
+  assert.deepEqual([bed.held(input), await outbox(bed.db)], [1, []]);
+  bed.copyDisk.stuck = false;
+  for (const runner of [early, late]) await runner.tick();
+  assert.deepEqual([bed.held(input), await outbox(bed.db)], [0, [{ key: `notice:${request}`, state: 'pending' }]]);
+});
+
 test('DB 복원: 알리기 직전으로 되돌려도 이미 알린 끝은 발송함에 다시 들지 않고, 아직 알리지 않은 부탁은 알린다', async () => {
   const path = await mkdtemp('.local/front-forget-restore-');
   folders.push(path);
@@ -292,9 +350,6 @@ test('DB 복원: 알리기 직전으로 되돌려도 이미 알린 끝은 발송
     const before = await setup({ db: local.db });
     const input = await before.say();
     const request = await before.forget(input);
-    const noticing = (db: Database): Partial<ForgetPorts> => ({ db, finished: (tx, id) => new Store(db, () => NOW).enqueue({ key: `notice:${id}`, actor: OWNER, scope: chat, revision: 'at-send',
-      payload: { kind: 'message', channel: 'fixture-chat', content: '잊었어요.', classification: 'safe_summary' } }, tx) });
-    const outbox = async (db: Database) => (await db.query<{ key: string; state: string }>("SELECT idempotency_key AS key, state FROM outbox ORDER BY created_at, id")).rows;
     await before.runner(noticing(local.db)).tick();
     await before.answer();
     const pending = await before.say();
@@ -344,6 +399,15 @@ test('끝을 알린 기록: 원장에 적지 못하면 다시 알리지 않고 �
   await other.answer();
   await other.runner({ ledger: bed.ledger }).tick();
   assert.deepEqual(other.finished, [fresh]);
+});
+
+test('끝을 알린 기록: 한 박자에 여러 부탁이 끝나면 하나를 알릴 때마다 원장에 적고 다음 것을 알린다', async () => {
+  const bed = await setup();
+  for (let i = 0; i < 3; i++) await bed.forget(await bed.say());
+  await bed.answer();
+  const loggedBefore: number[] = [];
+  await bed.runner({ finished: async () => { loggedBefore.push((await bed.ledger.entries()).length - (await rawEntries(bed)).length); } }).tick();
+  assert.deepEqual(loggedBefore, [0, 1, 2]);
 });
 
 test('끝 알림: 알린 뒤 늦은 사본의 행이 더해지면 그 원문도 지우지만 다시 알리지 않는다. 알림이 실패하면 표식도 남지 않아 다시 하고 다른 부탁은 막지 않는다', async () => {

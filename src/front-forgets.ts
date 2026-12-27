@@ -151,12 +151,13 @@ const FINISHED_KEY = 'front-forget-finished:';
 // 표식의 열쇠이자 원장 항목의 ID.
 export const finishedKey = (requestMessageId: string): string => FINISHED_KEY + requestMessageId;
 const COMPLETE = "(f.state = 'confirmed' AND f.raw_removed_at IS NOT NULL AND f.ledger_recorded_at IS NOT NULL)";
-// 행이 모두 끝났는데 아직 알리지 않은 부탁의 글 ID. held는 다시 지워야 할 원문의 참조이고, 그 가운데 하나라도 든 부탁은 빼 둔다:
-// 지운 파일이 복원으로 돌아와도 raw_removed_at은 비울 수 없어(041의 트리거) 행만 봐서는 모른다.
-export async function unannouncedForgets(db: Db, held: readonly string[]): Promise<string[]> {
-  return (await db.query<{ id: string }>('SELECT f.request_message_id AS id FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id'
+// 행이 모두 끝났는데 아직 알리지 않은 부탁과 그 원문의 참조.
+// 함정: 지운 파일이 복원으로 돌아와도 raw_removed_at은 비울 수 없어(041의 트리거) 행만 봐서는 모른다. 알리기 전에 이 참조를 다시 지운다.
+export interface FinishedForget { requestMessageId: string; sourceRefs: string[] }
+export async function unannouncedForgets(db: Db): Promise<FinishedForget[]> {
+  return (await db.query<FinishedForget>('SELECT f.request_message_id AS "requestMessageId", array_agg(i.source_ref) AS "sourceRefs" FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id'
     + ' WHERE NOT EXISTS (SELECT 1 FROM controls c WHERE c.key = $1 || f.request_message_id)'
-    + ` GROUP BY f.request_message_id HAVING bool_and(${COMPLETE} AND i.source_ref <> ALL($2::text[])) ORDER BY min(f.created_at), f.request_message_id`, [FINISHED_KEY, held])).rows.map(row => row.id);
+    + ` GROUP BY f.request_message_id HAVING bool_and(${COMPLETE}) ORDER BY min(f.created_at), f.request_message_id`, [FINISHED_KEY])).rows;
 }
 // 표식과 announce를 한 트랜잭션에 넣는다. announce가 던지면 표식도 없던 것이 되어 다음에 다시 한다. 이미 알렸거나 끝나지 않은 행이 있으면 false다.
 // announce가 null이면 표식만 넣는다: 원장에 이미 알린 기록이 있는 부탁이다.
