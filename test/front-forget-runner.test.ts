@@ -80,14 +80,14 @@ async function setup(options: { db?: Database } = {}) {
   const ports: ForgetPorts = { db, now: () => clock.t, log: (event, fields) => { logs.push({ event, fields }); }, raw: () => desk.eraser(), ledger, kick: () => {}, finished: async (_tx, id) => { finished.push(id); } };
   return { db, root, dirs, clock, copyDisk, store, desk, faults, ledger, logs, finished, ports,
     runner: (over: Partial<ForgetPorts> = {}) => new FrontForgetRunner({ ...ports, ...over }),
-    // 원문을 실제로 넣은 입력 하나. copies는 원문에 붙인 앞말이다.
-    say: async (copies: readonly InputJob[] = [], at = clock.t): Promise<InputJob> => {
+    // 원문을 실제로 넣은 입력 하나. copies는 원문에 붙인 앞말이다. sent가 false면 감독에 아직 싣지 않은 말이다.
+    say: async (copies: readonly InputJob[] = [], at = clock.t, sent = true): Promise<InputJob> => {
       const stored = await store.put(Buffer.from('{"v":1,"request":"비밀 이야기","quoted":[]}'), at);
       const messageId = nextId();
       await insertInput(db, { messageId, scope: chat, actorId: OWNER, sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt: at, stopGeneration: 0,
         context: copies.map(copy => ({ inputJobId: copy.jobId, withReply: false })) }, clock.t);
       const job = (await inputByMessage(db, messageId))!;
-      await settleJob(db, 'front_input_jobs', job.jobId, 'queued', clock.t);
+      if (sent) await settleJob(db, 'front_input_jobs', job.jobId, 'queued', clock.t);
       return (await inputByMessage(db, messageId))!;
     },
     forget: async (input: InputJob, request = nextId()) => { await recordForget(db, { inputJobId: input.jobId, requestMessageId: request }, clock.t); return request; },
@@ -621,7 +621,86 @@ test('이 모듈을 가져오는 운영 코드는 스위치를 보고 조립하�
 });
 
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
-test('실제 PostgreSQL: 두 봇이 겹쳐 끝을 알려도 한 번이고, 알리는 동안 커밋된 늦은 사본은 지우되 다시 알리지 않는다', { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
+// 빈 데이터베이스 하나를 만들어 run에 주고 지운다.
+async function onPostgres(run: (db: Database) => Promise<void>): Promise<void> {
+  const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `forgetrun_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 6 });
+  try {
+    const db = new Postgres(pool);
+    await migrate(db);
+    await run(db);
+    await closeLedgers();
+  } finally {
+    await pool.end();
+    await dropDatabase(admin, name);
+    await admin.end();
+  }
+}
+const marks = async (db: Database) => (await db.query<{ input: string; cause: string }>('SELECT input_job_id AS input, cause, job_id, request_message_id, request_digest, created_at::text FROM front_input_forgets ORDER BY input_job_id')).rows;
+const causesOf = async (db: Database, inputs: readonly InputJob[]) => {
+  const all = await marks(db);
+  return inputs.map(input => all.find(row => row.input === input.jobId)?.cause ?? null);
+};
+// 감독이 싣는 것을 모두 받는다. 링크가 새로 붙은 것과 같다.
+async function connect(bed: Bed): Promise<void> {
+  const follower = new InputFollower({ db: bed.db, store: new Store(bed.db, () => bed.clock.t), log: () => {}, now: () => bed.clock.t, resendMinMs: 0, resendMaxMs: 0 },
+    { closed: () => false, agreed: () => true, request: async action => ({ status: { state: 'confirmed', result: { outcome: action === 'input_submit' ? 'queued' : 'recorded' } } }) });
+  follower.kick();
+  await follower.settled();
+}
+// 잊지 않은 말 하나의 끝: 입력의 결과, 남은 원문 파일의 수, 원장에 적혔는가.
+const fate = async (bed: Bed, input: InputJob) => [(await inputByMessage(bed.db, input.messageId))!.outcome, bed.held(input), (await rawEntries(bed)).some(entry => entry.memoryId === input.sourceRef)];
+
+const onPglite: typeof onPostgres = async run => { const local = await localDatabase(); databases.push(local.pg); await run(local.db); };
+for (const [engine, on] of [['PGlite', onPglite], ['실제 PostgreSQL', onPostgres]] as const) {
+  const options = { skip: engine === 'PGlite' ? false : skip };
+  test(`되살린 행의 까닭(${engine}): 되돌리지 않았든 되돌렸든 잊은 말의 사본만 붙인 부탁은 잊히지 않고, 봇이 거듭 떠도 행은 그대로다`, options, async () => {
+    for (const restored of [false, true]) await on(async db => {
+      const bed = await setup({ db });
+      const a = await bed.say();
+      const b = await bed.say([a]);
+      const c = await bed.say([b], NOW, false);
+      if (restored) for (const input of [a, b]) await bed.ledger.append(entryOf(input));
+      else await bed.forget(a);
+      await bed.runner().reapply();
+      await connect(bed);
+      await bed.runner().tick();
+      assert.deepEqual([await causesOf(db, [a, b, c]), await fate(bed, c), bed.held(a), bed.held(b)], [['asked', 'copy', null], ['queued', 2, false], 0, 0], `restored=${restored}`);
+      const [rows, entries] = [await marks(db), await rawEntries(bed)];
+      for (let boot = 0; boot < 2; boot++) {
+        bed.clock.t += 60_000;
+        const runner = bed.runner();
+        await runner.reapply();
+        await connect(bed);
+        await runner.tick();
+      }
+      assert.deepEqual([await marks(db), await rawEntries(bed), await fate(bed, c)], [rows, entries, ['queued', 2, false]], `restored=${restored}`);
+    });
+  });
+
+  test(`되살린 행의 까닭(${engine}): 앞말이 먼저 만료됐거나 앞말의 근거가 잊기 행뿐이어도 사본이고, 잊지 않은 앞말만 붙인 말은 고른 말이다`, options, async () => {
+    await on(async db => {
+      const bed = await setup({ db });
+      const expired = await bed.say([], NOW - FRONT_RAW_RETENTION_MS + 1_000);
+      const [marked, kept] = [await bed.say(), await bed.say()];
+      await bed.forget(marked);
+      const [ofExpired, ofMarked, chosen] = [await bed.say([expired]), await bed.say([marked]), await bed.say([kept])];
+      const [plain, late] = [await bed.say([ofExpired], NOW, false), await bed.say([chosen], NOW, false)];
+      for (const input of [expired, ofExpired, ofMarked, chosen]) await bed.ledger.append(entryOf(input));
+      bed.clock.t += 2_000;
+      await bed.runner().reapply();
+      await connect(bed);
+      await bed.runner().tick();
+      assert.deepEqual(await causesOf(db, [expired, ofExpired, ofMarked, chosen, kept, plain, late]), [null, 'copy', 'copy', 'asked', null, null, 'copy']);
+      assert.deepEqual([await fate(bed, plain), await fate(bed, late)], [['queued', 2, false], ['lapsed', 0, true]]);
+    });
+  });
+}
+
+test('실제 PostgreSQL: 두 봇이 겹쳐 끝을 알려도 한 번이고, 알리는 동안 커밋된 늦은 사본은 지우되 다시 알리지 않는다', { skip }, async () => {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
   const name = `forgetrun_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await admin.query(`CREATE DATABASE ${name}`);

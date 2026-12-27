@@ -91,11 +91,10 @@ export class FrontForgetRunner {
   async #load(): Promise<void> {
     this.#loaded = false;
     const now = this.ports.now();
-    for (const entry of await this.ports.ledger.entries()) {
-      if (FRONT_RAW_REF.test(entry.memoryId) && frontRawExpiresAt(entry.createdAt) > now) this.#unapplied.add(entry.memoryId);
-    }
+    const logged = (await this.ports.ledger.entries()).filter(entry => FRONT_RAW_REF.test(entry.memoryId));
+    for (const entry of logged) if (frontRawExpiresAt(entry.createdAt) > now) this.#unapplied.add(entry.memoryId);
     // 지우기보다 먼저 적는다. 지우지 못하는 파일이 있어도 그 말은 여기서부터 나가지 않는다.
-    if (this.#unapplied.size && await restoreForgets(this.ports.db, [...this.#unapplied], now)) this.ports.kick();
+    if (this.#unapplied.size && await restoreForgets(this.ports.db, [...this.#unapplied], logged.map(entry => entry.memoryId), now)) this.ports.kick();
     this.#loaded = true;
   }
 

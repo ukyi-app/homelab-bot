@@ -129,12 +129,17 @@ export async function inheritForget(db: Db, input: Pick<InputJob, 'jobId' | 'sou
 // 삭제 원장에 적힌 참조 refs 가운데 이 DB에 잊기 행이 없는 말을 다시 잊은 것으로 적고, 적은 수를 돌려준다. DB를 잊기 전으로 되돌리면 행이 사라진다.
 // 까닭: 파일을 다시 지우는 것만으로는 감독의 줄이 움직이지 않는다. 감독은 "줄 수 없음"을 받은 말을 맨 앞에 둔 채 만료까지 다시 묻고, source_forgotten을 받아야 다음 말로 넘어간다.
 // 원장에는 잊으라고 한 글이 없어 그 말의 글 ID를 대신 적는다. 어느 글에 답할지 모르므로 끝을 알린 표식을 함께 넣어 끝 알림을 내지 않는다.
-export async function restoreForgets(db: Pick<Database, 'transaction'>, refs: readonly string[], now: number): Promise<number> {
+// 까닭(cause)도 원장에 없다. 붙인 앞말 가운데 잊은 말이 있으면 copy로 적는다. 직접 고른 말일 수도 있지만, 사본을 asked로 적으면 그 말만 붙인 다른 부탁까지 inheritForget이 잊고
+// 041의 트리거 때문에 내리지 못한다. copy는 관리자가 그 말을 다시 고르면 올라간다.
+// logged는 원장에 적힌 참조 전부다. 함정: 만료된 것도 넣는다. 앞말이 먼저 만료되면 refs에는 사본만 남는다.
+export async function restoreForgets(db: Pick<Database, 'transaction'>, refs: readonly string[], logged: readonly string[], now: number): Promise<number> {
   return db.transaction(async tx => {
-    const lost = (await tx.query<{ inputJobId: string; sourceRef: string; messageId: string }>('SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", i.message_id AS "messageId"'
-      + ` FROM front_input_jobs i WHERE i.source_ref = ANY($1::text[]) AND NOT ${forgottenSql('i.job_id')} ORDER BY i.created_at, i.job_id`, [refs])).rows;
-    for (const { inputJobId, sourceRef, messageId } of lost) {
-      await mark(tx, [{ inputJobId, sourceRef, cause: 'asked' }], messageId, now);
+    const lost = (await tx.query<Marked & { messageId: string }>('SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", i.message_id AS "messageId",'
+      + ' CASE WHEN EXISTS (SELECT 1 FROM front_input_context c JOIN front_input_jobs o ON o.job_id = c.from_input_job_id WHERE c.input_job_id = i.job_id'
+      + ` AND (o.source_ref = ANY($2::text[]) OR ${forgottenSql('o.job_id')})) THEN 'copy' ELSE 'asked' END AS cause`
+      + ` FROM front_input_jobs i WHERE i.source_ref = ANY($1::text[]) AND NOT ${forgottenSql('i.job_id')} ORDER BY i.created_at, i.job_id`, [refs, logged])).rows;
+    for (const { messageId, ...input } of lost) {
+      await mark(tx, [input], messageId, now);
       await tx.query("INSERT INTO controls(key, value) VALUES ($1, jsonb_build_object('at', $2::bigint, 'ledger', true)) ON CONFLICT DO NOTHING", [finishedKey(messageId), now]);
     }
     return lost.length;
