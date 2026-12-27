@@ -76,6 +76,8 @@ function textPages(content: string, size: number, tail = 0): string[] {
   }
   return pages;
 }
+// Discord가 받지 않는 글인가. 글의 앞뒤 공백을 다듬으므로 공백뿐이면 빈 글이다. 그런 쪽은 ref 줄을 달지 않는 봇도 달아서 보낸다.
+export const blankPost = (content: string): boolean => content.trim() === '';
 export function bounded(value: string, budget: number): string {
   return value.length <= budget ? value : `${value.slice(0, budget - 20)}… (일부 생략)`;
 }

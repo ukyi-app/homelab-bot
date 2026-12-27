@@ -38,7 +38,7 @@ const thread: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread',
 const elsewhere: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread-2', parent: 'fixture-chat' };
 const REPO = 'ukyi-app/homelab';
 
-async function open(options: { approvals?: boolean } = {}) {
+async function open(options: { approvals?: boolean; withoutRef?: boolean } = {}) {
   const { db: real, pg } = await localDatabase();
   opened.push(pg);
   // 봇이 하는 모든 질의를 적는다.
@@ -82,7 +82,7 @@ async function open(options: { approvals?: boolean } = {}) {
   const approvals = () => new FrontApprovals({ db, store: f.store, discord, now: f.now, log });
   const frontOf = (on: boolean) => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, on ? approvals() : undefined);
   const front = () => frontOf(options.approvals !== false);
-  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true);
+  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true, undefined, options.withoutRef);
   const message = (text: string, extra: Partial<EventInput> = {}): EventInput => ({ id: String(++ids), actor: OWNER, scope: thread, kind: 'message', text, botUser: BOT, ...extra });
   const say = async (text: string, extra: Partial<EventInput> = {}) => {
     const input = message(text, extra);
@@ -116,6 +116,16 @@ async function open(options: { approvals?: boolean } = {}) {
   return { db, pg, close, f, hook, publisher, deliver, frontOf, spendWith, queries, removed, lookups, discord, logs, submitted, approvals, front, message, say, ask, card, spend, states, approved, replies, cancels, stop, advance: f.advance };
 }
 const word = (result: string) => ({ outcome: 'card', result });
+
+test('ref를 끈 봇은 카드와 카드 말의 답을 저장한 글 그대로 보낸다', async () => {
+  const h = await open({ withoutRef: true });
+  await h.card();
+  await h.say('올려');
+  await h.deliver();
+  const stored = (await h.db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox")).rows.map(row => row.content);
+  assert.equal(stored.length, 2);
+  assert.deepEqual(h.f.rest.messages.map(row => row.body.content).sort(), stored.sort());
+});
 
 // ---- AC-24
 

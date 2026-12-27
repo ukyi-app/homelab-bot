@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Denied, DiscordRejected, PolicyUnavailable, RateLimited } from './contracts.js';
 import type { Database } from './database.js';
 import type { DiscordMessageBody, DiscordRest } from './discord.js';
-import { messagePages } from './format.js';
+import { blankPost, messagePages } from './format.js';
 import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { noteReplyKind, replyKind } from './front-reactions.js';
@@ -87,6 +87,8 @@ export interface ReplySenderPorts {
   periods?: Partial<ReplySenderPeriods>;
   // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
   lookup?: SentLookup;
+  // 새 쪽에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 쪽을 찾을 길이 없다.
+  withoutRef?: boolean;
   // 읽은 답의 갈래를 앞말 붙이기에 알리는 곳. 앞말이 꺼져 있으면 없다.
   kinds?: Pick<ReplyKinds, 'note'>;
 }
@@ -276,12 +278,18 @@ export class FrontReplySender {
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
     if (risk !== null) return refuse('public_check');
-    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다. ref 줄을 달지 않는 판은 공백뿐인 마지막 쪽이 거절되지 않게 끝 공백을 떼고 쪽을 적는다.
-    // 이 봇은 떼지 않고 적는다: 떼고 적으면 뗀 꼴을 읽지 못하는 앞 이미지로 되돌렸을 때 그 답을 거절한다.
+    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다: 그 답을 적은 봇의 ref 설정이 지금과 다를 수 있다. 새 답은 ref 줄을 달지 않을 때만
+    // 끝 공백을 떼고 적는다. 떼지 않으면 공백뿐인 마지막 쪽이 생길 수 있고, ref 줄이 없는 그 쪽은 Discord가 거절한다.
     const trimmed = content.text.trimEnd() || content.text;
+    const trims = this.ports.withoutRef === true && job.pageCount === null;
+    // 보일 글이 없는 답이다. 보내면 거절당하므로 쪽을 적기 전에 거절하고 관리자에게 안내한다.
+    if (trims && blankPost(content.text)) {
+      this.ports.log('olive_reply_content_rejected', { job: job.jobId, fault: 'blank' });
+      return refuse('reply_malformed');
+    }
     let texts: string[];
     try {
-      texts = messagePages(content.text);
+      texts = messagePages(trims ? trimmed : content.text);
       if (job.pageCount !== null && trimmed !== content.text && !samePages(pages, texts.map(sha256))) texts = messagePages(trimmed);
     } catch (error) {
       if (error instanceof Error && error.message === 'message_item_too_large') return refuse('front_reply_item_too_large');
@@ -360,12 +368,15 @@ export class FrontReplySender {
         const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body(content));
         return { payload, check: checkOutbound(payload, { policyRevision: policy.revision, scan }) };
       };
-      let { payload, check } = sealed(`${text}\n-# ref:${marker}`);
-      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). ref 줄을 달지 않는 판이 미룬 쪽을 이 봇이 이어받으면
-      // 그 꼴로 보낸다. 적힌 digest가 ref 없는 본문과 같을 때뿐이고, 처음 보내는 쪽에는 늘 ref 줄을 단다.
+      const marked = `${text}\n-# ref:${marker}`;
+      // 공백뿐인 쪽은 ref 줄이 없으면 Discord가 거절해 뒤 쪽까지 막힌다. 긴 공백이 든 답이나, ref 줄을 다는 봇이 나눈 답의 마지막 쪽이다.
+      const bare = this.ports.withoutRef === true && !blankPost(text);
+      let { payload, check } = sealed(bare ? text : marked);
+      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). 그사이 ref 설정이 바뀌었으면 지금 설정과 달라도
+      // 적힌 꼴로 보낸다. 적힌 digest가 다른 꼴의 본문과 같을 때뿐이고, 처음 보내는 쪽은 늘 지금 설정을 따른다.
       if (claimed.sent_digest !== null && claimed.sent_digest !== check.digest) {
-        const bare = sealed(text);
-        if (bare.check.digest === claimed.sent_digest) ({ payload, check } = bare);
+        const other = sealed(bare ? marked : text);
+        if (other.check.digest === claimed.sent_digest) ({ payload, check } = other);
       }
       const response = await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 다음 시도가 새 판으로 다시 검사한다.

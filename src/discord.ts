@@ -25,6 +25,7 @@ import { moveReactions, ReactionSync, recordReceived, settleReactions } from './
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import { shownDigest } from './sent-lookup.js';
 import type { Post, SentLookup } from './sent-lookup.js';
+import { blankPost } from './format.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
@@ -770,7 +771,9 @@ export class DiscordPublisher {
     // 확인 카드에 대한 말을 받는가(FRONT_APPROVAL).
     private readonly approvalCards = false,
     // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
-    private readonly lookup?: SentLookup) {
+    private readonly lookup?: SentLookup,
+    // 새 글에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 글을 찾을 길이 없다.
+    private readonly withoutRef = false) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -940,6 +943,12 @@ export class DiscordPublisher {
   private bareContent(row: Delivery): string {
     return row.page_index === 0 && row.payload.ownerCall === true ? `<@${row.owner_id}> ${row.payload.content}` : row.payload.content;
   }
+  // 실제로 보낼 본문. ref 줄을 달지 않으면 저장한 글 그대로다: JSON도 {ref,data}로 감싸지 않는다(그 칸도 관리자에게 보인다).
+  // 공백뿐인 쪽은 ref 줄이 없으면 Discord가 거절해, 남은 쪽과 마지막 쪽의 버튼이 함께 사라진다.
+  private postedContent(row: Delivery, marker: string): string {
+    const content = this.bareContent(row);
+    return this.withoutRef && !blankPost(content) ? content : markedContent(content, marker);
+  }
   // 답장·owner 호출은 첫 쪽에만 건다. 뒤 쪽까지 걸면 한 답에 알림·답장 줄이 쪽 수만큼 붙는다.
   // 답장 대상이 지워졌으면(fail_if_not_exists=false) Discord가 일반 글로 게시해 답이 막히지 않는다.
   private messageBody(row: Delivery, marker: string): DiscordMessageBody {
@@ -949,7 +958,7 @@ export class DiscordPublisher {
     const allowed: AllowedMentions = { parse: [], ...(call ? { users: [row.owner_id] as [string] } : {}), ...(reply ? { replied_user: false as const } : {}) };
     const buttons = row.payload.buttons;
     if (buttons?.some(button => !buttonAllowed(button.id))) throw new Denied();
-    return { content: markedContent(this.bareContent(row), marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
+    return { content: this.postedContent(row, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
       ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: false as const } } : {}),
       ...(buttons?.length ? { components: [{ type: 1 as const, components: buttons.map(button => ({ type: 2 as const,
         style: button.style === 'primary' ? 1 as const : 2 as const, label: button.label, custom_id: button.id })) }] } : {}) };
