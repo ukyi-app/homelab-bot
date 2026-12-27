@@ -559,7 +559,7 @@ test('감독이 거절한 부탁과 그 거절 안내는 앞말에 붙지 않고
   await h.reply(first.id, ['먼저 한 답']);
   h.advance(MIN);
   const refused = await h.say('거절된 부탁', { queued: false });
-  assert.equal(await settleUnqueued(h.f.store, await h.job(refused.id), 'refused', h.f.now()), true);
+  assert.equal(await settleUnqueued(h.f.store, await h.job(refused.id), 'refused', h.f.now()), 'settled');
   const notice = (await h.db.query<{ payload: { content: string } }>("SELECT payload FROM outbox WHERE idempotency_key = $1", [`front-refused:${refused.id}`])).rows[0]!;
   h.discord.post('fixture-chat', BOT, `${notice.payload.content}\n-# ref:0123456789abcdef01234567`);
   h.advance(MIN);

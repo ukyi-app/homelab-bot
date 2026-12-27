@@ -8,7 +8,8 @@ import { ALERT_INPUT_SEND_MS, cancelBody, inputBody, inputById, inputWithdrawn, 
 import type { CancelJob, InputJob, InputTable } from './front-input-jobs.js';
 import { LINK_ENVELOPE_TTL_MS } from './front-link-jobs.js';
 import type { Database } from './database.js';
-import { settleUnqueued } from './front-refused-notice.js';
+import { REFUSED_NOTICE_ATTEMPTS, settleUnqueued } from './front-refused-notice.js';
+import type { Unqueued } from './front-refused-notice.js';
 import type { Log } from './log.js';
 import { adoptExecutionGeneration } from './olive-control-generations.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
@@ -55,6 +56,8 @@ export class InputFollower {
   readonly #wait = new Map<string, { at: number; gap: number }>();
   // 이 연결에서 이미 실은 작업. 실은 뒤에는 같은 본문을 다시 싣지 않고 job_lookup으로 묻는다(재연결하면 새 따라잡기라 다시 싣는다).
   readonly #sent = new Set<string>();
+  // 이 연결에서 끝과 안내를 함께 적는 데 실패한 횟수(작업마다).
+  readonly #unnoticed = new Map<string, number>();
   // 지난 바퀴가 열린 행을 남겼거나 표를 읽지 못했는가. 박자는 이때만 다시 돌린다(poll). 새 행은 접수대가 kick으로 알리고(kickInputs),
   // 인사 뒤에는 새 따라잡기가 처음부터 돈다. 함정: 할 일 없이 박자마다 표를 읽으면 같은 DB를 쓰는 정지 따라잡기·받기 줄의 원장 읽기가
   // 그만큼 밀려, 느린 환경에서 job_lookup 답이 시한을 넘겨 연결이 닫힌다.
@@ -180,13 +183,28 @@ export class InputFollower {
     return pending;
   }
 
-  async #settle(table: InputTable, jobId: string, outcome: Parameters<typeof settleJob>[3], input?: InputJob): Promise<'settled'> {
+  async #settle(table: InputTable, jobId: string, outcome: Parameters<typeof settleJob>[3], input?: InputJob): Promise<'settled' | 'waiting'> {
     const unqueued = input && (outcome === 'refused' || outcome === 'lapsed') ? outcome : null;
-    const changed = input && unqueued ? await settleUnqueued(this.deps.store, input, unqueued, this.deps.now())
-      : await settleJob(this.deps.db, table, jobId, outcome, this.deps.now());
+    const failures = this.#unnoticed.get(jobId) ?? 0;
+    const notice = failures < REFUSED_NOTICE_ATTEMPTS;
+    let changed: boolean;
+    if (input && unqueued) {
+      let result: Unqueued;
+      try { result = await settleUnqueued(this.deps.store, input, unqueued, this.deps.now(), notice); }
+      catch (error) {
+        // 여기서 던지면 바퀴가 끝나 뒤의 부탁과 경보 진단이 실리지 않는다. 이 작업만 물러선다. 실은 표시(#sent)는 두어 다음에는 묻는다.
+        this.#unnoticed.set(jobId, failures + 1);
+        this.deps.log('olive_link_input_failed', { error: error instanceof Error ? error.name : 'unknown' });
+        this.#backoff(jobId);
+        return 'waiting';
+      }
+      if (result === 'resent') { this.#backoff(jobId); return 'waiting'; }
+      changed = result === 'settled';
+    } else changed = await settleJob(this.deps.db, table, jobId, outcome, this.deps.now());
     this.#wait.delete(jobId);
     this.#sent.delete(jobId);
-    if (changed) this.deps.log('olive_link_input_settled', { action: table === 'front_input_jobs' ? 'input_submit' : 'input_cancel', outcome });
+    this.#unnoticed.delete(jobId);
+    if (changed) this.deps.log('olive_link_input_settled', { action: table === 'front_input_jobs' ? 'input_submit' : 'input_cancel', outcome, ...(notice ? {} : { notice: 'skipped' }) });
     // 감독이 큐에 넣지 않은 입력의 원문은 더 쓸 곳이 없다.
     if (changed && input && unqueued) await this.deps.forget?.(input.sourceRef);
     return 'settled';
