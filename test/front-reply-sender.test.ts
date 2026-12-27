@@ -14,6 +14,7 @@ import { DISCORD_REST_TIMEOUT_MS } from '../src/discord-protocol.js';
 import { DiscordPublisher, hasMarker } from '../src/discord.js';
 import type { DiscordMessageBody, DiscordRest } from '../src/discord.js';
 import { messagePages } from '../src/format.js';
+import { recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
 import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES, REFUSALS } from '../src/front-replies.js';
@@ -342,6 +343,7 @@ const gateCases: [string, (s: Setup) => Promise<void>, string | null][] = [
   ['정지 준비', async s => { await prepareStop(new Store(s.d, () => s.clock.t), 'fixture_admin'); }, 'intake_closed'],
   ['실행 세대 오름', async s => { await raiseExecutionGeneration(s.d, 4, s.clock.t); }, 'generation_mismatch'],
   ['입력 취소', async s => { await insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: String(messages++) }, s.clock.t); }, 'input_withdrawn'],
+  ['입력 잊기', async s => { await recordForget(s.d, { inputJobId: s.queued.jobId, requestMessageId: String(messages++) }, s.clock.t); }, 'input_withdrawn'],
   ['기한 지남', async s => { s.clock.t = s.queued.expiresAt; }, 'input_expired'],
   ['철회', async s => { await s.d.query("INSERT INTO denied_actors(actor_id,created_at) VALUES ($1,$2)", [OWNER, s.clock.t]); }, 'denied'],
   ['연결 교체', async s => { s.link.reconnect(); }, null],
@@ -1544,7 +1546,7 @@ async function withRealPg(run: (database: Database) => Promise<void>): Promise<v
     pool = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 });
     pool.on('error', () => {});
     const database = new Postgres(pool);
-    assert.equal((await migrate(database)).at(-1), 40);
+    assert.equal((await migrate(database)).at(-1), 41);
     assert.match((await database.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     await run(database);
   } finally {

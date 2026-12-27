@@ -2,7 +2,7 @@
 // 끝과 안내 행은 한 트랜잭션이라 함께 커밋되거나 함께 되돌려진다. 안내는 열린 행을 닫는 그때만 넣으므로 이미 끝나 있던 행에는 나가지 않는다.
 // 감독의 거절에는 까닭이 실리지 않는다(olive-control-inputs.ts의 InputSubmitResult). 그래서 글은 하나다.
 import type { Database } from './database.js';
-import { inputScope, inputWithdrawn, settleJob } from './front-input-jobs.js';
+import { holdInput, inputScope, settleJob } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { FOLLOW_UP_MS, takeBackAck } from './front-reactions.js';
 import { STOP_GATED_KEY } from './store.js';
@@ -22,13 +22,14 @@ export type Unqueued = 'settled' | 'already' | 'resent';
 export async function settleUnqueued(store: Pick<Store, 'atomic'>, input: InputJob, outcome: 'refused' | 'lapsed', now: number, notice = true): Promise<Unqueued> {
   return store.atomic(async scoped => {
     // 취소(FrontOliveDesk.cancel)와 접수 글(FrontReactions), 싣기 전의 시한 적기(raiseSent)가 같은 행의 잠금을 기다린다. 아래에서 읽은 것이 커밋까지 그대로다.
-    const open = (await scoped.db.query<{ sent: string | null }>("SELECT last_expires_at::text AS sent FROM front_input_jobs WHERE job_id = $1 AND state = 'open' FOR UPDATE", [input.jobId])).rows[0];
-    if (!open) return 'already';
+    const { input: current, withdrawn } = await holdInput(scoped.db, input.jobId);
+    if (current === null) throw new Error('front_input_jobs_malformed');
+    if (current?.state !== 'open') return 'already';
     // lapsed는 실은 봉투가 없거나 모두 시한을 지났다는 현관의 판정이라 판정에 쓴 시한이 그대로일 때만 맞다.
     // refused는 견주지 않는다: 감독은 작업 하나의 결과를 한 번만 정해, 다른 연결이 다시 실어도 같은 답을 받는다.
-    if (outcome === 'lapsed' && (open.sent === null ? null : Number(open.sent)) !== input.lastExpiresAt) return 'resent';
+    if (outcome === 'lapsed' && current.lastExpiresAt !== input.lastExpiresAt) return 'resent';
     await settleJob(scoped.db, 'front_input_jobs', input.jobId, outcome, now);
-    if (!notice || !await noticeDue(scoped.db, input, now)) return 'settled';
+    if (!notice || withdrawn || !await noticeDue(scoped.db, input, now)) return 'settled';
     await takeBackAck(scoped.db, { id: input.messageId, channel: input.channelId }, now);
     // 게시자가 보내기 직전에 지금 정책으로 다시 인가하고 판을 덮어쓴다. 키는 답의 거절 안내(front-reply-notice.ts)와 같아 말마다 안내는 하나다.
     await scoped.enqueue({ key: STOP_GATED_KEY + input.messageId, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
@@ -41,6 +42,5 @@ export async function settleUnqueued(store: Pick<Store, 'atomic'>, input: InputJ
 async function noticeDue(tx: Pick<Database, 'query'>, input: InputJob, now: number): Promise<boolean> {
   if (input.source !== 'admin' || now - input.createdAt >= REFUSED_NOTICE_WITHIN_MS) return false;
   // 답이 이미 보였는지는 묻지 않는다: 답 글은 입력이 queued로 확정된 뒤에만 나가고(front-reply-sender.ts), 여기 오는 입력은 방금까지 열려 있었다.
-  if (await inputWithdrawn(tx, input.jobId)) return false;
   return !(await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [input.actorId])).rows.length;
 }

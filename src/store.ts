@@ -7,6 +7,7 @@ import type { Clock, EventInput, Job, RateLimitInfo, Scope, State } from './cont
 import { remaining } from './database.js';
 import type { Database, TransactionDeadline } from './database.js';
 import { BUTTON_PAGE_SIZE, messagePages } from './format.js';
+import { forgottenSql, lockInput, withdrawnSql } from './front-input-jobs.js';
 import type { OutboundTarget } from './outbound.js';
 import { awayKey, syncAway } from './away.js';
 import { moveReactions, settleReactions, sleepReactions } from './reactions.js';
@@ -726,14 +727,27 @@ export class Store {
   // 조건은 DiscordPublisher.authorized()의 대화 검사와 같다. 대화 id는 Store.scopeId와 같은 식이다.
   // 철회·대화 거부는 같은 문장에서 blocked로 닫는다(우리 lease일 때만). gap은 일시 상태라 sending 그대로 두고 호출자가 미룬다.
   // STOP_GATED_KEY 글은 정지 원장의 마지막 행도 본다. 조건은 intakeOpen(stop-ledger.ts)과 같아야 한다(시험이 단계마다 견준다).
-  // REVIEW_SAY_KEY 글은 부탁의 취소를, REVIEW_POSTED_KEY 글은 만료까지 본다. 못 단 까닭은 만료 뒤에도 말해야 하므로 만료를 보지 않는다.
+  // REVIEW_SAY_KEY 글은 부탁을 거뒀는지(취소와 잊기)를, REVIEW_POSTED_KEY 글은 만료까지 본다. 못 단 까닭은 만료 뒤에도 말해야 하므로 만료를 보지 않는다.
+  // APPROVAL_CARD_KEY 글은 파일 이름을 싣고 있어 부탁한 말을 잊었는지를 본다.
+  // 거둠을 보는 글은 그 입력을 먼저 잠근다(lockInput). 이 UPDATE가 시작된 뒤 커밋하기 전에 끝난 잊기를 놓치지 않는다. 그 밖의 글은 한 문장 그대로다.
   // 행이 없으면 lease를 잃었다(다른 상태로 옮겨졌거나 만료). 예약 끄기는 state를 바꿔 여기서 lost가 된다.
-  async dispatchDelivery(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<DispatchOutcome> {
-    const result = (await this.db.query<{ reason: 'ok' | 'revoked' | 'stopped' | 'withdrawn' | 'conversation' | 'gap' }>(`WITH gate AS (
+  async dispatchDelivery(row: Pick<Delivery, 'id' | 'lease_token' | 'idempotency_key'>): Promise<DispatchOutcome> {
+    const key = row.idempotency_key;
+    if (!key.startsWith(REVIEW_SAY_KEY) && !key.startsWith(APPROVAL_CARD_KEY)) return this.#dispatch(this.db, row);
+    return this.db.transaction(async tx => {
+      const input = key.startsWith(REVIEW_SAY_KEY) ? key.split(':')[2]
+        : (await tx.query<{ input_job_id: string }>('SELECT input_job_id FROM front_approval_cards WHERE card_job_id=$1', [key.slice(APPROVAL_CARD_KEY.length)])).rows[0]?.input_job_id;
+      if (input) await lockInput(tx, input);
+      return this.#dispatch(tx, row);
+    });
+  }
+  async #dispatch(db: Pick<Database, 'query'>, row: Pick<Delivery, 'id' | 'lease_token'>): Promise<DispatchOutcome> {
+    const result = (await db.query<{ reason: 'ok' | 'revoked' | 'stopped' | 'withdrawn' | 'conversation' | 'gap' }>(`WITH gate AS (
       SELECT o.id, CASE
         WHEN EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id=o.owner_id) THEN 'revoked'
         WHEN starts_with(o.idempotency_key,$4) AND (SELECT l.phase FROM front_stop_ledger l ORDER BY l.seq DESC LIMIT 1)<>'released' THEN 'stopped'
-        WHEN starts_with(o.idempotency_key,$5) AND EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id=split_part(o.idempotency_key,':',3)) THEN 'withdrawn'
+        WHEN starts_with(o.idempotency_key,$5) AND ${withdrawnSql("split_part(o.idempotency_key,':',3)")} THEN 'withdrawn'
+        WHEN starts_with(o.idempotency_key,$7) AND ${forgottenSql('(SELECT a.input_job_id FROM front_approval_cards a WHERE a.card_job_id=substr(o.idempotency_key,length($7)+1))')} THEN 'withdrawn'
         WHEN starts_with(o.idempotency_key,$6) AND NOT EXISTS (SELECT 1 FROM front_input_jobs i WHERE i.job_id=split_part(o.idempotency_key,':',3) AND i.expires_at>$3) THEN 'withdrawn'
         WHEN o.scope->>'kind'='channel' THEN 'ok'
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.owner_id<>o.owner_id) THEN 'conversation'
@@ -746,7 +760,7 @@ export class Store {
     UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
       state=CASE WHEN gate.reason IN ('revoked','stopped','withdrawn','conversation') THEN 'blocked' ELSE o.state END
     FROM gate WHERE o.id=gate.id AND o.lease_token=$2 AND o.state='sending' AND o.lease_until>$3
-    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY])).rows[0];
+    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY])).rows[0];
     if (!result) return 'lost';
     return result.reason === 'ok' ? 'dispatched' : result.reason === 'gap' ? 'gap' : 'blocked';
   }

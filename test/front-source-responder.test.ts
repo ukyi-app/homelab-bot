@@ -10,6 +10,7 @@ import { PGlite } from '@electric-sql/pglite';
 import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { migrate } from '../src/database.js';
+import { recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
 import { FRONT_RAW_MARKER_FILE, FRONT_RAW_MARKER_FORMAT, FRONT_RAW_MARKER_VERSION, FRONT_RAW_RETENTION_MS, FrontRawError, FrontRawStore }
@@ -165,7 +166,7 @@ test('65,536바이트 원문: offset 0은 꽉 찬 32,768바이트 첫 조각, 32
   assert.deepEqual(piecesOf(await h.ask(h.fetchOf(small, 52))), { state: 'chunk', total: 53, chunk_b64url: VECTOR_BYTES.subarray(52).toString('base64url') });
 });
 
-test('같은 unavailable: 미발행·접수 거절·lapsed·다른 참조·다른 digest·다른 대화(정책 밖·남의 스레드)·취소(열림·확정)·삭제·정지는 선로 바이트 꼴이 같다', async () => {
+test('같은 unavailable: 미발행·접수 거절·lapsed·다른 참조·다른 digest·다른 대화(정책 밖·남의 스레드)·취소(열림·확정)·잊음·삭제·정지는 선로 바이트 꼴이 같다', async () => {
   const h = await setup();
   const queued = await h.input();
   const refused = await h.input(VECTOR_BYTES, { outcome: 'refused' });
@@ -178,6 +179,8 @@ test('같은 unavailable: 미발행·접수 거절·lapsed·다른 참조·다�
   const withdrawnSettled = await h.input();
   await insertCancel(h.d.db, { inputJobId: withdrawnSettled.jobId, messageId: '8901' }, h.f.now());
   await h.d.db.query("UPDATE front_input_cancels SET state='confirmed', outcome='cancelled', settled_at=1 WHERE input_job_id=$1", [withdrawnSettled.jobId]);
+  const forgotten = await h.input();
+  await recordForget(h.d.db, { inputJobId: forgotten.jobId, requestMessageId: '8902' }, h.f.now());
   const deleted = await h.input();
   h.raw.state.files.delete(deleted.sourceRef);
   const cases: [string, ReturnType<typeof h.fetchOf>][] = [
@@ -190,6 +193,7 @@ test('같은 unavailable: 미발행·접수 거절·lapsed·다른 참조·다�
     ['남의 스레드', h.fetchOf(theirs)],
     ['취소 열림', h.fetchOf(withdrawnOpen)],
     ['취소 확정', h.fetchOf(withdrawnSettled)],
+    ['잊음', h.fetchOf(forgotten)],
     ['삭제', h.fetchOf(deleted)],
   ];
   const shape = (body: Body) => JSON.stringify({ ...body, in_reply_to: 'x', input_job_id: 'x', source_ref: 'x', source_digest: 'x' });
@@ -215,7 +219,7 @@ test('같은 unavailable: 미발행·접수 거절·lapsed·다른 참조·다�
   // 정지·취소·거절·대화 밖은 보관소를 읽기 전에 끝난다(읽기는 삭제와 풀린 뒤의 두 번).
   assert.equal(h.raw.state.reads, 2);
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_source_answered' && l.fields.result === 'unavailable').map(l => l.fields.reason),
-    ['unknown_input', 'not_queued', 'not_queued', 'source_mismatch', 'source_mismatch', 'denied', 'conversation', 'withdrawn', 'withdrawn', 'missing',
+    ['unknown_input', 'not_queued', 'not_queued', 'source_mismatch', 'source_mismatch', 'denied', 'conversation', 'withdrawn', 'withdrawn', 'withdrawn', 'missing',
       'stopped', 'stopped', 'stopped']);
 });
 
@@ -258,10 +262,11 @@ test('무응답: 접수 확정 모름(open)·입력 표·정책·원장을 못 �
     ['front_stop_ledger', chat, 'ledger_unreadable'], ['conversations', thread, 'policy_unreadable']] as const) {
     const s = await setup();
     const target = await s.input(VECTOR_BYTES, { scope });
-    const failing = { query: (async (sql: string, params?: unknown[]) => {
+    const failOver = (db: Database): Database => ({ query: (async (sql: string, params?: unknown[]) => {
       if (sql.includes(table)) throw new Error('statement timeout');
-      return s.d.db.query(sql, params);
-    }) as Database['query'] };
+      return db.query(sql, params);
+    }) as Database['query'], transaction: (fn, deadline) => db.transaction(tx => fn(failOver(tx)), deadline) });
+    const failing = failOver(s.d.db);
     const responder = new FrontSourceResponder({ db: failing, gate: s.f.gate, conversation: async scope => {
       await failing.query('SELECT * FROM conversations WHERE id=$1', [scope.channel]);
       return undefined;
@@ -279,6 +284,11 @@ test('읽는 사이: 만료 정각·취소·정지·철회·대화 소유자 바
   const cases: [string, (h: Awaited<ReturnType<typeof setup>>, job: InputJob) => Promise<void>, { state: string } | null, Scope?][] = [
     ['만료', async (h, job) => { h.f.advance(job.expiresAt - h.f.now()); }, { state: 'unavailable' }],
     ['취소', async (h, job) => { await insertCancel(h.d.db, { inputJobId: job.jobId, messageId: '8950' }, h.f.now()); }, { state: 'unavailable' }],
+    ['정책 못 읽음', async h => { h.f.setPolicyUnavailable(true); }, null],
+    ['취소와 정책 못 읽음', async (h, job) => {
+      await insertCancel(h.d.db, { inputJobId: job.jobId, messageId: '8951' }, h.f.now());
+      h.f.setPolicyUnavailable(true);
+    }, { state: 'unavailable' }],
     ['정지', async h => { await h.stop('stop_prepared'); }, { state: 'unavailable' }],
     ['철회', async h => {
       await h.d.db.query('INSERT INTO denied_actors(actor_id,created_at,policy_revision,denial_id) VALUES ($1,$2,$3,$4)', [OWNER, h.f.now(), 'fixture-v1', randomUUID()]);
@@ -382,7 +392,7 @@ test('실제 PostgreSQL: 033 행으로 접수 확정이면 조각, 열림이면 
     const pool = () => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; };
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 40);
+    assert.equal((await migrate(a)).at(-1), 41);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const h = await setup({ db: { db: a } });
     const queued = await h.input();

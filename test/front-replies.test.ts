@@ -12,6 +12,7 @@ import type { Database } from '../src/database.js';
 import { migrate } from '../src/database.js';
 import { loadPublisherConfig } from '../src/config.js';
 import type { PublisherConfig } from '../src/config.js';
+import { recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
 import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES } from '../src/front-replies.js';
@@ -96,8 +97,8 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
-    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39, 40]);
-    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 12);
+    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39, 40, 41]);
+    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 13);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
     await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
@@ -377,11 +378,13 @@ test('받기: 바로 거절(모르는 입력·접수 거절·lapsed·취소·만
   const lapsed = await input(d, 'lapsed');
   const withdrawn = await input(d);
   await insertCancel(d, { inputJobId: withdrawn.jobId, messageId: '7777' }, NOW);
+  const forgotten = await input(d);
+  await recordForget(d, { inputJobId: forgotten.jobId, requestMessageId: '7778' }, NOW);
   const old = await input(d, 'queued', NOW - 168 * 3_600_000);
   const queued = await input(d);
   const cases = ['answer', 'start'].flatMap((purpose): [ReturnType<typeof reply>, string][] => [[reply(randomUUID(), { purpose }), 'unknown_input'],
     [reply(refused.jobId, { purpose }), 'input_refused'], [reply(lapsed.jobId, { purpose }), 'input_refused'], [reply(withdrawn.jobId, { purpose }), 'input_withdrawn'],
-    [reply(old.jobId, { purpose }), 'input_expired']]);
+    [reply(forgotten.jobId, { purpose }), 'input_withdrawn'], [reply(old.jobId, { purpose }), 'input_expired']]);
   for (const [x, reason] of cases) {
     assert.deepEqual(await r.receive(x.job, x.body), { state: 'confirmed', result: { outcome: 'refused' } }, reason);
     assert.equal((await row(d, x.job.job_id))!.refusal, reason);
@@ -789,7 +792,7 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
   await withRealPg(async pool => {
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 40);
+    assert.equal((await migrate(a)).at(-1), 41);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const queued = await input(a);
     const ra = new FrontReplies({ db: a, now: () => NOW + 1_000, log: () => {} });
@@ -813,7 +816,7 @@ test('실제 PostgreSQL: 034 쪽 행 상태 기계(429 꼴 되돌림 포함)·�
   const { Postgres } = await import('../src/database.js');
   await withRealPg(async pool => {
     const a = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 40);
+    assert.equal((await migrate(a)).at(-1), 41);
     await openRefusalRejected(a);
     await pageMachine(a);
     await rateLimitedRetry(a);

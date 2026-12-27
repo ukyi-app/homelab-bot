@@ -12,7 +12,7 @@ import { Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
 import { DeadlineExceeded, LOCK_WAIT_MS } from './database.js';
 import type { Database } from './database.js';
-import { INPUT_RETENTION_MS, inputByMessage, insertCancel } from './front-input-jobs.js';
+import { INPUT_RETENTION_MS, inputByMessage, insertCancel, withdrawnSql } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
 import type { Log } from './log.js';
@@ -363,7 +363,7 @@ export class AlertDiagnosis {
     await db.query(`WITH gone AS (
         UPDATE alert_diagnoses d SET state = 'dropped', reason = 'late', settled_at = $1 FROM front_input_jobs i
         WHERE d.state = 'submitted' AND d.started_at > $2 AND i.message_id = d.message_id AND i.source = 'alert' AND i.outcome = 'lapsed'
-          AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) RETURNING d.korea_day, d.seq, d.reason) ${NOTICE_GONE}`,
+          AND NOT ${withdrawnSql('i.job_id')} RETURNING d.korea_day, d.seq, d.reason) ${NOTICE_GONE}`,
     [now(), now() - INPUT_RETENTION_MS - ALERT_DIAGNOSIS.sendWithinMs]);
   }
 }

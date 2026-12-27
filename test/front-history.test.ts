@@ -15,6 +15,7 @@ import type { Database } from '../src/database.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FrontHistory } from '../src/front-history.js';
+import { recordForget } from '../src/front-forgets.js';
 import { inputBody, inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { InputFollower } from '../src/olive-link-input.js';
@@ -414,6 +415,12 @@ test('범위: 같은 채널·같은 사람이 부탁한 말과 그 답만 붙고
   const withdrawn = await h.say('취소한 말');
   await h.reply(withdrawn.id, ['취소한 말의 답']);
   assert.equal((await h.cancel()).outcome, 'cancel');
+  h.advance(MIN);
+  // 원문이 아직 보관소에 있어도(지우기 전) 잊은 말은 붙지 않는다.
+  const forgotten = await h.say('잊은 말');
+  await h.reply(forgotten.id, ['잊은 말의 답']);
+  await recordForget(h.db, { inputJobId: (await h.job(forgotten.id)).jobId, requestMessageId: '1' }, h.f.now());
+  assert.ok(h.raw.has((await h.job(forgotten.id)).sourceRef));
   // 같은 채널에 다른 사람의 입력 행이 있어도(표만 보면 고를 수 있어도) 붙지 않는다.
   const stranger = h.discord.post('fixture-chat', '555', '다른 사람의 부탁');
   await insertInput(h.db, { messageId: stranger.id, scope: chat, actorId: '555', sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0 }, h.f.now());
@@ -924,6 +931,7 @@ test('생략: 같은 세션이 이어진다고 볼 수 있을 때만 붙이지 �
     ['앞 입력의 확정을 모름', async h => { h.advance(MIN); await h.say('열린 말', { queued: false }); h.advance(MIN); }, true],
     ['자동 진단의 입력', async h => { h.advance(MIN); await h.diagnose(); h.advance(MIN); }, true],
     ['앞 입력을 취소함', async h => { h.advance(MIN); await h.say('취소할 말'); await h.cancel(); h.advance(MIN); }, true],
+    ['앞 입력을 잊음', async h => { h.advance(MIN); const said = await h.say('잊을 말'); await recordForget(h.db, { inputJobId: (await h.job(said.id)).jobId, requestMessageId: '1' }, h.f.now()); h.advance(MIN); }, true],
   ];
   for (const [name, act, attached] of cases) {
     const h = await open();
@@ -1022,9 +1030,9 @@ test('이관 035: 034까지 쓰던 DB에 표 하나만 더하고 기존 행을 �
   const [columns, before] = [await shape(), (await d.query('SELECT * FROM front_input_jobs')).rows];
   // 게시 서버의 기동 검사(main.ts)와 같은 대조: 035가 없으면 빠진 이관으로 드러난다.
   const missing = async () => { const applied = await appliedMigrations(d); return MIGRATIONS.map(migrationVersion).filter(v => !applied.has(v)); };
-  assert.deepEqual(await missing(), [35, 36, 37, 38, 39, 40]);
+  assert.deepEqual(await missing(), [35, 36, 37, 38, 39, 40, 41]);
   await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
-  assert.deepEqual(await missing(), [36, 37, 38, 39, 40]);
+  assert.deepEqual(await missing(), [36, 37, 38, 39, 40, 41]);
   assert.deepEqual(await shape(), columns);
   assert.deepEqual((await d.query('SELECT * FROM front_input_jobs')).rows, before);
   // 옛 봇의 넣기 문장(출처 없음)은 그대로 된다.

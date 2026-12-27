@@ -7,6 +7,7 @@ import { isProtectedPath } from '../src/change-policy.js';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
+import { recordForget } from '../src/front-forgets.js';
 import { INPUT_RETENTION_MS, insertCancel, raiseExecutionGeneration } from '../src/front-input-jobs.js';
 import { applyBundle, BundleRejected, readBundle } from '../src/front-publication-bundle.js';
 import { FrontPublisher, PUBLICATION_REFUSALS, PUBLICATION_TEXT, PULL_SETTLE_MS, publicationBranch } from '../src/front-publication.js';
@@ -118,6 +119,10 @@ test('거절: 지문이 다른 내용, 거둔 부탁, 정지, 줄 수 없는 내
   await s.step();
   assert.equal((await s.row(withdrawn.job.job_id)).refusal, 'input_withdrawn');
   assert.equal((await s.notices()).length, 2, '거둔 부탁에는 말하지 않는다');
+  const forgotten = await s.ask(bundleOf(s.base, CHANGES));
+  await recordForget(s.db, { inputJobId: forgotten.input.jobId, requestMessageId: nextMessageId() }, s.clock.t);
+  await s.step();
+  assert.equal((await s.row(forgotten.job.job_id)).refusal, 'input_withdrawn');
   const stopped = await s.ask(bundleOf(s.base, CHANGES));
   await prepareStop(s.store, 'fixture_admin');
   await commitStop(s.store, 1, 'fixture_admin');

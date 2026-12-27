@@ -970,8 +970,9 @@ test('기다린 진단: 판정의 질의가 던지거나 시한을 넘기면 원
   await h.db.query('ALTER TABLE away RENAME TO alert_firing');
   const held = gate();
   let ended: Promise<unknown> | undefined;
-  // 풀의 연결을 기다리는 동안이다. 트랜잭션의 기한은 연결을 빌린 뒤에야 걸린다.
+  // 풀의 연결을 기다리는 동안이다. 트랜잭션의 기한은 연결을 빌린 뒤에야 걸린다. 기한을 준 트랜잭션은 판정뿐이고, 답을 보내는 트랜잭션은 붙잡지 않는다.
   const slow: Database = { query: (sql, params) => h.db.query(sql, params), transaction: (fn, deadline) => {
+    if (deadline === undefined) return h.db.transaction(fn);
     const run = held.until.then(() => h.db.transaction(fn, deadline && { ...deadline, now: () => deadline.expiresAt - 1 }));
     ended = run;
     return run;
@@ -1014,8 +1015,9 @@ test('기다린 진단: 판정의 커밋 결과를 잃어도 취소가 적혔으
     const h = await setup();
     await h.alert('AdGuardDown');
     if (status === 'resolved') await h.alert('AdGuardDown', { status });
+    // 기한을 준 트랜잭션은 판정뿐이다. 답을 보내는 트랜잭션은 새 연결이라 끊기지 않는다.
     const lost: Database = { query: (sql, params) => h.db.query(sql, params),
-      transaction: async (fn, deadline) => { await h.db.transaction(fn, deadline); throw new Error('Connection terminated'); } };
+      transaction: async (fn, deadline) => { const done = await h.db.transaction(fn, deadline); if (deadline) throw new Error('Connection terminated'); return done; } };
     const { ask, kicks } = supervisor(h, { db: lost });
     assert.deepEqual([await ask(await automaticId(h)), kicks, (await cancels(h)).length], [answer, kicked, kicked.length], status);
     assert.deepEqual(failures(h), [{ error: 'Error' }]);
@@ -1078,7 +1080,7 @@ test('실제 PostgreSQL: 봇 둘이 같은 경보와 다른 경보를 동시에 
   try {
     await admin.query(`CREATE DATABASE ${name}`);
     const a = await parts(pool());
-    assert.equal((await migrate(a.db)).at(-1), 40);
+    assert.equal((await migrate(a.db)).at(-1), 41);
     const one = await a.bot();
     const other = new AlertIngress(new Store(pool(), a.f.now), a.f.gate, true, () => {}, true);
     for (let round = 0; round < 12; round++) {
@@ -1212,7 +1214,7 @@ test('실제 PostgreSQL: 판정과 경보 수신은 서로를 기다리되 수�
     const dropped = supervisor(h, { db: dropping.db }).judge(id);
     await dropping.reached;
     const mine = pool();
-    const second = supervisor(h, { db: { query: (sql, params) => mine.query(sql, params), transaction: async () => { throw new Error('Connection terminated'); } } });
+    const second = supervisor(h, { db: { query: (sql, params) => mine.query(sql, params), transaction: async (fn, deadline) => { if (deadline) throw new Error('Connection terminated'); return mine.transaction(fn); } } });
     const asked = second.ask(id);
     await blocked();
     dropping.go();

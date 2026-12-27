@@ -1,0 +1,117 @@
+// "잊어 줘"의 기록(migrations/041_front_input_forgets.sql): 잊을 말 찾기, 그 말과 사본이 든 말을 함께 적기, 감독에 알릴 행 읽기.
+// 적는 순간부터 그 말은 나가지 않는다(front-input-jobs.ts의 withdrawnSql). 감독에는 링크(olive-link-input.ts)가 source_forgotten으로 알린다.
+// 함정: 여기서 원문 파일은 지워지지 않는다.
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { z } from 'zod';
+import type { Database } from './database.js';
+import { inputById, inputByMessage } from './front-input-jobs.js';
+import type { ForgetOutcome, InputJob } from './front-input-jobs.js';
+import { digestOf } from './olive-control-canonical.js';
+
+type Db = Pick<Database, 'query'>;
+
+export interface ForgetJob {
+  jobId: string;
+  inputJobId: string;
+  // 잊을 원문의 참조. 입력 행(033)의 값이다.
+  sourceRef: string;
+  requestMessageId: string;
+  // asked는 관리자가 고른 말, copy는 그 사본이 들어 함께 잊는 말이다.
+  cause: 'asked' | 'copy';
+  requestDigest: string;
+  state: 'open' | 'confirmed';
+  outcome: ForgetOutcome | null;
+  lastExpiresAt: number | null;
+  createdAt: number;
+}
+
+// 효과 본문. 재전달은 같은 본문이라 같은 request_digest다. 참조 하나만 싣는다.
+export const forgetBody = (job: Pick<ForgetJob, 'jobId' | 'sourceRef'>): Record<string, unknown> => ({ job_id: job.jobId, source_ref: job.sourceRef });
+
+const at = z.string().regex(/^(0|[1-9][0-9]{0,15})$/).transform(Number).pipe(z.number().int());
+const Row = z.object({
+  jobId: z.uuidv4(), inputJobId: z.uuidv4(), sourceRef: z.string().startsWith('front-raw/'), requestMessageId: z.string().min(1), cause: z.enum(['asked', 'copy']),
+  requestDigest: z.string().regex(/^[0-9a-f]{64}$/), state: z.enum(['open', 'confirmed']), outcome: z.enum(['recorded', 'not_queued']).nullable(),
+  lastExpiresAt: at.nullable(), createdAt: at,
+}).refine(row => (row.outcome === null) === (row.state === 'open'));
+
+// 감독의 답을 아직 확정하지 않은 잊기. 만든 차례대로다. 꼴이 틀린 행은 빼고 그 작업의 ID를 unreadable로 알린다: 한 줄 때문에 다른 잊기가 멈추지 않는다.
+// 빠진 행의 말도 거둔 것이다. 거둠은 행이 있는지로만 정한다(withdrawnSql).
+export async function openForgets(db: Db, unreadable: (jobId: string) => void = () => {}): Promise<ForgetJob[]> {
+  const rows = (await db.query<{ jobId: string }>('SELECT f.job_id AS "jobId", f.input_job_id AS "inputJobId", i.source_ref AS "sourceRef", f.request_message_id AS "requestMessageId", f.cause,'
+    + ' f.request_digest AS "requestDigest", f.state, f.outcome, f.last_expires_at::text AS "lastExpiresAt", f.created_at::text AS "createdAt"'
+    + " FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id WHERE f.state = 'open' ORDER BY f.created_at, f.job_id")).rows;
+  return rows.flatMap(row => {
+    const parsed = Row.safeParse(row);
+    if (parsed.success) return [parsed.data];
+    unreadable(row.jobId);
+    return [];
+  });
+}
+
+// none: 이 대화에 그 사람의 그런 말이 없다. already: 이미 적어 더 적을 것이 없다. expired: 기한이 지나 원문이 정리됐거나 곧 정리된다.
+export type ForgetTarget = { kind: 'none' } | { kind: 'already' } | { kind: 'expired' } | { kind: 'input'; input: InputJob };
+// 답장이 가리킨 글로 잊을 말을 찾는다. messageId는 관리자의 말이거나 올리브의 답 글이고, 답 글이면 그 답을 부른 말이다.
+// 같은 대화(channel_id)와 같은 사람의 말만 찾는다. 꼴이 틀린 행이면 던진다.
+// 사본으로만 적힌 말은 input이다: 관리자가 직접 고르면 그 말을 붙인 말까지 잊어야 하므로 recordForget에 넘긴다.
+export async function forgetTarget(db: Db, who: { channelId: string; actorId: string; messageId: string }, now: number): Promise<ForgetTarget> {
+  let input = await inputByMessage(db, who.messageId);
+  if (input === undefined) {
+    const answered = (await db.query<{ input_job_id: string }>('SELECT o.input_job_id FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id WHERE p.external_id = $1 LIMIT 1',
+      [who.messageId])).rows[0];
+    if (answered) input = await inputById(db, answered.input_job_id);
+  }
+  if (input === null) throw new Error('front_input_jobs_malformed');
+  if (!input || input.channelId !== who.channelId || input.actorId !== who.actorId) return { kind: 'none' };
+  const marked = (await db.query<{ cause: ForgetJob['cause'] }>('SELECT cause FROM front_input_forgets WHERE input_job_id = $1', [input.jobId])).rows[0];
+  const expired = input.expiresAt <= now;
+  if (marked && (marked.cause === 'asked' || expired)) return { kind: 'already' };
+  return expired ? { kind: 'expired' } : { kind: 'input', input };
+}
+
+interface Marked { inputJobId: string; sourceRef: string; cause: ForgetJob['cause'] }
+// 여러 줄을 한 문장으로 넣는다. 이미 적힌 말은 건너뛴다. 넣은 수를 돌려준다.
+async function mark(db: Db, inputs: readonly Marked[], requestMessageId: string, now: number): Promise<number> {
+  const jobs = inputs.map(input => ({ ...input, jobId: randomUUID() }));
+  return (await db.query('INSERT INTO front_input_forgets(job_id,input_job_id,request_message_id,cause,request_digest,state,created_at)'
+    + " SELECT job_id, input_job_id, $1, cause, request_digest, 'open', $2 FROM unnest($3::text[],$4::text[],$5::text[],$6::text[]) AS v(job_id,input_job_id,cause,request_digest)"
+    + ' ON CONFLICT (input_job_id) DO NOTHING RETURNING job_id',
+  [requestMessageId, now, jobs.map(job => job.jobId), jobs.map(job => job.inputJobId), jobs.map(job => job.cause), jobs.map(job => digestOf(forgetBody(job)))])).rows.length;
+}
+
+// recordForget이 사본 표를 잠그거나 그 잠금을 기다리는 가장 긴 시간. 넘기면 서버가 트랜잭션을 끊고 아무것도 적히지 않는다.
+// 그동안 앞말을 붙인 새 입력의 저장(insertInput)이 기다린다. 연결의 문장 시한(config.ts의 databasePoolConfig)보다 짧아야 기다리던 저장이 실패하지 않는다.
+export const FORGET_HOLD_MS = 2_000;
+
+// 고른 말과 그 사본이 든 말을 한 트랜잭션에 적는다. 이미 적힌 말은 세기만 하므로 두 번 불러도 한 벌이다.
+// 사본은 앞말의 기록(035)으로 찾는다. 고른 말을 붙인 입력은 모두 넣고, 거기서부터는 답까지 붙인(with_reply) 입력만 따라간다: 답에는 앞말의 내용이
+// 옮겨 있을 수 있지만, 말만 붙인 자리에는 그 말만 있다.
+// 사본 표를 먼저 잠가 사본을 붙이는 저장이 이 기록의 앞이나 뒤 한쪽에만 선다. 앞이면 여기서 찾고, 뒤면 처음 싣기 전에 inheritForget이 찾는다. 잊기끼리도 한 줄로 선다.
+// 함정: 바깥 트랜잭션 안에서 부르면 시한이 걸리지 않고 잠금이 그 트랜잭션의 끝까지 남는다.
+export async function recordForget(db: Pick<Database, 'transaction'>, spec: { inputJobId: string; requestMessageId: string }, now: number): Promise<{ recorded: number; already: number }> {
+  return db.transaction(async tx => {
+    // 다음 문장이 잠금을 얻은 뒤의 모습을 읽는다. 앞에 다른 문장을 두지 않는다.
+    await tx.query('LOCK TABLE front_input_context IN SHARE ROW EXCLUSIVE MODE');
+    // created_at 차례로 넣는다. inheritForget이 같은 말을 먼저 넣고 있으면 그 커밋을 기다린다.
+    const found = (await tx.query<Marked>('WITH RECURSIVE reached(job_id, cause) AS (SELECT $1::text, \'asked\' UNION'
+      + " SELECT c.input_job_id, 'copy' FROM reached r JOIN front_input_context c ON c.from_input_job_id = r.job_id WHERE r.cause = 'asked' OR c.with_reply)"
+      + ' SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", r.cause FROM reached r JOIN front_input_jobs i ON i.job_id = r.job_id ORDER BY i.created_at, i.job_id',
+    [spec.inputJobId])).rows;
+    if (!found.length) throw new Error('forget_input_missing');
+    const recorded = await mark(tx, found, spec.requestMessageId, now);
+    // 사본으로 먼저 적힌 말을 직접 고르면 올린다. copy로 두면 inheritForget이 그 말만 붙인 늦은 사본을 잊은 것으로 보지 않는다.
+    await tx.query("UPDATE front_input_forgets SET cause = 'asked' WHERE input_job_id = $1 AND cause = 'copy'", [spec.inputJobId]);
+    return { recorded, already: found.length - recorded };
+  }, { expiresAt: performance.now() + FORGET_HOLD_MS, now: () => performance.now() });
+}
+
+// 이 입력에 붙은 앞말이 그사이 잊혔으면 이 입력도 잊은 것으로 적고 true다. 감독에 처음 싣기 직전에 본다.
+// 까닭: 앞말을 읽어 간 뒤 입력 행을 넣기 전에 그 말의 잊기가 커밋되면, recordForget은 아직 없는 이 사본을 찾지 못한다.
+export async function inheritForget(db: Db, input: Pick<InputJob, 'jobId' | 'sourceRef'>, now: number): Promise<boolean> {
+  const origin = (await db.query<{ request_message_id: string }>('SELECT f.request_message_id FROM front_input_context c JOIN front_input_forgets f ON f.input_job_id = c.from_input_job_id'
+    + " WHERE c.input_job_id = $1 AND (f.cause = 'asked' OR c.with_reply) ORDER BY f.created_at, f.job_id LIMIT 1", [input.jobId])).rows[0];
+  if (!origin) return false;
+  await mark(db, [{ inputJobId: input.jobId, sourceRef: input.sourceRef, cause: 'copy' }], origin.request_message_id, now);
+  return true;
+}

@@ -36,11 +36,11 @@ async function setup() {
   const shown = async () => { const id = String(++ids); await db.query("UPDATE outbox SET state='sent', external_id=$1 WHERE starts_with(idempotency_key, 'approval-card:') AND state='pending'", [id]); return id; };
   const say = (text: string) => approvals.receive({ id: String(++ids), actor: f.policy.owner, scope: thread, kind: 'message', text }, f.policy);
   const states = async () => (await db.query<{ state: string }>('SELECT state FROM front_approval_cards ORDER BY state')).rows.map(row => row.state);
-  // 다른 연결이 카드 행을 쥔 채 write를 하고, 기다리는 연결이 생긴 뒤에 커밋한다.
-  const whileLocked = async (write: (client: pg.PoolClient) => Promise<unknown>) => {
+  // 다른 연결이 카드 행을 쥔 채 write를 하고, 기다리는 연결이 생긴 뒤에 커밋한다. before는 카드 행 대신 쥐는 쓰기다.
+  const whileLocked = async (write: (client: pg.PoolClient) => Promise<unknown>, before = (client: pg.PoolClient): Promise<unknown> => client.query('SELECT 1 FROM front_approval_cards FOR UPDATE')) => {
     const client = await pool.connect();
     await client.query('BEGIN');
-    await client.query('SELECT 1 FROM front_approval_cards FOR UPDATE');
+    await before(client);
     const done = (async () => {
       try {
         for (let tries = 0; ; tries++) {
@@ -74,7 +74,7 @@ test('같은 일의 카드 둘을 두 연결이 함께 열어도 열린 카드�
   } finally { await h.close(); }
 });
 
-test('카드 행의 잠금을 기다리는 사이 커밋된 취소와 정지, 지나간 시한이 승인과 소비를 막는다', { skip }, async () => {
+test('잠금을 기다리는 사이 커밋된 취소와 정지, 지나간 시한이 승인과 소비를 막는다', { skip }, async () => {
   const stop = (client: pg.PoolClient) => client.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stop_prepared','cli',1)");
   for (const reason of ['withdrawn', 'stopped', 'late'] as const) for (const step of ['approve', 'spend'] as const) {
     const h = await setup();
@@ -85,8 +85,10 @@ test('카드 행의 잠금을 기다리는 사이 커밋된 취소와 정지, �
       if (step === 'spend') assert.equal(await h.say('올려'), 'approved');
       const seen = await h.approvals.look(request);
       h.f.advance(step === 'spend' ? 10 * 60_000 - 1 : 24 * 3_600_000 - 1);
-      const held = await h.whileLocked(async client => {
-        if (reason === 'withdrawn') await insertCancel({ query: (sql, params) => client.query(sql, params) as never }, { inputJobId: request.inputJobId, messageId: '1' }, h.f.now());
+      const cancel = (client: pg.PoolClient) => insertCancel({ query: (sql, params) => client.query(sql, params) as never }, { inputJobId: request.inputJobId, messageId: '1' }, h.f.now());
+      // 소비는 입력 행부터 잠가, 카드 행을 기다리는 동안에는 취소가 끼어들지 못한다. 먼저 적기 시작한 취소는 입력 행에서 기다린다.
+      const held = reason === 'withdrawn' && step === 'spend' ? await h.whileLocked(async () => {}, cancel) : await h.whileLocked(async client => {
+        if (reason === 'withdrawn') await cancel(client);
         else if (reason === 'stopped') await stop(client);
         else h.f.advance(80);
       });

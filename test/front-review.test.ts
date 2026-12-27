@@ -6,6 +6,7 @@ import type { PGlite } from '@electric-sql/pglite';
 import { loadPublisherConfig } from '../src/config.js';
 import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
+import { recordForget } from '../src/front-forgets.js';
 import { INPUT_RETENTION_MS, inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputSource } from '../src/front-input-jobs.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
@@ -535,6 +536,7 @@ test('자격 거절: 401 뒤에는 앞의 허가로 다시 보내지 않고, 다
   const cases: [string, ReviewRefusal | null, (s: Setup, inputJobId: string) => Promise<unknown>][] = [
     ['그대로', null, async () => {}],
     ['취소', 'input_withdrawn', (s, inputJobId) => insertCancel(s.db, { inputJobId, messageId: nextMessageId() }, s.clock.t)],
+    ['잊기', 'input_withdrawn', (s, inputJobId) => recordForget(s.db, { inputJobId, requestMessageId: nextMessageId() }, s.clock.t)],
     ['정지', 'intake_closed', s => stop(s)],
     ['머리가 바뀜', 'head_moved', async s => { s.github.pull.head.sha = 'b'.repeat(40); }],
     ['기한', 'expired', async s => { s.clock.t += PUBLICATION_WINDOW_MS; }],
@@ -720,10 +722,11 @@ test('요약: 리뷰를 보내는 사이 취소되거나 멈추거나 만료되�
   assert.ok((await s.notices()).every(({ key }) => key.startsWith(STOP_GATED_KEY)));
 });
 
-test('발송함: 넣은 뒤에 취소하면 어느 글도 내지 않고, 원문이 만료되면 달았다는 요약만 내지 않는다', async () => {
+test('발송함: 넣은 뒤에 취소하거나 잊으면 어느 글도 내지 않고, 원문이 만료되면 달았다는 요약만 내지 않는다', async () => {
   const cancel = (s: Setup, inputJobId: string) => insertCancel(s.db, { inputJobId, messageId: nextMessageId() }, s.clock.t);
+  const forget = (s: Setup, inputJobId: string) => recordForget(s.db, { inputJobId, requestMessageId: nextMessageId() }, s.clock.t);
   const expire = async (s: Setup) => { s.clock.t += INPUT_RETENTION_MS; };
-  for (const [name, posts, run, outcome] of [['그대로', true, async () => {}, 'dispatched'], ['취소', true, cancel, 'blocked'], ['만료', true, expire, 'blocked'], ['정지', true, (s: Setup) => stop(s), 'blocked'],
+  for (const [name, posts, run, outcome] of [['그대로', true, async () => {}, 'dispatched'], ['취소', true, cancel, 'blocked'], ['잊기', true, forget, 'blocked'], ['만료', true, expire, 'blocked'], ['정지', true, (s: Setup) => stop(s), 'blocked'],
     ['못 단 까닭과 취소', false, cancel, 'blocked'], ['못 단 까닭과 만료', false, expire, 'dispatched']] as const) {
     const s = await setup();
     if (!posts) s.github.pull.state = 'closed';

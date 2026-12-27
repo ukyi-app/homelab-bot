@@ -9,7 +9,7 @@ import { DiscordRejected } from './contracts.js';
 import type { EventInput } from './contracts.js';
 import type { Database } from './database.js';
 import { CARD_ANSWERS, renderApprovalCard, whichCard } from './front-approval-text.js';
-import { inputById, inputScope, inputWithdrawn } from './front-input-jobs.js';
+import { holdInput, inputScope, lockInput, withdrawnSql } from './front-input-jobs.js';
 import type { Log } from './log.js';
 import { digestOf } from './olive-control-canonical.js';
 import type { Policy } from './policy.js';
@@ -74,7 +74,7 @@ export type ApprovalCard = z.infer<typeof CardRow>;
 // UPDATE의 조건에 넣는다. 그래서 그 UPDATE보다 먼저 커밋된 정지와 취소는 빠지지 않는다. $1은 지금 시각이다.
 // 정지 조건은 intakeOpen(stop-ledger.ts)에 "카드를 띄운 세대와 같다"를 더한 것이다(시험이 단계마다 견준다). 정지를 건너온 카드는 풀린 뒤에도 쓰지 않는다.
 // ledger가 false면(원장을 읽지 못함) 원장을 묻지 않고 unverified로 둔다: 거절은 그때도 받아야 한다.
-const blockOf = (ledger: boolean): string => `CASE WHEN EXISTS (SELECT 1 FROM front_input_cancels w WHERE w.input_job_id = c.input_job_id) THEN 'withdrawn'`
+const blockOf = (ledger: boolean): string => `CASE WHEN ${withdrawnSql('c.input_job_id')} THEN 'withdrawn'`
   + " WHEN i.outcome IN ('refused','lapsed') OR i.expires_at <= $1::bigint THEN 'input_ended'"
   + " WHEN c.subject_now <> c.subject THEN 'changed'"
   + ` WHEN c.state = 'approved' AND c.approved_at + ${APPROVAL.spendMs} <= $1::bigint THEN 'lapsed'`
@@ -171,8 +171,6 @@ const heardParams = (message: ApprovalMessage) => [message.channelId, message.au
 // 한 일의 카드. 열린 카드는 많아야 하나이고(038의 유일 인덱스) 늘 맨 앞이다. 끝난 카드는 까닭을 말할 때만 쓴다.
 const WORK = "c.input_job_id = $2 AND c.repository = $3 ORDER BY (c.state IN ('waiting','approved')) DESC, c.created_at DESC, c.card_job_id DESC LIMIT 1";
 const workParams = (candidate: ApprovalCandidate) => [candidate.inputJobId, repositoryKey(candidate.repository)];
-// 같은 부탁의 카드 띄우기와 승인 쓰기를 한 줄로 세운다. 취소를 적는 쪽(외래 키 확인)은 막지 않는 잠금이다. 카드 행보다 먼저 잠근다.
-const lockInput = (tx: Db, inputJobId: string) => tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR NO KEY UPDATE', [inputJobId]);
 
 async function stopNow(db: Db): Promise<{ open: boolean; generation: number } | null> {
   const ledger = await readStopLedger(db);
@@ -228,6 +226,7 @@ export type ApprovalSpend =
 // 사라진다. 게시를 다시 시도하는 것은 그 기록으로 이어 가고 이 함수를 다시 부르지 않는다.
 // seen은 트랜잭션 바로 앞에서 부른 FrontApprovals.look의 값이다. unverified면 아무것도 쓰지 않았으므로 look부터 다시 할 수 있다.
 export async function spendApproval(tx: Db, candidate: ApprovalCandidate, seen: CardSeen | null, clock: () => number): Promise<ApprovalSpend> {
+  // 같은 부탁의 카드 띄우기와 승인 쓰기가 이 잠금으로 한 줄에 선다.
   await lockInput(tx, candidate.inputJobId);
   await noteCandidate(tx, candidate);
   await tx.query("SELECT 1 FROM front_approval_cards WHERE input_job_id = $1 AND repository = $2 AND state IN ('waiting','approved') FOR UPDATE", workParams(candidate));
@@ -292,7 +291,7 @@ export class FrontApprovals {
     const subject = approvalSubject(request);
     const repository = repositoryKey(request.repository);
     const result = await this.ports.db.transaction(async (tx): Promise<'opened' | 'repeat' | Extract<CardOpened, { opened: false }>['reason']> => {
-      await lockInput(tx, request.inputJobId);
+      const { input, withdrawn } = await holdInput(tx, request.inputJobId);
       const existing = (await tx.query<{ subject: string }>('SELECT subject FROM front_approval_cards WHERE card_job_id = $1', [request.cardJobId])).rows[0];
       if (existing) return existing.subject === subject ? 'repeat' : 'conflict';
       const { repeated, outdated } = (await tx.query<{ repeated: boolean | null; outdated: boolean | null }>('SELECT bool_or(j.candidate_digest = $3) AS repeated,'
@@ -301,11 +300,10 @@ export class FrontApprovals {
       [request.inputJobId, repository, request.candidateDigest, request.cardJobId])).rows[0]!;
       if (repeated) return 'repeated';
       if (outdated) return 'outdated';
-      const input = await inputById(tx, request.inputJobId);
       if (input === null) throw new Error('input_row_malformed');
       if (!input) return 'unknown_input';
       const now = this.ports.now();
-      if (await inputWithdrawn(tx, input.jobId)) return 'input_withdrawn';
+      if (withdrawn) return 'input_withdrawn';
       if (input.outcome === 'refused' || input.outcome === 'lapsed') return 'input_ended';
       if (now >= input.expiresAt) return 'input_expired';
       // 감독이 받았다는 확정이 아직 없다. 거절로 끝날 수도 있어 확정된 뒤에 다시 부르게 한다.

@@ -679,10 +679,11 @@ test('카드를 띄운 뒤 부탁이 끝나거나 만료되면 승인도 소비�
   assert.deepEqual((await late.say('올려')).outcome, word('input_ended'));
 });
 
-test('판정한 뒤 상태를 바꾸기 직전에 커밋된 정지와 취소도 승인과 소비를 막는다', async () => {
+test('판정한 뒤 상태를 바꾸기 직전에 커밋된 정지와 취소와 잊기도 승인과 소비를 막는다', async () => {
   const stop = (tx: Pick<Database, 'query'>) => tx.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stop_prepared','cli',1)");
   const cancel = (tx: Pick<Database, 'query'>) => tx.query("INSERT INTO front_input_cancels(job_id,input_job_id,message_id,request_digest,state,created_at) SELECT $1, job_id, '1', repeat('a',64), 'open', 1 FROM front_input_jobs", [randomUUID()]);
-  for (const [write, reason] of [[stop, 'stopped'], [cancel, 'withdrawn']] as const) for (const at of ['lock', 'update'] as const) {
+  const forget = (tx: Pick<Database, 'query'>) => tx.query("INSERT INTO front_input_forgets(job_id,input_job_id,request_message_id,cause,request_digest,state,created_at) SELECT $1, job_id, '1', 'asked', repeat('a',64), 'open', 1 FROM front_input_jobs", [randomUUID()]);
+  for (const [write, reason] of [[stop, 'stopped'], [cancel, 'withdrawn'], [forget, 'withdrawn']] as const) for (const at of ['lock', 'update'] as const) {
     const arm = (h: Awaited<ReturnType<typeof open>>, state: string) => {
       let armed = true;
       h.hook.before = async (sql, tx) => {
@@ -962,7 +963,7 @@ test('이관 038: 036까지 쓰던 DB에 표 둘만 더하고 기존 표를 바�
   const shape = async () => (await d.query("SELECT table_name, column_name, data_type, column_default, is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name NOT LIKE 'front_approval%' ORDER BY 1, 2")).rows;
   const before = await shape();
   // 037이 목록에 있으면 함께 돈다. 038은 늘 마지막에 있고 앞 번호를 기다리지 않는다.
-  assert.equal((await migrate(d)).at(-1), 40);
+  assert.equal((await migrate(d)).at(-1), 41);
   if (!MIGRATIONS.some(name => migrationVersion(name) === 37)) assert.deepEqual(await shape(), before);
   await pg.exec(await readFile('migrations/038_front_approval.sql', 'utf8'));
   assert.deepEqual(await migrate(d), []);

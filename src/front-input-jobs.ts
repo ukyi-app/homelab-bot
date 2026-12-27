@@ -18,6 +18,7 @@ export const ALERT_INPUT_SEND_MS = 5 * 60_000;
 export type InputSource = typeof INPUT_SOURCES[number];
 export type InputOutcome = 'queued' | 'refused' | 'lapsed';
 export type CancelOutcome = 'cancelled' | 'not_found';
+export type ForgetOutcome = 'recorded' | 'not_queued';
 
 export interface InputJob {
   jobId: string;
@@ -107,9 +108,10 @@ function all<T>(rows: Record<string, unknown>[], of: (row: Record<string, unknow
   return out.every((row): row is T => row !== undefined) ? out : null;
 }
 
-const INPUT_SELECT = 'SELECT job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source, source_ref, source_digest, received_at::text AS received_at,'
+const INPUT_COLUMNS = 'job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source, source_ref, source_digest, received_at::text AS received_at,'
   + ' expires_at::text AS expires_at, stop_generation::text AS stop_generation, request_digest, state, outcome,'
-  + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at FROM front_input_jobs';
+  + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at';
+const INPUT_SELECT = `SELECT ${INPUT_COLUMNS} FROM front_input_jobs`;
 const CANCEL_SELECT = 'SELECT job_id, input_job_id, message_id, request_digest, state, outcome, last_expires_at::text AS last_expires_at,'
   + ' created_at::text AS created_at FROM front_input_cancels';
 
@@ -161,9 +163,29 @@ export async function openInputs(db: Db): Promise<InputJob[] | null> {
 export async function openCancels(db: Db): Promise<CancelJob[] | null> {
   return all((await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE state = 'open' ORDER BY created_at, job_id`)).rows, cancelOf);
 }
-// 그 입력에 취소가 적혔는가(열렸든 확정됐든).
+// 관리자가 거둔 입력인가: 취소했거나(033) 잊었다(041). 행이 열렸든 확정됐든 같다. 이 입력에서 나온 것은 어디로도 내지 않는다.
+// 거둠을 보는 SQL은 모두 이 식을 쓴다. 한 표만 보는 자리가 생기면 잊은 말이 그리로 나간다. id는 입력 job_id의 SQL 식이다(값은 넣지 않는다).
+// 확인 카드의 발송 시작(store.ts의 dispatchDelivery)만 forgottenSql을 쓴다: 취소한 부탁의 카드는 떠도 누르면 거둔 것으로 닫힌다.
+export const forgottenSql = (id: string): string => `EXISTS (SELECT 1 FROM front_input_forgets w WHERE w.input_job_id = ${id})`;
+export const withdrawnSql = (id: string): string =>
+  `(EXISTS (SELECT 1 FROM front_input_cancels w WHERE w.input_job_id = ${id}) OR ${forgottenSql(id)})`;
 export async function inputWithdrawn(db: Db, inputJobId: string): Promise<boolean> {
-  return (await db.query('SELECT 1 FROM front_input_cancels WHERE input_job_id = $1', [inputJobId])).rows.length > 0;
+  return (await db.query(`SELECT 1 WHERE ${withdrawnSql('$1')}`, [inputJobId])).rows.length > 0;
+}
+// 입력에서 나온 것을 내보내는 트랜잭션이 거둠을 읽기 전에 거는 잠금. 잊기와 취소의 외래 키 확인(KEY SHARE)과 부딪혀 거두기는 이 트랜잭션의 앞이나 뒤 한쪽에만 선다.
+// FOR NO KEY UPDATE로 낮추면 외래 키 확인과 부딪히지 않아 거둠을 읽은 뒤 커밋하기 전에 잊기가 끼어든다.
+// 함정: 거둠은 이 문장 다음의 문장으로 읽는다. 한 문장으로 합치면 잠금을 기다리기 전의 모습을 읽는다.
+// 함정: 출력 행(front_output_jobs, front_reviews)을 함께 잠그면 그 뒤에, 카드·controls·발송함의 행은 이 뒤에 잠근다. 차례가 엇갈리면 서로를 기다린다.
+// 함정: 네트워크를 기다리는 동안 쥐지 않는다. 보내기 시작을 적고 커밋한 뒤에 보내거나, 기다림 없는 전송을 마치고 커밋한다.
+export async function lockInput(tx: Db, jobId: string): Promise<void> {
+  await tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [jobId]);
+}
+// 잠그고, 잠근 뒤의 행과 거둠을 읽는다. input은 inputById와 같다.
+// 겹치면 취소가 이긴다: 아직 커밋되지 않은 취소도 여기서 기다려, 커밋되면 거둔 것으로 읽고 되돌려지면 읽지 않는다. 잠금 시한을 넘기면 던지므로, 부른 쪽은 보내지 않은 것으로 두고 다시 한다.
+export async function holdInput(tx: Db, jobId: string): Promise<{ input: InputJob | null | undefined; withdrawn: boolean }> {
+  await lockInput(tx, jobId);
+  const rows = (await tx.query<Record<string, unknown>>(`SELECT ${INPUT_COLUMNS}, ${withdrawnSql('i.job_id')} AS withdrawn FROM front_input_jobs i WHERE job_id = $1`, [jobId])).rows;
+  return { input: rows.length ? all(rows, inputOf)?.[0] ?? null : undefined, withdrawn: rows[0]?.withdrawn === true };
 }
 export async function inputById(db: Db, jobId: string): Promise<InputJob | null | undefined> {
   const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE job_id = $1`, [jobId])).rows;
@@ -180,7 +202,7 @@ export const FOLLOW_UP_MS = 2 * 3_600_000;
 // 하루가 지나도 답이 필요하면 관리자가 이미 다시 물었다고 본다.
 const PASSED_OVER_SHOWN_MS = 24 * 3_600_000;
 // 한 사람의 입력 가운데 현관이 아직 답을 끝내지 못한 것의 수. 글·참조·대화 ID는 고르지 않는다.
-// 끝난 것: 취소가 적힘, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
+// 끝난 것: 취소가 적힘, 잊음, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
 // 감독은 답 없이 넘어간 입력을 알려 오지 않는다. 그래서 뒤의 입력에 온 답으로 안다: 감독은 받은 차례대로 하나씩 세션에 넣고, 답은 지금 처리하는
 // 입력의 것만 받는다. 사람·대화·출처가 달라도 줄은 하나다. 뒤의 입력에 답이 왔으면 대화는 앞 입력에 답하지 않고 넘어갔다.
 // 함정: 알 수 있는 것은 거기까지다. 앞 입력이 맡긴 작업(진단, 코드 고치기)은 대화와 따로 돌아 아직 끝나지 않았을 수 있다.
@@ -211,7 +233,7 @@ export async function waitingInputs(db: Db, who: { actorId: string; channelId: s
     + ' FROM front_input_jobs i LEFT JOIN replies a ON a.input_job_id = i.job_id'
     + " WHERE i.actor_id = $1 AND i.expires_at > $3 AND (i.state = 'open' OR i.outcome = 'queued') AND a.open IS NOT FALSE"
     + ' AND (a.open IS NOT NULL OR a.started_at IS NULL OR a.started_at > $5)'
-    + ' AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id))'
+    + ` AND NOT ${withdrawnSql('i.job_id')})`
     + " SELECT (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS requests, (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over AND channel_id <> $2))::text AS elsewhere,"
     + " (count(*) FILTER (WHERE source = 'admin' AND unconfirmed))::text AS unconfirmed,"
     + " (count(*) FILTER (WHERE source = 'admin' AND arrived))::text AS arrived, (min(created_at) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS oldest,"
@@ -268,7 +290,7 @@ export async function insertCancel(db: Db, spec: { inputJobId: string; messageId
   return rows.length === 1;
 }
 
-export type InputTable = 'front_input_jobs' | 'front_input_cancels';
+export type InputTable = 'front_input_jobs' | 'front_input_cancels' | 'front_input_forgets';
 // 봉투를 싣기 전에 그 봉투의 시한을 적는다(낮추지 않는다). 적지 못하면 싣지 않는다: 시한을 모르는 봉투가 나가면 lapsed 판정이 이르다.
 export async function raiseSent(db: Db, table: InputTable, jobId: string, expiresAt: number): Promise<boolean> {
   const rows = (await db.query(`UPDATE ${table} SET last_expires_at = GREATEST(COALESCE(last_expires_at, 0), $2) WHERE job_id = $1 AND state = 'open' RETURNING job_id`,
@@ -276,7 +298,7 @@ export async function raiseSent(db: Db, table: InputTable, jobId: string, expire
   return rows.length === 1;
 }
 // 확정은 한 번뿐이다. 이미 확정된 행이면 false(앞선 확정이 이긴다).
-export async function settleJob(db: Db, table: InputTable, jobId: string, outcome: InputOutcome | CancelOutcome, now: number): Promise<boolean> {
+export async function settleJob(db: Db, table: InputTable, jobId: string, outcome: InputOutcome | CancelOutcome | ForgetOutcome, now: number): Promise<boolean> {
   const rows = (await db.query(`UPDATE ${table} SET state = 'confirmed', outcome = $2, settled_at = $3 WHERE job_id = $1 AND state = 'open' RETURNING job_id`,
     [jobId, outcome, now])).rows;
   return rows.length === 1;
