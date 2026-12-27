@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat as pathStat } from 'node:fs/promises';
+import { VANISHED } from './task-containment.js';
 
 // 작업자의 공통 실행 제어: 모델 CLI를 작업마다 새 프로세스 그룹으로 띄우고, 그룹과 작업 표식으로 남은 프로세스를
 // 찾아 끝내고 센다. 실행기(Claude·Codex)와 무관하다. 실행기 어댑터는 argv·env·stdin만 넘기고 직접 spawn하지 않는다.
@@ -38,6 +39,12 @@ export interface ProcessCleanup {
 const RESCAN = Object.freeze({ times: 4, waitMs: 25 });
 // 시작 시각을 아직 읽지 못한 그룹. 막 띄운 자식이라 재사용 번호 확인을 건너뛴다.
 const PENDING = -1;
+// /proc에서 답을 얻지 못한 까닭. 'gone'만 프로세스가 없다는 근거다. 'refused'는 권한으로 막힌 것, 'unreadable'은 그 밖(EMFILE 등)이다.
+type Unread = 'gone' | 'refused' | 'unreadable';
+const unread = (error: unknown): Unread => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return VANISHED.has(code) ? 'gone' : code === 'EPERM' || code === 'EACCES' ? 'refused' : 'unreadable';
+};
 export class ProcessGroupLauncher implements ProcessLauncher {
   private readonly groups = new Map<string, { pgid: number; since: number }>();
   constructor(private readonly command: readonly [string, ...string[]],
@@ -86,7 +93,9 @@ export class ProcessGroupLauncher implements ProcessLauncher {
     child.stdin.end(spec.stdin);
     if (signal.aborted) abort();
     const stat = await this.stat(child.pid);
-    record.since = stat?.start ?? await this.uptimeTicks();
+    // 살아 있는데 못 읽은 것이면 PENDING으로 둔다. 지금 시각을 적으면 나중에 읽힌 리더의 시작 시각과 어긋나 자기 그룹을 재사용된 번호로 본다.
+    if (typeof stat === 'object') record.since = stat.start;
+    else if (stat === 'gone') record.since = await this.uptimeTicks();
     try {
       const exit = await exited;
       // 배경 자식이 stdout을 물고 있으면 end가 오지 않는다. 종료 뒤에는 잠깐만 기다린다.
@@ -125,13 +134,14 @@ export class ProcessGroupLauncher implements ProcessLauncher {
     // 남은 것이 보이면 그 수, 못 읽는 후보가 있으면 확인 불가다(fail-closed).
     return scan.found.length ? scan.found.length : scan.complete ? 0 : null;
   }
-  private async stat(pid: number | string): Promise<{ state: string; pgrp: number; start: number } | null> {
+  private async stat(pid: number | string): Promise<{ state: string; pgrp: number; start: number } | Unread> {
     try {
       const raw = await readFile(`${this.options.proc ?? '/proc'}/${pid}/stat`, 'utf8');
       // comm에 공백·괄호가 올 수 있어 마지막 ')' 뒤를 나눈다: state(3) ppid pgrp ... starttime(22)
       const fields = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
-      return { state: fields[0]!, pgrp: Number(fields[2]), start: Number(fields[19]) };
-    } catch { return null; }
+      const [pgrp, start] = [Number(fields[2]), Number(fields[19])];
+      return Number.isSafeInteger(pgrp) && Number.isSafeInteger(start) ? { state: fields[0]!, pgrp, start } : 'unreadable';
+    } catch (error) { return unread(error); }
   }
   // 기록한 그룹이 아직 이 작업 것일 때만 pgid를 돌려준다. 리더 pid가 다른 시작 시각으로 살아 있으면 재사용된 번호다.
   // 리더가 끝났으면 그룹이 남아 있는 동안 그 번호는 재사용되지 않는다(Linux pid 할당 규칙).
@@ -139,7 +149,7 @@ export class ProcessGroupLauncher implements ProcessLauncher {
     const record = this.groups.get(job);
     if (!record || record.pgid <= 0) return null;
     const leader = await this.stat(record.pgid);
-    return leader && record.since !== PENDING && leader.start !== record.since ? null : record.pgid;
+    return typeof leader === 'object' && record.since !== PENDING && leader.start !== record.since ? null : record.pgid;
   }
   private async members(job: string): Promise<{ found: number[]; complete: boolean }> {
     const proc = this.options.proc ?? '/proc';
@@ -148,12 +158,20 @@ export class ProcessGroupLauncher implements ProcessLauncher {
     const uid = process.getuid?.();
     let entries: string[];
     try { entries = await readdir(proc); } catch { return { found: [], complete: false }; }
+    // UID를 확인하지 못한 프로세스는 내 것일 수 있다.
+    const suspect = (owner: number | Unread) => owner !== 'gone' && (typeof owner === 'string' || owner === uid);
     const found: number[] = [];
     let complete = true;
     for (const entry of entries) {
       if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
       const stat = await this.stat(entry);
-      if (!stat || stat.state === 'Z' || stat.state === 'X') continue;
+      if (stat === 'gone') continue;
+      if (typeof stat === 'string') {
+        // hidepid=1로 올린 /proc는 남의 stat을 늘 거절한다. 그때도 읽히는 디렉터리 소유자로 남의 것만 뺀다.
+        if (stat === 'unreadable' || suspect(await this.dirOwner(entry))) complete = false;
+        continue;
+      }
+      if (stat.state === 'Z' || stat.state === 'X') continue;
       if (pgid && stat.pgrp === pgid) { found.push(Number(entry)); continue; }
       try {
         if ((await readFile(`${proc}/${entry}/environ`, 'utf8')).split('\0').includes(`${TASK_MARKER}=${job}`)) found.push(Number(entry));
@@ -161,7 +179,7 @@ export class ProcessGroupLauncher implements ProcessLauncher {
         // 같은 UID인데 environ을 못 읽는 프로세스(non-dumpable 등)가 작업 시작 뒤에 생겼다면 이 작업 것일 수 있다.
         // 작업 전부터 있던 프로세스(sshd·systemd 등)는 셈에서 뺀다. 기록이 없으면(재시작 뒤) 모두 의심한다.
         const since = record && record.since !== PENDING ? record.since : 0;
-        if (uid !== undefined && stat.start >= since && await this.owner(entry) === uid) complete = false;
+        if (stat.start >= since && suspect(await this.owner(entry))) complete = false;
       }
     }
     return { found, complete };
@@ -171,10 +189,14 @@ export class ProcessGroupLauncher implements ProcessLauncher {
     try { return Math.floor(Number((await readFile(`${this.options.proc ?? '/proc'}/uptime`, 'utf8')).split(' ')[0]) * 100) - 1; }
     catch { return 0; }
   }
-  private async owner(pid: string): Promise<number | null> {
+  private async owner(pid: string): Promise<number | Unread> {
     try {
       const status = await readFile(`${this.options.proc ?? '/proc'}/${pid}/status`, 'utf8');
-      return Number(/^Uid:\s+(\d+)/m.exec(status)?.[1] ?? NaN);
-    } catch { return null; }
+      const uid = /^Uid:\s+(\d+)/m.exec(status)?.[1];
+      return uid === undefined ? 'unreadable' : Number(uid);
+    } catch (error) { return unread(error); }
+  }
+  private async dirOwner(pid: string): Promise<number | Unread> {
+    try { return (await pathStat(`${this.options.proc ?? '/proc'}/${pid}`)).uid; } catch (error) { return unread(error); }
   }
 }

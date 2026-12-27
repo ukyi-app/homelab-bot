@@ -1,7 +1,8 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { CHAT_TASK_TEXT as T } from '../src/chat-task-text.js';
 import { DEFAULTS, Denied, PolicyUnavailable } from '../src/contracts.js';
@@ -790,6 +791,70 @@ test('SEC-02 소멸 확인: 환경을 못 읽은 프로세스는 다시 훑어, 
       assert.equal(await checked, expected, name);
     } finally { await rm(proc, { recursive: true, force: true }); }
   }
+});
+// EMFILE·EPERM처럼 파일로 만들 수 없는 오류를 낸다. 가짜 /proc 아래 경로에만 답하고 나머지는 진짜 함수로 넘긴다.
+// 이름마다 읽을 때마다 다음 답을 주고, 마지막 답은 되풀이한다. 문자열은 내용, 숫자는 디렉터리 소유자, { code }는 오류다.
+type ProcAnswer = string | number | { code: string };
+async function withProc(pid: () => number, answers: Record<string, ProcAnswer[]>, run: (proc: string) => Promise<void>): Promise<void> {
+  const proc = '/fixture-proc';
+  const real = { readFile: fsPromises.readFile, readdir: fsPromises.readdir, stat: fsPromises.stat };
+  const reads = new Map<string, number>();
+  const fake = (name: keyof typeof real, answer: (path: string) => unknown) => {
+    const original = real[name] as (...args: unknown[]) => Promise<unknown>;
+    Object.assign(fsPromises, { [name]: async (...args: unknown[]) => String(args[0]).startsWith(proc) ? answer(String(args[0])) : original(...args) });
+  };
+  const next = (leaf: string) => {
+    const list = answers[leaf] ?? [{ code: 'ENOENT' }];
+    const at = reads.get(leaf) ?? 0;
+    reads.set(leaf, at + 1);
+    const answer = list[Math.min(at, list.length - 1)]!;
+    if (typeof answer === 'object') throw Object.assign(new Error(answer.code), { code: answer.code });
+    return answer;
+  };
+  fake('readFile', path => next(path.slice(path.lastIndexOf('/') + 1)));
+  fake('readdir', () => [String(pid())]);
+  fake('stat', () => ({ uid: next('dir') }));
+  syncBuiltinESMExports();
+  try { await run(proc); } finally { Object.assign(fsPromises, real); syncBuiltinESMExports(); }
+}
+const procStat = (pid: number) => `${pid} (x) R 1 ${pid} ${'0 '.repeat(16)}100`;
+test('SEC-02 소멸 확인: 사라졌다는 오류만 없는 것으로 세고, 그 밖의 읽기 실패는 확인 불가로 남긴다', async () => {
+  const pid = 4194305;
+  const me = process.getuid!();
+  const uid = (value: number) => `Uid:\t${value}\n`;
+  const alive = procStat(pid);
+  const [denied, many] = [{ code: 'EACCES' }, { code: 'EMFILE' }];
+  const cases: [string, Record<string, ProcAnswer[]>, number | null][] = [
+    ['같은 UID로 본 뒤 UID를 못 읽음', { stat: [alive], environ: [denied], status: [uid(me), many] }, null],
+    ['UID를 처음부터 못 읽음', { stat: [alive], environ: [denied], status: [many] }, null],
+    ['UID 줄이 없음', { stat: [alive], environ: [denied], status: ['Name:\tx\n'] }, null],
+    ['같은 UID로 본 뒤 stat을 못 읽음', { stat: [alive, many], environ: [denied], status: [uid(me)] }, null],
+    ['stat이 잘림', { stat: [`${pid} (x) R`], environ: [denied], status: [uid(me)] }, null],
+    ['stat을 한 번 못 읽은 뒤 사라짐', { stat: [many, { code: 'ENOENT' }] }, 0],
+    ['stat을 읽는 사이 사라짐', { stat: [{ code: 'ESRCH' }] }, 0],
+    ['UID를 읽는 사이 사라짐', { stat: [alive], environ: [denied], status: [{ code: 'ESRCH' }] }, 0],
+    ['남의 프로세스', { stat: [alive], environ: [denied], status: [uid(me + 1)] }, 0],
+    ['hidepid=1의 남의 프로세스', { stat: [{ code: 'EPERM' }], dir: [me + 1] }, 0],
+    ['hidepid=1의 같은 UID', { stat: [{ code: 'EPERM' }], dir: [me] }, null],
+  ];
+  for (const [name, answers, expected] of cases) {
+    await withProc(() => pid, answers, async proc => {
+      assert.equal(await new ProcessGroupLauncher(['/bin/false'], { proc }).survivors(randomUUID()), expected, name);
+    });
+  }
+});
+test('SEC-02 소멸 확인: 띄운 직후 시작 시각을 못 읽었어도 살아 있는 그룹을 재사용된 번호로 보지 않는다', async () => {
+  const job = randomUUID();
+  let pid = 0;
+  const stat: ProcAnswer[] = [{ code: 'EMFILE' }];
+  await withProc(() => pid, { stat, environ: [''], uptime: ['5.00 1.00'] }, async proc => {
+    const launcher = new ProcessGroupLauncher(['/bin/sh', '-c', 'echo $$'], { proc });
+    await launcher.run({ job, args: [], cwd: '/', env: {}, stdin: '', limits: { lineBytes: 100, outputBytes: 100 } },
+      new AbortController().signal, line => { pid = Number(line); });
+    assert.ok(pid > 0);
+    stat.push(procStat(pid));
+    assert.equal(await launcher.survivors(job), 1);
+  });
 });
 // 옛 Codex 경로(ProcessGroupLauncher 기본값)의 한계만 기록한다. 비신뢰 코드가 도는 작업 레인은 이 방식을 쓰지 않고,
 // 같은 자식이 끝나는 회귀는 test/task-process-containment.test.ts의 envclear 사례다.
