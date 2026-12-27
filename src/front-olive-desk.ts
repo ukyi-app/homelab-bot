@@ -5,8 +5,8 @@
 import { contextBytes, gatherContext } from './front-context.js';
 import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
-import type { InputSource } from './front-input-jobs.js';
-import { FrontRawBytesError } from './front-raw-bytes.js';
+import type { InputJob, InputSource } from './front-input-jobs.js';
+import { FrontRawBytesError, frontRawRequest } from './front-raw-bytes.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
@@ -87,6 +87,20 @@ export class FrontOliveDesk {
   // 원문 조회 응답기(front-source-responder.ts)가 읽을 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
   // 같은 보관소 인스턴스라 읽기는 쓰기·정리·잊기와 한 줄로 차례로 돈다.
   source(): Pick<FrontRawPort, 'read'> | null { return this.store && this.#ready ? this.store : null; }
+
+  // 그 입력에 관리자가 새로 쓴 말. gone은 만료됐거나 잊은 것이고, unready는 지금 읽을 수 없는 것이라 다시 물어도 된다. 취소와 정지는 부르는 쪽이 본다.
+  async request(input: Pick<InputJob, 'sourceRef' | 'sourceDigest' | 'expiresAt'>): Promise<{ state: 'text'; text: string } | { state: 'gone' | 'unready' }> {
+    const record = await this.source()?.read(input.sourceRef);
+    if (record === undefined) return { state: 'unready' };
+    if (record === null) return { state: 'gone' };
+    try {
+      if (this.now() >= Math.min(input.expiresAt, record.expiresAt)) return { state: 'gone' };
+      const text = record.digest === input.sourceDigest ? frontRawRequest(record.bytes) : null;
+      // 적어 둔 지문과 다르거나 읽히지 않는 파일은 손상이다. 없는 것으로 확정하지 않는다.
+      if (text === null) throw new Error('front_raw_record_mismatch');
+      return { state: 'text', text };
+    } finally { record.bytes.fill(0); }
+  }
 
   // 받은 말 하나를 감독 입력으로 배정한다. 같은 메시지가 이미 배정됐으면 그 행을 그대로 쓴다(새 원문·새 job_id 없음).
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.

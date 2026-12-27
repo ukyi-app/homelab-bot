@@ -53,3 +53,12 @@ export function frontRawBytes(message: FrontRawMessage): Buffer {
   if (bytes.length > FRONT_RAW_BYTES_MAX) throw new FrontRawBytesError('too_large');
   return bytes;
 }
+
+// 보관한 바이트에서 관리자가 새로 쓴 말만 꺼낸다. 인용과 기록은 남의 글이거나 앞의 말이라 부탁으로 읽지 않는다. 꼴이 틀리면 null이다.
+export function frontRawRequest(bytes: Uint8Array): string | null {
+  let value: unknown;
+  // 오류의 글에는 원문 조각이 들어 있어 밖으로 내지 않는다.
+  try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { return null; }
+  const { v, request } = (value ?? {}) as { v?: unknown; request?: unknown };
+  return (v === 1 || v === 2) && typeof request === 'string' ? request : null;
+}

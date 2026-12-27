@@ -38,6 +38,7 @@ import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReplies } from './front-replies.js';
 import { FrontPublisher } from './front-publication.js';
+import { FrontReviewer } from './front-review.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -117,6 +118,17 @@ export function reviewPrecondition(config: Pick<PublisherConfig, 'reviewEnabled'
   const review = ReviewPolicySchema.safeParse(config.policy.review);
   if (!review.success || review.data.comparison === null) return { open: false, reason: 'policy_invalid' };
   return { open: true, app: config.githubReviewApp, review: review.data };
+}
+// 올리브의 PR 리뷰를 다는 게시기(front-review.ts)의 정적 조건. 하나라도 어긋나면 이 기능만 닫고, 후보는 꺼졌을 때처럼 받자마자 not_posted다.
+// 앱과 정책의 조건은 옛 자동 리뷰와 같고 스위치만 다르다.
+export type FrontReviewPrecondition = { open: true; app: GitHubAppCredentials } | { open: false; reason: Extract<ReviewPrecondition, { open: false }>['reason'] | 'raw_missing' | 'publish_missing' };
+export function frontReviewPrecondition(config: Pick<PublisherConfig, 'frontReview' | 'frontRaw' | 'githubReviewApp' | 'policy'>): FrontReviewPrecondition {
+  const gate = reviewPrecondition({ reviewEnabled: config.frontReview === true, githubReviewApp: config.githubReviewApp, policy: config.policy });
+  if (!gate.open) return gate;
+  // 관리자가 적은 PR 링크를 보관한 원문에서 읽는다.
+  if (!config.frontRaw) return { open: false, reason: 'raw_missing' };
+  if (gate.review.publish === null) return { open: false, reason: 'publish_missing' };
+  return { open: true, app: gate.app };
 }
 // 작업 레인의 정적 조건. 하나라도 어긋나면 작업 레인만 닫고 대화·리뷰는 그대로 뜬다. 정책 변경은 재시작으로만 반영된다.
 export type TaskPrecondition = { open: true; workerUrl: string } | { open: false; reason: TaskGateClosedReason };
@@ -248,8 +260,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // 감독의 원문 조회에 답하는 처리기. 접수대가 있을 때만(링크를 켰을 때만) 만들고, 접수대의 보관소가 준비되지 않았으면 답하지 않는다.
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log })
     : undefined;
+  const frontReview = frontReviewPrecondition(config);
+  if (config.frontReview) log('front_review_gate', frontReview.open ? { state: 'open' } : { state: 'closed', reason: frontReview.reason });
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
-  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true }) : undefined;
+  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
@@ -774,12 +788,15 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
     const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, approval: approvals }) : undefined;
     if (publications) loop('front_publication', () => publications.step(), false);
+    // 올리브의 PR 리뷰를 리뷰 App으로 다는 게시기. 꺼졌거나 조건이 모자라면 만들지 않는다.
+    const reviews = frontReview.open && desk ? new FrontReviewer({ db: deps.db, link: oliveLink, gate, store, desk, app: frontReview.app, now, log, send }) : undefined;
+    if (reviews) loop('front_review', () => reviews.step(), false);
     // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036의 표를 읽지 않는다).
     if (config.alertDiagnose && desk) {
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + (publications?.metrics() ?? ''));
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? ''));
     oliveLink.start();
     desk?.start();
   }

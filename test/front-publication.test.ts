@@ -520,6 +520,19 @@ test('overlap-revived: 선점이 끝난 사이 다른 행이 PR을 만들고 확
   }
 });
 
+test('같은 스레드에서 리뷰를 단 PR이 열려 있어도 변경은 새 PR로 만든다', async () => {
+  const s = await setup();
+  const review = await s.ask(bundleOf(s.base, CHANGES));
+  const pull = s.github.addPull({ state: 'open', head: { ref: 'feature', sha: s.base.sha, repo: { id: REPO.id } }, base: { ref: 'main', repo: { id: REPO.id } } });
+  await s.db.query('INSERT INTO front_reviews(job_id, next_attempt_at) VALUES ($1, 0)', [review.job.job_id]);
+  await s.db.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'posted', settled_at = $2, publish_repo = $3, pr_number = $4 WHERE job_id = $1", [review.job.job_id, s.clock.t, REPO.id, pull.number]);
+  s.clock.t += 1_000;
+  const x = await s.ask(bundleOf(s.base, [CHANGES[0]!]));
+  await s.step();
+  const row = await s.row(x.job.job_id);
+  assert.deepEqual([row.outcome, row.pr_number === pull.number, s.github.pulls.length], ['posted', false, 2]);
+});
+
 test('같은 스레드의 열린 PR은 오래된 것까지 찾는다', async () => {
   const s = await setup();
   const first = await s.ask(bundleOf(s.base, CHANGES));

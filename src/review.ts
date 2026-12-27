@@ -912,7 +912,7 @@ const SEVERITY = ['P0', 'P1', 'P2', 'P3'];
 // 모델 문장이 사람·팀을 멘션하거나 HTML 주석으로 대조 marker를 흉내 내지 못하게 한다.
 const inert = (value: string) => value.replace(/@(?=[A-Za-z0-9_-])/g, '@\u200b').replace(/<!--/g, '&lt;!--');
 // 파일 경로도 PR 작성자가 정한 자료다. 코드 칸을 깨거나 줄을 바꾸지 못하게 한다.
-const code = (value: string) => `\`${inert(value.replace(/[`\r\n]/g, '?'))}\``;
+export const code = (value: string) => `\`${inert(value.replace(/[`\r\n]/g, '?'))}\``;
 // F-8: 공개 표식에는 시도 키(작업 UUID·시도)가 아니라 그 추적 ID만 싣는다. 같은 키면 같은 ID라 회수 대조가 그대로 된다.
 export const reviewMarker = (key: string) => `<!-- homelab-bot-review:${publicTraceId('review', key)} -->`;
 // 추적 ID 전에 게시한 리뷰의 표식. 회수 대조에서 읽기만 한다(새로 게시하는 글에는 쓰지 않는다).
@@ -923,7 +923,7 @@ async function recordReviewTrace(tx: Database, job: string, attempt: number, key
 }
 // 모델 칸 하나를 문단 안의 문장 하나로 만든다. 빈 줄이 문단을 끊지 못하게 줄바꿈을 공백으로 접고,
 // 문장 끝 없이 끝난 칸(v1 지시문으로 저장된 결과의 "…일 때" 같은 조각)에는 마침표를 붙인다.
-const sentence = (value: string) => {
+export const sentence = (value: string) => {
   const flat = value.replace(/\s*[\r\n]+\s*/g, ' ').trim();
   return /[\p{L}\p{N}]$/u.test(flat) ? `${flat}.` : flat;
 };

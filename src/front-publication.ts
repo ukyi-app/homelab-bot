@@ -15,26 +15,22 @@ import { compilePathPolicy, gitCommitSha, isCiPath, isProtectedPath, pathAllowed
 import type { BaseLeaf, ChangeRepositoryPolicy } from './change-policy.js';
 import { PublicReceipts, neutralizePublicText, publicTraceId, pullCarries, scanPublicPayload } from './change-publication.js';
 import { changeRepositoryPolicies } from './change-runtime.js';
-import { Denied, PolicyUnavailable } from './contracts.js';
+import { PolicyUnavailable } from './contracts.js';
 import { CommitWithdrawn } from './database.js';
 import type { Database } from './database.js';
 import { APPROVAL, cardEnded } from './front-approval.js';
 import type { ApprovalCandidate, CardEnd, CardOpened, CardStanding, FrontApprovals } from './front-approval.js';
-import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
+import { CandidateReader, LOST, candidateActor, candidateInput } from './front-candidate.js';
+import { inputById, inputScope } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { BundleRejected, applyBundle, readBundle, wellFormed } from './front-publication-bundle.js';
 import type { ChangeBundle } from './front-publication-bundle.js';
-import { FetchBudget, REPLY_SENDER_PERIODS } from './front-reply-sender.js';
 import type { ReplyChannel } from './front-reply-sender.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { PublicationStopped, WriterReadError, createGitHubWriter, policyWriterRepositories } from './github-writer.js';
 import type { ChangePreflightPort, GitHubWriterPort } from './github-writer.js';
 import type { Log } from './log.js';
-import { assembleCandidate } from './olive-control-candidates.js';
-import type { CandidateFetchOutcome } from './olive-control-candidates.js';
-import { CANDIDATE_MAX_CHUNKS } from './olive-control-limits.js';
 import type { PolicyGate } from './policy.js';
-import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { Store } from './store.js';
 
 // 올리브가 PR을 올릴 수 있는 저장소. 번호와 이름이 정책의 변경 저장소와도 같아야 한다. 넓히려면 여기와 정책, 쓰기 App의 설치를 함께 바꾼다.
@@ -49,8 +45,6 @@ const RENEW_MS = 30_000;
 const PERMIT_MS = 3_000;
 // PR 요청의 답을 잃은 뒤 "PR이 없다"는 조회를 믿을 때까지. 요청의 시한이 30초라 그 뒤에 GitHub이 처리를 마치고도 남는다.
 export const PULL_SETTLE_MS = 10 * 60_000;
-// 받다 만 묶음을 메모리에 두는 수. 하나가 1MiB까지다.
-const PARTIALS_MAX = 4;
 
 // ---- 스레드에 내는 글 ----
 
@@ -109,9 +103,6 @@ type Step =
 type Defer = Extract<Step, { kind: 'defer' }>;
 const refuse = (code: PublicationRefusal, extra: { pull?: Pull; detail?: string } = {}): Step => ({ kind: 'refuse', code, ...extra });
 const defer = (reason: string, extra: Omit<Defer, 'kind' | 'reason'> = {}): Step => ({ kind: 'defer', reason, ...extra });
-// 선점이 끝났다. 더 쓰지 않는다. 다른 시도가 이 행을 맡았으면 결과도 적지 않는다(#finish가 시도 번호로 가른다).
-const LOST = defer('claim_lost');
-
 // 보호 경로를 건드리는 후보의 확인 카드와 승인. 스위치가 둘 다 켜졌을 때만 준다. 함정: 여기로 여는 것은 보호 경로뿐이다. 정책이 금지한 경로와 .github는 승인해도
 // 열리지 않는다(#attempt, github-writer.ts의 barred).
 export type ProtectedApproval = Pick<FrontApprovals, 'standings' | 'standing' | 'open' | 'look' | 'spend' | 'end'>;
@@ -158,8 +149,8 @@ const jobOf = (row: Record<string, unknown>): OpenJob => ({
 });
 
 // front_input_jobs i가 지금 부탁과 같은 일인가. 경보도 사람의 부탁도 일 하나가 스레드 하나다. 채널과 DM은 여러 일이 섞이므로 같은 입력만 본다.
-// $at은 지금 부탁의 채널, 그 다음은 입력 ID다.
-const SAME_WORK = (at: number) => `(i.channel_id = $${at} AND (i.scope_kind = 'thread' OR i.job_id = $${at + 1}))`;
+// $at은 지금 부탁의 채널, 그 다음은 입력 ID다. 리뷰를 단 행(front_reviews)의 번호는 사람이 준 PR이지 이 일로 만든 PR이 아니다.
+const SAME_WORK = (at: number) => `(i.channel_id = $${at} AND (i.scope_kind = 'thread' OR i.job_id = $${at + 1}) AND NOT EXISTS (SELECT 1 FROM front_reviews v WHERE v.job_id = o.job_id))`;
 
 // 무작위 값 대신 지문에서 뽑아 같은 후보는 늘 같은 이름이다.
 export const publicationBranch = (digest: string): string => newChangeBranchName(undefined, () => publicTraceId('change', `olive:${digest}`).slice(1));
@@ -208,13 +199,12 @@ export class FrontPublisher {
   readonly #receipts = new PublicReceipts();
   readonly #writer: GitHubWriterPort;
   readonly #preflight: ChangePreflightPort;
-  readonly #budget = new FetchBudget(REPLY_SENDER_PERIODS.fetchWindowMs, REPLY_SENDER_PERIODS.fetchBudget);
-  // 받다 만 묶음. 답을 잃거나 조회 예산이 떨어지면 받은 조각을 두고 그 위치부터 잇는다. 연결이 바뀌면 버리고 새 연결에 처음부터 다시 묻는다.
-  readonly #partials = new Map<string, { connection: number; offset: number; outcomes: CandidateFetchOutcome[] }>();
+  readonly #candidates: CandidateReader;
   #active: Active | null = null;
   readonly #counts = new Map<string, number>();
 
   constructor(private readonly ports: PublisherPorts) {
+    this.#candidates = new CandidateReader(ports.now);
     this.#repositories = ports.repositories ?? PUBLICATION_REPOSITORIES;
     const policies = changeRepositoryPolicies(ports.gate);
     // 운영에서 실제 쓰기를 확인한 저장소(writerAccepted)만 연다.
@@ -319,12 +309,12 @@ export class FrontPublisher {
   async #attempt(active: Active): Promise<Step> {
     const { job, channel } = active;
     const { db } = this.ports;
-    const input = await this.#gates(db, job, channel);
+    const input = await candidateInput(db, job, channel);
     if ('kind' in input) return input;
-    const denied = await this.#authorized(input);
+    const denied = await candidateActor(this.ports.gate, input);
     if (denied) return denied;
     active.input = input;
-    const fetched = await this.#fetch(active);
+    const fetched = await this.#candidates.read(job.digest, channel, () => this.#renewed(active));
     if ('kind' in fetched) return fetched;
 
     const bundle = readBundle(fetched.bytes, this.#repositories);
@@ -423,34 +413,6 @@ export class FrontPublisher {
     return null;
   }
 
-  // 지금 이 부탁으로 써도 되는가. 지나면 그 입력이다. lock이면 트랜잭션 안에서 읽는 근거를 잠근다: 취소(외래 키로 입력 행을 잠근다)와 입력의
-  // 끝, 정지와 풀기, 실행 세대의 올림이 이 확인의 앞이나 뒤 한쪽에만 커밋된다.
-  async #gates(db: Pick<Database, 'query'>, job: OpenJob, channel: ReplyChannel, lock = false): Promise<InputJob | Step> {
-    if (!channel.open()) return defer('disconnected');
-    if (lock) {
-      await db.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [job.inputJobId]);
-      await db.query('LOCK TABLE front_stop_ledger IN SHARE MODE');
-      await db.query('SELECT 1 FROM front_execution_generation FOR SHARE');
-    }
-    const input = await inputById(db, job.inputJobId);
-    if (input === null) return defer('gate_unreadable');
-    if (input === undefined) return refuse('unknown_input');
-    if (input.state === 'confirmed' && input.outcome !== 'queued') return refuse('input_refused');
-    if (await inputWithdrawn(db, input.jobId)) return refuse('input_withdrawn');
-    if (input.state === 'open') return defer('acceptance_unknown');
-    const ledger = await readStopLedger(db);
-    if (ledger.state === 'unreadable') return defer('gate_unreadable');
-    if (!intakeOpen(ledger)) return refuse('intake_closed');
-    if ((ledger.state === 'absent' ? 0 : ledger.generation) !== job.stopGeneration) return refuse('generation_mismatch');
-    const known = [await knownExecutionGeneration(db), channel.execution()].flatMap(value => value.known ? [value.current] : []);
-    if (!known.length) return defer('gate_unreadable');
-    if (Math.max(...known) !== job.executionGeneration) return refuse('generation_mismatch');
-    return input;
-  }
-  async #authorized(input: InputJob): Promise<Step | null> {
-    try { await this.ports.gate.authorize(input.actorId, inputScope(input)); return null; } catch (error) { return error instanceof Denied ? refuse('denied') : defer('gate_unreadable'); }
-  }
-
   // ---- 쓰기 직전의 허가 ----
 
   // writer가 모든 GitHub 쓰기의 바로 앞(토큰을 받은 뒤)에서 부른다. 던지면 보내지 않는다.
@@ -459,7 +421,7 @@ export class FrontPublisher {
     if (!active?.input) throw new PublicationStopped();
     try {
       // 정책은 파일이나 네트워크에서 읽으므로 잠금을 잡기 전에 본다. 거부된 사람은 트랜잭션 안에서 다시 본다.
-      active.stopped = await this.#authorized(active.input) ?? await this.#permit(active) ?? undefined;
+      active.stopped = await candidateActor(this.ports.gate, active.input) ?? await this.#permit(active) ?? undefined;
     } catch (error) {
       active.stopped = defer(error instanceof CommitWithdrawn ? 'disconnected' : 'gate_unreadable');
     }
@@ -480,7 +442,7 @@ export class FrontPublisher {
         [job.jobId, job.attempt, now + LEASE_MS, now])).rows.length === 1;
       if (!mine) return LOST;
       if (now >= until) return refuse('expired');
-      const gate = await this.#gates(tx, job, channel, true);
+      const gate = await candidateInput(tx, job, channel, true);
       if ('kind' in gate) return gate;
       if ((await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [gate.actorId])).rows.length) return refuse('denied');
       const barred = approved ? await this.#unapproved(tx, job, approved.candidate) : null;
@@ -606,37 +568,6 @@ export class FrontPublisher {
     return null;
   }
 
-  // ---- 내용 받기 ----
-
-  async #fetch(active: Active): Promise<{ bytes: Uint8Array } | Step> {
-    const { job: { digest }, channel } = active;
-    const kept = this.#partials.get(digest);
-    this.#partials.delete(digest);
-    const resumed = kept?.connection === channel.id ? kept : undefined;
-    const outcomes: CandidateFetchOutcome[] = resumed?.outcomes ?? [];
-    let offset = resumed?.offset ?? 0;
-    const keep = () => {
-      if (this.#partials.size >= PARTIALS_MAX) this.#partials.delete(this.#partials.keys().next().value!);
-      this.#partials.set(digest, { connection: channel.id, offset, outcomes });
-    };
-    while (outcomes.length < CANDIDATE_MAX_CHUNKS) {
-      const spent = this.#budget.take(channel.id, this.ports.now());
-      if (spent !== true) { keep(); return defer('fetch_budget', { until: spent }); }
-      const outcome = await channel.fetch(digest, offset);
-      if (!outcome.answered) { keep(); return defer('fetch_unknown', { detail: outcome.cause }); }
-      outcomes.push(outcome);
-      if (!await this.#renewed(active)) return LOST;
-      const { piece } = outcome.reply;
-      if (piece?.state !== 'chunk' || typeof piece.total !== 'number' || typeof piece.chunk_b64url !== 'string') break;
-      offset += Math.floor((piece.chunk_b64url.length * 3) / 4);
-      if (offset >= piece.total) break;
-    }
-    const assembly = assembleCandidate(digest, outcomes);
-    if (assembly.kind === 'complete') return { bytes: assembly.bytes };
-    if (assembly.kind === 'unknown') return defer('fetch_unknown', { detail: assembly.cause });
-    return assembly.kind === 'unavailable' ? refuse('candidate_unavailable') : refuse('candidate_rejected', { detail: assembly.fault });
-  }
-
   // ---- 끝내기 ----
 
   // 기한이 지났고 PR 요청을 시작한 적이 없다. 이 행이 만든 PR은 없다. 같은 후보의 다른 행이 만든 PR이 있으면 그 번호로 답한다.
@@ -669,7 +600,7 @@ export class FrontPublisher {
     });
     // 선점을 잃은 시도의 결과는 적지 않는다. 이 시도가 PR을 만들었어도 시작이 적혀 있어 다음 시도가 찾는다.
     if (!written) { this.ports.log('olive_publication_claim_lost', { job: job.jobId, result: step.kind }); return; }
-    if (step.kind !== 'defer') this.#partials.delete(job.digest);
+    if (step.kind !== 'defer') this.#candidates.forget(job.digest);
     const key = `${step.kind}|${reason}`;
     this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
     this.ports.log(`olive_publication_${step.kind}`, { job: job.jobId, ...(reason ? { reason } : {}), ...('detail' in step && step.detail ? { detail: step.detail } : {}),
