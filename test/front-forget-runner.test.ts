@@ -16,7 +16,10 @@ import type { ForgetPorts } from '../src/front-forget-runner.js';
 import { openForgets, recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob } from '../src/front-input-jobs.js';
+import { FrontHistory, HISTORY_TEXT } from '../src/front-history.js';
+import type { HistoryPorts } from '../src/front-history.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
+import { FrontSourceResponder } from '../src/front-source-responder.js';
 import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_MARKER_FORMAT, FRONT_RAW_MARKER_VERSION, FRONT_RAW_REF, FRONT_RAW_RETENTION_MS, FrontRawStore } from '../src/front-raw-store.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
@@ -106,7 +109,7 @@ const backup = async (bed: Bed, input: InputJob) => {
   return async (roles: readonly ('primary' | 'copy')[] = ['primary', 'copy']) => { for (const role of roles) await cp(join(bed.root, `${role}-${id}`), join(bed.dirs[role], id), { preserveTimestamps: true }); };
 };
 // 끝 알림을 조립하는 쪽처럼 받은 트랜잭션으로 발송함에 넣는다.
-const noticing = (db: Database): Partial<ForgetPorts> => ({ db, finished: (tx, id) => new Store(db, () => NOW).enqueue({ key: `notice:${id}`, actor: OWNER, scope: chat, revision: 'at-send',
+const noticing = (db: Database): Partial<ForgetPorts> => ({ db, finished: async (tx, id) => void await new Store(db, () => NOW).enqueue({ key: `notice:${id}`, actor: OWNER, scope: chat, revision: 'at-send',
   payload: { kind: 'message', channel: 'fixture-chat', content: '잊었어요.', classification: 'safe_summary' } }, tx) });
 const outbox = async (db: Database) => (await db.query<{ key: string; state: string }>("SELECT idempotency_key AS key, state FROM outbox ORDER BY created_at, id")).rows;
 
@@ -482,6 +485,56 @@ test('원장 다시 적용: 잊기 표가 비어도 원장만으로 지운다. �
   assert.deepEqual(bed.finished, []);
   bed.faults.read = 'EIO';
   await assert.rejects(runner.reapply(), { reason: 'io' });
+});
+
+test('복원: 켠 봇은 원장을 다시 적용할 때까지 뜨기 전에 받은 말을 앞말로도 감독에도 내주지 않는다. 뜬 뒤의 말은 내주고, 못 지운 것이 남아 있으면 계속 내주지 않는다', async () => {
+  const bed = await setup();
+  // 잊은 뒤에 DB와 두 폴더를 잊기 전으로 되돌렸다. 근거는 원장에만 있다.
+  const forgotten = await bed.say();
+  const kept = await bed.say();
+  await bed.ledger.append(entryOf(forgotten));
+  bed.clock.t += 60_000;
+  bed.desk.attach({ agreed: () => true, kickInputs: () => {} });
+  bed.desk.start();
+  for (let i = 0; i < 400 && !bed.desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  const runner = bed.runner();
+  bed.desk.attachForgets(() => runner.ready());
+  const fresh = await bed.say();
+  const message = (input: InputJob, content: string) => [input.messageId, { authorId: OWNER, person: true, own: false, content }] as const;
+  const history = (over: Partial<HistoryPorts> = {}) => new FrontHistory({ db: bed.db, gate: { current: async () => ({ services: [] }) as never }, reader: { pickMessages: async (_channel, _before, wanted) => ({ count: 1, oldest: '1',
+    messages: new Map([message(forgotten, '비밀 이야기'), message(kept, '남은 이야기'), message(fresh, '새 이야기')].filter(([id]) => wanted.has(id))) }) },
+    raw: () => bed.desk.source(), agreedSince: () => null, limits: { discordPauseUntil: async () => 0, recordRateLimit: async () => {} }, replies: false, now: () => bed.clock.t, log: () => {}, ...over });
+  const attached = async (over: Partial<HistoryPorts> = {}) => ((await history(over).source({ id: '9999999', actor: OWNER, scope: chat }).read(new AbortController().signal)) as { text: string }).text;
+  const fetched = async (input: InputJob) => {
+    const pieces: string[] = [];
+    const responder = new FrontSourceResponder({ db: bed.db, gate: { authorize: async () => ({}) as never }, conversation: async () => undefined, raw: createdAt => bed.desk.source(createdAt), now: () => bed.clock.t, log: () => {} });
+    await responder.respond({ input_job_id: input.jobId, source_ref: input.sourceRef, source_digest: input.sourceDigest, offset: 0 } as never, 'x', { closed: () => false, agreed: () => true, reply: body => { pieces.push((body.piece as { state: string }).state); return true; } });
+    return pieces;
+  };
+  const seen = async () => [await attached(), await fetched(forgotten), await fetched(kept), await fetched(fresh)];
+  const unread = `${HISTORY_TEXT.head}\n${HISTORY_TEXT.unread}`;
+  const closed = [unread, [], [], ['chunk']];
+  assert.deepEqual(await seen(), closed);
+  // 원장을 읽지 못하면 계속 닫혀 있다.
+  bed.faults.read = 'EIO';
+  await assert.rejects(runner.reapply());
+  assert.deepEqual(await seen(), closed);
+  bed.faults.read = undefined;
+  bed.copyDisk.stuck = true;
+  assert.equal((await runner.reapply()).left, 1);
+  assert.deepEqual(await seen(), closed);
+  bed.copyDisk.stuck = false;
+  await runner.tick();
+  const [text, ...answers] = await seen();
+  assert.deepEqual(answers, [['unavailable'], ['chunk'], ['chunk']]);
+  assert.match(String(text), /남은 이야기[^]*새 이야기/);
+  assert.doesNotMatch(String(text), /비밀/);
+  // 앞말을 읽는 동안 끝난 잊기: 행을 읽기 전에 물은 답을 쓴다.
+  const channels: string[] = [];
+  let busy = true;
+  assert.equal(await attached({ raw: channel => { channels.push(channel); return busy ? null : bed.desk.source(); }, db: { query: async (sql, params) => { const rows = await bed.db.query(sql, params); if (sql.includes('source_ref')) busy = false; return rows as never; } } }), unread);
+  assert.deepEqual([channels, busy], [[chat.channel], false]);
+  await bed.desk.stop();
 });
 
 test('폴더에는 표식과 하한과 잊지 않은 말의 원문만 남는다', async () => {

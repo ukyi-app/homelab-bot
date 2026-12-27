@@ -55,8 +55,8 @@ export interface HistoryPorts {
   db: Pick<Database, 'query'>;
   gate: Pick<PolicyGate, 'current'>;
   reader: Pick<DiscordProtocol, 'pickMessages'>;
-  // 준비된 원문 보관소. 원문이 남아 있는지만 본다(잊은 말은 원문이 없다). 준비되지 않았으면 null이다.
-  raw: () => { read(ref: string): Promise<object | null> } | null;
+  // 준비된 원문 보관소. 원문이 남아 있는지만 본다(잊은 말은 원문이 없다). 준비되지 않았거나 그 채널에서 잊는 중이면 null이고, 그때는 앞말을 붙이지 않는다.
+  raw: (channelId: string) => { read(ref: string): Promise<object | null> } | null;
   // 지금 감독 연결이 인사를 마친 때. 연결이 없으면 null이다.
   agreedSince: () => number | null;
   limits: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
@@ -210,6 +210,8 @@ export class FrontHistory {
   // 나이는 created_at(실제로 받은 때)으로 잰다. received_at은 붙인 앞말에 맞춰 당겨졌을 수 있다.
   async #said(request: Request, signal: AbortSignal): Promise<{ said: Said[]; dropped: boolean }> {
     if (!isId(request.id)) throw new HistoryUnread({ reason: 'message_id' });
+    // 행을 읽기 전에 묻는다. 읽은 뒤에 물으면 그 사이에 끝난 잊기를 놓쳐 잊은 말이 붙는다.
+    const raw = this.ports.raw(request.scope.channel);
     const rows = (await this.ports.db.query<{ job_id: string; message_id: string; source_ref: string; created_at: string; expires_at: string }>(
       'SELECT job_id, message_id, source_ref, created_at::text AS created_at, expires_at::text AS expires_at FROM front_input_jobs i'
       + " WHERE channel_id = $1 AND actor_id = $2 AND source = 'admin' AND message_id <> $3 AND outcome = 'queued'"
@@ -225,7 +227,6 @@ export class FrontHistory {
       if (!isId(row.message_id) || !older(row.message_id, request.id)) continue;
       // 원문이 자기 기한보다 먼저 만료된 말(앞말을 붙여 당겨진 것)은 그 사이 잊었는지 확인할 길이 없어 붙이지 않는다.
       if (Number(row.expires_at) <= now) { dropped = true; continue; }
-      const raw = this.ports.raw();
       if (!raw) throw new HistoryUnread({ reason: 'store_not_ready' });
       signal.throwIfAborted();
       // 잊은 말은 보관소에 원문이 없다. Discord에 글이 남아 있어도 붙이지 않는다.

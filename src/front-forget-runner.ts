@@ -77,6 +77,9 @@ export class FrontForgetRunner {
     });
   }
 
+  // 원장에 적힌 잊은 말의 원문이 모두 지워졌는가. 아니면 복원으로 돌아온 잊은 말을 DB의 행만으로는 알아보지 못한다.
+  ready(): boolean { return this.#loaded && this.#unapplied.size === 0; }
+
   #serial<T>(run: () => Promise<T>): Promise<T> {
     const result = this.#tail.then(run);
     this.#tail = result.catch(() => {});

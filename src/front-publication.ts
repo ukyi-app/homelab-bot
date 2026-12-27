@@ -123,6 +123,8 @@ export interface PublisherPorts {
   now: () => number;
   log: Log;
   approval?: ProtectedApproval;
+  // 잊기를 켰는가. 켰을 때만 잊은 말의 변경에 취소가 아니라 잊었다고 말한다.
+  forgets?: boolean;
   repositories?: ReadonlyMap<number, string>;
   send?: typeof fetch;
 }
@@ -597,7 +599,7 @@ export class FrontPublisher {
       if (done) await this.ports.approval?.end(tx, job.jobId);
       const text = step.kind === 'posted' ? step.text : PUBLICATION_REFUSALS[step.code];
       // 이름표는 취소와 잊기가 같고 관리자에게 하는 말만 가른다.
-      const said = text === 'withdrawn' && (await tx.query(`SELECT 1 WHERE ${forgottenSql('$1')}`, [job.inputJobId])).rows.length ? 'forgotten' : text;
+      const said = this.ports.forgets && text === 'withdrawn' && (await tx.query(`SELECT 1 WHERE ${forgottenSql('$1')}`, [job.inputJobId])).rows.length ? 'forgotten' : text;
       if (done && said !== null) await this.#say(tx, job, said, `front-publication:${job.jobId}`, step.pull);
       return done;
     });

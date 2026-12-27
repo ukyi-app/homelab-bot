@@ -303,7 +303,7 @@ test('사본: 먼저 저장을 시작한 사본은 잊기가 그 커밋을 기�
 test('사본: 함께 고른 두 말 가운데 뒤엣것이 사본으로 먼저 적혀도, 그 말을 붙인 늦은 사본까지 잊는다', { skip }, async () => {
   const a = await say();
   const b = await say({ copies: [[a, false]] });
-  const pick = (input: InputJob) => forgetTarget(db, { channelId: thread.channel, actorId: f.policy.owner, messageId: input.messageId }, f.now());
+  const pick = (input: InputJob) => forgetTarget(db, { channelId: thread.channel, actorId: f.policy.owner, messageId: input.messageId });
   assert.deepEqual((await Promise.all([pick(a), pick(b)])).map(target => target.kind), ['input', 'input']);
   const both = await whileForgetting(a, () => forget(b));
   assert.deepEqual([both.order, both.result], ['waits', { recorded: 0, already: 1 }]);

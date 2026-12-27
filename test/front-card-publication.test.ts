@@ -21,13 +21,13 @@ import { dropDatabase } from './drop-database.js';
 const guarded = (content = '새 지침\n'): Change[] => [{ path: 'AGENTS.md', content }, { path: 'src/a.ts', content: 'export const a = 3;\n' }];
 const TREES = /^POST .*\/git\/(blobs|trees)$/;
 
-async function start(options: { database?: Database } = {}) {
+async function start(options: { database?: Database; forgets?: boolean } = {}) {
   const discord = { fail: false, removed: new Set<string>(), messageStands: async (_channel: string, id: string) => {
     if (discord.fail) throw new DiscordRejected(403);
     return !discord.removed.has(id);
   } };
   let approvals!: FrontApprovals;
-  const s = await setup({ ...options, approval: ({ db, store, now, log }) => approvals = new FrontApprovals({ db, store, discord, now, log }) });
+  const s = await setup({ forgets: true, ...options, approval: ({ db, store, now, log }) => approvals = new FrontApprovals({ db, store, discord, now, log }) });
   const rest = new MockDiscord();
   rest.sendMessage = async (channel, body) => {
     const record = { id: nextMessageId(), channel, body };
@@ -127,6 +127,14 @@ test('PR 없이 끝나는 길: 거절, 만료, 늦은 승인, 지워진 카드, 
   // 남은 카드가 없어 뒤에 온 "올려"는 아무것도 하지 않는다.
   assert.equal((await s.states()).some(state => state === 'waiting' || state === 'approved'), false);
   assert.equal(await s.say('올려'), null);
+});
+
+test('PR 없이 끝나는 길: 잊기를 끈 봇은 잊은 말의 카드도 취소라고 말한다', async () => {
+  const s = await start({ forgets: false });
+  const x = await s.propose();
+  await recordForget(s.db, { inputJobId: x.input.jobId, requestMessageId: nextMessageId() }, s.clock.t);
+  await s.step();
+  assert.deepEqual([(await s.row(x.id)).refusal, await s.said(), s.github.mutations()], ['card_withdrawn', [PUBLICATION_TEXT.withdrawn], []]);
 });
 
 test('바뀐 후보: 새 카드가 앞 카드와 그 승인을 무효로 하고, 옛 승인으로는 아무것도 올라가지 않는다. 같은 내용은 다시 묻지 않는다', async () => {

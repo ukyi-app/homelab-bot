@@ -269,6 +269,8 @@ export interface FrontApprovalPorts {
   discord: { messageStands(channel: string, message: string): Promise<boolean> };
   now: () => number;
   log: Log;
+  // 잊기를 켰는가. 켰을 때만 잊은 말의 카드에 취소가 아니라 잊었다고 답한다.
+  forgets?: boolean;
 }
 
 export class FrontApprovals {
@@ -398,7 +400,7 @@ export class FrontApprovals {
 
   async #apply(tx: Db, verdict: CardVerdict, seen: CardSeen | null, message: ApprovalMessage): Promise<{ result: string; cardJobId: string | null; content: string }> {
     const answer = async (result: Exclude<keyof typeof CARD_ANSWERS, 'forgotten'>, card?: ApprovalCard) => ({ result, cardJobId: card?.cardJobId ?? null,
-      content: CARD_ANSWERS[result === 'withdrawn' && card && await forgottenCard(tx, card.cardJobId) ? 'forgotten' : result] });
+      content: CARD_ANSWERS[this.ports.forgets && result === 'withdrawn' && card && await forgottenCard(tx, card.cardJobId) ? 'forgotten' : result] });
     // 처음 판정한 뒤 다른 처리가 그 카드를 끝냈다. 올라갔을 수도 있으므로 올리지 않았다고 말하지 않는다.
     if (verdict.kind === 'pass') return answer('settled');
     if (verdict.kind === 'decline') {

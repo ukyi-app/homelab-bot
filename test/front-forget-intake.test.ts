@@ -12,7 +12,7 @@ import { DiscordPublisher } from '../src/discord.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { FrontApprovals } from '../src/front-approval.js';
 import { CARD_ANSWERS } from '../src/front-approval-text.js';
-import { FORGET_ATTEMPTS, FORGET_RETRY_MS, FORGET_TEXT, FrontForgetIntake, recordedText } from '../src/front-forget-intake.js';
+import { FORGET_ATTEMPTS, FORGET_DEADLINE_MS, FORGET_TEXT, FrontForgetIntake, recordedText } from '../src/front-forget-intake.js';
 import type { ForgetIntakePorts } from '../src/front-forget-intake.js';
 import { FrontForgetRunner } from '../src/front-forget-runner.js';
 import { openForgets, recordForget } from '../src/front-forgets.js';
@@ -43,6 +43,7 @@ const elsewhere: Scope = { kind: 'channel', guild: GUILD, channel: 'fixture-noti
 type Say = Partial<EventInput>;
 
 async function open(options: { db?: Database; on?: boolean; ports?: Partial<ForgetIntakePorts> } = {}) {
+  const on = options.on !== false;
   let db = options.db;
   if (!db) { const local = await localDatabase(); opened.push(local.pg as PGlite); db = local.db; }
   const f = await fixture(db);
@@ -57,26 +58,29 @@ async function open(options: { db?: Database; on?: boolean; ports?: Partial<Forg
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   // 링크도 보관소도 없는 접수대다. 취소는 실제 것이고, 맡긴 말은 여기에 적힌다.
   const desk = new FrontOliveDesk(db, null, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
+  if (on) desk.attachForgets(() => true);
   const submitted: string[] = [];
   const olive = { submit: async (m: { request: string }) => { submitted.push(m.request); return 'unavailable' as const; }, cancel: desk.cancel.bind(desk), intake: () => 'open' as const };
   const calls = { kicks: 0, pauses: [] as number[] };
   const ports: ForgetIntakePorts = { db, store: f.store, now: f.now, log, kick: () => { calls.kicks++; }, pause: async ms => { calls.pauses.push(ms); }, ...options.ports };
   // 부를 때마다 새로 만든다. 다시 뜬 봇처럼 기억이 DB에만 있다.
   const forgets = () => new FrontForgetIntake(ports);
-  const approvals = new FrontApprovals({ db, store: f.store, discord: { messageStands: async () => true }, now: f.now, log });
-  const front = (on = options.on !== false) => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, approvals, on ? forgets() : undefined);
+  const approvals = new FrontApprovals({ db, store: f.store, discord: { messageStands: async () => true }, now: f.now, log, forgets: on });
+  const front = (intake = on ? forgets() : undefined) => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, approvals, intake);
+  // 말 입구는 잊기를 기다리지 않는다. 시험은 끝까지 기다린 결과로 견준다.
+  const receive = async (input: EventInput) => { const outcome = await front().receive(input); return outcome.outcome === 'forget' ? { ...outcome, result: await outcome.result } : outcome; };
   const message = (text: string, extra: Say = {}): EventInput => ({ id: nextId(), actor: OWNER, scope: chat, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...extra });
   const say = async (text: string, extra: Say = {}) => {
     const input = message(text, extra);
-    return { input, outcome: await front().receive(input) };
+    return { input, outcome: await receive(input) };
   };
   // 그 말에 답장으로 "잊어 줘".
   const forget = (target: string, extra: Say = {}) => say('잊어 줘', { reply: true, replyToMessage: target, ...extra });
   // 앞서 올리브에 맡긴 말 하나. outcome이 null이면 감독이 아직 확정하지 않았다.
-  const asked = async (o: { outcome?: InputOutcome | null; copies?: readonly InputJob[]; scope?: Scope; actor?: string; source?: InputSource } = {}): Promise<InputJob> => {
+  const asked = async (o: { outcome?: InputOutcome | null; copies?: readonly InputJob[]; withReply?: boolean; receivedAt?: number; scope?: Scope; actor?: string; source?: InputSource } = {}): Promise<InputJob> => {
     const messageId = nextId();
-    await insertInput(db, { messageId, scope: o.scope ?? chat, actorId: o.actor ?? OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0,
-      ...(o.source ? { source: o.source } : {}), context: (o.copies ?? []).map(copy => ({ inputJobId: copy.jobId, withReply: true })) }, f.now());
+    await insertInput(db, { messageId, scope: o.scope ?? chat, actorId: o.actor ?? OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: o.receivedAt ?? f.now(), stopGeneration: 0,
+      ...(o.source ? { source: o.source } : {}), context: (o.copies ?? []).map(copy => ({ inputJobId: copy.jobId, withReply: o.withReply ?? true })) }, f.now());
     if (o.outcome !== null) await settleJob(db, 'front_input_jobs', (await inputByMessage(db, messageId))!.jobId, o.outcome ?? 'queued', f.now());
     return (await inputByMessage(db, messageId))!;
   };
@@ -88,11 +92,11 @@ async function open(options: { db?: Database; on?: boolean; ports?: Partial<Forg
   const posts = () => f.rest.messages.map(m => [m.body.content.split('\n')[0], m.body.message_reference?.message_id]);
   // 원문과 원장은 늘 되는 실행기. 지우는 차례 자체는 front-forget-runner.test.ts가 본다.
   const entries: { memoryId: string; createdAt: number; deletedAt: number }[] = [];
-  const runner = () => new FrontForgetRunner({ db, now: f.now, log, raw: () => ({ forget: async () => true }), finished: (tx, id) => forgets().finished(tx, id),
+  const runner = (erase: (ref: string) => Promise<boolean> = async () => true) => new FrontForgetRunner({ db, now: f.now, log, raw: () => ({ forget: erase }), finished: (tx, id) => forgets().finished(tx, id),
     ledger: { append: async entry => { entries.push(entry); }, has: async id => entries.some(entry => entry.memoryId === id), entries: async () => entries } });
   // 감독이 열린 잊기에 모두 답했다.
   const settle = async () => { for (const job of await openForgets(db)) await settleJob(db, 'front_input_forgets', job.jobId, 'recorded', f.now()); };
-  return { db, f, front, say, message, forget, asked, marks, outbox, answer, deliver, posts, runner, settle, submitted, calls, logs, forgets, approvals, nextId };
+  return { db, f, front, receive, say, message, forget, asked, marks, outbox, answer, deliver, posts, runner, settle, submitted, calls, logs, forgets, approvals, nextId };
 }
 const heard = (result: string, request = '잊어 줘', quoted: string[] = []) => ({ outcome: 'forget', result, request, quoted });
 
@@ -115,7 +119,11 @@ test('꼴: 멘션은 글 어디에 끼어도 낱말 하나로 떼고, 인용 줄
   assert.deepEqual(await h.marks(), {});
   assert.deepEqual((await h.say('이 말은 잊어도 되는지 봐 줘', reply)).outcome.outcome, 'unavailable');
   assert.deepEqual([h.submitted, await h.marks()], [['이 말은 잊어도 되는지 봐 줘'], {}]);
-  assert.deepEqual((await h.say('> 옮긴 줄\n잊어 줘', reply)).outcome, heard('recorded', '잊어 줘', ['옮긴 줄']));
+  // 화면에 보이는 줄이 부정이면, 멘션을 먼저 떼어 그 줄이 인용으로 빠지더라도 잊지 않는다.
+  const visible = [`잊어 줘\n<@${BOT}> >>> 예시\n실제로는 지우지 마`, `잊어 줘\n<@!${BOT}> > 지우지 마`, `<@${BOT}> 잊어 줘\n>지우지 마`];
+  for (const text of visible) assert.equal((await h.say('', { text, ...reply })).outcome.outcome, 'unavailable', text);
+  assert.deepEqual([h.submitted.length, await h.marks()], [1 + visible.length, {}]);
+  assert.deepEqual((await h.say('', { text: `> 옮긴 줄\n<@${BOT}> 잊어 줘`, ...reply })).outcome, heard('recorded', '잊어 줘', ['옮긴 줄']));
   assert.deepEqual(await h.marks(), { [target.jobId]: 'asked' });
   // 채널에서 부르지 않은 글은 전처럼 읽지 않는다.
   assert.equal((await h.say('', { text: '잊어 줘', mention: false, ...reply })).outcome.outcome, 'ignored');
@@ -157,7 +165,7 @@ test('사본: 그 말을 붙인 뒤의 말도 함께 잊고 그 수를 말한다
   assert.equal((await h.marks())[later.jobId], 'asked');
 });
 
-test('적을 것이 없는 답장: 이미 잊은 말, 7일이 지난 말, 없는 글, 다른 채널의 말, 남의 말, 봇의 답과 안내와 경보 글을 저마다 다르게 답하고 아무것도 바꾸지 않는다', async () => {
+test('적을 것이 없는 답장: 이미 잊은 말, 기한이 지난 말, 없는 글, 다른 채널의 말, 남의 말, 봇의 답과 안내와 경보 글을 저마다 다르게 답하고 아무것도 바꾸지 않는다', async () => {
   const h = await open();
   const forgotten = await h.asked();
   await h.forget(forgotten.messageId);
@@ -175,7 +183,7 @@ test('적을 것이 없는 답장: 이미 잊은 말, 7일이 지난 말, 없는
     ['답장 아님', {}, 'unpicked'],
     ['참조가 빠진 답장', { reply: true }, 'unpicked'],
     ['이미 잊은 말', { replyToMessage: forgotten.messageId }, 'already'],
-    ['7일이 지난 말', { replyToMessage: old.messageId }, 'expired'],
+    ['기한이 지난 말', { replyToMessage: old.messageId }, 'expired'],
     ['없는 글', { replyToMessage: '999' }, 'none'],
     ['다른 채널의 말', { replyToMessage: other.messageId }, 'none'],
     ['남의 말', { replyToMessage: stranger.messageId }, 'none'],
@@ -201,12 +209,16 @@ test('Discord 프레임: 자기 말에 단 답장의 ID가 끝까지 와서 그 
   const protocol = new DiscordProtocol({ request: async () => ({ id: chat.channel, type: 0, guild_id: GUILD }) }, BOT, h.f.now);
   const outcomes: unknown[] = [];
   const receive = (extra: Record<string, unknown>) => protocol.gateway('MESSAGE_CREATE', { id: h.nextId(), channel_id: chat.channel, guild_id: GUILD, author: { id: OWNER },
-    content: `<@${BOT}> 잊어 줘`, mentions: [{ id: BOT }], ...extra }, { receive: async input => { const outcome = await h.front().receive(input); outcomes.push('result' in outcome ? outcome.result : outcome.outcome); return undefined; } });
+    content: `<@${BOT}> 잊어 줘`, mentions: [{ id: BOT }], ...extra }, { receive: async input => { const outcome = await h.front().receive(input); outcomes.push('result' in outcome ? await outcome.result : outcome.outcome); return undefined; } });
   const referenced = { message_reference: { message_id: target.messageId }, referenced_message: { id: target.messageId, author: { id: OWNER }, content: '비밀 이야기' } };
   await receive({ type: 0, ...referenced });
   assert.deepEqual([outcomes, await h.marks()], [['unpicked'], {}]);
   await receive({ type: 19, ...referenced });
   assert.deepEqual([outcomes, await h.marks()], [['unpicked', 'recorded'], { [target.jobId]: 'asked' }]);
+  // 참조 글만 와도 그 글의 ID로 안다.
+  const other = await h.asked();
+  await receive({ type: 19, referenced_message: { id: other.messageId, author: { id: OWNER }, content: '비밀 이야기' } });
+  assert.deepEqual([outcomes.splice(2), (await h.marks())[other.jobId]], [['recorded'], 'asked']);
   // 글이 지워져 사본이 null이어도 ID로 안다.
   await receive({ type: 19, message_reference: { message_id: target.messageId }, referenced_message: null });
   assert.deepEqual(outcomes, ['unpicked', 'recorded', 'already']);
@@ -235,31 +247,31 @@ test('재전달: 다시 뜬 봇에 같은 글이 또 와도 적은 행과 답이
   const before = [await h.marks(), await h.outbox()];
   // 그 뒤에 이어진 말이 있어도 같은 글로는 더 적지 않는다.
   await h.asked({ copies: [target] });
-  for (const again of [input, input, asked.input]) assert.deepEqual(await h.front().receive(again), heard('repeated'));
+  for (const again of [input, input, asked.input]) assert.deepEqual(await h.receive(again), heard('repeated'));
   assert.deepEqual([await h.marks(), await h.outbox()], before);
   // 스위치를 끈 봇이 보통 부탁으로 접수한 "잊어 줘".
   const plain = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
   await insertInput(h.db, { messageId: plain.id, scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0 }, h.f.now());
-  assert.deepEqual([await h.front().receive(plain), await h.answer(plain.id)], [heard('repeated'), []]);
+  assert.deepEqual([await h.receive(plain), await h.answer(plain.id)], [heard('repeated'), []]);
 });
 
-test('적지 못하면 정해진 수만큼 다시 하고, 끝내 안 되면 아직 잊은 것이 아니라고 답한다. 커밋됐는데 응답만 잃었으면 적은 답 하나만 남는다', async () => {
-  let mode: 'broken' | 'once' | 'lost' = 'broken';
+test('적지 못하면 정해진 수만큼 다시 하고, 끝내 안 되면 아직 잊은 것이 아니라고 답한다. 커밋됐는데 응답만 잃었으면 적은 답 하나만 남고, 그것이 마지막 시도여도 깨운다', async () => {
+  let mode: 'broken' | 'once' | 'lost' | 'last' = 'broken';
   let tries = 0;
   const ports: { db?: Database } = {};
   const h = await open({ ports: ports as Partial<ForgetIntakePorts> });
   const flaky: Pick<Database, 'query' | 'transaction'> = { query: h.db.query, transaction: async (fn, deadline) => {
     tries++;
-    if (mode === 'broken' || (mode === 'once' && tries === 1)) throw Object.assign(new Error('front-raw/비밀'), { code: '55P03' });
+    if (mode === 'broken' || (mode === 'once' && tries === 1) || (mode === 'last' && tries < FORGET_ATTEMPTS)) throw Object.assign(new Error('front-raw/비밀'), { code: '55P03' });
     const result = await h.db.transaction(fn, deadline);
-    if (mode === 'lost' && tries === 1) throw new Error('response_lost');
+    if ((mode === 'lost' && tries === 1) || mode === 'last') throw new Error('response_lost');
     return result;
   } };
   const intake = () => new FrontForgetIntake({ db: flaky, store: h.f.store, now: h.f.now, log: (event, fields) => { h.logs.push({ event, fields }); }, kick: () => { h.calls.kicks++; }, pause: async ms => { h.calls.pauses.push(ms); } });
   const hear = async (target: InputJob) => { tries = 0; const input = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId }); return { input, result: await intake().receive(input, 'fixture-v1') }; };
   const target = await h.asked();
   const failed = await hear(target);
-  assert.deepEqual([failed.result, tries, h.calls.pauses, h.calls.kicks], ['failed', FORGET_ATTEMPTS, [FORGET_RETRY_MS, FORGET_RETRY_MS], 0]);
+  assert.deepEqual([failed.result, tries, h.calls.pauses], ['failed', FORGET_ATTEMPTS, [500, 500]]);
   assert.deepEqual([await h.answer(failed.input.id), await h.marks()], [['지금은 적지 못했어요. 아직 잊은 것이 아니에요. 잠시 뒤 다시 말해 주세요.'], {}]);
   assert.deepEqual(h.logs, [1, 2, 3].map(attempt => ({ event: 'front_forget_record_failed', fields: { attempt, error: 'Error' } })));
   mode = 'once';
@@ -269,6 +281,43 @@ test('적지 못하면 정해진 수만큼 다시 하고, 끝내 안 되면 아�
   const other = await h.asked();
   const lost = await hear(other);
   assert.deepEqual([lost.result, tries, await h.answer(lost.input.id), (await h.marks())[other.jobId]], ['repeated', 1, [FORGET_TEXT.recorded], 'asked']);
+  mode = 'last';
+  const end = await h.asked();
+  const kicks = h.calls.kicks;
+  const last = await hear(end);
+  assert.deepEqual([tries, await h.answer(last.input.id), (await h.marks())[end.jobId], h.calls.kicks > kicks], [FORGET_ATTEMPTS, [FORGET_TEXT.recorded], 'asked', true]);
+});
+
+test('겹친 처리: 다른 봇이 적지 못했다고 먼저 답했으면 이번에 적은 것을 되돌린다. 답과 실제가 어긋나지 않는다', async () => {
+  const h = await open();
+  const target = await h.asked();
+  const input = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
+  // 다룬 글인지 본 뒤, 적기 전에 다른 봇의 답이 커밋된다.
+  const db: ForgetIntakePorts['db'] = { query: h.db.query, transaction: async (fn, deadline) => {
+    await h.f.store.enqueue({ key: `front:${input.id}`, actor: OWNER, scope: chat, revision: 'fixture-v1', payload: { kind: 'message', channel: chat.channel, content: FORGET_TEXT.failed, classification: 'safe_summary', replyTo: input.id } });
+    return h.db.transaction(fn, deadline);
+  } };
+  await new FrontForgetIntake({ db, store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} }).receive(input, 'fixture-v1');
+  assert.deepEqual([await h.answer(input.id), await h.marks()], [[FORGET_TEXT.failed], {}]);
+});
+
+test('시한: 조회나 풀이 답하지 않아도 정한 때에 적지 못했다고 한 번 답하고, 그때까지 그 채널만 잊는 중이다', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const said: string[] = [];
+  let kicks = 0;
+  const intake = new FrontForgetIntake({ db: { query: () => new Promise(() => {}), transaction: () => new Promise(() => {}) }, store: { enqueue: async input => { said.push(input.payload.content); return true; } },
+    now: () => 1, log: () => {}, kick: () => { kicks++; }, pause: async () => {} });
+  let result: string | undefined;
+  const done = intake.receive({ id: '1', actor: OWNER, scope: chat, kind: 'message', text: '잊어 줘', reply: true, replyToMessage: '2' }, 'fixture-v1').then(value => { result = value; });
+  t.mock.timers.tick(FORGET_DEADLINE_MS - 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([result, said, intake.busy(chat.channel), intake.busy(elsewhere.channel)], [undefined, [], true, false]);
+  t.mock.timers.tick(1);
+  await done;
+  await intake.idle();
+  assert.deepEqual([result, said, kicks, intake.busy(chat.channel)], ['failed', [FORGET_TEXT.failed], 1, false]);
+  // 전체 종료 기한은 20초이고, 그 안에서 Gateway 정리와 원장 닫기도 한다.
+  assert.ok(FORGET_DEADLINE_MS <= 10_000);
 });
 
 test('답을 넣지 못하면 적은 것도 되돌린다: 답 없이 잊은 말이 남지 않는다', async () => {
@@ -319,9 +368,79 @@ test('끝: 다 지운 뒤 "잊어 줘" 글에 답장으로 한 번 알리고, �
   await h.runner().tick();
   await h.deliver();
   assert.deepEqual([await pending(), h.posts().length], ['homelab_bot_front_forget_pending 0\n', 3]);
+  // 첫 답이 끝내 나가지 못한 부탁은 끝 알림도 나가지 않고 닫힌다.
+  const three = await h.forget((await h.asked()).messageId);
+  await h.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`front:${three.input.id}`]);
+  await h.settle();
+  await h.runner().tick();
+  await h.deliver();
+  assert.deepEqual([h.posts().length, (await h.db.query('SELECT state FROM outbox WHERE idempotency_key = $1', [`front-forget-done:${three.input.id}`])).rows], [3, [{ state: 'blocked' }]]);
+  // 0을 센 뒤에 적은 부탁이 있으면, 다시 세기 전에는 0을 내지 않는다. 세는 도중에 적어도 같다.
+  assert.equal(await pending(), 'homelab_bot_front_forget_pending 0\n');
+  const record = async () => { const target = await h.asked(); await intake.receive(h.message('잊어 줘', { reply: true, replyToMessage: target.messageId }), 'fixture-v1'); };
+  await record();
+  assert.equal(intake.metrics(), '');
+  let during: (() => Promise<void>) | undefined = record;
+  const racing = new FrontForgetIntake({ db: { transaction: h.db.transaction, query: async (sql, params) => { const rows = await h.db.query(sql, params); const run = during; if (/count\(DISTINCT/.test(sql) && run) { during = undefined; await racing.receive(h.message('잊어 줘', { reply: true, replyToMessage: (await h.asked()).messageId }), 'fixture-v1'); } return rows as never; } },
+    store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} });
+  await racing.measure();
+  assert.equal(racing.metrics(), '');
+  await racing.measure();
+  assert.equal(racing.metrics(), 'homelab_bot_front_forget_pending 2\n');
   // 지울 수 없는 것을 말한다.
+  assert.match(FORGET_TEXT.done, /^이 봇이 보관하던 원문과 사본은 다 지웠어요\./);
   for (const kept of [/Discord에 남은 글/, /PR/, /모델 회사/]) assert.match(FORGET_TEXT.done, kept);
   assert.doesNotMatch(JSON.stringify(h.logs), new RegExp(`front-raw/|${one.input.id}|${first.messageId}`));
+});
+
+test('끝: 다른 부탁이 먼저 적은 원문이 남아 있으면 뒤의 부탁도 끝났다고 하지 않는다. 다 지운 뒤 돌아온 파일을 다시 지우지 못할 때도 같다', async () => {
+  const h = await open();
+  // 말만 붙인 줄기라 a를 잊으면 b까지만, b를 잊으면 c까지 닿는다.
+  const a = await h.asked();
+  const b = await h.asked({ copies: [a], withReply: false });
+  const c = await h.asked({ copies: [b], withReply: false });
+  await h.forget(a.messageId);
+  assert.deepEqual(await h.marks(), { [a.jobId]: 'asked', [b.jobId]: 'copy' });
+  const second = await h.forget(b.messageId);
+  assert.deepEqual([second.outcome, await h.marks()], [heard('recorded'), { [a.jobId]: 'asked', [b.jobId]: 'asked', [c.jobId]: 'copy' }]);
+  const stuck = async (ref: string) => { if (ref === b.sourceRef) throw new Error('EIO'); return true; };
+  const done = async () => (await h.outbox()).filter(row => row.key.startsWith('front-forget-done:')).map(row => row.reply);
+  await h.settle();
+  await h.deliver();
+  await h.runner(stuck).tick();
+  assert.deepEqual(await done(), []);
+  // 이번에는 b도 지워 모든 칸이 찬다. 끝 알림만 붙잡아 두고 b의 파일이 돌아온 것으로 한다.
+  const unfinished = async () => (await h.db.query('SELECT 1 FROM front_input_forgets WHERE raw_removed_at IS NULL OR ledger_recorded_at IS NULL')).rows.length;
+  await h.runner(async ref => { if (ref === b.sourceRef && !await unfinished()) throw new Error('EIO'); return true; }).tick();
+  assert.deepEqual([await unfinished(), await done()], [0, []]);
+  await h.runner().tick();
+  assert.equal((await done()).length, 2);
+});
+
+test('만료: 고른 말의 원문이 먼저 만료됐어도 산 사본이 있으면 함께 잊는다. 이미 잊은 말을 골라도 같고, 산 사본이 없을 때만 새로 잊을 것이 없다고 답한다', async () => {
+  const HOUR = 3_600_000;
+  for (const before of ['none', 'copy', 'asked'] as const) {
+    const h = await open();
+    const start = h.f.now();
+    const a = await h.asked();
+    h.f.advance(60 * HOUR);
+    // 붙인 앞말의 만료를 따라 당겨진다.
+    const b = await h.asked({ copies: [a], withReply: false, receivedAt: start });
+    if (before === 'copy') await h.forget(a.messageId);
+    if (before === 'asked') await h.forget(b.messageId);
+    h.f.advance(60 * HOUR);
+    const c = await h.asked({ copies: [b], withReply: false, receivedAt: start + 60 * HOUR });
+    h.f.advance(49 * HOUR);
+    assert.ok(b.expiresAt <= h.f.now() && c.expiresAt > h.f.now());
+    const picked = await h.forget(b.messageId);
+    assert.deepEqual([picked.outcome, await h.answer(picked.input.id)], [heard('recorded'), [recordedText(1)]], before);
+    assert.deepEqual(await h.marks(), { ...(before === 'copy' ? { [a.jobId]: 'asked' } : {}), [b.jobId]: 'asked', [c.jobId]: 'copy' }, before);
+    // 산 말이 남지 않았다.
+    const again = await h.forget(b.messageId);
+    assert.deepEqual(again.outcome, heard('already'), before);
+    if (before !== 'copy') assert.deepEqual([(await h.forget(a.messageId)).outcome, (await h.marks())[a.jobId]], [heard('expired'), undefined], before);
+  }
+  assert.doesNotMatch(FORGET_TEXT.expired, /7일/);
 });
 
 // ---- 취소와 확인 카드
@@ -365,6 +484,19 @@ test('확인 카드: 카드에 답장한 "잊어 줘"는 카드의 말이 아니
 });
 
 // ---- 꺼짐
+
+test('껐다: 켰을 때 적은 잊기가 있어도 "취소"와 카드의 말은 잊기가 없던 때와 같다', async () => {
+  const h = await open({ on: false });
+  const target = await h.asked();
+  const cardJobId = randomUUID();
+  await h.approvals.open({ cardJobId, inputJobId: target.jobId, candidateDigest: 'b'.repeat(64), repository: 'ukyi-app/homelab', base: 'main', files: ['infra/a.tf'] }, h.f.policy);
+  await h.deliver();
+  await recordForget(h.db, { inputJobId: target.jobId, requestMessageId: '1' }, h.f.now());
+  const card = await h.say('올려', { text: '올려', mention: false });
+  assert.deepEqual(await h.answer(card.input.id), [CARD_ANSWERS.withdrawn]);
+  const { input } = await h.say('취소');
+  assert.deepEqual([await h.answer(input.id), (await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows], [[FRONT_TEXT.cancelled], [{ input_job_id: target.jobId }]]);
+});
 
 test('꺼짐: "잊어 줘"는 보통 말이라 올리브로 가고, 발송함 행이 바이트까지 다른 보통 말과 같으며, 잊기 표를 쓰지 않는다', async () => {
   const h = await open({ on: false });
@@ -434,10 +566,13 @@ async function entry(on: boolean) {
     await settleJob(local.db, 'front_input_jobs', (await inputByMessage(local.db, messageId))!.jobId, 'queued', Date.now());
     return (await inputByMessage(local.db, messageId))!;
   };
-  const start = () => boot(local.db, publisherConfig({ oliveLink: config.oliveLink, frontRaw: config.frontRaw, frontForget: config.frontForget, memory: { ledgerDir: dir, acceptGeneration: null }, briefing: null }), trace, {
+  // 걸면 잊기를 적는 트랜잭션이 그 약속을 기다린다.
+  const record = { held: undefined as Promise<void> | undefined, waiting: 0 };
+  const db: Database = { query: local.db.query, transaction: async (fn, deadline) => { if (deadline && record.held) { record.waiting++; await record.held; } return local.db.transaction(fn, deadline); } };
+  const start = () => boot(db, publisherConfig({ oliveLink: config.oliveLink, frontRaw: config.frontRaw, frontForget: config.frontForget, memory: { ledgerDir: dir, acceptGeneration: null }, briefing: null }), trace, {
     ledger: new Closing(inner, trace), frontRaw: { open: () => store },
     oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } }, { userId: BOT });
-  return { db: local.db, trace, inner, raw, asked, start };
+  return { db: local.db, trace, inner, raw, record, asked, start };
 }
 
 test('진입점: 켜면 원장이 열린 뒤 원장을 한 번 다시 읽고, Gateway로 온 "잊어 줘"를 적어 바로 지우고 끝까지 알리며, 멈출 때는 도는 지우기를 기다린 뒤 원장과 보관소를 닫는다', async () => {
@@ -478,6 +613,27 @@ test('진입점: 켜면 원장이 열린 뒤 원장을 한 번 다시 읽고, Ga
   } finally { await stopping; await live.close(); }
 });
 
+test('진입점: 멈출 때 적는 중인 "잊어 줘"를 기다려 적고 답까지 남긴다', async () => {
+  const e = await entry(true);
+  const live = await e.start();
+  try {
+    await waitFor(() => e.trace.count('front_forget_reapplied') === 1);
+    const target = await e.asked();
+    let release!: () => void;
+    e.record.held = new Promise(resolve => { release = resolve; });
+    live.gw.dispatch(live.gw.latest, 2, 'MESSAGE_CREATE', { id: '800001', type: 19, channel_id: chat.channel, guild_id: GUILD, author: { id: OWNER }, content: `<@${BOT}> 잊어 줘`,
+      mentions: [{ id: BOT }], message_reference: { message_id: target.messageId } });
+    await waitFor(() => e.record.waiting === 1);
+    const stopping = live.publisher.stop();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const early = e.trace.count('ledger_close');
+    release();
+    await stopping;
+    assert.deepEqual([early, (await e.db.query('SELECT input_job_id FROM front_input_forgets')).rows, (await e.db.query("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key = 'front:800001'")).rows],
+      [0, [{ input_job_id: target.jobId }], [{ content: FORGET_TEXT.recorded }]]);
+  } finally { await live.close(); }
+});
+
 test('진입점: 끄면 실행기도 기록도 지표도 없고, "잊어 줘"는 보통 말이며, 이미 적힌 잊기가 있어도 원문을 지우지 않는다', async () => {
   const e = await entry(false);
   const target = await e.asked();
@@ -500,7 +656,7 @@ test('진입점: 끄면 실행기도 기록도 지표도 없고, "잊어 줘"는
 // ---- 실제 PostgreSQL: 다른 연결이 잡은 잠금은 연결이 하나인 PGlite로 볼 수 없다.
 
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
-test('실제 PostgreSQL: 답을 보내는 쪽이 사본 표를 오래 쥐어 한 번 시한이 지나도 다시 해서 적고 답은 하나다. 두 봇이 같은 글을 함께 받아도 한 벌이다', { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+test('실제 PostgreSQL: 답을 보내는 쪽이 사본 표를 오래 쥐어 한 번 시한이 지나도 다시 해서 적고 답은 하나이며, 그동안 다른 채널의 말은 기다리지 않는다. 두 봇이 같은 글을 함께 받아도 한 벌이다', { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
   const name = `forgetintake_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await admin.query(`CREATE DATABASE ${name}`);
@@ -520,16 +676,30 @@ test('실제 PostgreSQL: 답을 보내는 쪽이 사본 표를 오래 쥐어 한
       await wait;
     });
     await ready;
-    const { input, outcome } = await h.forget(target.messageId);
-    // 다시 하지 않는 구현이면 pause가 불리지 않는다. 멈추지 않고 아래 단언에서 실패하게 여기서도 놓는다.
+    const input = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
+    const intake = h.forgets();
+    // 잠금이 풀리기 전에 말 입구가 돌아온다. 기다리는 구현이면 여기서 실패한다.
+    const front = h.front(intake);
+    const passed = await Promise.race([front.receive(input), new Promise<undefined>(resolve => { setTimeout(resolve, 700); })]);
+    const other = passed && await front.receive(h.message('배포 봐 줘', { scope: elsewhere }));
+    const seen = [other?.outcome, h.submitted, await h.marks(), intake.busy(chat.channel), intake.busy(elsewhere.channel)];
+    let idle = false;
+    const waited = intake.idle().then(() => { idle = true; });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const early = idle;
+    // 첫 시도의 시한이 지나야 다시 하기가 놓는다. 다시 하지 않는 구현이면 pause가 불리지 않아 여기서도 놓는다.
+    await waitFor(() => h.logs.some(line => line.event === 'front_forget_record_failed')).catch(() => {});
     release();
     await holder;
+    assert.deepEqual([seen, early], [['unavailable', ['배포 봐 줘'], {}, true, false], false]);
+    await waited;
+    const outcome = passed!.outcome === 'forget' ? { ...passed, result: await passed!.result } : passed;
     assert.deepEqual([outcome, await h.answer(input.id), await h.marks()], [heard('recorded'), [FORGET_TEXT.recorded], { [target.jobId]: 'asked' }]);
     assert.equal(h.logs.filter(line => line.event === 'front_forget_record_failed').length, 1);
 
     const both = await h.asked();
     const twice = h.message('잊어 줘', { reply: true, replyToMessage: both.messageId });
-    await Promise.all([h.front().receive(twice), h.front().receive(twice)]);
+    await Promise.all([h.receive(twice), h.receive(twice)]);
     assert.deepEqual([await h.answer(twice.id), (await h.marks())[both.jobId]], [[FORGET_TEXT.recorded], 'asked']);
   } finally {
     await pool.end();

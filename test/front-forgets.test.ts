@@ -119,7 +119,7 @@ test('이관 041의 상한은 읽기의 상한과 같다: 적히는 시각은 �
 
 // ---- 찾기와 적기
 
-test('찾기: 관리자가 쓴 말만 찾고, 올리브의 답과 봇의 글과 경보 글은 봇의 것이라고 하며, 다른 대화와 다른 사람의 것은 없다고 하며, 이미 적은 것과 기한이 지난 것을 가른다', async () => {
+test('찾기: 관리자가 쓴 말만 찾고, 올리브의 답과 봇의 글과 경보 글은 봇의 것이라고 하며, 다른 대화와 다른 사람의 것은 없다고 한다', async () => {
   const db = await open();
   const input = await say(db);
   const output = randomUUID();
@@ -129,22 +129,28 @@ test('찾기: 관리자가 쓴 말만 찾고, 올리브의 답과 봇의 글과 
   await db.query("UPDATE front_reply_pages SET state = 'sending', dispatch_started = true");
   await db.query("UPDATE front_reply_pages SET state = 'sent', external_id = '777'");
   const who = { channelId: chat.channel, actorId: OWNER, messageId: input.messageId };
-  assert.deepEqual(await forgetTarget(db, who, NOW), { kind: 'input', input });
+  assert.deepEqual(await forgetTarget(db, who), { kind: 'input', input });
   await insertInput(db, { messageId: '779', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt: NOW, stopGeneration: 0, source: 'alert' }, NOW);
-  for (const messageId of ['777', '779']) assert.deepEqual(await forgetTarget(db, { ...who, messageId }, NOW), { kind: 'ours' }, messageId);
+  for (const messageId of ['777', '779']) assert.deepEqual(await forgetTarget(db, { ...who, messageId }), { kind: 'ours' }, messageId);
   for (const other of [{ channelId: 'fixture-notifications' }, { actorId: 'someone-else' }, { messageId: '778' }]) {
-    assert.deepEqual(await forgetTarget(db, { ...who, ...other }, NOW), { kind: 'none' }, JSON.stringify(other));
+    assert.deepEqual(await forgetTarget(db, { ...who, ...other }), { kind: 'none' }, JSON.stringify(other));
   }
-  assert.deepEqual(await forgetTarget(db, who, input.expiresAt - 1), { kind: 'input', input });
-  assert.deepEqual(await forgetTarget(db, who, input.expiresAt), { kind: 'expired' });
-  // 사본으로만 적힌 말은 관리자가 직접 고를 수 있다. 고르면 그 말을 붙인 말까지 잊는다.
-  const copy = await say(db, { copies: [[input, false]] });
-  await forget(db, input);
-  assert.deepEqual(await forgetTarget(db, who, NOW), { kind: 'already' });
-  const picked = { ...who, messageId: copy.messageId };
-  assert.deepEqual([await forgetTarget(db, picked, NOW), await forgetTarget(db, picked, copy.expiresAt)], [{ kind: 'input', input: copy }, { kind: 'already' }]);
-  await forget(db, copy);
-  assert.deepEqual(await forgetTarget(db, picked, NOW), { kind: 'already' });
+});
+
+test('적기: 새로 적을 산 말이 있을 때만 적고, 없으면 이미 잊은 것과 기한이 지난 것을 가른다. 산 사본이 있으면 만료된 말도 함께 적는다', async () => {
+  const db = await open();
+  const told = async (input: InputJob, now: number) => { const seen: unknown[] = []; const result = await recordForget(db, { inputJobId: input.jobId, requestMessageId: nextId() }, now, async (_tx, written) => { seen.push(written); }); return [result, ...seen]; };
+  const input = await say(db);
+  const later = await say(db, { at: NOW + 10, copies: [[input, false]] });
+  const alone = await say(db);
+  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 0, already: 0 }, { kind: 'expired', copies: 0 }]);
+  assert.deepEqual(await rows(db), []);
+  assert.deepEqual(await told(alone, alone.expiresAt - 1), [{ recorded: 1, already: 0 }, { kind: 'recorded', copies: 0 }]);
+  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
+  assert.deepEqual(await told(input, input.expiresAt), [{ recorded: 2, already: 0 }, { kind: 'recorded', copies: 1 }]);
+  // 산 말이 없어도 사본으로 적힌 말은 고른 말로 올린다. 늦은 사본이 이것을 본다.
+  assert.deepEqual(await told(later, later.expiresAt), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
+  assert.equal((await forgetOf(db, later))!.cause, 'asked');
 });
 
 test('적기: 고른 말을 붙인 입력은 모두, 그 다음부터는 답까지 붙인 입력만 따라가 한 번에 적고, 두 번 해도 한 벌이다', async () => {

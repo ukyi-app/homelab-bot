@@ -49,6 +49,8 @@ export const REVIEW_SAY_KEY = `${STOP_GATED_KEY}review-`;
 export const REVIEW_POSTED_KEY = `${REVIEW_SAY_KEY}posted:`;
 // 확인 카드 글(front-approval.ts)의 키 머리. 뒤에 card_job_id가 붙는다.
 export const APPROVAL_CARD_KEY = 'approval-card:';
+// "잊어 줘"의 끝 알림(front-forget-intake.ts)의 키 머리. 뒤에 그 글의 ID가 붙는다.
+export const FORGET_DONE_KEY = 'front-forget-done:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
@@ -674,16 +676,22 @@ export class Store {
       return true;
     });
   }
-  async enqueue(input: { key: string; job?: string; conversation?: string; actor: string; scope: Scope; revision: string; services?: string[]; payload: Delivery['payload'] }, tx?: Database): Promise<void> {
+  // 이 호출이 첫 쪽의 행을 넣었으면 true다. 같은 키의 글이 이미 있으면 아무것도 넣지 않고 false다.
+  async enqueue(input: { key: string; job?: string; conversation?: string; actor: string; scope: Scope; revision: string; services?: string[]; payload: Delivery['payload'] }, tx?: Database): Promise<boolean> {
     if (!tx) return this.db.transaction(inner => this.enqueue(input, inner));
     const pages = input.payload.kind === 'message'
       ? messagePages(input.payload.content, input.payload.buttons?.length ? BUTTON_PAGE_SIZE : undefined) : [input.payload.content];
     const { buttons, ...payload } = input.payload;
-    for (const [index, content] of pages.entries()) await tx.query(`INSERT INTO outbox(id,job_id,conversation_id,owner_id,scope,policy_revision,idempotency_key,payload,available_at,created_at,service_ids,message_key,page_index)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12) ON CONFLICT (idempotency_key) DO NOTHING`,
-    [randomUUID(), input.job ?? null, input.conversation ?? null, input.actor, json(input.scope), input.revision,
-      index ? `${input.key}:page:${index + 1}` : input.key,
-      json({ ...payload, content, ...(buttons?.length && index === pages.length - 1 ? { buttons } : {}) }), this.now(), json(input.services ?? []), input.key, index]);
+    let first = false;
+    for (const [index, content] of pages.entries()) {
+      const { rows } = await tx.query(`INSERT INTO outbox(id,job_id,conversation_id,owner_id,scope,policy_revision,idempotency_key,payload,available_at,created_at,service_ids,message_key,page_index)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+      [randomUUID(), input.job ?? null, input.conversation ?? null, input.actor, json(input.scope), input.revision,
+        index ? `${input.key}:page:${index + 1}` : input.key,
+        json({ ...payload, content, ...(buttons?.length && index === pages.length - 1 ? { buttons } : {}) }), this.now(), json(input.services ?? []), input.key, index]);
+      if (index === 0) first = rows.length === 1;
+    }
+    return first;
   }
   async discordPauseUntil(channel?: string): Promise<number> {
     const rows = (await this.db.query<{ value: number }>("SELECT value FROM controls WHERE key='discord_global_after' OR key=$1", [`discord_channel_after:${channel ?? ''}`])).rows;
@@ -729,6 +737,7 @@ export class Store {
   // STOP_GATED_KEY 글은 정지 원장의 마지막 행도 본다. 조건은 intakeOpen(stop-ledger.ts)과 같아야 한다(시험이 단계마다 견준다).
   // REVIEW_SAY_KEY 글은 부탁을 거뒀는지(취소와 잊기)를, REVIEW_POSTED_KEY 글은 만료까지 본다. 못 단 까닭은 만료 뒤에도 말해야 하므로 만료를 보지 않는다.
   // APPROVAL_CARD_KEY 글은 파일 이름을 싣고 있어 부탁한 말을 잊었는지를 본다.
+  // FORGET_DONE_KEY 글은 첫 답이 나갔을 때만 보낸다. claimDelivery의 after는 첫 답이 막혀 끝난 것도 끝으로 본다.
   // 거둠을 보는 글은 그 입력을 먼저 잠근다(lockInput). 이 UPDATE가 시작된 뒤 커밋하기 전에 끝난 잊기를 놓치지 않는다. 그 밖의 글은 한 문장 그대로다.
   // 행이 없으면 lease를 잃었다(다른 상태로 옮겨졌거나 만료). 예약 끄기는 state를 바꿔 여기서 lost가 된다.
   async dispatchDelivery(row: Pick<Delivery, 'id' | 'lease_token' | 'idempotency_key'>): Promise<DispatchOutcome> {
@@ -749,6 +758,7 @@ export class Store {
         WHEN starts_with(o.idempotency_key,$5) AND ${withdrawnSql("split_part(o.idempotency_key,':',3)")} THEN 'withdrawn'
         WHEN starts_with(o.idempotency_key,$7) AND ${forgottenSql('(SELECT a.input_job_id FROM front_approval_cards a WHERE a.card_job_id=substr(o.idempotency_key,length($7)+1))')} THEN 'withdrawn'
         WHEN starts_with(o.idempotency_key,$6) AND NOT EXISTS (SELECT 1 FROM front_input_jobs i WHERE i.job_id=split_part(o.idempotency_key,':',3) AND i.expires_at>$3) THEN 'withdrawn'
+        WHEN starts_with(o.idempotency_key,$8) AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.message_key=o.payload->>'after' AND p.state='sent') THEN 'withdrawn'
         WHEN o.scope->>'kind'='channel' THEN 'ok'
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.owner_id<>o.owner_id) THEN 'conversation'
         WHEN o.conversation_id IS NULL THEN 'ok'
@@ -760,7 +770,7 @@ export class Store {
     UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
       state=CASE WHEN gate.reason IN ('revoked','stopped','withdrawn','conversation') THEN 'blocked' ELSE o.state END
     FROM gate WHERE o.id=gate.id AND o.lease_token=$2 AND o.state='sending' AND o.lease_until>$3
-    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY])).rows[0];
+    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY])).rows[0];
     if (!result) return 'lost';
     return result.reason === 'ok' ? 'dispatched' : result.reason === 'gap' ? 'gap' : 'blocked';
   }

@@ -28,8 +28,8 @@ export interface SourceResponderPorts {
   gate: Pick<PolicyGate, 'authorize'>;
   // 대화 소유자 확인(스레드·DM). 말 입구와 같은 표를 읽는다.
   conversation: (scope: Scope) => Promise<{ owner_id: string } | undefined>;
-  // 준비된 보관소. 접수대에 보관소가 없거나 준비되지 않았으면 null이다(답하지 않는다).
-  raw: () => SourceReader | null;
+  // 준비된 보관소. 접수대에 보관소가 없거나, 준비되지 않았거나, createdAt에 받은 말을 아직 내줄 수 없으면 null이다(답하지 않는다).
+  raw: (createdAt: number) => SourceReader | null;
   now: () => number;
   log: Log;
 }
@@ -109,7 +109,7 @@ export class FrontSourceResponder {
     if (withdrawn) return unavailable('withdrawn');
     const before = await this.#denied(job) ?? await this.#stopped(this.ports.db, job.expiresAt);
     if (before) return before;
-    const raw = this.ports.raw();
+    const raw = this.ports.raw(job.createdAt);
     if (!raw) return unanswered('not_ready');
     let record: SourceRecord | null;
     try { record = await raw.read(job.sourceRef); } catch { return unanswered('store_error'); }

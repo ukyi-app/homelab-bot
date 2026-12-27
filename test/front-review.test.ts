@@ -312,11 +312,17 @@ test('접수대의 원문: 관리자가 새로 쓴 말만 주고 인용과 기�
   let read: () => { bytes: Buffer; digest: string; receivedAt: number; expiresAt: number } | null = () => ({ bytes: Buffer.from(bytes), ...record });
   const raw: FrontRawPort = { put: async () => { throw new Error('unused'); }, forget: async () => true, read: async () => read(), metrics: () => '', close: async () => {}, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }) };
   const desk = new FrontOliveDesk(s.db, raw, s.now, s.log, { setInterval: () => 1, clearInterval: () => {} });
-  const input = { sourceRef: 'front-raw/x', sourceDigest: record.digest, expiresAt: record.expiresAt };
+  const input = { sourceRef: 'front-raw/x', sourceDigest: record.digest, expiresAt: record.expiresAt, createdAt: s.now() - 1 };
   assert.deepEqual(await desk.request(input), { state: 'unready' });
   desk.attach({ agreed: () => true, kickInputs: () => {} });
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(await desk.request(input), { state: 'text', text: '리뷰해 줘' });
+  // 잊기를 켠 봇이 삭제 원장을 다시 적용하기 전에는 뜨기 전의 말만 미룬다.
+  let applied = false;
+  desk.attachForgets(() => applied);
+  assert.deepEqual([await desk.request(input), await desk.request({ ...input, createdAt: s.now() })], [{ state: 'unready' }, { state: 'text', text: '리뷰해 줘' }]);
+  applied = true;
   assert.deepEqual(await desk.request(input), { state: 'text', text: '리뷰해 줘' });
   await assert.rejects(desk.request({ ...input, sourceDigest: 'b'.repeat(64) }), /front_raw_record_mismatch/);
   assert.deepEqual(await desk.request({ ...input, expiresAt: s.now() }), { state: 'gone' });

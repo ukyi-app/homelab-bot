@@ -50,13 +50,13 @@ export async function openForgets(db: Db, unreadable: (jobId: string) => void = 
   });
 }
 
-// none: 이 대화에 그 사람의 그런 말이 없다. ours: 봇이 쓴 글이다(답, 안내, 경보). already: 이미 적어 더 적을 것이 없다. expired: 기한이 지나 원문이 정리됐거나 곧 정리된다.
-export type ForgetTarget = { kind: 'none' } | { kind: 'ours' } | { kind: 'already' } | { kind: 'expired' } | { kind: 'input'; input: InputJob };
+// none: 이 대화에 그 사람의 그런 말이 없다. ours: 봇이 쓴 글이다(답, 안내, 경보).
+export type ForgetTarget = { kind: 'none' } | { kind: 'ours' } | { kind: 'input'; input: InputJob };
 // 답장이 가리킨 글로 잊을 말을 찾는다. 관리자가 직접 쓴 말만 고른다: 답 글에서 그 답을 부른 말로 넘어가면, 관리자가 가리키지 않은 말이 되돌릴 수 없게 지워진다.
 // 함정: 경보 진단의 입력은 message_id가 봇이 올린 경보 글이고 actor_id가 관리자다(alert-diagnosis.ts). source로 가른다.
 // 같은 대화(channel_id)와 같은 사람의 말만 찾는다. 꼴이 틀린 행이면 던진다.
-// 사본으로만 적힌 말은 input이다: 관리자가 직접 고르면 그 말을 붙인 말까지 잊어야 하므로 recordForget에 넘긴다.
-export async function forgetTarget(db: Db, who: { channelId: string; actorId: string; messageId: string }, now: number): Promise<ForgetTarget> {
+// 이미 잊었거나 기한이 지난 말도 input이다: 그 말의 사본이 든 뒤의 말은 살아 있을 수 있어, 적을 것이 남았는지는 recordForget이 정한다.
+export async function forgetTarget(db: Db, who: { channelId: string; actorId: string; messageId: string }): Promise<ForgetTarget> {
   const input = await inputByMessage(db, who.messageId);
   if (input === null) throw new Error('front_input_jobs_malformed');
   if (!input) {
@@ -64,11 +64,7 @@ export async function forgetTarget(db: Db, who: { channelId: string; actorId: st
     return { kind: ours ? 'ours' : 'none' };
   }
   if (input.channelId !== who.channelId || input.actorId !== who.actorId) return { kind: 'none' };
-  if (input.source !== 'admin') return { kind: 'ours' };
-  const marked = (await db.query<{ cause: ForgetJob['cause'] }>('SELECT cause FROM front_input_forgets WHERE input_job_id = $1', [input.jobId])).rows[0];
-  const expired = input.expiresAt <= now;
-  if (marked && (marked.cause === 'asked' || expired)) return { kind: 'already' };
-  return expired ? { kind: 'expired' } : { kind: 'input', input };
+  return input.source === 'admin' ? { kind: 'input', input } : { kind: 'ours' };
 }
 
 interface Marked { inputJobId: string; sourceRef: string; cause: ForgetJob['cause'] }
@@ -81,6 +77,9 @@ async function mark(db: Db, inputs: readonly Marked[], requestMessageId: string,
   [requestMessageId, now, jobs.map(job => job.jobId), jobs.map(job => job.inputJobId), jobs.map(job => job.cause), jobs.map(job => digestOf(forgetBody(job)))])).rows.map(row => row.cause);
 }
 
+// recorded: 새로 적었다. already: 고른 말을 이미 잊었고 새로 적을 산 말이 없다. expired: 잊은 적 없는 말의 기한이 지났고 산 사본도 없어 적지 않았다.
+export interface ForgetWritten { kind: 'recorded' | 'already' | 'expired'; copies: number }
+
 // recordForget이 사본 표를 잠그거나 그 잠금을 기다리는 가장 긴 시간. 넘기면 서버가 트랜잭션을 끊고 아무것도 적히지 않는다.
 // 그동안 앞말을 붙인 새 입력의 저장(insertInput)이 기다린다. 연결의 문장 시한(config.ts의 databasePoolConfig)보다 짧아야 기다리던 저장이 실패하지 않는다.
 export const FORGET_HOLD_MS = 2_000;
@@ -89,25 +88,31 @@ export const FORGET_HOLD_MS = 2_000;
 // 사본은 앞말의 기록(035)으로 찾는다. 고른 말을 붙인 입력은 모두 넣고, 거기서부터는 답까지 붙인(with_reply) 입력만 따라간다: 답에는 앞말의 내용이
 // 옮겨 있을 수 있지만, 말만 붙인 자리에는 그 말만 있다.
 // 사본 표를 먼저 잠가 사본을 붙이는 저장이 이 기록의 앞이나 뒤 한쪽에만 선다. 앞이면 여기서 찾고, 뒤면 처음 싣기 전에 inheritForget이 찾는다. 잊기끼리도 한 줄로 선다.
+// 닿는 말 가운데 아직 적지 않은 산 말이 하나라도 있어야 적는다. 고른 말이 만료됐거나 이미 잊은 말이어도 같다: 사본의 만료는 고른 말보다 늦을 수 있다.
+// 적을 때는 만료된 말도 함께 적는다. 고른 말의 행이 있어야 늦은 사본(inheritForget)을 알아본다.
 // told는 적은 것과 함께 커밋할 답을 넣는 쪽이다. 적은 뒤 따로 넣으면 그사이 죽었을 때 답 없이 잊고, 끝 알림이 이 답보다 먼저 나갈 수 있다. copies는 새로 적은 줄 가운데 사본의 수다.
 // 함정: 바깥 트랜잭션 안에서 부르면 시한이 걸리지 않고 잠금이 그 트랜잭션의 끝까지 남는다.
 export async function recordForget(db: Pick<Database, 'transaction'>, spec: { inputJobId: string; requestMessageId: string }, now: number,
-  told?: (tx: Database, written: { recorded: number; copies: number }) => Promise<void>): Promise<{ recorded: number; already: number }> {
+  told?: (tx: Database, written: ForgetWritten) => Promise<void>): Promise<{ recorded: number; already: number }> {
   return db.transaction(async tx => {
     // 다음 문장이 잠금을 얻은 뒤의 모습을 읽는다. 앞에 다른 문장을 두지 않는다.
     await tx.query('LOCK TABLE front_input_context IN SHARE ROW EXCLUSIVE MODE');
     // created_at 차례로 넣는다. inheritForget이 같은 말을 먼저 넣고 있으면 그 커밋을 기다린다.
-    const found = (await tx.query<Marked>('WITH RECURSIVE reached(job_id, cause) AS (SELECT $1::text, \'asked\' UNION'
+    const found = (await tx.query<Marked & { live: boolean; marked: boolean }>('WITH RECURSIVE reached(job_id, cause) AS (SELECT $1::text, \'asked\' UNION'
       + " SELECT c.input_job_id, 'copy' FROM reached r JOIN front_input_context c ON c.from_input_job_id = r.job_id WHERE r.cause = 'asked' OR c.with_reply)"
-      + ' SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", r.cause FROM reached r JOIN front_input_jobs i ON i.job_id = r.job_id ORDER BY i.created_at, i.job_id',
-    [spec.inputJobId])).rows;
+      + ' SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", r.cause, i.expires_at > $2 AS live, f.job_id IS NOT NULL AS marked FROM reached r JOIN front_input_jobs i ON i.job_id = r.job_id'
+      + ' LEFT JOIN front_input_forgets f ON f.input_job_id = i.job_id ORDER BY i.created_at, i.job_id',
+    [spec.inputJobId, now])).rows;
     if (!found.length) throw new Error('forget_input_missing');
-    const causes = await mark(tx, found, spec.requestMessageId, now);
+    const fresh = found.filter(row => !row.marked);
+    const live = fresh.some(row => row.live);
+    const causes = live ? await mark(tx, fresh, spec.requestMessageId, now) : [];
     const recorded = causes.length;
     // 사본으로 먼저 적힌 말을 직접 고르면 올린다. copy로 두면 inheritForget이 그 말만 붙인 늦은 사본을 잊은 것으로 보지 않는다.
     await tx.query("UPDATE front_input_forgets SET cause = 'asked' WHERE input_job_id = $1 AND cause = 'copy'", [spec.inputJobId]);
-    await told?.(tx, { recorded, copies: causes.filter(cause => cause === 'copy').length });
-    return { recorded, already: found.length - recorded };
+    const kind = recorded ? 'recorded' : live || found.some(row => row.marked && row.inputJobId === spec.inputJobId) ? 'already' : 'expired';
+    await told?.(tx, { kind, copies: causes.filter(cause => cause === 'copy').length });
+    return { recorded, already: found.length - (live ? recorded : fresh.length) };
   }, { expiresAt: performance.now() + FORGET_HOLD_MS, now: () => performance.now() });
 }
 
@@ -164,13 +169,20 @@ const FINISHED_KEY = 'front-forget-finished:';
 // 표식의 열쇠이자 원장 항목의 ID.
 export const finishedKey = (requestMessageId: string): string => FINISHED_KEY + requestMessageId;
 const COMPLETE = "(f.state = 'confirmed' AND f.raw_removed_at IS NOT NULL AND f.ledger_recorded_at IS NOT NULL)";
-// 행이 모두 끝났는데 아직 알리지 않은 부탁과 그 원문의 참조.
+// 부탁 하나의 끝을 정하는 말 f 전부에서 고른다: 그 부탁이 적은 말과, 잊은 말끼리의 사본 관계(035)로 이어진 말. 말 하나는 처음 적은 부탁의 행으로만 있어,
+// 그 부탁의 행만 보면 다른 부탁이 먼저 적은 원문이 남아 있어도 끝난 것이 된다. 대가는 이어진 다른 말까지 지운 뒤에야 끝을 알리는 것이다.
+// request는 SQL 식이다(값은 넣지 않는다).
+const ofRequest = (request: string, columns: string): string =>
+  `(WITH RECURSIVE linked(id) AS (SELECT input_job_id FROM front_input_forgets WHERE request_message_id = ${request} UNION`
+  + ' SELECT g.input_job_id FROM linked l JOIN front_input_context c ON l.id IN (c.input_job_id, c.from_input_job_id) JOIN front_input_forgets g ON g.input_job_id IN (c.input_job_id, c.from_input_job_id))'
+  + ` SELECT ${columns} FROM linked JOIN front_input_forgets f ON f.input_job_id = linked.id JOIN front_input_jobs i ON i.job_id = f.input_job_id)`;
+// 이어진 행이 모두 끝났는데 아직 알리지 않은 부탁과 그 원문의 참조.
 // 함정: 지운 파일이 복원으로 돌아와도 raw_removed_at은 비울 수 없어(041의 트리거) 행만 봐서는 모른다. 알리기 전에 이 참조를 다시 지운다.
 export interface FinishedForget { requestMessageId: string; sourceRefs: string[] }
 export async function unannouncedForgets(db: Db): Promise<FinishedForget[]> {
-  return (await db.query<FinishedForget>('SELECT f.request_message_id AS "requestMessageId", array_agg(i.source_ref) AS "sourceRefs" FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id'
-    + ' WHERE NOT EXISTS (SELECT 1 FROM controls c WHERE c.key = $1 || f.request_message_id)'
-    + ` GROUP BY f.request_message_id HAVING bool_and(${COMPLETE}) ORDER BY min(f.created_at), f.request_message_id`, [FINISHED_KEY])).rows;
+  return (await db.query<FinishedForget>('SELECT r.id AS "requestMessageId", t."sourceRefs" FROM (SELECT f.request_message_id AS id, min(f.created_at) AS at FROM front_input_forgets f'
+    + ' WHERE NOT EXISTS (SELECT 1 FROM controls c WHERE c.key = $1 || f.request_message_id) GROUP BY f.request_message_id) r'
+    + ` CROSS JOIN LATERAL ${ofRequest('r.id', `array_agg(i.source_ref) AS "sourceRefs", bool_and(${COMPLETE}) AS complete`)} t WHERE t.complete ORDER BY r.at, r.id`, [FINISHED_KEY])).rows;
 }
 // 다 끝내지 못한 부탁의 수: 감독의 답, 지우기, 원장 가운데 남은 것이 있거나 끝을 알리지 못했다. 끝을 알린 뒤 더해진 늦은 사본도 지울 때까지 센다.
 export async function countOpenRequests(db: Db): Promise<number> {
@@ -182,7 +194,7 @@ export async function countOpenRequests(db: Db): Promise<number> {
 export async function announceForget(db: Pick<Database, 'transaction'>, requestMessageId: string, now: number, announce: ((tx: Database, requestMessageId: string) => Promise<void>) | null): Promise<boolean> {
   return db.transaction(async tx => {
     const first = (await tx.query('INSERT INTO controls(key, value) SELECT $1 || $2::text, jsonb_build_object(\'at\', $3::bigint, \'ledger\', $4::boolean)'
-      + ` WHERE NOT EXISTS (SELECT 1 FROM front_input_forgets f WHERE f.request_message_id = $2 AND NOT ${COMPLETE}) ON CONFLICT DO NOTHING RETURNING key`,
+      + ` WHERE ${ofRequest('$2', `bool_and(${COMPLETE})`)} ON CONFLICT DO NOTHING RETURNING key`,
     [FINISHED_KEY, requestMessageId, now, announce === null])).rows.length === 1;
     if (first && announce) await announce(tx, requestMessageId);
     return first;

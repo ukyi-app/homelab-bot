@@ -112,8 +112,8 @@ export type FrontOutcome =
   | { outcome: 'unavailable'; request: string; quoted: string[] }
   | { outcome: 'submitted'; request: string; quoted: string[] }
   | { outcome: 'cancel'; result: 'recorded' | 'already' | 'none'; request: string; quoted: string[] }
-  // 잊어 달라는 말로 끝났다. 답은 front-forget-intake.ts가 넣는다.
-  | { outcome: 'forget'; result: ForgetHeard; request: string; quoted: string[] }
+  // 잊어 달라는 말로 끝났다. 적고 답하는 것은 front-forget-intake.ts가 뒤에서 하고, result는 거절되지 않는다.
+  | { outcome: 'forget'; result: Promise<ForgetHeard>; request: string; quoted: string[] }
   // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
   | { outcome: 'card'; result: string }
   // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
@@ -166,7 +166,10 @@ export class FrontIntake {
       return { outcome: 'cancel', result: cancel, request, quoted };
     }
     // 잊기도 정지 안내보다 먼저다: 감독은 정지 중에도 받고, 적는 것은 링크와 보관소를 기다리지 않는다. 이 글은 감독 입력으로 배정하지 않는다.
-    const forget = !action && this.forgets && forgetRequest(request) ? await this.forgets.receive(input, policy.revision) : undefined;
+    // 기다리지 않는다: Gateway 이벤트는 모든 채널이 한 줄이라, 잠금을 기다리는 잊기가 다른 채널의 접수를 막는다.
+    // 화면의 인용을 먼저 빼고 멘션을 뗀 글도 요청이어야 한다. request는 멘션을 먼저 떼므로 그 뒤의 `>>>` 가 줄 머리로 와서, 화면에 보이는 "실제로는 지우지 마"가 인용으로 빠진다.
+    const forget = !action && this.forgets && forgetRequest(request) && forgetRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser))
+      ? this.forgets.receive(input, policy.revision) : undefined;
     if (forget) return { outcome: 'forget', result: forget, request, quoted };
     // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절과 하는 일을 묻는 말(status) 말고는 조회도 하지 않고 고정 안내 한 줄이다.
     // 원장을 읽지 못해도 닫힌 쪽으로 보지만, 정지가 적힌 것은 아니라 정지 문구 대신 일반 "받을 수 없음"으로 답하고 로그를 남긴다.
