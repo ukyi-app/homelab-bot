@@ -339,7 +339,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     : { state: 'closed', reason: precondition.reason });
   const github = new GitHubIngress(config.githubWebhookSecret, store, reviewPolicy, review?.queue ?? new ReviewQueue(store, closedReader),
     review?.reader ?? closedReader);
-  const servers = receivers(health, new AlertIngress(store, gate, config.alertThreads === true, log, config.alertDiagnose === true), { github: githubWebhook(github) });
+  const servers = receivers(health, new AlertIngress(store, gate, config.alertThreads === true, log, config.alertDiagnose === true), { github: githubWebhook(github) }, log);
   // 객체는 만들기만 한다(I/O 없음). 수신 판정은 요청마다 복원 울타리·서명·현재 owner 권한을 본다.
   const external = config.externalTask ? (() => {
     const { environment, restoreEpoch } = config.externalTask;
