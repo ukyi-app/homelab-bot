@@ -36,9 +36,11 @@ const ROUTES: readonly RegExp[] = Object.freeze([
   `POST ${REPO}/git/blobs`, `POST ${REPO}/git/trees`, `POST ${REPO}/git/commits`, `POST ${REPO}/git/refs`, `POST ${REPO}/pulls`,
   // 갱신은 새 꼴 변경 브랜치 모양만 연다(옛 꼴은 읽기만). 어느 change·generation인지는 도메인 메서드가 ownsBranch로 다시 본다.
   `PATCH ${REPO}/git/refs/heads/bot/change/c[0-9a-f]{24}`,
+  // compare의 구분자(...)는 고정이고 앞은 커밋 SHA만 받는다. 커밋 목록은 쓰지 않아 한 건만 부른다.
+  `GET ${REPO}`, String.raw`GET ${REPO}/compare/${SHA}\.\.\.${BRANCH}\?per_page=1`,
   `GET ${REPO}/git/ref/heads/${BRANCH}`, `GET ${REPO}/git/commits/${SHA}`, `GET ${REPO}/git/blobs/${SHA}`,
   `GET ${REPO}/git/trees/${SHA}`, String.raw`GET ${REPO}/git/trees/${SHA}\?recursive=1`,
-  String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}&base=${BRANCH}&per_page=100`,
+  String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}(?:&base=${BRANCH})?&per_page=100`, `GET ${REPO}/pulls/[1-9][0-9]{0,9}`,
   String.raw`GET ${REPO}/contents/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\?ref=${SEGMENT}`,
 ].map(rule => new RegExp(`^${rule}$`)));
 export function writerRouteAllowed(method: string, path: string): boolean {
@@ -88,7 +90,8 @@ export interface GitHubWriterOptions {
   send?: typeof fetch; now?: () => number;
 }
 
-class WriterReadError extends Error {}
+// message는 고정 코드다(read_http_404, read_rate_limited, 토큰 발급의 코드, repository_denied 등).
+export class WriterReadError extends Error {}
 // 부모가 더는 게시 중이 아니거나 승인이 무효다. 끝난 부모를 다시 닫지 않도록 권한 철회(Denied)와 나눠 돌려준다.
 export class PublicationStopped extends Error { constructor() { super('publication_stopped'); } }
 const readFailure = (code: string) => new WriterReadError(code);
@@ -124,6 +127,8 @@ const CreatedRef = z.object({ ref: z.string(), object: z.object({ type: z.string
 const TreeRows = z.object({ sha: GitShaSchema, truncated: z.boolean(), tree: z.array(z.object({ path: z.string().min(1), mode: z.string(), type: z.string(), sha: GitShaSchema })) });
 const ContentsFile = z.object({ type: z.literal('file'), encoding: z.literal('base64'), sha: GitShaSchema, content: z.string() });
 const BlobRow = z.object({ sha: GitShaSchema, encoding: z.string().optional(), content: z.string().optional() });
+const RepositoryRow = z.object({ id: z.number().int(), full_name: z.string(), default_branch: z.string() });
+const CompareRow = z.object({ merge_base_commit: z.object({ sha: GitShaSchema }) });
 const PullRow = z.object({
   number: z.number().int().positive(), state: z.enum(['open', 'closed']), merged_at: z.string().nullable().optional(), title: z.string(), body: z.string().nullable(),
   user: z.object({ id: z.number().int() }), head: z.object({ ref: z.string(), sha: GitShaSchema, repo: z.object({ id: z.number().int() }).nullable() }),
@@ -140,6 +145,10 @@ export interface GitHubWriterPort extends ChangeWriterPort {
   // 자기 change·generation 브랜치를 expectedHead에서 sha로만 옮긴다. sha의 부모가 expectedHead 하나여야 하고, 브랜치가 다른 SHA면 보내지 않는다(head_changed).
   // 응답 유실·409·422는 브랜치를 다시 읽어 sha면 confirmed, 다른 SHA·없음이면 rejected(head_changed), 그대로면 원래 결과다.
   fastForwardBranch(input: { target: ChangeTarget; branch: string; expectedHead: string; sha: string }): Promise<WriterOutcome<{ ref: string; sha: string }>>;
+  // 기본 브랜치의 이름과, 그 커밋이 기본 브랜치의 조상(또는 끝)인지. 커밋이 없거나 이력이 이어지지 않으면 거짓이다.
+  readDefaultBranch(input: { target: ChangeTarget; commit: string }): Promise<{ branch: string; contains: boolean }>;
+  // 번호를 아는 PR 하나. 대상 브랜치나 머리 브랜치가 바뀌었어도 찾는다.
+  readPull(input: { target: ChangeTarget; number: number }): Promise<WriterPullSnapshot | null>;
 }
 // receipts는 받은 책 그대로다. 게시자에 같은 책을 넘기는 자리(change-assembly)가 이 값을 쓴다.
 export interface GitHubWriterIO { writer: GitHubWriterPort; preflight: ChangePreflightPort; receipts: PublicReceipts }
@@ -472,6 +481,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
         if (row.sha !== sha) throw readFailure('read_response_invalid');
         return row;
       },
+      requireSha,
       repoFor,
       fetchJson,
       parseRead,
@@ -530,17 +540,36 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     readCommit: signed.readCommit,
     readTreeLeaves: signed.readTreeLeaves,
     readBlobExists: async ({ target, sha }) => (await signed.blobRow(target, sha)) !== null,
+    readDefaultBranch: async ({ target, commit }) => {
+      signed.requireSha(commit);
+      const repo = await signed.repoFor(target);
+      const raw = await signed.fetchJson(target, repo, '', LIMIT.small);
+      if (raw === null) throw readFailure('read_http_404');
+      const found = signed.parseRead(RepositoryRow, raw);
+      if (found.id !== repo.id || found.full_name !== repo.fullName || !safeBranchPath(found.default_branch)) throw readFailure('read_response_invalid');
+      const compared = await signed.fetchJson(target, repo, `/compare/${commit}...${found.default_branch}?per_page=1`, LIMIT.large);
+      return { branch: found.default_branch, contains: compared !== null && signed.parseRead(CompareRow, compared).merge_base_commit.sha === commit };
+    },
     findPulls: async ({ target, headBranch, baseBranch }) => {
       if (!readsBranch(target, headBranch)) throw readFailure('read_input_invalid');
       const repo = await signed.repoFor(target);
-      if (!repo.baseBranches.includes(baseBranch) || !safeBranchPath(baseBranch)) throw readFailure('read_input_invalid');
+      if (baseBranch !== undefined && (!repo.baseBranches.includes(baseBranch) || !safeBranchPath(baseBranch))) throw readFailure('read_input_invalid');
       const owner = repo.fullName.split('/')[0]!;
-      const raw = await signed.fetchJson(target, repo, `/pulls?state=all&head=${owner}:${headBranch}&base=${baseBranch}&per_page=${PULL_PAGE}`, LIMIT.large);
+      const raw = await signed.fetchJson(target, repo, `/pulls?state=all&head=${owner}:${headBranch}${baseBranch === undefined ? '' : `&base=${baseBranch}`}&per_page=${PULL_PAGE}`, LIMIT.large);
       if (raw === null) throw readFailure('read_http_404');
       const rows = signed.parseRead(z.array(PullRow), raw);
       // 한 쪽이 가득 차면 뒤에 더 있을 수 있어 "일치 한 건"을 입증할 수 없다.
       if (rows.length >= PULL_PAGE) throw readFailure('pull_list_incomplete');
-      return rows.filter(row => row.head.ref === headBranch && row.base.ref === baseBranch && row.head.repo?.id === repo.id && row.base.repo.id === repo.id).map(snapshot);
+      return rows.filter(row => row.head.ref === headBranch && (baseBranch === undefined || row.base.ref === baseBranch) && row.head.repo?.id === repo.id && row.base.repo.id === repo.id).map(snapshot);
+    },
+    readPull: async ({ target, number }) => {
+      if (!Number.isSafeInteger(number) || number < 1) throw readFailure('read_input_invalid');
+      const repo = await signed.repoFor(target);
+      const raw = await signed.fetchJson(target, repo, `/pulls/${number}`, LIMIT.pull);
+      if (raw === null) return null;
+      const row = signed.parseRead(PullRow, raw);
+      if (row.number !== number || row.base.repo.id !== repo.id) throw readFailure('read_response_invalid');
+      return snapshot(row);
     },
   };
   const preflight: ChangePreflightPort = {

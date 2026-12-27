@@ -32,10 +32,12 @@ import type { DeletionLedger, LedgerStatus } from './deletion-ledger.js';
 import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
+import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReplies } from './front-replies.js';
+import { FrontPublisher } from './front-publication.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -246,7 +248,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log })
     : undefined;
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
-  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log }) : undefined;
+  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
@@ -254,6 +256,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (desk && oliveLink) desk.attach(oliveLink);
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
+  if (config.frontApproval) log('front_approval_mode', { mode: 'on' });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
     const response = await send(config.healthchecksUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -641,9 +644,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
         const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: protocol, raw: () => desk.source(),
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
+        const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, discord: protocol, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing)) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -737,19 +741,37 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const purged = await external.links.purge();
     if (purged.events || purged.connections) log('external_task_purged', purged);
   });
-  gateway.start();
+  // 확인 카드를 끈 봇은 켜져 있을 때 남은 카드를 닫은 뒤에만 Discord에 붙는다. 끈 봇은 무시한 말을 적어 두지 않으므로, 카드를 남긴 채 말을 받으면
+  // 다시 켠 봇이 그 말을 처음 온 것으로 본다. 닫지 못하면 붙지 않고 다시 하며, 그사이 종료되면 붙지 않고 끝난다. 열린 카드가 없으면 쓰는 행이 없다.
+  const connect = async () => {
+    for (let attempt = 0; config.frontApproval !== true && !stop.signal.aborted; attempt++) {
+      try {
+        const closed = await closeLeftCards(deps.db, now());
+        if (closed) log('front_approval_left_cards', { closed });
+        break;
+      }
+      catch (error) { log('front_approval_left_cards_failed', errorInfo(error)); await pause(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))); }
+    }
+    if (!stop.signal.aborted) gateway.start();
+  };
+  // 기다리지 않는다. 닫기를 다시 하는 동안에도 경보·webhook 수신과 /readyz는 열려 있다.
+  loops.push(connect());
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
     const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
+    // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
+    const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
+    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send }) : undefined;
+    if (publications) loop('front_publication', () => publications.step(), false);
     // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036의 표를 읽지 않는다).
     if (config.alertDiagnose && desk) {
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics());
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + (publications?.metrics() ?? ''));
     oliveLink.start();
     desk?.start();
   }

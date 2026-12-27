@@ -123,7 +123,7 @@ function jobOf(row: Record<string, unknown>): OpenReply {
 }
 
 // 연결 하나의 조회 예산(미끄럼 창). 연결이 바뀌면 처음부터 센다.
-class FetchBudget {
+export class FetchBudget {
   #connection = -1;
   #times: number[] = [];
   constructor(private readonly windowMs: number, private readonly limit: number) {}

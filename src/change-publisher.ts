@@ -2,11 +2,12 @@ import {
   EFFECT_LEASE_MS, EFFECT_STAGES, artifactDigest, effectRequestDigest, evidenceBundleDigest, isWritableChangeBranch, labelAllowsAuthorInput, propagateLabel, reviewReceiptDigest, sha256Hex,
 } from './change-contracts.js';
 import type { AmendmentKey, ApprovalSubject, ChangeKey, ChangeTarget, ChangeWriterPort, EffectExpected, EffectResult, EffectStage, EvidenceBundle, PublicMetadata, ReviewReceipt, WriterCommitMetadata, WriterOutcome, WriterPullSnapshot } from './change-contracts.js';
-import { evaluateCi, readCiSnapshot } from './change-ci-policy.js';
+import { evaluateCi, judgeCi, readCiSnapshot } from './change-ci-policy.js';
+import type { CiResult } from './change-ci-policy.js';
 import { readChangeNotes } from './change-guidance.js';
 import { compilePathPolicy, gitCommitSha, inspectCandidate } from './change-policy.js';
 import type { BaseLeaf, ChangeRepositoryPolicy, PublishPlan } from './change-policy.js';
-import { changeMarkers, publicationMarker, publicationTrace, recordPublicTrace, renderAmendmentCommit, renderPublication, scanPublicPayload } from './change-publication.js';
+import { changeMarkers, publicationMarker, publicationTrace, pullCarries, recordPublicTrace, renderAmendmentCommit, renderPublication, scanPublicPayload } from './change-publication.js';
 import type { PublicReceipts } from './change-publication.js';
 import type { AmendmentEffect, AmendmentRound, ChangeRequest, ChangeStore, EffectKey, EffectRecord, GenerationRecord } from './change-store.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
@@ -271,14 +272,9 @@ export class ChangePublisher {
     // 이 검사가 본 글·경로·파일 내용만 writer가 보낸다. 쓰기는 이 뒤 stage에서 나뉘어 나간다.
     this.receipts.record(key, scanned.receipt);
 
-    let snapshot: Awaited<ReturnType<typeof readCiSnapshot>>;
-    try { snapshot = await readCiSnapshot(this.preflight, target, leaves.leaves, policy.ci); }
-    catch (error) {
-      if (error instanceof Error && error.message === 'ci_workflow_mode') return block('ci_workflow_mode');
-      throw new Stop(this.deferred(this.code(error)));
-    }
-    if (!snapshot) return block('ci_unreadable');
-    const ci = evaluateCi(snapshot, policy.ci);
+    let ci: CiResult;
+    try { ci = await judgeCi(this.preflight, target, leaves.leaves, policy.ci); }
+    catch (error) { throw new Stop(this.deferred(this.code(error))); }
     if (!ci.ok) return block(ci.reason);
     if (ci.fingerprint !== subject.ciFingerprint) return block('ci_fingerprint_changed');
 
@@ -615,8 +611,8 @@ export class ChangePublisher {
   }
   // marker만 믿지 않는다. 저장소·작성자·head·base·제목·본문이 모두 맞아야 내 PR이다.
   private pullMatches(policy: ChangeRepositoryPolicy, generation: GenerationRecord, publication: PublicMetadata, marker: string, headSha: string, pull: WriterPullSnapshot): boolean {
-    return pull.repoId === generation.repoId && pull.authorId === policy.writerBotUserId && pull.headBranch === generation.branch && pull.baseBranch === generation.baseBranch
-      && pull.headSha === headSha && pull.title === publication.title && pull.body === publication.body && pull.body.includes(`<!-- ${marker} -->`);
+    return pullCarries(pull, { repoId: generation.repoId, authorId: policy.writerBotUserId, headBranch: generation.branch, headSha }) && pull.baseBranch === generation.baseBranch
+      && pull.title === publication.title && pull.body === publication.body && pull.body.includes(`<!-- ${marker} -->`);
   }
 
   // ---- 수정 차례 커밋 (C27) ----
@@ -698,14 +694,9 @@ export class ChangePublisher {
       { internalMarkers: [...policy.internalMarkers, ...changeMarkers(key)] });
     if (!scanned.ok) return failed(scanned.reason);
     this.receipts.record(target.key, scanned.receipt);
-    let snapshot: Awaited<ReturnType<typeof readCiSnapshot>>;
-    try { snapshot = await readCiSnapshot(this.preflight, target, leaves.leaves, policy.ci); }
-    catch (error) {
-      if (error instanceof Error && error.message === 'ci_workflow_mode') return failed('ci_workflow_mode');
-      return this.deferredAmendment(this.code(error));
-    }
-    if (!snapshot) return failed('ci_unreadable');
-    const ci = evaluateCi(snapshot, policy.ci);
+    let ci: CiResult;
+    try { ci = await judgeCi(this.preflight, target, leaves.leaves, policy.ci); }
+    catch (error) { return this.deferredAmendment(this.code(error)); }
     if (!ci.ok) return failed(ci.reason);
     // 처음 게시 때 승인한 CI 형태와 같아야 한다. 수정 차례는 미리보기가 없어 바뀐 형태를 사람이 볼 곳이 없다.
     if (ci.fingerprint !== approval.value.subject.ciFingerprint) return failed('ci_fingerprint_changed');

@@ -1,7 +1,8 @@
-import { after, afterEach, before, beforeEach, test } from 'node:test';
+import { after, afterEach, before, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { CHAT_TASK_TEXT as T } from '../src/chat-task-text.js';
 import { DEFAULTS, Denied, PolicyUnavailable } from '../src/contracts.js';
@@ -765,6 +766,118 @@ test('SEC-02 작업 시작 뒤 생긴 같은 UID 프로세스의 환경을 못 �
   assert.equal(run.result.kind === 'unknown' && run.result.reason, 'stop_unverifiable');
   process.kill(run.pid, 'SIGKILL');
 });
+test('SEC-02 소멸 확인: 환경을 못 읽은 프로세스는 다시 훑어, 사라졌으면 0·이 작업 것이면 1·계속 못 읽으면 확인 불가', async () => {
+  const job = randomUUID();
+  const uid = `Uid:\t${process.getuid!()}\n`;
+  const cases: [string, (dir: string) => Promise<void>, number | null][] = [
+    ['사라짐', dir => rm(dir, { recursive: true }), 0],
+    ['작업 표식이 보임', dir => writeFile(join(dir, 'environ'), `${TASK_MARKER}=${job}\0`), 1],
+    ['계속 못 읽음', async () => {}, null],
+  ];
+  for (const [name, change, expected] of cases) {
+    const proc = resolve(await mkdtemp('.local/proc-'));
+    try {
+      const dir = join(proc, '4194305');
+      await mkdir(dir);
+      await writeFile(join(dir, 'stat'), `4194305 (x) R 1 4194305 ${'0 '.repeat(16)}100`);
+      // launcher는 environ을 못 읽은 뒤에만 status로 UID를 본다. status를 FIFO로 두면 쓰기 쪽이 열린 때가 첫 훑기가 그 자리에 온 때다.
+      await new Promise<void>((done, fail) => execFile('mkfifo', [join(dir, 'status')], error => error ? fail(error) : done()));
+      const checked = new ProcessGroupLauncher(['/bin/false'], { proc }).survivors(job);
+      const first = await open(join(dir, 'status'), 'w');
+      await writeFile(join(proc, 'status'), uid);
+      await rename(join(proc, 'status'), join(dir, 'status'));
+      await change(dir);
+      await first.writeFile(uid); await first.close();
+      assert.equal(await checked, expected, name);
+    } finally { await rm(proc, { recursive: true, force: true }); }
+  }
+});
+// EMFILE·EPERM처럼 파일로 만들 수 없는 오류를 낸다. 가짜 /proc 아래 경로에만 답하고 나머지는 진짜 함수로 넘긴다.
+// 이름마다 읽을 때마다 다음 답을 주고, 마지막 답은 되풀이한다. 문자열은 내용, 숫자는 디렉터리 소유자, { code }는 오류, 함수는 읽힌 PID마다 다른 답이다.
+type ProcReply = string | number | { code: string };
+type ProcAnswer = ProcReply | ((pid: number) => ProcReply);
+async function withProc(pid: () => number, answers: Record<string, ProcAnswer[]>, run: (proc: string) => Promise<void>): Promise<void> {
+  const proc = '/fixture-proc';
+  const real = { readFile: fsPromises.readFile, readdir: fsPromises.readdir, stat: fsPromises.stat };
+  const reads = new Map<string, number>();
+  const fake = (name: keyof typeof real, answer: (path: string) => unknown) => {
+    const original = real[name] as (...args: unknown[]) => Promise<unknown>;
+    Object.assign(fsPromises, { [name]: async (...args: unknown[]) => String(args[0]).startsWith(proc) ? answer(String(args[0])) : original(...args) });
+  };
+  const next = (path: string, leaf = path.slice(path.lastIndexOf('/') + 1)) => {
+    const list = answers[leaf] ?? [{ code: 'ENOENT' }];
+    const at = reads.get(leaf) ?? 0;
+    reads.set(leaf, at + 1);
+    const listed = list[Math.min(at, list.length - 1)]!;
+    const answer = typeof listed === 'function' ? listed(Number(path.split('/')[2])) : listed;
+    if (typeof answer === 'object') throw Object.assign(new Error(answer.code), { code: answer.code });
+    return answer;
+  };
+  fake('readFile', path => next(path));
+  fake('readdir', () => [String(pid())]);
+  fake('stat', path => ({ uid: next(path, 'dir') }));
+  syncBuiltinESMExports();
+  try { await run(proc); } finally { Object.assign(fsPromises, real); syncBuiltinESMExports(); }
+}
+const procStat = (pid: number, start = 100) => `${pid} (x) R 1 ${pid} ${'0 '.repeat(16)}${start}`;
+test('SEC-02 소멸 확인: 사라졌다는 오류만 없는 것으로 세고, 그 밖의 읽기 실패는 확인 불가로 남긴다', async () => {
+  const pid = 4194305;
+  const me = process.getuid!();
+  const uid = (value: number) => `Uid:\t${value}\n`;
+  const alive = procStat(pid);
+  const [denied, many] = [{ code: 'EACCES' }, { code: 'EMFILE' }];
+  const cases: [string, Record<string, ProcAnswer[]>, number | null][] = [
+    ['같은 UID로 본 뒤 UID를 못 읽음', { stat: [alive], environ: [denied], status: [uid(me), many] }, null],
+    ['UID를 처음부터 못 읽음', { stat: [alive], environ: [denied], status: [many] }, null],
+    ['UID 줄이 없음', { stat: [alive], environ: [denied], status: ['Name:\tx\n'] }, null],
+    ['같은 UID로 본 뒤 stat을 못 읽음', { stat: [alive, many], environ: [denied], status: [uid(me)] }, null],
+    ['stat이 잘림', { stat: [`${pid} (x) R`], environ: [denied], status: [uid(me)] }, null],
+    ['stat을 한 번 못 읽은 뒤 사라짐', { stat: [many, { code: 'ENOENT' }] }, 0],
+    ['stat을 읽는 사이 사라짐', { stat: [{ code: 'ESRCH' }] }, 0],
+    ['UID를 읽는 사이 사라짐', { stat: [alive], environ: [denied], status: [{ code: 'ESRCH' }] }, 0],
+    ['남의 프로세스', { stat: [alive], environ: [denied], status: [uid(me + 1)] }, 0],
+    ['hidepid=1의 남의 프로세스', { stat: [{ code: 'EPERM' }], dir: [me + 1] }, 0],
+    ['hidepid=1의 같은 UID', { stat: [{ code: 'EPERM' }], dir: [me] }, null],
+  ];
+  for (const [name, answers, expected] of cases) {
+    await withProc(() => pid, answers, async proc => {
+      assert.equal(await new ProcessGroupLauncher(['/bin/false'], { proc }).survivors(randomUUID()), expected, name);
+    });
+  }
+});
+// 첫 stat만 EMFILE이던 자식이 끝나고 거둬진 뒤, /proc에 left 하나만 있을 때 멈추고 센다. 진짜 신호는 보내지 않고 적기만 한다.
+async function stopAfterUnreadStart(t: TestContext, left: (childPid: number) => { pid: number; start: number; environ: ProcAnswer }) {
+  const job = randomUUID();
+  const signals: string[] = [];
+  let listed = 0;
+  let survivors: number | null = null;
+  const answers: Record<string, ProcAnswer[]> = {
+    stat: [{ code: 'EMFILE' }, pid => procStat(pid, 490)], environ: [`${TASK_MARKER}=${job}\0`],
+    status: [`Uid:\t${process.getuid!()}\n`], uptime: ['5.00 1.00'],
+  };
+  const kill = t.mock.method(process, 'kill', (pid: number, signal?: string | number) => { if (signal !== 0) signals.push(`${pid}/${signal}`); return true; });
+  try {
+    await withProc(() => listed, answers, async proc => {
+      const launcher = new ProcessGroupLauncher(['/bin/sh', '-c', 'echo $$'], { proc, graceMs: 0 });
+      await launcher.run({ job, args: [], cwd: '/', env: {}, stdin: '', limits: { lineBytes: 100, outputBytes: 100 } },
+        new AbortController().signal, line => { listed = Number(line); });
+      assert.ok(listed > 0);
+      const other = left(listed);
+      listed = other.pid;
+      Object.assign(answers, { stat: [(pid: number) => pid === other.pid ? procStat(pid, other.start) : { code: 'ENOENT' }], environ: [other.environ] });
+      await launcher.terminate(job);
+      survivors = await launcher.survivors(job);
+    });
+  } finally { kill.mock.restore(); }
+  return { signals, survivors };
+}
+test('SEC-02 소멸 확인: 첫 stat을 못 읽은 작업이 끝난 뒤 같은 번호로 생긴 남의 그룹에는 신호를 보내지 않고 세지 않는다', async t => {
+  assert.deepEqual(await stopAfterUnreadStart(t, pid => ({ pid, start: 90000, environ: `${TASK_MARKER}=unrelated\0` })), { signals: [], survivors: 0 });
+});
+test('SEC-02 소멸 확인: 첫 stat을 못 읽었어도 작업 전부터 있던 같은 UID 프로세스의 환경을 못 읽는 것으로 확인 불가가 되지 않는다', async t => {
+  const { signals, survivors } = await stopAfterUnreadStart(t, () => ({ pid: 22, start: 40, environ: { code: 'EACCES' } }));
+  assert.deepEqual({ toOlder: signals.filter(sent => /^-?22\//.test(sent)), survivors }, { toOlder: [], survivors: 0 });
+});
 // 옛 Codex 경로(ProcessGroupLauncher 기본값)의 한계만 기록한다. 비신뢰 코드가 도는 작업 레인은 이 방식을 쓰지 않고,
 // 같은 자식이 끝나는 회귀는 test/task-process-containment.test.ts의 envclear 사례다.
 test('SEC-02 한계 기록(옛 Codex 경로): 환경을 지우고 새 세션으로 빠져나간 자식은 그룹·표식으로 못 찾는다', async () => {
@@ -1025,7 +1138,7 @@ test('S2 도구 호출 예산은 질문 뒤 재개까지 합산', async () => {
 test('S2 실제 프로세스: 예산을 넘는 도구 호출 시작을 보는 즉시 작업 그룹을 끝내 다음 호출이 일어나지 않음', async () => {
   const job = randomUUID();
   const run = await local('tools', job, { toolCalls: 1 });
-  assert.equal(run.result.kind === 'failed' && run.result.reason, 'tool_budget_exceeded');
+  assert.deepEqual(run.result, { kind: 'failed', reason: 'tool_budget_exceeded', threadId: 'local-thread-1', turns: 0, tools: 2 });
   assert.equal(await nodeFiles.read(join(taskPaths(root, job).workspace, 'third.txt')), null);
 });
 test('S3 실제 프로세스: 한 줄·전체 출력 상한을 넘으면 정리 뒤 실패, 출력을 쌓아 두지 않음', async () => {
