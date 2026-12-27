@@ -24,8 +24,10 @@ export function receivers(health: Health, alerts: AlertIngress, routes: { github
     else if (req.method === 'GET' && req.url === '/readyz') {
       const ready = await health.ready(); res.writeHead(ready ? 200 : 503).end();
     } else if (req.method === 'GET' && req.url === '/metrics') {
-      try { res.writeHead(200, { 'content-type': 'text/plain' }).end(await health.metrics()); }
-      catch { res.writeHead(503).end(); }
+      // 수집을 먼저 끝낸다. 헤더를 보낸 뒤에 실패하면 503을 쓰는 호출이 다시 던지고, 잡히지 않은 거절로 프로세스가 끝난다.
+      let text: string;
+      try { text = await health.metrics(); } catch { res.writeHead(503).end(); return; }
+      res.writeHead(200, { 'content-type': 'text/plain' }).end(text);
     } else res.writeHead(404).end();
   });
   const alertServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
