@@ -10,6 +10,7 @@ import { DISCORD_PAGE_MAX } from './discord-protocol.js';
 import type { DiscordProtocol, PickedPage } from './discord-protocol.js';
 import type { ContextOrigin, ContextSource, ContextText } from './front-context.js';
 import { splitQuotes, withoutMention } from './front-intake.js';
+import type { ReplyKinds } from './front-reactions.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
 import { discordScan } from './public-check.js';
@@ -58,6 +59,8 @@ export interface HistoryPorts {
   raw: () => { read(ref: string): Promise<object | null> } | null;
   // 지금 감독 연결이 인사를 마친 때. 연결이 없으면 null이다.
   agreedSince: () => number | null;
+  // 답 글 발송기가 읽은 답의 갈래.
+  kinds: Pick<ReplyKinds, 'of'>;
   limits: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
   // 올리브의 답 글도 붙이는가.
   replies: boolean;
@@ -133,13 +136,22 @@ export class FrontHistory {
 
   // 앞 입력을 받은 세션이 지금도 이어지고 있다고 볼 수 있는가. 하나라도 모르면 아니다(앞말을 붙인다).
   // 자동 진단의 입력에는 앞말을 붙이지 않으므로, 그 입력으로 열린 세션은 관리자의 앞말을 모를 수 있다.
-  // 남는 구멍: 이 안에서 세션만 깨져 다시 뜨면 현관은 알 수 없다.
+  // 답하지 못했다는 안내가 나갔으면 올리브가 그 세션을 끝내고 새로 열 수 있고, 답할 수 없다는 안내가 나간 말은 세션에 들어가지 않았다. 답이 여럿이면 하나만 실패여도 이어지지 않은 것으로 본다:
+  // 앞말을 아는 세션에 한 번 더 붙는 것이 모르는 채 이어지는 것보다 낫다. 올리브가 비밀이라 보내지 않았다는 안내도 replyKind가 실패로 가르며, 같은 까닭으로 따로 빼지 않는다.
+  // 읽지 못한 채 끝난 답은 모르는 것이다. 아직 읽지 않은 열린 답은 답이 없는 것과 같이 본다.
+  // 남는 구멍: 실패 안내를 읽기 전에 온 다음 말, 답을 다 낸 뒤 실패해 안내가 없는 말, 연결은 그대로인데 안내 없이 바뀐 세션은 알 수 없다.
   async #continues(request: Request): Promise<boolean> {
-    const last = (await this.ports.db.query<{ channel_id: string; actor_id: string; source: string; outcome: string | null; created_at: string; withdrawn: boolean }>(
+    const last = (await this.ports.db.query<{ channel_id: string; actor_id: string; source: string; outcome: string | null; created_at: string; withdrawn: boolean;
+      replies: Record<string, string> | null }>(
       'SELECT channel_id, actor_id, source, outcome, created_at::text AS created_at,'
-      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn'
+      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn,'
+      + " (SELECT jsonb_object_agg(o.job_id, o.state) FROM front_output_jobs o WHERE o.input_job_id = i.job_id AND o.action = 'reply_candidate' AND o.purpose = 'answer') AS replies"
       + ' FROM front_input_jobs i WHERE message_id <> $1 ORDER BY created_at DESC, job_id DESC LIMIT 1', [request.id])).rows[0];
     if (!last || last.channel_id !== request.scope.channel || last.actor_id !== request.actor || last.source !== 'admin' || last.outcome !== 'queued' || last.withdrawn) return false;
+    for (const [jobId, state] of Object.entries(last.replies ?? {})) {
+      const kind = this.ports.kinds.of(jobId);
+      if (kind === 'failed' || (kind === undefined && state !== 'open')) return false;
+    }
     const now = this.ports.now();
     const at = Number(last.created_at);
     const since = this.ports.agreedSince();
