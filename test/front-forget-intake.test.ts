@@ -392,11 +392,12 @@ const RAW_ENV = { FRONT_RAW_DIR: '/var/lib/front-raw', FRONT_RAW_COPY_DIR: '/mnt
 const LEDGER_ENV = { MEMORY_LEDGER_DIR: '/var/lib/homelab-bot/ledger' };
 const problemsOf = (env: Record<string, string>): string[] => { try { loadPublisherConfig({ ...BASE_ENV, ...env }, Date.now()); return []; } catch (error) { assert.ok(error instanceof ConfigError); return [...error.problems]; } };
 
-test('스위치: 없으면 꺼짐이고, on이 아닌 값은 링크가 꺼져 있어도 기동을 거절하며, 링크나 원문 보관소나 삭제 원장이 없으면 켤 수 없다', () => {
+test('스위치: 없거나 off면 꺼짐이고, on도 off도 아닌 값은 링크가 꺼져 있어도 기동을 거절하며, 링크나 원문 보관소나 삭제 원장이 없으면 켤 수 없다', () => {
   const all = { ...LINK_ENV, ...RAW_ENV, ...LEDGER_ENV };
   assert.equal('frontForget' in loadPublisherConfig({ ...BASE_ENV, ...all }, Date.now()), false);
   assert.equal(loadPublisherConfig({ ...BASE_ENV, ...all, FRONT_FORGET: 'on' }, Date.now()).frontForget, true);
-  for (const value of ['', 'off', 'ON', 'true']) {
+  for (const env of [all, {}]) assert.equal('frontForget' in loadPublisherConfig({ ...BASE_ENV, ...env, FRONT_FORGET: 'off' }, Date.now()), false);
+  for (const value of ['', 'OFF', 'ON', 'true']) {
     assert.deepEqual(problemsOf({ ...all, FRONT_FORGET: value }), ['FRONT_FORGET(invalid)'], value);
     assert.deepEqual(problemsOf({ FRONT_FORGET: value }), ['FRONT_FORGET(invalid)'], value);
   }

@@ -81,7 +81,7 @@ export interface PublisherConfig {
   frontReview?: true;
   // 봇이 올린 글을 ref 줄 없이도 찾고 두 길이 같은 글을 짚는지 세는 스위치(FRONT_SENT_LOOKUP). 없으면 꺼짐이고 ref로만 찾는다. 링크를 켰을 때만 읽는다.
   frontSentLookup?: true;
-  // 답장으로 고른 말을 잊는 스위치(FRONT_FORGET). 없으면 꺼짐이고 "잊어 줘"는 보통 말이다. 켜지면 oliveLink, frontRaw, memory가 모두 있다.
+  // 답장으로 고른 말을 잊는 스위치(FRONT_FORGET). 없거나 off면 꺼짐이고 "잊어 줘"는 보통 말이다. 켜지면 oliveLink, frontRaw, memory가 모두 있다.
   frontForget?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
@@ -204,10 +204,9 @@ function frontSentLookupConfig(env: Env, problems: string[]): PublisherConfig['f
   return raw === 'on' ? true : undefined;
 }
 // 링크가 꺼져 있어도 값을 본다. 원문은 되돌릴 수 없게 지워지고, 하나라도 빠지면 "지우는 중"이라고 답한 뒤 끝내지 못하므로 기동을 거절한다.
-// 다른 스위치와 달리 off도 거절한다: 끄려면 키를 지운다.
 function frontForgetConfig(env: Env, needs: Readonly<Record<string, object | null | undefined>>, problems: string[]): PublisherConfig['frontForget'] {
   const raw = env.FRONT_FORGET;
-  if (raw === undefined) return undefined;
+  if (raw === undefined || raw === 'off') return undefined;
   if (raw !== 'on') { problems.push('FRONT_FORGET(invalid)'); return undefined; }
   const missing = Object.entries(needs).filter(([, ready]) => !ready).map(([key]) => key);
   if (missing.length) problems.push(`FRONT_FORGET(on requires ${missing.join(', ')})`);
