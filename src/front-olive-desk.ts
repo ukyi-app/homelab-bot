@@ -23,8 +23,8 @@ export type FrontRawPort = Pick<FrontRawStore, 'put' | 'read' | 'held' | 'forget
 export interface DeskLink {
   // 지금 연결이 인사를 마쳤고 정책이 같은가.
   agreed(): boolean;
-  // 새 행이 생겼으니 싣기를 시도하라는 신호. 기다리지 않는다.
-  kickInputs(): void;
+  // 새 행이 생겼으니 싣기를 시도하라는 신호. 기다리지 않는다. again이면 행이 늦게 커밋될 수 있으니 다음 박자에도 한 번 더 읽는다.
+  kickInputs(again?: boolean): void;
 }
 export interface DeskTimers {
   setInterval(fn: () => void, ms: number): unknown;
@@ -109,7 +109,7 @@ export class FrontOliveDesk {
 
   // 받은 말 하나를 감독 입력으로 배정한다. 같은 메시지가 이미 배정됐으면 그 행을 그대로 쓴다(새 원문·새 job_id 없음).
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.
-  // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 행을 넣지 못했으면 방금 만든 원문을 잊는다.
+  // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 같은 메시지의 행이 다른 원문을 가리키면 방금 만든 원문을 잊는다.
   // 앞말이 든 행을 넣지 못했으면 앞말 없이 한 번 다시 한다(#store).
   // scope는 말 입구가 권한 검사를 마친 대화 범위 그대로다(033 행에 네 칸으로 남는다).
   // source는 관리자의 말이 아닐 때만 준다(front-input-jobs.ts).
@@ -156,21 +156,17 @@ export class FrontOliveDesk {
         // 접수를 반응으로 알리는 것은 관리자의 말뿐이다. 스스로 맡긴 진단에는 반응할 말이 없다.
         ...((message.source ?? 'admin') === 'admin' ? { mark: receivedMark({ id: message.messageId, channel: message.scope.channel }, arrivedAt) } : {}) }, arrivedAt);
     } catch (error) {
-      // 질의가 던져도 서버에서는 커밋됐을 수 있다(커밋 응답 전에 연결이 끊김). 다시 읽어 이 참조를 쓰는 행이 없다고 확인될 때만 잊는다.
-      // 다시 읽지 못하면 잊지 않는다: 행이 가리키는 원문을 지우면 그 입력은 끝까지 원문 없이 남고, 행 없는 원문은 168시간 만료에 정리된다.
-      const row = await inputByMessage(this.db, message.messageId).catch(() => null);
-      if (row === undefined && kept.some(piece => piece.from?.length)) {
+      try {
+        if (!kept.some(piece => piece.from?.length) || await inputByMessage(this.db, message.messageId).catch(() => null) !== undefined) throw error;
         // 앞말은 덤이라 그 출처를 적지 못해도 말은 받는다. 출처 없이는 사본을 둘 수 없으므로 옮긴 말이 든 조각을 모두 뺀다. 그래서 되풀이는 한 번뿐이다.
         // onStored를 부르지 않아 다음 말이 앞말을 잇는다.
         this.log('front_context_skipped', { kind: 'history', reason: 'store', error: error instanceof Error ? error.name : 'unknown' });
-        try { return await this.#store(store, message, pieces.filter(piece => !piece.from?.length)); }
-        finally {
-          // 앞 문장이 확인한 뒤 늦게 커밋될 수 있어, 둘째 넣기로 이 메시지의 행이 정해진 다음에 잊는다.
-          await this.#forgetUnused(message.messageId, stored.ref);
-        }
+        return await this.#store(store, message, pieces.filter(piece => !piece.from?.length));
+      } finally {
+        // 질의가 던져도 서버에서는 커밋됐거나 곧 커밋될 수 있다(커밋 응답 전에 연결이 끊김). 부른 쪽은 예외를 받아 다시 하지 않으므로 링크가 표에서 찾게 한다.
+        this.#link?.kickInputs(true);
+        await this.#forgetUnused(message.messageId, stored.ref);
       }
-      if (row !== null && row?.sourceRef !== stored.ref) await this.forget(stored.ref);
-      throw error;
     }
     // 다른 처리가 같은 메시지를 먼저 배정했다. 그 행의 원문을 쓰고 이것은 참조가 나가지 않은 채 잊는다.
     if (!inserted) await this.forget(stored.ref);
@@ -180,10 +176,11 @@ export class FrontOliveDesk {
     return 'accepted';
   }
 
-  // 이 메시지의 행이 가리키지 않는 원문을 잊는다. 행을 읽지 못하면 두고, 만료에 정리가 지운다.
+  // 이 메시지의 행이 다른 원문을 가리킬 때만 이 원문을 잊는다. 행이 안 보이거나 읽지 못하면 이 원문의 행이 늦게 커밋될 수 있어 둔다:
+  // 행이 가리키는 원문을 지우면 그 입력은 끝까지 원문 없이 남고, 행 없는 원문은 만료에 정리가 지운다.
   async #forgetUnused(messageId: string, ref: string): Promise<void> {
     const row = await inputByMessage(this.db, messageId).catch(() => null);
-    if (row !== null && row?.sourceRef !== ref) await this.forget(ref);
+    if (row && row.sourceRef !== ref) await this.forget(ref);
   }
 
   // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다
@@ -209,7 +206,7 @@ export class FrontOliveDesk {
     return 'recorded';
   }
 
-  // 감독이 거절했거나(refused) 보낼 수 없게 끝난(lapsed) 입력의 원문, 행을 넣지 못한 원문을 두 폴더에서 지운다.
+  // 감독이 거절했거나(refused) 보낼 수 없게 끝난(lapsed) 입력의 원문, 쓰지 않게 된 원문을 두 폴더에서 지운다.
   // 실패하면 경보만 남긴다: 원문은 자기 만료에 정리가 지운다.
   async forget(ref: string): Promise<boolean> {
     if (!this.store) return false;

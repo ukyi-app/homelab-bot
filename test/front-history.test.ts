@@ -15,8 +15,9 @@ import type { Database } from '../src/database.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FrontHistory } from '../src/front-history.js';
-import { inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
+import { inputBody, inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
+import { InputFollower } from '../src/olive-link-input.js';
 import { settleUnqueued } from '../src/front-refused-notice.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
@@ -99,7 +100,9 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   // 접수대가 보는 DB. 시험이 질의 실패를 끼울 때만 바꾼다.
   const port = { query: ((sql: string, params?: unknown[]) => db.query(sql, params)) as Database['query'] };
   const desk = new FrontOliveDesk({ query: (sql, params) => port.query(sql, params), transaction: db.transaction }, real?.(f.now) ?? store, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
-  desk.attach({ agreed: () => true, kickInputs: () => {} });
+  // 접수대가 링크를 깨우는 자리. 감독에 싣는 것까지 볼 시험만 실제 따라잡기를 잇는다.
+  const wake: { kick: (again?: boolean) => void } = { kick: () => {} };
+  desk.attach({ agreed: () => true, kickInputs: again => { wake.kick(again); } });
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(desk.ready(), true);
@@ -163,7 +166,7 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   };
   const historyLogs = () => logs.filter(l => l.event === 'front_history').map(l => l.fields);
   const close = async () => { opened.splice(opened.indexOf(pg), 1); await pg.close(); };
-  return { db, pg, close, f, discord, raw, puts, logs, desk, link, kinds, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
+  return { db, pg, close, f, discord, raw, puts, logs, desk, link, wake, kinds, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
 }
 
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
@@ -666,36 +669,65 @@ test('출처를 적지 못하면 앞말 없이 말만 다시 접수하고 앞말
   assert.match((await h.say('다음 말')).quoted[0] ?? '', /첫 말[\s\S]*새 말/);
 });
 
-test('앞말이 든 입력을 넣다 실패하면 행이 없다고 확인된 때만 한 번 다시 접수하고, 행이 가리키는 원문은 지우지 않는다', async () => {
+test('앞말이 든 입력을 넣다 실패하면 행이 없다고 확인된 때만 한 번 다시 접수하고, 늦게 확정된 행의 원문도 남아 감독에 실린다', async () => {
   // puts[1]은 앞말이 든 원문, puts[2]는 앞말 없이 다시 만든 원문이다. kept는 그 둘 가운데 보관소에 남는 것, row는 행이 가리키는 것이다.
-  const cases: { name: string; outcome: 'submitted' | 'throws'; puts: number; kept: number[]; row: number | null }[] = [
-    { name: '계속 실패', outcome: 'throws', puts: 3, kept: [], row: null },
-    { name: '확정된 뒤 응답을 잃음', outcome: 'throws', puts: 2, kept: [1], row: 1 },
-    { name: '다시 읽지 못함', outcome: 'throws', puts: 2, kept: [1], row: null },
-    { name: '확인한 뒤 늦게 확정됨', outcome: 'submitted', puts: 3, kept: [1], row: 1 },
+  // sent는 감독에 실리는 때다. now는 접수가 끝나자마자, beat는 다음 박자다.
+  const cases: { name: string; outcome: 'submitted' | 'throws'; puts: number; kept: number[]; row: number | null; sent: 'now' | 'beat' | null }[] = [
+    { name: '계속 실패', outcome: 'throws', puts: 3, kept: [1, 2], row: null, sent: null },
+    { name: '확정된 뒤 응답을 잃음', outcome: 'throws', puts: 2, kept: [1], row: 1, sent: 'now' },
+    { name: '다시 읽지 못함', outcome: 'throws', puts: 2, kept: [1], row: null, sent: null },
+    { name: '확인한 뒤 늦게 확정됨', outcome: 'submitted', puts: 3, kept: [1], row: 1, sent: 'now' },
+    { name: '둘째가 확정된 뒤 응답을 잃음', outcome: 'throws', puts: 3, kept: [2], row: 2, sent: 'now' },
+    { name: '둘째가 접수가 끝난 뒤 늦게 확정됨', outcome: 'throws', puts: 3, kept: [1, 2], row: 2, sent: 'beat' },
   ];
   for (const c of cases) {
     const h = await open();
     await h.say('첫 말');
     h.advance(HOUR);
+    const bodies: Record<string, unknown>[] = [];
+    let reads = 0;
+    const follower = new InputFollower({ db: { query: (sql, params) => { reads++; return h.db.query(sql, params); } }, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 },
+      { closed: () => false, agreed: () => true, request: (action, body, job) => {
+        assert.equal(action, 'input_submit', c.name);
+        bodies.push(body);
+        return Promise.resolve({ in_reply_to: 'x', ...job, status: { state: 'confirmed', result: { outcome: 'queued' } } });
+      } });
+    h.wake.kick = again => { follower.kick(again); };
+    // 연결은 그대로이고 할 일 없는 바퀴를 이미 끝냈다. 이때부터 박자만으로는 표를 읽지 않는다.
+    follower.kick();
+    await follower.settled();
     const direct = h.port.query;
-    let first: [string, unknown[] | undefined] | undefined;
+    const tried: [string, unknown[] | undefined][] = [];
     h.port.query = (async (sql: string, params?: unknown[]) => {
-      if (first && c.name === '다시 읽지 못함') throw new Error('connection_lost');
+      if (tried.length && c.name === '다시 읽지 못함') throw new Error('connection_lost');
       if (!sql.includes('INSERT INTO front_input_jobs')) return direct(sql, params);
-      if (first && c.name === '확인한 뒤 늦게 확정됨') { await direct(...first); return direct(sql, params); }
-      first = [sql, params];
-      if (c.name === '확정된 뒤 응답을 잃음') await direct(sql, params);
+      if (tried.length && c.name === '확인한 뒤 늦게 확정됨') { await direct(...tried[0]!); return direct(sql, params); }
+      tried.push([sql, params]);
+      if (c.name === (tried.length === 1 ? '확정된 뒤 응답을 잃음' : '둘째가 확정된 뒤 응답을 잃음')) await direct(sql, params);
       throw new Error('connection_lost');
     }) as Database['query'];
     const post = h.discord.post('fixture-chat', OWNER, `<@${BOT}> 새 말`);
     if (c.outcome === 'throws') await assert.rejects(h.receive(post.id, post.content, chat), /connection_lost/, c.name);
     else assert.equal((await h.receive(post.id, post.content, chat)).outcome, 'submitted', c.name);
+    await follower.settled();
+    assert.equal(bodies.length, c.sent === 'now' ? 1 : 0, c.name);
+    if (c.sent === 'beat') await direct(...tried[1]!);
+    follower.poll();
+    await follower.settled();
     assert.equal(h.puts.length, c.puts, c.name);
     assert.deepEqual([1, 2].filter(i => h.puts[i] && h.raw.has(h.puts[i].ref)), c.kept, c.name);
-    assert.equal((await inputByMessage(h.db, post.id))?.sourceRef, c.row === null ? undefined : h.puts[c.row]!.ref, c.name);
+    const row = await inputByMessage(h.db, post.id);
+    assert.equal(row?.sourceRef, c.row === null ? undefined : h.puts[c.row]!.ref, c.name);
+    assert.deepEqual(bodies, row ? [inputBody(row)] : [], c.name);
     // 앞말의 사본이 든 행에는 출처가 있다.
-    assert.equal((await h.origins()).length, c.row === null ? 0 : 1, c.name);
+    assert.equal((await h.origins()).length, c.row === 1 ? 1 : 0, c.name);
+    // 다시 읽기는 박자 한 번으로 끝난다(행을 실은 바퀴만 남은 행이 없는지 한 번 더 본다). 할 일이 없는데 박자마다 읽으면 정지 따라잡기가 밀린다.
+    follower.poll();
+    await follower.settled();
+    const settled = reads;
+    follower.poll();
+    await follower.settled();
+    assert.equal(reads, settled, c.name);
     await h.close();
   }
 });

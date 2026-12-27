@@ -58,16 +58,19 @@ export class InputFollower {
   readonly #sent = new Set<string>();
   // 이 연결에서 끝과 안내를 함께 적는 데 실패한 횟수(작업마다).
   readonly #unnoticed = new Map<string, number>();
-  // 지난 바퀴가 열린 행을 남겼거나 표를 읽지 못했는가. 박자는 이때만 다시 돌린다(poll). 새 행은 접수대가 kick으로 알리고(kickInputs),
+  // 지난 바퀴가 열린 행을 남겼거나 표를 읽지 못했는가. 박자는 이때와 #recheck일 때만 다시 돌린다(poll). 새 행은 접수대가 kick으로 알리고(kickInputs),
   // 인사 뒤에는 새 따라잡기가 처음부터 돈다. 함정: 할 일 없이 박자마다 표를 읽으면 같은 DB를 쓰는 정지 따라잡기·받기 줄의 원장 읽기가
   // 그만큼 밀려, 느린 환경에서 job_lookup 답이 시한을 넘겨 연결이 닫힌다.
   #pending = true;
+  // 접수의 질의가 던졌다. 그 행이 늦게 커밋될 수 있어 다음 박자에 한 번만 더 읽는다. 이미 돌던 바퀴가 지우지 않게 #pending과 따로 둔다.
+  #recheck = false;
 
   constructor(private readonly deps: InputFollowerDeps, private readonly channel: InputChannel) {}
 
-  // 기다리지 않는다. 이미 돌고 있으면 한 번 더 돌라고만 적는다.
-  kick(): void {
+  // 기다리지 않는다. 이미 돌고 있으면 한 번 더 돌라고만 적는다. again이면 다음 박자에도 한 번 더 돈다.
+  kick(again = false): void {
     if (this.channel.closed()) return;
+    if (again) this.#recheck = true;
     if (this.#running) { this.#again = true; return; }
     this.#running = (async () => {
       do {
@@ -78,8 +81,12 @@ export class InputFollower {
     })().finally(() => { this.#running = null; });
   }
 
-  // 박자의 깨움. 남은 일이 있을 때만 kick한다.
-  poll(): void { if (this.#pending) this.kick(); }
+  // 박자의 깨움. 남은 일이 있거나 다시 읽기로 했을 때만 kick한다.
+  poll(): void {
+    if (!this.#pending && !this.#recheck) return;
+    this.#recheck = false;
+    this.kick();
+  }
 
   settled(): Promise<void> { return this.#running ?? Promise.resolve(); }
 
