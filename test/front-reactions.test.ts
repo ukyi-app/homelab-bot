@@ -1571,20 +1571,24 @@ test('429를 기다리던 글도 응답을 잃으면 결과 모름으로 남고 
   assert.deepEqual([await n.state(), n.tries.length, n.h.api.posted.length], ['unknown', 5, 1]);
 });
 
-test('취소를 적지 못했다는 글이 429를 기다리는 동안 같은 채널의 다른 글은 제한이 풀리는 대로 나가고, 다른 안내의 상한은 세 번 그대로다', async () => {
+test('취소를 적지 못했다는 글이 429를 기다리는 동안 같은 채널의 다른 글은 제한이 풀리는 대로 나간다', async () => {
   const n = await unwrittenNotice(() => new RateLimited(2 * MINUTE, false, 'fixture'));
   const { h } = n;
   await h.publish();
   await h.f.store.enqueue({ key: 'fixture-later', actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: '뒤의 글', classification: 'safe_summary' } });
   await n.until(2 * MINUTE);
   assert.deepEqual([n.tries, h.api.posted.map(row => row.content.split('\n')[0])], [[0], ['뒤의 글']]);
-  // 접수 글은 답보다 늦게 나오면 새 부탁을 받은 것으로 읽힌다. 오래 붙들지 않는다.
+});
+
+test('같은 키를 쓰는 접수 글은 429 세 번이면 닫힌다. 오래 붙들면 답보다 늦게 나와 새 부탁을 받은 것으로 읽힌다', async () => {
+  const h = await setup();
   const id = await h.ask();
-  h.api.take();
-  h.api.before = call => { if (!call.startsWith('PUT ✅')) throw call.startsWith('PUT') ? new DiscordRejected(403) : new RateLimited(1_000, false, 'fixture'); };
+  let left = 5;
+  h.api.before = call => { if (call.startsWith('PUT')) throw new DiscordRejected(403); if (left-- > 0) throw new RateLimited(1_000, false, 'fixture'); };
   await h.react();
-  for (let i = 0; i < 10; i++) { await h.publish(); h.f.advance(5_000); }
-  assert.deepEqual(h.api.take().filter(call => call === post(FRONT_TEXT.accepted, id)), Array.from({ length: 3 }, () => post(FRONT_TEXT.accepted, id)));
+  h.api.take();
+  for (let i = 0; i < 100; i++) { await h.publish(); h.f.advance(5_000); }
+  assert.deepEqual([h.api.take(), h.api.posted], [Array.from({ length: 3 }, () => post(FRONT_TEXT.accepted, id)), []]);
 });
 
 test('취소를 적지 못한 사이 같은 대화에 접수된 자동 진단은 거두지 않는다', async () => {
