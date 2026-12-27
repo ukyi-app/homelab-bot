@@ -15,6 +15,9 @@ export const OUTPUT_ACTIONS = ['reply_candidate', 'approval_card_request', 'publ
 export type OutputAction = typeof OUTPUT_ACTIONS[number];
 // 게시 후보를 열어 두는 시간. 지나면 못 만든 까닭을 관리자에게 말하고 끝낸다. GitHub의 한도는 한 시간 안에 풀리므로 그보다 길게 둔다.
 export const PUBLICATION_WINDOW_MS = 2 * 3_600_000;
+// 열린 리뷰 행의 lease_until. 변경 게시기는 후보의 종류를 모르고 이 시각이 지난 행만 고르므로, 지나지 않는 값으로 리뷰 행을 비켜 가게 한다.
+// 리뷰 게시기의 선점은 039의 front_reviews에 있다.
+export const REVIEW_HELD_UNTIL = Number.MAX_SAFE_INTEGER;
 // 034의 page_count·page_index CHECK와 같은 값(시험이 대조한다). 넘는 답 글은 쪽 행을 쓰기 전에 refused로 확정한다.
 export const MAX_REPLY_PAGES = 32;
 // 한 번에 열려 있을 수 있는 기한 안의 답 글 수. 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
@@ -57,8 +60,8 @@ const statusOf = (row: OutputRow): JobStatus =>
 const sameJob = (row: OutputRow, job: Job): boolean => row.action === job.action && row.requestDigest === job.request_digest;
 const UNKNOWN: JobStatus = { state: 'unknown' };
 
-// publish: PR 후보를 열어 게시기(front-publication.ts)에 맡긴다. 없으면 받자마자 not_posted로 확정한다.
-export interface FrontRepliesPorts { db: Db; now: () => number; log: Log; publish?: boolean }
+// publish와 review: 변경 후보와 PR 리뷰 후보를 열어 각각의 게시기(front-publication.ts, front-review.ts)에 맡긴다. 없으면 받자마자 not_posted로 확정한다.
+export interface FrontRepliesPorts { db: Db; now: () => number; log: Log; publish?: boolean; review?: boolean }
 
 export class FrontReplies {
   readonly #counts = new Map<string, number>();
@@ -76,23 +79,25 @@ export class FrontReplies {
       // 같은 작업의 재전달이면 적힌 상태 그대로, 같은 job_id의 다른 본문이면 적용하지 않고 모름이다.
       if (existing) return sameJob(existing, job) ? { status: statusOf(existing), result: 'repeat' as const } : { status: UNKNOWN, result: 'conflict' as const };
       const now = this.ports.now();
-      const publish = action === 'publication_candidate' && this.ports.publish === true && body.kind === 'pull_request';
-      const plan: Plan = action === 'reply_candidate' ? await this.#replyPlan(tx, body, now) : publish ? await this.#publicationPlan(tx, body, now) : { state: 'confirmed',
+      const review = action === 'publication_candidate' && this.ports.review === true && body.kind === 'pull_request_review';
+      const publish = review || (action === 'publication_candidate' && this.ports.publish === true && body.kind === 'pull_request');
+      const plan: Plan = action === 'reply_candidate' ? await this.#replyPlan(tx, body, now) : publish ? await this.#publicationPlan(tx, body, now, review) : { state: 'confirmed',
         outcome: action === 'publication_candidate' ? 'not_posted' : 'refused', refusal: 'out_of_scope', deadline: null };
       const reply = action === 'reply_candidate';
       const addressed = reply || (publish && plan.state === 'open');
       const inserted = (await tx.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,'
-        + 'execution_generation,received_at,deadline_at,next_attempt_at,state,outcome,refusal,settled_at,run_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)'
+        + 'execution_generation,received_at,deadline_at,next_attempt_at,state,outcome,refusal,settled_at,run_id,lease_until) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)'
         + ' ON CONFLICT (job_id) DO NOTHING RETURNING job_id',
       [job.job_id, action, job.request_digest, addressed ? body.input_job_id : null, addressed ? body.candidate_digest : null, reply ? body.purpose : null,
         body.stop_generation, body.execution_generation, now, plan.deadline, addressed ? now : null, plan.state,
-        plan.state === 'confirmed' ? plan.outcome : null, plan.state === 'confirmed' ? plan.refusal : null, plan.state === 'confirmed' ? now : null, addressed && !reply ? body.run_id : null])).rows;
+        plan.state === 'confirmed' ? plan.outcome : null, plan.state === 'confirmed' ? plan.refusal : null, plan.state === 'confirmed' ? now : null, addressed && !reply ? body.run_id : null, addressed && review ? REVIEW_HELD_UNTIL : null])).rows;
       if (inserted.length === 0) {
         // 다른 세션이 같은 job_id를 먼저 적었다. 그 행으로 같은 판정을 한다.
         const raced = await readRow(tx, job.job_id);
         if (!raced) throw new Error('output_row_missing');
         return sameJob(raced, job) ? { status: statusOf(raced), result: 'repeat' as const } : { status: UNKNOWN, result: 'conflict' as const };
       }
+      if (addressed && review) await tx.query('INSERT INTO front_reviews(job_id, next_attempt_at) VALUES ($1, $2)', [job.job_id, now]);
       const row: OutputRow = { jobId: job.job_id, action, requestDigest: job.request_digest, state: plan.state,
         outcome: plan.state === 'confirmed' ? plan.outcome : null, prNumber: null };
       return { status: statusOf(row), result: (plan.state === 'open' ? 'open' : plan.outcome) as Received,
@@ -122,13 +127,13 @@ export class FrontReplies {
       + `homelab_bot_olive_link_output_lookup_total{result="unknown"} ${this.#lookups.unknown}\n`;
   }
 
-  // PR 후보를 열어 둘지. 맡긴 입력을 모르면 결과를 말할 스레드도 모르므로 만들지 않는다. 그 밖의 거절은 게시기가 까닭을 스레드에 내며 확정한다.
-  async #publicationPlan(tx: Pick<Database, 'query'>, body: Readonly<Record<string, unknown>>, now: number): Promise<Plan> {
+  // 게시 후보를 열어 둘지. 맡긴 입력을 모르면 결과를 말할 스레드도 모르므로 만들지 않는다. 그 밖의 거절은 게시기가 까닭을 스레드에 내며 확정한다.
+  async #publicationPlan(tx: Pick<Database, 'query'>, body: Readonly<Record<string, unknown>>, now: number, review: boolean): Promise<Plan> {
     const input = typeof body.input_job_id === 'string' ? await inputById(tx, body.input_job_id) : undefined;
     if (input === null) throw new Error('input_row_malformed');
     if (input === undefined) return { state: 'confirmed', outcome: 'not_posted', refusal: 'unknown_input', deadline: null };
-    // 원문의 만료로 당기지 않는다. 감독은 원문이 만료된 뒤에도 후보의 내용을 준다.
-    return { state: 'open', deadline: now + PUBLICATION_WINDOW_MS };
+    // 변경은 원문의 만료로 당기지 않는다. 감독은 원문이 만료된 뒤에도 후보의 내용을 준다. 리뷰는 원문에 적힌 PR과 대조해야 하므로 당긴다.
+    return { state: 'open', deadline: review ? Math.min(input.expiresAt, now + PUBLICATION_WINDOW_MS) : now + PUBLICATION_WINDOW_MS };
   }
 
   // 답 글을 열어 둘지, 받자마자 거절로 확정할지. 033의 그 입력을 같은 트랜잭션에서 읽는다(정지 원장 잠금은 잡지 않는다).
