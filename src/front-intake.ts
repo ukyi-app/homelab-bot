@@ -29,8 +29,9 @@ export const FRONT_TEXT = Object.freeze({
   accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
   cancelledAfterAnswer: CANCELLED_AFTER_ANSWER_TEXT,
-  alreadyCancelled: '이미 취소한 부탁이에요.',
-  nothingToCancel: '취소할 부탁이 없어요.',
+  // 새 부탁의 저장이 늦게 확정되면 취소는 그보다 앞의 부탁을 본다. 그래서 두 글은 기록에 대해서만 말한다.
+  alreadyCancelled: '제 기록으로는 마지막 부탁이 이미 취소됐어요.',
+  nothingToCancel: '제 기록으로는 취소할 부탁이 없어요.',
 });
 // 글로 답하는 취소의 결과마다의 글. recorded에 "취소할 것이 없다"고 하지 않는다: 답이 나갔어도 맡긴 일이 남아 있을 수 있고, 그 일이 끝났는지 현관은 모른다.
 const CANCEL_TEXT = { none: FRONT_TEXT.nothingToCancel, already: FRONT_TEXT.alreadyCancelled, recorded: FRONT_TEXT.cancelledAfterAnswer } as const;
