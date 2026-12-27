@@ -2,7 +2,9 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { chmod, link as linkFile, lstat, mkdir, mkdtemp, open as openFile, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
@@ -14,11 +16,15 @@ import { DiscordProtocol } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FrontHistory } from '../src/front-history.js';
 import { recordForget } from '../src/front-forgets.js';
-import { inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
+import { inputBody, inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
+import { InputFollower } from '../src/olive-link-input.js';
 import { settleUnqueued } from '../src/front-refused-notice.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
+import { FRONT_RAW_MARKER_FILE, FrontRawStore } from '../src/front-raw-store.js';
+import { ReplyKinds, replyKind } from '../src/front-reactions.js';
+import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { replyDeliveryKey, replyMarker } from '../src/front-reply-sender.js';
 import { fixture, localDatabase, thread } from './helpers.js';
 
@@ -69,7 +75,8 @@ class FakeDiscord implements DiscordApi {
   }
 }
 
-async function open(mode: { replies: boolean } | null | undefined = { replies: false }, start?: number) {
+// real은 메모리 대역 대신 쓸 보관소다. 그때는 puts와 raw가 비어 있다.
+async function open(mode: { replies: boolean } | null | undefined = { replies: false }, start?: number, real?: (now: () => number) => FrontRawPort) {
   const { db, pg } = await localDatabase();
   opened.push(pg);
   const f = await fixture(db, start === undefined ? {} : { start });
@@ -85,6 +92,7 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
       return { ref, digest: createHash('sha256').update(bytes).digest('hex'), expiresAt: receivedAt + 168 * HOUR };
     },
     read: async ref => { const bytes = raw.get(ref); return bytes ? { bytes, digest: '', receivedAt: 0, expiresAt: 0 } : null; },
+    held: async ref => raw.has(ref),
     forget: async ref => raw.delete(ref), metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };
@@ -92,14 +100,17 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   // 접수대가 보는 DB. 시험이 질의 실패를 끼울 때만 바꾼다.
   const port = { query: ((sql: string, params?: unknown[]) => db.query(sql, params)) as Database['query'] };
-  const desk = new FrontOliveDesk({ query: (sql, params) => port.query(sql, params), transaction: db.transaction }, store, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
-  desk.attach({ agreed: () => true, kickInputs: () => {} });
+  const desk = new FrontOliveDesk({ query: (sql, params) => port.query(sql, params), transaction: db.transaction }, real?.(f.now) ?? store, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
+  // 접수대가 링크를 깨우는 자리. 감독에 싣는 것까지 볼 시험만 실제 따라잡기를 잇는다.
+  const wake: { kick: (again?: boolean) => void } = { kick: () => {} };
+  desk.attach({ agreed: () => true, kickInputs: again => { wake.kick(again); } });
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(desk.ready(), true);
   const link: { since: number | null; raw: boolean } = { since: 1, raw: true };
+  const kinds = new ReplyKinds();
   const history = mode ? new FrontHistory({ db, gate: f.gate, reader: new DiscordProtocol(discord, BOT, f.now), raw: () => link.raw ? desk.source() : null,
-    agreedSince: () => link.since, limits: f.store, replies: mode.replies, now: f.now, log }) : undefined;
+    agreedSince: () => link.since, kinds, limits: f.store, replies: mode.replies, now: f.now, log }) : undefined;
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk, undefined, history);
   const receive = (id: string, text: string, scope: Scope, actor = OWNER) =>
     front.receive({ id, actor, scope, kind: 'message', text, mention: true, botUser: BOT });
@@ -115,14 +126,15 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
     return { id: posted.id, post: posted, outcome: outcome.outcome, quoted: puts.at(-1)?.quoted ?? [], put: puts.at(-1)! };
   };
   const job = async (messageId: string) => (await inputByMessage(db, messageId))!;
-  // 감독의 답 글 하나. 034의 상태 기계를 지나 적고, 보낸 쪽은 Discord에도 둔다.
-  const reply = async (messageId: string, texts: string[], end: 'posted' | 'refused' | 'open' = 'posted', page: 'sent' | 'unknown' | 'blocked' | 'none' = 'sent', only = texts.length) => {
+  // 감독의 답 글 하나. 034의 상태 기계를 지나 적고, 보낸 쪽은 Discord에도 둔다. 발송기처럼 글을 읽었으면 쪽을 적기 전에 갈래를 알린다(쪽이 없으면 읽지 못한 답이다).
+  const reply = async (messageId: string, texts: string[], end: 'posted' | 'refused' | 'open' = 'posted', page: 'sent' | 'unknown' | 'blocked' | 'none' = 'sent', only = texts.length, purpose: 'answer' | 'start' = 'answer') => {
     const input = await job(messageId);
     const id = randomUUID();
     await db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,"
-      + "deadline_at,next_attempt_at,state) VALUES ($1,'reply_candidate',repeat('a',64),$2,repeat('b',64),'answer',0,1,$3,$4,$3,'open')", [id, input.jobId, f.now(), input.expiresAt]);
+      + "deadline_at,next_attempt_at,state) VALUES ($1,'reply_candidate',repeat('a',64),$2,repeat('b',64),$5,0,1,$3,$4,$3,'open')", [id, input.jobId, f.now(), input.expiresAt, purpose]);
     const posts: Posted[] = [];
     if (page !== 'none') {
+      kinds.note(id, replyKind(texts.join('')));
       await db.query('UPDATE front_output_jobs SET page_count=$2 WHERE job_id=$1', [id, texts.length]);
       for (const [index, text] of texts.entries()) {
         await db.query("INSERT INTO front_reply_pages(job_id,page_index,delivery_key,page_digest,state,available_at,created_at) VALUES ($1,$2,$3,repeat('c',64),'pending',$4,$4)",
@@ -155,7 +167,7 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   };
   const historyLogs = () => logs.filter(l => l.event === 'front_history').map(l => l.fields);
   const close = async () => { opened.splice(opened.indexOf(pg), 1); await pg.close(); };
-  return { db, pg, close, f, discord, raw, puts, logs, desk, link, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
+  return { db, pg, close, f, discord, raw, puts, logs, desk, link, wake, kinds, port, front, say, job, reply, diagnose, cancel, origins, everything, historyLogs, receive, advance: f.advance };
 }
 
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
@@ -230,6 +242,20 @@ test('ref 줄 없는 답 글: shown_digest가 적힌 쪽만 이어받는다. 적
   assert.equal(quoted.includes('ref:'), false);
 });
 
+test('시작 글(purpose start)도 관리자가 본 말이라 앞말에 남는다: 시작 글뿐이면 그 줄만, 답이 왔으면 둘 다 나간 차례로 옮긴다', async () => {
+  const h = await open({ replies: true });
+  await h.reply((await h.say('첫 부탁')).id, ['조사를 맡겼어요.'], 'posted', 'sent', 1, 'start');
+  h.advance(MIN);
+  const done = await h.say('둘째 부탁');
+  await h.reply(done.id, ['조사를 맡겼어요.'], 'posted', 'sent', 1, 'start');
+  h.advance(5 * MIN);
+  await h.reply(done.id, ['메모리 상한에 걸렸어요.']);
+  h.advance(HOUR);
+  assert.deepEqual((await h.say('어디까지 했어?')).quoted, [[HEAD, '관리자 01-15 17:00: 첫 부탁', '올리브 01-15 17:00: 조사를 맡겼어요.',
+    '관리자 01-15 17:01: 둘째 부탁', '올리브 01-15 17:01: 조사를 맡겼어요.', '올리브 01-15 17:06: 메모리 상한에 걸렸어요.'].join('\n')]);
+  assert.deepEqual((await h.origins()).map(row => row.with_reply), [true, true]);
+});
+
 test('표식 한 줄만 남은 쪽은 shown_digest가 적혀 있어도 답으로 옮기지 않는다: 그 답은 확인하지 못한 것이고 답을 붙였다고 적지도 않는다', async () => {
   for (const pages of [[' \n '], ['답', ' '.repeat(1800)]]) {
     const h = await open({ replies: true });
@@ -256,7 +282,7 @@ test('답 스위치가 꺼지면 답의 메시지 ID를 읽을 글의 목록에 
     const [post] = await h.reply(first.id, ['답 글']);
     h.advance(HOUR);
     const wanted: string[][] = [];
-    const history = new FrontHistory({ db: h.db, gate: h.f.gate, raw: () => h.desk.source(), agreedSince: () => 1, limits: h.f.store, replies, now: h.f.now, log: () => {},
+    const history = new FrontHistory({ db: h.db, gate: h.f.gate, raw: () => h.desk.source(), agreedSince: () => 1, kinds: h.kinds, limits: h.f.store, replies, now: h.f.now, log: () => {},
       reader: { pickMessages: async (_channel, _before, ids) => { wanted.push([...ids]); return { count: 1, oldest: '1', messages: new Map() }; } } });
     await history.source({ id: h.discord.post('fixture-chat', OWNER, 'x').id, actor: OWNER, scope: chat }).read(new AbortController().signal);
     assert.deepEqual(wanted, [replies ? [first.id, post!.id] : [first.id]]);
@@ -279,6 +305,9 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   assert.equal(main.match(/new FrontHistory\(/g)?.length, 1);
   assert.match(main, /const history = config\.frontHistory && desk && oliveLink \? new FrontHistory\(/);
   assert.match(main, /replies: config\.frontHistory\.replies,/);
+  // 답의 갈래는 발송기가 적고 앞말이 읽는다. 둘이 같은 것을 쥐어야 하고, 꺼져 있으면 발송기도 적지 않는다.
+  assert.match(main, /new FrontHistory\([^;]*, kinds: replyKinds,/);
+  assert.match(main, /new FrontReplySender\([^;]*, kinds: config\.frontHistory \? replyKinds : undefined \}\);/);
   assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals\)/);
   assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && /new FrontHistory\(/.test(readFileSync(src + name, 'utf8'))), ['main.ts']);
 });
@@ -621,7 +650,7 @@ test('감독이 거절한 부탁과 그 거절 안내는 앞말에 붙지 않고
   assert.doesNotMatch(next.quoted[0]!, /거절된 부탁|처리하지 못했어요/);
 });
 
-test('원자성: 출처를 적지 못하면 입력 행도 없고 원문도 잊는다', async () => {
+test('출처를 적지 못하면 앞말 없이 말만 다시 접수하고 앞말이 든 원문은 잊는다. 그다음 말에는 앞말을 붙인다', async () => {
   const h = await open();
   await h.say('첫 말');
   h.advance(HOUR);
@@ -629,10 +658,85 @@ test('원자성: 출처를 적지 못하면 입력 행도 없고 원문도 잊�
   await h.pg.exec("CREATE FUNCTION fail_context() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'context_write_failed'; END $$;"
     + ' CREATE TRIGGER fail_context BEFORE INSERT ON front_input_context FOR EACH ROW EXECUTE FUNCTION fail_context();');
   const post = h.discord.post('fixture-chat', OWNER, `<@${BOT}> 새 말`);
-  await assert.rejects(h.receive(post.id, post.content, chat), /context_write_failed/);
-  assert.equal(await inputByMessage(h.db, post.id), undefined);
-  assert.equal(h.puts.length, 2);
-  assert.equal(h.raw.has(h.puts[1]!.ref), false);
+  assert.equal((await h.receive(post.id, post.content, chat)).outcome, 'submitted');
+  assert.equal(h.puts.length, 3);
+  const [, copied, alone] = h.puts;
+  assert.match(copied!.text, /첫 말/);
+  assert.equal(alone!.text, '{"v":1,"request":"새 말","quoted":[]}');
+  assert.deepEqual([h.raw.has(copied!.ref), h.raw.has(alone!.ref)], [false, true]);
+  const job = await h.job(post.id);
+  // 앞말에 맞춰 당긴 만료도 버린다.
+  assert.deepEqual([job.sourceRef, job.receivedAt], [alone!.ref, h.f.now()]);
+  assert.deepEqual(await h.origins(), []);
+  assert.deepEqual(h.logs.filter(l => l.event === 'front_context_skipped').map(l => l.fields?.reason), ['store']);
+  assert.doesNotMatch(JSON.stringify(h.logs), /첫 말|새 말|context_write_failed/);
+  await h.pg.exec('DROP TRIGGER fail_context ON front_input_context');
+  await settleJob(h.db, 'front_input_jobs', job.jobId, 'queued', h.f.now());
+  h.advance(MIN);
+  assert.match((await h.say('다음 말')).quoted[0] ?? '', /첫 말[\s\S]*새 말/);
+});
+
+test('앞말이 든 입력을 넣다 실패하면 행이 없다고 확인된 때만 한 번 다시 접수하고, 늦게 확정된 행의 원문도 남아 감독에 실린다', async () => {
+  // puts[1]은 앞말이 든 원문, puts[2]는 앞말 없이 다시 만든 원문이다. kept는 그 둘 가운데 보관소에 남는 것, row는 행이 가리키는 것이다.
+  // sent는 감독에 실리는 때다. now는 접수가 끝나자마자, beat는 다음 박자다.
+  const cases: { name: string; outcome: 'submitted' | 'throws'; puts: number; kept: number[]; row: number | null; sent: 'now' | 'beat' | null }[] = [
+    { name: '계속 실패', outcome: 'throws', puts: 3, kept: [1, 2], row: null, sent: null },
+    { name: '확정된 뒤 응답을 잃음', outcome: 'throws', puts: 2, kept: [1], row: 1, sent: 'now' },
+    { name: '다시 읽지 못함', outcome: 'throws', puts: 2, kept: [1], row: null, sent: null },
+    { name: '확인한 뒤 늦게 확정됨', outcome: 'submitted', puts: 3, kept: [1], row: 1, sent: 'now' },
+    { name: '둘째가 확정된 뒤 응답을 잃음', outcome: 'throws', puts: 3, kept: [2], row: 2, sent: 'now' },
+    { name: '둘째가 접수가 끝난 뒤 늦게 확정됨', outcome: 'throws', puts: 3, kept: [1, 2], row: 2, sent: 'beat' },
+  ];
+  for (const c of cases) {
+    const h = await open();
+    await h.say('첫 말');
+    h.advance(HOUR);
+    const bodies: Record<string, unknown>[] = [];
+    let reads = 0;
+    const follower = new InputFollower({ db: { query: (sql, params) => { reads++; return h.db.query(sql, params); } }, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 },
+      { closed: () => false, agreed: () => true, request: (action, body, job) => {
+        assert.equal(action, 'input_submit', c.name);
+        bodies.push(body);
+        return Promise.resolve({ in_reply_to: 'x', ...job, status: { state: 'confirmed', result: { outcome: 'queued' } } });
+      } });
+    h.wake.kick = again => { follower.kick(again); };
+    // 연결은 그대로이고 할 일 없는 바퀴를 이미 끝냈다. 이때부터 박자만으로는 표를 읽지 않는다.
+    follower.kick();
+    await follower.settled();
+    const direct = h.port.query;
+    const tried: [string, unknown[] | undefined][] = [];
+    h.port.query = (async (sql: string, params?: unknown[]) => {
+      if (tried.length && c.name === '다시 읽지 못함') throw new Error('connection_lost');
+      if (!sql.includes('INSERT INTO front_input_jobs')) return direct(sql, params);
+      if (tried.length && c.name === '확인한 뒤 늦게 확정됨') { await direct(...tried[0]!); return direct(sql, params); }
+      tried.push([sql, params]);
+      if (c.name === (tried.length === 1 ? '확정된 뒤 응답을 잃음' : '둘째가 확정된 뒤 응답을 잃음')) await direct(sql, params);
+      throw new Error('connection_lost');
+    }) as Database['query'];
+    const post = h.discord.post('fixture-chat', OWNER, `<@${BOT}> 새 말`);
+    if (c.outcome === 'throws') await assert.rejects(h.receive(post.id, post.content, chat), /connection_lost/, c.name);
+    else assert.equal((await h.receive(post.id, post.content, chat)).outcome, 'submitted', c.name);
+    await follower.settled();
+    assert.equal(bodies.length, c.sent === 'now' ? 1 : 0, c.name);
+    if (c.sent === 'beat') await direct(...tried[1]!);
+    follower.poll();
+    await follower.settled();
+    assert.equal(h.puts.length, c.puts, c.name);
+    assert.deepEqual([1, 2].filter(i => h.puts[i] && h.raw.has(h.puts[i].ref)), c.kept, c.name);
+    const row = await inputByMessage(h.db, post.id);
+    assert.equal(row?.sourceRef, c.row === null ? undefined : h.puts[c.row]!.ref, c.name);
+    assert.deepEqual(bodies, row ? [inputBody(row)] : [], c.name);
+    // 앞말의 사본이 든 행에는 출처가 있다.
+    assert.equal((await h.origins()).length, c.row === 1 ? 1 : 0, c.name);
+    // 다시 읽기는 박자 한 번으로 끝난다(행을 실은 바퀴만 남은 행이 없는지 한 번 더 본다). 할 일이 없는데 박자마다 읽으면 정지 따라잡기가 밀린다.
+    follower.poll();
+    await follower.settled();
+    const settled = reads;
+    follower.poll();
+    await follower.settled();
+    assert.equal(reads, settled, c.name);
+    await h.close();
+  }
 });
 
 test('자리가 없어 버린 조각은 출처로 남지 않고 만료도 당기지 않으며 새 말은 거절되지 않는다', async () => {
@@ -759,6 +863,41 @@ test('읽기가 끝나지 않으면 1초에 끊고 한 줄만 붙인다', async 
   assert.deepEqual(h.logs.filter(l => l.event === 'front_context_skipped').map(l => l.fields), [{ kind: 'history', reason: 'timeout' }]);
 });
 
+test('앞말의 원문 파일을 읽는 것이 멎어도 새 말은 저장되고, 잊은 말은 붙지 않는다', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'front-history-'));
+  try {
+    const [dir, copyDir] = [join(root, 'primary'), join(root, 'copy')];
+    for (const [path, role] of [[dir, 'primary'], [copyDir, 'copy']] as const) {
+      await mkdir(path);
+      await chmod(path, 0o700);
+      await writeFile(join(path, FRONT_RAW_MARKER_FILE), `${JSON.stringify({ format: 'homelab-bot-front-raw', version: 1, role, generation: randomUUID(), initializedAt: '2026-12-01T00:00:00Z' })}\n`, { mode: 0o600 });
+    }
+    let stuck: string | undefined;
+    let raw!: FrontRawStore;
+    const h = await open({ replies: false }, undefined, now => raw = new FrontRawStore({ dir, copyDir, now, log: () => {}, sameDevice: (a, b) => a.ino === b.ino,
+      io: { link: linkFile, rename, unlink, readdir: path => readdir(path), lstat: path => lstat(path, { bigint: true }), uid: () => process.getuid!(),
+        open: async (path, flags, mode) => {
+          const handle = await openFile(path, flags, mode);
+          if (stuck && path === join(dir, stuck)) (handle as unknown as { read: unknown }).read = () => new Promise(() => {});
+          return handle;
+        } } }));
+    const first = await h.job((await h.say('첫 말')).id);
+    h.advance(HOUR);
+    stuck = first.sourceRef.slice('front-raw/'.length);
+    const late = new Promise<never>((_resolve, reject) => { setTimeout(() => reject(new Error('새 말의 쓰기가 기다린다')), 5000).unref(); });
+    const second = await Promise.race([h.say('둘째 말'), late]);
+    assert.equal(second.outcome, 'submitted');
+    const saved = async (id: string) => (await raw.read((await h.job(id)).sourceRef))!.bytes.toString('utf8');
+    assert.match(await saved(second.id), /"request":"둘째 말"/);
+    assert.equal(await h.desk.forget(first.sourceRef), true);
+    h.advance(HOUR);
+    const third = await saved((await h.say('셋째 말')).id);
+    assert.match(third, /둘째 말/);
+    assert.doesNotMatch(third, /첫 말/);
+    await h.desk.stop();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('늦게 끝난 읽기는 붙였다고 기록하지 않는다', async () => {
   const h = await open();
   await h.say('첫 말');
@@ -829,6 +968,52 @@ test('생략: 앞말을 읽지 못한 채 넘긴 뒤에는 30분 안의 다음 �
   assert.deepEqual((await h.say('셋째 말')).quoted, [[HEAD, NO_REPLIES, '관리자 01-15 17:00: 첫 말', '관리자 01-15 18:00: 둘째 말'].join('\n')]);
   h.advance(MIN);
   assert.deepEqual((await h.say('넷째 말')).quoted, []);
+});
+
+const FAILED = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
+const NOT_TAKEN = '지금은 답할 수 없어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.';
+
+test('생략: 바로 앞 말에 답하지 못했다는 안내가 하나라도 나갔거나 답을 읽지 못했으면 30분 안의 다음 말에도 붙인다', async () => {
+  type H = Awaited<ReturnType<typeof open>>;
+  const cases: [string, (h: H, id: string) => Promise<unknown>, boolean][] = [
+    ['답하지 못했다는 안내', (h, id) => h.reply(id, [FAILED]), true],
+    ['답할 수 없다는 안내', (h, id) => h.reply(id, [NOT_TAKEN]), true],
+    ['시작 글 뒤의 실패', async (h, id) => { await h.reply(id, ['조사를 시작했어요. 길면 20분쯤 걸려요.']); h.advance(MIN); await h.reply(id, [FAILED]); }, true],
+    ['실패 안내 뒤의 답', async (h, id) => { await h.reply(id, [FAILED]); h.advance(MIN); await h.reply(id, ['다시 해 보니 됐어요.']); }, true],
+    ['실패 안내가 나갔는지 모름', (h, id) => h.reply(id, [FAILED], 'open', 'unknown'), true],
+    ['올리브의 비밀 안내', (h, id) => h.reply(id, [REPLY_NOTICE_TEXT.secret]), true],
+    ['읽지 못하고 끝난 답', (h, id) => h.reply(id, ['못 읽은 글'], 'refused', 'none'), true],
+    ['갈래를 잊은 답', async (h, id) => { await h.reply(id, ['답이에요.']); for (let i = 0; i < 1_000; i++) h.kinds.note(randomUUID(), 'answer'); }, true],
+    ['보통 답', (h, id) => h.reply(id, ['답이에요.']), false],
+    ['시작 글만', (h, id) => h.reply(id, ['조사를 시작했어요. 길면 20분쯤 걸려요.']), false],
+    ['읽은 뒤 게시가 막힌 답', (h, id) => h.reply(id, ['막힌 답이에요.'], 'refused', 'blocked'), false],
+    ['아직 읽지 않은 답', (h, id) => h.reply(id, [FAILED], 'open', 'none'), false],
+  ];
+  for (const [name, act, attached] of cases) {
+    const h = await open();
+    const first = await h.say('첫 말');
+    h.advance(MIN);
+    await act(h, first.id);
+    h.advance(MIN);
+    assert.deepEqual((await h.say('새 말')).quoted, attached ? [[HEAD, NO_REPLIES, '관리자 01-15 17:00: 첫 말'].join('\n')] : [], name);
+    await h.close();
+  }
+});
+
+test('생략: 실패 뒤의 말에 앞말을 붙였으면 그다음 말부터 생략하고, 붙이지 못했으면 그다음 말에 붙인다', async () => {
+  for (const read of [true, false]) {
+    const h = await open();
+    await h.reply((await h.say('첫 말')).id, [FAILED]);
+    h.advance(MIN);
+    if (!read) h.discord.answer = async () => { throw new DiscordRejected(403); };
+    const second = await h.say('둘째 말');
+    assert.deepEqual(second.quoted, [read ? [HEAD, NO_REPLIES, '관리자 01-15 17:00: 첫 말'].join('\n') : UNREAD]);
+    h.discord.answer = undefined;
+    await h.reply(second.id, ['답이에요.']);
+    h.advance(MIN);
+    assert.deepEqual((await h.say('셋째 말')).quoted, read ? [] : [[HEAD, NO_REPLIES, '관리자 01-15 17:00: 첫 말', '관리자 01-15 17:01: 둘째 말'].join('\n')]);
+    await h.close();
+  }
 });
 
 // ---- 이관 035

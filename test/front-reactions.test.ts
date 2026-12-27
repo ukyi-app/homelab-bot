@@ -9,11 +9,11 @@ import { Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
-import { inputByMessage, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
+import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, replyKind } from '../src/front-reactions.js';
+import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -91,7 +91,7 @@ async function setup() {
   const logs: { event: string; fields: unknown }[] = [];
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   const raw: FrontRawPort = { put: async (bytes, receivedAt) => ({ ref: `front-raw/${randomUUID()}`, digest: sha256(Buffer.from(bytes)), expiresAt: receivedAt + 168 * 3_600_000 }),
-    forget: async () => true, read: async () => null, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }), metrics: () => '', close: async () => {} };
+    forget: async () => true, read: async () => null, held: async () => false, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }), metrics: () => '', close: async () => {} };
   const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 0, clearInterval: () => {} });
   const kicks: number[] = [];
   desk.attach({ agreed: () => true, kickInputs: () => { kicks.push(f.now()); } });
@@ -104,7 +104,8 @@ async function setup() {
   const channel: ReplyChannel = { id: 1, open: () => true, execution: () => ({ known: false }), fetch: async (digest, offset) => ({ answered: true, reply: {
     in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: contents.get(digest)!.length, chunk_b64url: contents.get(digest)!.toString('base64url') } } }) };
   const ledger = new FrontReplies({ db, now: f.now, log });
-  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log });
+  const kinds = new ReplyKinds();
+  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, kinds });
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
@@ -116,7 +117,7 @@ async function setup() {
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
     ({ id: String(ids++), actor: OWNER, scope: CHAT, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
   const h = {
-    db, f, api, logs, kicks, front, sender, reactions, boot, say,
+    db, f, api, logs, kicks, front, sender, reactions, boot, say, kinds,
     // 부탁 하나를 받고 감독이 큐에 넣었다고 적는다.
     async ask(text = '배포 하나 봐 줘'): Promise<string> {
       const message = say(text);
@@ -147,14 +148,14 @@ async function setup() {
     // 게시와 반응 정리를 안내의 끝을 다시 볼 만큼 되풀이한다.
     async settleAll(): Promise<void> { for (let i = 0; i < 4; i++) { await h.publish(); await h.react(h.boot()); f.advance(NOTICE_LOOK_MS); } await h.publish(); },
     // 감독이 답 글 하나를 냈다. 보내지는 않는다.
-    async offer(message: string, text: string): Promise<void> {
+    async offer(message: string, text: string, purpose: 'answer' | 'start' = 'answer'): Promise<void> {
       const bytes = Buffer.from(JSON.stringify({ v: 1, text }));
       contents.set(sha256(bytes), bytes);
-      const body = { job_id: randomUUID(), input_job_id: (await inputByMessage(db, message))!.jobId, purpose: 'answer', candidate_digest: sha256(bytes), stop_generation: 0, execution_generation: 3 };
+      const body = { job_id: randomUUID(), input_job_id: (await inputByMessage(db, message))!.jobId, purpose, candidate_digest: sha256(bytes), stop_generation: 0, execution_generation: 3 };
       assert.deepEqual(await ledger.receive({ job_id: body.job_id, action: 'reply_candidate', request_digest: digestOf(body) }, body), { state: 'pending' });
     },
     async send(): Promise<void> { for (let i = 0; i < 20 && await sender.step(); i++) { /* 한 바퀴씩 */ } },
-    async reply(message: string, text: string): Promise<void> { await h.offer(message, text); await h.send(); },
+    async reply(message: string, text: string, purpose: 'answer' | 'start' = 'answer'): Promise<void> { await h.offer(message, text, purpose); await h.send(); },
     async react(over = reactions): Promise<void> { for (let i = 0; i < 20 && await over.step(); i++) { /* 한 바퀴씩 */ } },
     async publish(): Promise<void> { for (let i = 0; i < 20 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } },
     reconcile: () => publisher.reconcile(),
@@ -845,6 +846,180 @@ test('시작 글이 나간 부탁은 뒤의 부탁에 답이 와도 기다리고
   assert.deepEqual(h.api.take(), [`PUT 👀 ${blocked}`, `DELETE 👀 ${blocked}`, post(REPLY_NOTICE_TEXT.secret, blocked)]);
 });
 
+// 낱말로는 답이나 실패로 읽히는 글이다. 목적 칸이 start면 글을 보지 않는다.
+const NAMED_STARTS = ['맡아 볼게요. 끝나면 말씀드릴게요.', '지금은 답하지 못했어요. 자료를 더 모으는 중이에요.'];
+
+test('목적 칸이 start인 글은 낱말과 상관없이 시작이다: 게시돼도 👀를 두고, 뒤의 답에 ✅를 달고, 답이 없으면 두 시간 뒤 👀만 지운다', async () => {
+  for (const text of NAMED_STARTS) {
+    assert.notEqual(replyKind(text), 'start', text);
+    const h = await setup();
+    const [done, silent] = [await h.ask(), await h.ask()];
+    await h.react();
+    h.api.take();
+    for (const id of [done, silent]) await h.reply(id, text, 'start');
+    await h.react(h.boot());
+    assert.deepEqual(h.api.take(), [post(text, done), post(text, silent)]);
+    await h.reply(done, MEMO);
+    await h.react();
+    assert.deepEqual(h.api.take(), [post(MEMO, done), `DELETE 👀 ${done}`, `PUT ✅ ${done}`]);
+    h.f.advance(FOLLOW_UP_MS - 1);
+    await h.react();
+    assert.deepEqual(h.api.take(), []);
+    h.f.advance(1);
+    await h.react();
+    assert.deepEqual(h.api.take(), [`DELETE 👀 ${silent}`]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+// 시작 글(목적 칸 start)이 나간 부탁 하나. 👀가 붙어 있고 지금까지의 요청은 비웠다.
+async function announced() {
+  const h = await setup();
+  const id = await h.ask();
+  await h.react();
+  await h.reply(id, NAMED_STARTS[0]!, 'start');
+  await h.react();
+  h.api.take();
+  return { h, id };
+}
+
+test('목적 칸이 start인 글이 나가고 두 시간이 지난 뒤에 온 답에도 ✅를 단다. 그사이 봇이 다시 떠도 👀를 다시 달지 않는다', async () => {
+  const { h, id } = await announced();
+  h.f.advance(FOLLOW_UP_MS);
+  await h.react();
+  assert.deepEqual(h.api.take(), [`DELETE 👀 ${id}`]);
+  h.f.advance(60_000);
+  await h.react(h.boot());
+  await h.offer(id, MEMO);
+  await h.react(h.boot());
+  assert.deepEqual(h.api.take(), []);
+  await h.send();
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, id), `PUT ✅ ${id}`]);
+  assert.deepEqual(await h.rows(), []);
+});
+
+test('목적 칸이 start인 글이 나간 부탁은 두 시간 뒤 👀를 지우고, 취소·철회·만료에 요청 없이 행을 정리한다', async () => {
+  const ends: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>][] = [
+    ['취소', async (h, id) => insertCancel(h.db, { inputJobId: (await inputByMessage(h.db, id))!.jobId, messageId: '7' }, h.f.now())],
+    ['철회', h => h.db.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, h.f.now()])],
+    ['만료', async h => { h.f.advance(168 * 3_600_000); }],
+  ];
+  for (const [name, end] of ends) {
+    const { h, id } = await announced();
+    h.f.advance(FOLLOW_UP_MS);
+    await h.react();
+    assert.deepEqual([h.api.take(), (await h.rows()).length], [[`DELETE 👀 ${id}`], 1], name);
+    await end(h, id);
+    await h.react();
+    await h.publish();
+    assert.deepEqual([h.api.take(), await h.rows()], [[], []], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('목적 칸이 start인 글이 나간 부탁의 👀를 두 시간 뒤 지우지 못하는 동안에도 행을 놓지 않고, 그사이 답이 열려도 👀를 다시 달지 않는다', async () => {
+  // 👀가 붙었는지 모르는 부탁이다. 붙은 것을 아는 부탁과 달리, 기다리는 상태로 돌아가면 👀를 다시 다는 길에 들 수 있다.
+  const h = await setup();
+  const id = await h.ask();
+  await h.reply(id, NAMED_STARTS[0]!, 'start');
+  h.api.before = call => { if (!call.startsWith('POST')) throw new Error('fixture_reset'); };
+  await h.react();
+  h.f.advance(FOLLOW_UP_MS);
+  h.api.take();
+  for (let i = 0; i < SETTLE_ATTEMPTS + 1; i++) { await h.react(); h.f.advance(600_000); }
+  assert.deepEqual(h.api.take(), Array(SETTLE_ATTEMPTS + 1).fill(`DELETE 👀 ${id}`));
+  h.api.before = () => {};
+  await h.offer(id, MEMO);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  await h.send();
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, id), `DELETE 👀 ${id}`, `PUT ✅ ${id}`]);
+});
+
+test('목적 칸이 start인 글이 나간 부탁은 답 하나가 막히거나 실패 안내로 끝나 👀를 지웠어도 뒤의 답에 ✅를 단다', async () => {
+  const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
+  for (const [first, shown] of [['담당자는 someone@example.com 이에요', []], [failed, [failed]]] as const) {
+    const { h, id } = await announced();
+    await h.reply(id, first);
+    await h.react();
+    assert.deepEqual(h.api.take(), [...shown.map(text => post(text, id)), `DELETE 👀 ${id}`]);
+    await h.reply(id, MEMO);
+    await h.react();
+    assert.deepEqual(h.api.take(), [post(MEMO, id), `PUT ✅ ${id}`]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+// 결과를 말하는 글이지만 낱말로는 시작 알림으로 읽힌다.
+const STARTED_IN_RESULT = '조사를 시작했을 때 이미 메모리가 가득 차 있었어요. 원인은 메모리 부족이었어요.';
+
+test('목적 칸이 start인 글이 나간 뒤의 answer는 낱말이 시작처럼 읽혀도 답이다. 그 앞에 온 answer와 answer만 온 부탁은 낱말대로 가른다', async () => {
+  assert.equal(replyKind(STARTED_IN_RESULT), 'start');
+  const { h, id } = await announced();
+  await h.reply(id, STARTED_IN_RESULT);
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(STARTED_IN_RESULT, id), `DELETE 👀 ${id}`, `PUT ✅ ${id}`]);
+
+  const [before, only] = [await h.ask(), await h.ask()];
+  await h.react();
+  for (const one of [before, only]) await h.reply(one, START);
+  h.f.advance(1);
+  await h.reply(before, NAMED_STARTS[0]!, 'start');
+  h.api.take();
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  // answer만 온 부탁은 두 시간에 행까지 정리한다. 뒤의 답에는 ✅가 없다.
+  h.f.advance(FOLLOW_UP_MS);
+  await h.react();
+  assert.deepEqual(h.api.take().sort(), [`DELETE 👀 ${before}`, `DELETE 👀 ${only}`].sort());
+  assert.deepEqual((await h.rows()).map(row => row.key), [`front-reaction:${before}`]);
+  await h.reply(only, MEMO);
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, only)]);
+});
+
+test('목적 칸이 start인 글도 비밀이 섞이면 나가지 않고, 막힌 답처럼 안내를 내고 👀를 지운다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  await h.react();
+  h.api.take();
+  await h.reply(id, '조사를 시작했어요. 담당자는 someone@example.com 이에요', 'start');
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`DELETE 👀 ${id}`, post(REPLY_NOTICE_TEXT.secret, id)]);
+});
+
+test('목적 칸이 start인 글이 보인 부탁에는 👀를 달지 못해도 접수 글을 덧붙이지 않는다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  await h.reply(id, NAMED_STARTS[0]!, 'start');
+  h.api.before = call => { if (call.startsWith('PUT 👀')) throw new DiscordRejected(403); };
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [post(NAMED_STARTS[0]!, id), `PUT 👀 ${id}`]);
+  assert.deepEqual(await h.outbox(), []);
+});
+
+test('뒤의 부탁에 시작 글이 닿은 것도 앞의 부탁을 넘어갔다는 근거다. 시작 글을 받은 부탁은 넘어간 것이 아니다', async () => {
+  const h = await setup();
+  const [passed, started] = [await h.ask(), await h.ask()];
+  await h.reply(started, NAMED_STARTS[0]!, 'start');
+  h.f.advance(1_000);
+  const last = await h.ask('아 그리고 이것도');
+  await h.react();
+  h.f.advance(1_000);
+  await h.reply(last, NAMED_STARTS[0]!, 'start');
+  h.api.take();
+  h.f.advance(PASSED_OVER_AFTER_MS - 1);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  h.f.advance(PASSED_OVER_LOOK_MS);
+  await h.react();
+  assert.deepEqual(h.api.take(), [`DELETE 👀 ${passed}`]);
+});
+
 test('기다리는 말이 있는 바퀴에 답의 누적 이력을 훑는 조회는 간격마다 한 번이고, 답이 온 말만 남으면 없다', async () => {
   const h = await setup();
   const id = await h.ask();
@@ -991,4 +1166,27 @@ test('답 글의 갈래: 시작 알림과 실패 안내만 가르고 결과를 �
     `조사를 시작했을 때부터 본 것을 모두 적어요. ${'가'.repeat(400)}`]) assert.equal(replyKind(text), 'answer', text);
   for (const text of ['지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.',
     '지금은 답할 수 없어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.', REPLY_NOTICE_TEXT.secret]) assert.equal(replyKind(text), 'failed', text);
+});
+
+test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, 반응 행을 정리한 뒤에도 남는다', async () => {
+  const h = await setup();
+  const kindOf = async (message: string) => h.kinds.of((await h.db.query<{ job_id: string }>('SELECT o.job_id FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id'
+    + ' WHERE i.message_id = $1', [message])).rows[0]!.job_id);
+  const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
+  for (const [text, kind] of [[failed, 'failed'], ['배포는 끝났어요.', 'answer'], [START, 'start'], ['담당자는 someone@example.com 이에요', 'answer']] as const) {
+    const id = await h.ask();
+    await h.offer(id, text);
+    assert.equal(await kindOf(id), undefined, text);
+    let posted: unknown = 'none';
+    h.api.before = async call => { if (call.startsWith('POST')) posted = await kindOf(id); };
+    await h.send();
+    // 공개 검사에 막힌 답은 나가지 않지만 읽은 답이다.
+    assert.equal(posted, text.includes('@') ? 'none' : kind, text);
+    h.api.before = () => {};
+    // 시작 글만 온 부탁은 뒤의 답을 기다리는 동안 반응 행이 남는다.
+    if (kind === 'start') h.f.advance(FOLLOW_UP_MS);
+    await h.settleAll();
+    assert.deepEqual(await h.rows(), [], text);
+    assert.equal(await kindOf(id), kind, text);
+  }
 });
