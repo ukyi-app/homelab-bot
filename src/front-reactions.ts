@@ -35,7 +35,7 @@ const UNAUTHORIZED_RETRY_MS = 60_000;
 export const PASSED_OVER_LOOK_MS = 10_000;
 // 시작 알림 뒤에 답이 오지 않을 때 👀를 거두기까지. 본체가 결과를 기다리는 가장 긴 시간(변경과 리뷰를 이어서 할 때)보다 길다.
 export const FOLLOW_UP_MS = 2 * 3_600_000;
-// 발송함의 거절 안내가 나갔는지 다시 보는 간격. 안내가 끝나지 않으면 만든 지 FOLLOW_UP_MS까지만 기다린다.
+// 발송함의 거절 안내가 나갔는지 다시 보는 간격. 안내가 끝나지 않으면 만든 지 FOLLOW_UP_MS까지만 기다리고 그때 접수 글을 정한다.
 export const NOTICE_LOOK_MS = 5_000;
 
 // 답 글의 갈래. start는 조사나 변경을 시작했다는 알림이라 뒤에 답이 더 온다. failed는 답하지 못했다는 안내다.
@@ -100,16 +100,18 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
 
 // 접수 글을 낼 자리인가. no: 관리자가 이 부탁의 답 글이나 거절 안내를 봤거나 부탁을 거뒀다. 그 뒤에 온 접수 글은 새 부탁을 받은 것처럼 읽힌다.
 // later: 거절 안내가 발송함에서 끝나지 않았다. 지금 접수 글을 내면 둘 다 나갈 수 있고, 안내를 본 것으로 치면 안내가 막혔을 때 아무것도 남지 않는다.
-// 막힌 안내(blocked)는 다시 나가지 않으므로 없는 것과 같다.
+// 막힌 안내(blocked)는 다시 나가지 않으므로 없는 것과 같다. 기다릴 만큼 기다린 안내는 바깥 글 ID로 가른다: 있으면 게시됐고 확정만 못 한 것이다.
+// 없으면 보였는지 알 수 없어 접수 글을 낸다. 안내가 실제로는 나갔거나 뒤늦게 나가 둘 다 보일 수 있지만, 아무것도 남지 않는 것보다 낫다.
 async function ackDue(tx: Pick<Database, 'query'>, input: InputJob, now: number): Promise<'yes' | 'no' | 'later'> {
-  const { closed, state, created_at: created } = (await tx.query<{ closed: boolean; state: string | null; created_at: string | null }>(
+  const { closed, state, posted, created_at: created } = (await tx.query<{ closed: boolean; state: string | null; posted: boolean; created_at: string | null }>(
     'SELECT (EXISTS (SELECT 1 FROM front_input_cancels WHERE input_job_id = $1) OR EXISTS (SELECT 1 FROM denied_actors WHERE actor_id = $3)'
     + " OR EXISTS (SELECT 1 FROM front_output_jobs o JOIN front_reply_pages p ON p.job_id = o.job_id WHERE o.input_job_id = $1 AND p.state = 'sent')) AS closed,"
-    + ' n.state, n.created_at::text AS created_at FROM (SELECT 1) one LEFT JOIN outbox n ON n.idempotency_key = $2',
+    + ' n.state, n.external_id IS NOT NULL AS posted, n.created_at::text AS created_at FROM (SELECT 1) one LEFT JOIN outbox n ON n.idempotency_key = $2',
     [input.jobId, STOP_GATED_KEY + input.messageId, input.actorId])).rows[0]!;
   if (closed || state === 'sent') return 'no';
   if (state === null || state === 'blocked') return 'yes';
-  return now - Number(created) < FOLLOW_UP_MS ? 'later' : 'no';
+  if (now - Number(created) < FOLLOW_UP_MS) return 'later';
+  return posted ? 'no' : 'yes';
 }
 
 // 다른 키의 값을 숫자로 바꾸지 않게 형 변환은 CASE 안에서만 한다(실행기는 WHERE의 차례를 보장하지 않는다).

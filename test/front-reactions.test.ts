@@ -129,6 +129,7 @@ async function setup() {
     async reply(message: string, text: string): Promise<void> { await h.offer(message, text); await h.send(); },
     async react(over = reactions): Promise<void> { for (let i = 0; i < 20 && await over.step(); i++) { /* 한 바퀴씩 */ } },
     async publish(): Promise<void> { for (let i = 0; i < 20 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } },
+    reconcile: () => publisher.reconcile(),
     rows: async () => (await db.query<{ key: string; value: Record<string, unknown> }>("SELECT key, value FROM controls WHERE key LIKE 'front-reaction:%' ORDER BY key")).rows,
     outbox: async () => (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox ORDER BY created_at, idempotency_key")).rows.map(row => row.content),
   };
@@ -435,18 +436,40 @@ test('👀가 거절됐는데 다른 답의 거절 안내가 대기 중이면 �
   assert.match(h.reactions.metrics(), /homelab_bot_front_ack_fallback_total\{reason="forbidden"\} 1\n/);
 });
 
-test('거절 안내의 결과를 끝내 모르면 만든 지 두 시간 뒤 접수 글 없이 정리한다', async () => {
-  const h = await setup();
-  const id = await h.ask();
-  await h.reply(id, '담당자는 someone@example.com 이에요');
-  h.api.before = call => { if (call.startsWith('POST')) throw new Error('fixture_reset'); };
-  await h.publish();
-  h.f.advance(FOLLOW_UP_MS - 1);
-  await h.react();
-  assert.equal((await h.rows()).length, 1);
-  h.f.advance(NOTICE_LOOK_MS);
-  await h.react();
-  assert.deepEqual([h.api.take(), await h.rows(), await h.outbox()], [[post(REPLY_NOTICE_TEXT.secret, id)], [], [REPLY_NOTICE_TEXT.secret]]);
+test('거절 안내가 두 시간 안에 끝나지 않으면 게시된 글이 없을 때만 접수 글을 한 번 낸다', async () => {
+  for (const [name, arrived, seen, last] of [
+    ['게시 전에 연결이 끊김', false, FRONT_TEXT.accepted, 'blocked'],
+    ['게시됐고 확정만 실패함', true, REPLY_NOTICE_TEXT.secret, 'sent'],
+  ] as const) {
+    const h = await setup();
+    const id = await h.ask();
+    h.api.before = call => {
+      if (call.startsWith('PUT')) throw new RateLimited(5_000, false, 'fixture');
+      if (!arrived) throw new Error('fixture_reset');
+    };
+    await h.react();
+    await h.reply(id, '담당자는 someone@example.com 이에요');
+    h.api.loseResponse = arrived;
+    await h.publish();
+    h.api.before = () => {};
+    // 게시자는 글을 만든 뒤의 확정이 실패하면 받은 글 ID를 적은 채 결과 모름으로 둔다.
+    if (arrived) await h.db.query('UPDATE outbox SET external_id = $1', [h.api.posted[0]!.id]);
+    const notice = async () => (await h.db.query<{ state: string }>("SELECT state FROM outbox WHERE idempotency_key LIKE 'front-refused:%'")).rows.map(row => row.state);
+    h.f.advance(FOLLOW_UP_MS - 1);
+    await h.react();
+    await h.publish();
+    assert.deepEqual([h.api.take(), await notice(), (await h.rows()).length], [[`PUT 👀 ${id}`, post(REPLY_NOTICE_TEXT.secret, id)], ['unknown'], 1], name);
+    h.f.advance(NOTICE_LOOK_MS);
+    for (let i = 0; i < 2; i++) { await h.react(h.boot()); await h.publish(); }
+    assert.deepEqual([h.api.take(), await h.rows()], [arrived ? [] : [post(FRONT_TEXT.accepted, id)], []], name);
+    // 안내의 대조가 끝난 뒤에도 관리자가 보는 글은 하나다.
+    h.f.advance(24 * 3_600_000);
+    await h.reconcile();
+    await h.react();
+    await h.publish();
+    assert.deepEqual([h.api.posted.map(message => message.content.split('\n')[0]), await notice(), h.api.take()], [[seen], [last], []], name);
+    await opened.pop()!.pg.close();
+  }
 });
 
 test('행을 읽고 답의 상태를 읽는 사이에 나간 실패 안내와 시작 글을 답으로 보지 않는다', async () => {
