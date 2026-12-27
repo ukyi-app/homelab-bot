@@ -52,7 +52,8 @@ export interface PodPidOptions {
   confirmScans?: number;
 }
 const DEFAULTS = { graceMs: 1500, killMs: 2000, pollMs: 25, confirmScans: 3 } as const;
-const VANISHED = new Set(['ENOENT', 'ESRCH']);
+// /proc 읽기에서 프로세스가 사라졌다는 뜻인 오류. 그 밖의 오류로 못 읽은 프로세스는 살아 있을 수 있다.
+export const VANISHED: ReadonlySet<string | undefined> = new Set(['ENOENT', 'ESRCH']);
 const code = (error: unknown) => (error as { code?: string } | null)?.code;
 const stateOf = (status: string) => /^State:\s+(\S)/m.exec(status)?.[1] ?? null;
 const sleep = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); });

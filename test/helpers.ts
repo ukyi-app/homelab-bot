@@ -53,6 +53,8 @@ async function migrate(pg: PGlite): Promise<void> {
   await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
   await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
   await pg.exec(await readFile('migrations/036_alert_diagnosis.sql', 'utf8'));
+  await pg.exec(await readFile('migrations/037_front_publications.sql', 'utf8'));
+  await pg.exec(await readFile('migrations/038_front_approval.sql', 'utf8'));
 }
 // PGlite는 새 DB마다 initdb를 돌려 CPU를 1초 넘게 쓴다. 파일(프로세스)마다 첫 DB만 그렇게 만들고 이관까지 마친 폴더를 떠 두었다가
 // 다음 DB부터 복사본으로 연다. 이관이 세션에만 남기는 설정(SET)은 복사본에 없다. path를 주면 다시 열기를 보는 시험이라 그대로 만든다.
@@ -77,6 +79,7 @@ export async function localDatabase(path?: string): Promise<{ db: Database; pg: 
   if (first) await (image = migrate(pg).then(() => pg.exec('ALTER SYSTEM SET log_startup_progress_interval = 0')).then(() => pg.dumpDataDir('none')));
   else if (path !== undefined) await migrate(pg);
   // PGlite는 준비되기 전에 close()를 부르면 끝나지 않는다. 질의 없이 닫는 시험도 있으므로 복사본도 준비를 기다려 돌려준다.
+  // 생성자는 열기를 기다리지 않는다. 열기 전에 돌려주면 첫 질의가 열기까지 떠안아, 그 질의를 기다리는 쪽의 짧은 시한(링크의 인사 시한 등)이 먼저 지난다.
   else await pg.waitReady;
   const db: Database = {
     query: async <T>(sql: string, params: unknown[] = []) => pg.query<T>(sql, params),

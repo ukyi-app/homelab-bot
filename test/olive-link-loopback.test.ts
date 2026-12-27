@@ -96,7 +96,7 @@ class FakeSupervisor {
   readonly sides: SupervisorSide[] = [];
   server!: tls.Server;
   port = 0;
-  constructor(readonly pki: Pki, readonly cert: Issued, readonly now: () => number = Date.now) {}
+  constructor(readonly pki: Pki, readonly cert: Issued, readonly now: () => number) {}
   async start(): Promise<void> {
     this.server = tls.createServer({ cert: this.cert.pem, key: this.cert.keyPem, ca: this.pki.ca.pem, requestCert: true, rejectUnauthorized: true,
       minVersion: 'TLSv1.3' }, socket => { this.sides.push(new SupervisorSide(socket, this)); });
@@ -117,8 +117,12 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
   timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store;
   sources?: FrontSourceResponder; bases?: RepositoryBaseReader } = {}) {
+  // 시계는 멈춰 둔다. 실제 시계면 바쁜 기계에서 이벤트 루프나 DB가 requestTimeoutMs보다 오래 밀릴 때 링크가 인사 답을 처리하기 전에 연결을 닫는다.
+  // 시한을 보는 시험은 now를 넘겨 스스로 민다.
+  const started = Date.now();
+  const now = options.now ?? (() => started);
   const pki = makePki('olive-test-ca', options.from);
-  const fake = new FakeSupervisor(pki, (options.supervisorCert ?? (p => p.supervisor()))(pki), options.now);
+  const fake = new FakeSupervisor(pki, (options.supervisorCert ?? (p => p.supervisor()))(pki), now);
   await fake.start();
   const leaf = (options.leaf ?? (p => p.frontDoor()))(pki);
   const settings: OliveLinkSettings = { supervisorHost: '127.0.0.1', supervisorPort: fake.port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS,
@@ -127,14 +131,13 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': pem(frontKeys.privateKey, 'pkcs8'),
     '/v/sup': pem(options.supervisorPublic ?? supervisorKeys.publicKey, 'spki') };
   const logs: LogLine[] = [];
-  const now = options.now ?? Date.now;
   const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
     db, store: options.store ?? queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
     ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
-  return { fake, link, logs, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
+  return { fake, link, logs, now, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
 }
 const running: (() => Promise<void>)[] = [];
 // 질의만 흉내 내는 DB 위의 Store. 링크의 권위 답은 늘 Store 트랜잭션(원장 표 잠금) 안에서 나가므로 시험도 같은 포트를 쓴다. 트랜잭션은 같은
@@ -157,7 +160,8 @@ async function agreedSide(h: Awaited<ReturnType<typeof harness>>, i = 0): Promis
 }
 
 test('인사: 새 연결의 첫 봉투는 현관 키로 서명한 handshake이고, 같은 정책 답이면 agreed다', async () => {
-  const h = await harness();
+  let clock = Date.now();
+  const h = await harness({ now: () => clock });
   const side = await h.side(0);
   assert.deepEqual(side.actions(), ['handshake']);
   const first = side.check(0);
@@ -165,11 +169,10 @@ test('인사: 새 연결의 첫 봉투는 현관 키로 서명한 handshake이�
   assert.deepEqual(first.body, { policy_revision: POLICY });
   assert.equal(h.link.state(), 'handshaking');
   assert.equal(h.link.agreedSince(), null);
-  const before = Date.now();
+  clock += 1;
   side.replyHandshake();
   await waitFor(() => h.link.state() === 'agreed');
-  const since = h.link.agreedSince();
-  assert.ok(since !== null && since >= before && since <= Date.now(), String(since));
+  assert.equal(h.link.agreedSince(), clock);
   assert.match(h.link.metrics(), /homelab_bot_olive_link_agreed 1\n/);
   assert.ok(h.logs.some(l => l.event === 'olive_link_handshake' && l.fields.result === 'agreed'));
 });
@@ -288,9 +291,11 @@ test('재연결: 옛 연결의 기다림은 버린다. 새 연결에 온 옛 인
 });
 
 test('인사 시간 초과: 답이 없으면 연결을 닫고 다시 붙어 다시 인사한다', async () => {
-  const h = await harness();
+  let clock = Date.now();
+  const h = await harness({ now: () => clock });
   await h.side(0);
-  await waitFor(() => h.logs.some(l => l.event === 'olive_link_closed'), 3000);
+  clock += PERIODS.requestTimeoutMs;
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_closed'));
   assert.deepEqual(h.logs.find(l => l.event === 'olive_link_closed')?.fields, { connection: 1, reason: 'stale' });
   assert.ok(h.logs.some(l => l.event === 'olive_link_request_timeout' && l.fields.action === 'handshake'));
   const next = await h.side(1);
@@ -658,14 +663,14 @@ test('입력(F10a): agreed마다 실행 세대를 묻고 033에 적으며, 입�
   assert.equal(await seen(), '4');
   // 입력 행을 배정하고 깨운다.
   await insertInput(local.db, { messageId: '7301', scope: { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null }, actorId: 'fixture-owner', sourceRef: 'front-raw/00000000-0000-4000-8000-00000000f10a',
-    sourceDigest: 'e'.repeat(64), receivedAt: Date.now(), stopGeneration: 0 }, Date.now());
+    sourceDigest: 'e'.repeat(64), receivedAt: h.now(), stopGeneration: 0 }, h.now());
   const job = (await inputByMessage(local.db, '7301'))!;
   h.link.kickInputs();
   await waitFor(() => side.actions().includes('input_submit'));
   const frame = side.frames[side.actions().indexOf('input_submit')]!;
-  const checked = verify(frame, { now: Date.now(), expectedRecipient: 'supervisor', publicKeyFor: s => s === 'front-door' ? frontKeys.publicKey : undefined,
+  const checked = verify(frame, { now: h.now(), expectedRecipient: 'supervisor', publicKeyFor: s => s === 'front-door' ? frontKeys.publicKey : undefined,
     handshake: 'agreed', intakeOpen: true, generations: { stop: { known: true, current: 0, prepared: null }, execution: { known: true, current: 4, prepared: null } },
-    awaiting: () => undefined, nonces: new NonceBook(Date.now) });
+    awaiting: () => undefined, nonces: new NonceBook(h.now) });
   assert.ok(checked.ok, JSON.stringify(checked));
   assert.deepEqual(bodyOf(frame), inputBody(job));
   // 감독이 그 답을 붙든 채 정지 기록을 묻는다. 링크는 답한다.

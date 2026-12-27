@@ -43,6 +43,8 @@ export interface DeliveryNotice { ownerCall?: boolean }
 export interface OutboxButton { id: string; label: string; style: 'primary' | 'secondary' }
 // 이 머리로 시작하는 키의 글은 현관 접수가 닫힌 동안(정지 준비~풀기 확정 전) 보내지 않고 blocked로 닫는다(dispatchDelivery).
 export const STOP_GATED_KEY = 'front-refused:';
+// 확인 카드 글(front-approval.ts)의 키 머리. 뒤에 card_job_id가 붙는다.
+export const APPROVAL_CARD_KEY = 'approval-card:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';

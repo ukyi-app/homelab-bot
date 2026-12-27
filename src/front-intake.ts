@@ -11,6 +11,7 @@ import { jsonLog } from './log.js';
 import type { Log } from './log.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
 import type { FrontHistory } from './front-history.js';
+import type { FrontApprovals } from './front-approval.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -95,6 +96,8 @@ export type FrontOutcome =
   | { outcome: 'unavailable'; request: string; quoted: string[] }
   | { outcome: 'submitted'; request: string; quoted: string[] }
   | { outcome: 'cancel'; result: 'recorded' | 'already' | 'none'; request: string; quoted: string[] }
+  // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
+  | { outcome: 'card'; result: string }
   // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
   | { outcome: 'intake_closed'; reason: 'stopped' | 'unreadable'; request: string; quoted: string[] };
 
@@ -104,10 +107,11 @@ export class FrontIntake {
   // olive: 감독 접수대. 링크를 켰을 때만 조립이 넘긴다. 없으면 취소·입력 갈래가 없고 답은 지금의 고정 안내 그대로다.
   // alertOf: 그 스레드가 알리는 경보(alert-threads.ts). 경보 스레드 스위치를 켰을 때만 조립이 넘긴다.
   // history: 새 입력에 앞말을 붙이는 쪽. 스위치를 켰을 때만 넘긴다.
+  // approvals: 확인 카드에 대한 말을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "올려"는 보통 말이다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
-    private readonly history?: Pick<FrontHistory, 'source'>) {
+    private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -121,6 +125,10 @@ export class FrontIntake {
     const conversation = input.scope.kind === 'channel' ? undefined : await this.store.conversation(input.scope);
     // 대화 소유자: 다른 사람이 맡긴 대화 스레드의 글은 받지 않는다.
     if (conversation && conversation.owner_id !== input.actor) throw new Denied();
+    // 확인 카드에 대한 말은 부름, 취소, 정지 안내보다 먼저 본다. 카드가 안내한 낱말은 멘션 없이 쓰고, 카드가 기다릴 때의 "취소"는 부탁이 아니라
+    // 카드의 거절이다. 카드에 대한 말이 아니면 아래는 카드가 없던 때와 같다. 인용이나 멘션을 떼지 않은 글을 그대로 넘긴다.
+    const card = this.approvals ? await this.approvals.receive(input, policy) : null;
+    if (card) return { outcome: 'card', result: card };
     // 부른 글만 받는다. 멘션으로 부른 글(mentionCall), 스레드·DM에서는 올리브가 맡고 있는 대화(활성 구독)의 글도.
     // 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
     const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
