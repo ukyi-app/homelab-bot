@@ -226,9 +226,13 @@ export async function waitingInputs(db: Db, who: { actorId: string; channelId: s
 // 그 입력이 이미 끝났으면(refused·lapsed) 취소할 것이 없다. 더 오래된 입력으로 넘어가지 않는다: "아니" 한 번이 관리자가 보지 않은
 // 옛 부탁을 거두지 않게, 취소는 늘 그 대화의 마지막 부탁 하나만 가리킨다.
 export type CancelTarget = { kind: 'none' } | { kind: 'cancelled'; cancel: CancelJob } | { kind: 'input'; input: InputJob };
+// 취소를 적는 트랜잭션 안에서 부른다. 고른 입력 행을 잠그고 잠근 뒤의 값을 돌려준다: 감독의 거절(front-refused-notice.ts)이 같은 행을 잠가,
+// 거절이 먼저면 여기서 그 끝이 보이고 취소가 먼저면 거절 쪽이 취소를 본다. 잠그지 않으면 취소의 답과 거절 안내가 둘 다 나간다.
+// FOR NO KEY UPDATE: 거절의 FOR UPDATE와는 부딪히고, 취소 행을 넣을 때의 외래 키 확인(KEY SHARE)과는 부딪히지 않는다. FOR UPDATE면 입력을 잠그지 않고
+// 취소를 넣는 다른 봇(배포가 겹친 앞 판)과 서로 기다린다: 그쪽은 유일 키를 쥐고 입력 행을, 이쪽은 입력 행을 쥐고 유일 키를 기다린다.
 export async function cancelTarget(db: Db, scope: { channelId: string; actorId: string }, now: number): Promise<CancelTarget | null> {
   const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE channel_id = $1 AND actor_id = $2`
-    + ' ORDER BY created_at DESC, job_id DESC LIMIT 1', [scope.channelId, scope.actorId])).rows;
+    + ' ORDER BY created_at DESC, job_id DESC LIMIT 1 FOR NO KEY UPDATE', [scope.channelId, scope.actorId])).rows;
   if (rows.length === 0) return { kind: 'none' };
   const input = all(rows, inputOf)?.[0];
   if (!input) return null;
