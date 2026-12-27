@@ -1,6 +1,6 @@
 // 감독의 PR 고정 조회(pull_lookup)에 답할 값을 만든다: 리뷰 정책에 있는 공개 저장소의 열린 PR의 머리 커밋과, 대상 브랜치와 갈라진 커밋,
 // 그리고 각각의 트리. 읽기만 한다. 읽는 자격과 상한은 public-github-read.ts에 있다.
-// 물음 하나가 익명 읽기 네 번이다(PR, 비교, 머리 커밋, 다시 PR). 번호가 없으면 PR과 저장소 두 번이다.
+// 물음 하나가 익명 읽기 다섯 번이다(저장소, PR, 비교, 머리 커밋, 다시 PR). 번호가 없으면 저장소, PR, 다시 저장소 세 번이다.
 import { z } from 'zod';
 import { isWriteBlocked } from './blocked-repositories.js';
 import type { Log } from './log.js';
@@ -52,20 +52,24 @@ export function repositoryPullReader(ports: RepositoryPullPorts): RepositoryPull
     const read = (path: string) => readPublicJson(send, `/repos/${allowed.fullName}${path}`, signal);
     const isAllowed = (found: z.infer<typeof Repository>) => found.id === allowed.id && found.full_name === allowed.fullName;
     const readPull = async () => Pull.parse(await read(`/pulls/${number}`));
-    // 404는 번호가 없는 것과 저장소가 보이지 않는 것을 가르지 않는다. 저장소를 읽어 가른다.
-    const missing = async (): Promise<PinnedPull> => {
+    // 정책의 그 공개 저장소가 맞으면 null, 아니면 거절하는 답이다.
+    const refusedRepository = async (): Promise<PinnedPull | null> => {
       let found: z.infer<typeof Repository>;
       try { found = Repository.parse(await read('')); } catch (error) {
         if (error instanceof ReadFailure && error.status === 404) return done({ state: 'unavailable', reason: 'repository_not_public' }, 'http_404');
         throw error;
       }
       if (!isAllowed(found)) throw new ReadFailure('repository_mismatch');
-      return done({ state: 'unavailable', reason: found.private ? 'repository_not_public' : 'pull_not_found' });
+      return found.private ? done({ state: 'unavailable', reason: 'repository_not_public' }) : null;
     };
     try {
+      // PR보다 먼저 본다: 이름을 다른 저장소가 이어받았으면 정책에 없는 저장소의 PR 본문까지 받게 된다.
+      const refused = await refusedRepository();
+      if (refused) return refused;
       let first: z.infer<typeof Pull>;
       try { first = await readPull(); } catch (error) {
-        if (error instanceof ReadFailure && error.status === 404) return await missing();
+        // 404는 번호가 없는 것과 그 사이 저장소가 보이지 않게 된 것을 가르지 않는다. 저장소를 다시 읽어 가른다.
+        if (error instanceof ReadFailure && error.status === 404) return await refusedRepository() ?? done({ state: 'unavailable', reason: 'pull_not_found' });
         throw error;
       }
       if (!isAllowed(first.base.repo)) throw new ReadFailure('repository_mismatch');
@@ -75,7 +79,8 @@ export function repositoryPullReader(ports: RepositoryPullPorts): RepositoryPull
       if (first.state !== 'open') return done({ state: 'unavailable', reason: 'pull_closed' });
       // 지워진 fork는 머리 저장소가 null이다. 같은 저장소임을 확인할 수 없으면 fork로 본다.
       if (first.head.repo?.id !== allowed.id) return done({ state: 'unavailable', reason: 'pull_from_fork' });
-      const compared = Comparison.parse(await read(`/compare/${first.base.sha}...${first.head.sha}?per_page=1`));
+      // 둘째 쪽을 읽는다: 파일의 차이(files)는 첫 쪽에만 실리고 큰 PR의 응답을 상한 위로 키운다. 커밋이 모자라도 commits만 빈 200이다.
+      const compared = Comparison.parse(await read(`/compare/${first.base.sha}...${first.head.sha}?per_page=1&page=2`));
       if (compared.base_commit.sha !== first.base.sha) throw new ReadFailure('compare_mismatch');
       const head = Commit.parse(await read(`/git/commits/${first.head.sha}`));
       if (head.sha !== first.head.sha) throw new ReadFailure('commit_mismatch');

@@ -13,7 +13,7 @@ import type { RepositoryPullPorts } from '../src/repository-pull.js';
 import { ReviewPolicySource } from '../src/review.js';
 import type { ReviewContext } from '../src/review.js';
 
-// 저장소, 번호, 커밋은 꾸며 낸 값이다. 응답의 모양은 docs.github.com의 "Get a pull request", "Compare two commits", "Get a commit object" 예시를 따른다.
+// 저장소, 번호, 커밋은 꾸며 낸 값이다. 응답의 모양은 docs.github.com의 "Get a repository", "Get a pull request", "Compare two commits", "Get a commit object" 예시를 따른다.
 const NAME = 'example-org/example-app';
 const NUMBER = 42;
 const BASE = { commit: '1a'.repeat(20), tree: '2b'.repeat(20) };
@@ -25,7 +25,9 @@ const MARK = 'foreign-text-marker';
 const REPOSITORY = { id: 4242, name: 'example-app', full_name: NAME, private: false, description: MARK };
 const PULL = { number: NUMBER, state: 'open', draft: false, merged: false, title: MARK, body: MARK, user: { login: MARK, id: 9 }, labels: [{ name: MARK }],
   head: { label: MARK, ref: MARK, sha: HEAD.commit, repo: { ...REPOSITORY } }, base: { label: MARK, ref: 'main', sha: TIP, repo: { ...REPOSITORY } } };
-const COMPARISON = { base_commit: { sha: TIP }, merge_base_commit: { sha: BASE.commit, commit: { message: MARK, tree: { sha: BASE.tree } } }, commits: [], files: [{ filename: MARK, patch: MARK }] };
+// 커밋이 하나인 PR의 비교 둘째 쪽: files 칸이 없고 commits가 비어 있다.
+const COMPARISON = { status: 'diverged', base_commit: { sha: TIP, commit: { message: MARK, tree: { sha: '8b'.repeat(20) } } },
+  merge_base_commit: { sha: BASE.commit, commit: { message: MARK, tree: { sha: BASE.tree } } }, commits: [] };
 const COMMIT = { sha: HEAD.commit, message: MARK, author: { name: MARK }, tree: { sha: HEAD.tree } };
 const PINNED = { state: 'pinned', repository_id: 4242, draft: false, base: BASE, head: HEAD };
 const no = (reason: string) => ({ state: 'unavailable', reason });
@@ -65,7 +67,7 @@ test('두 커밋: 머리와 갈라진 커밋을 각각의 트리와 함께 답�
   const h = setup();
   assert.deepEqual(await h.read(), PINNED);
   const root = `https://api.github.com/repos/${NAME}`;
-  assert.deepEqual(h.calls.map(call => call.url), [`${root}/pulls/42`, `${root}/compare/${TIP}...${HEAD.commit}?per_page=1`, `${root}/git/commits/${HEAD.commit}`, `${root}/pulls/42`]);
+  assert.deepEqual(h.calls.map(call => call.url), [root, `${root}/pulls/42`, `${root}/compare/${TIP}...${HEAD.commit}?per_page=1&page=2`, `${root}/git/commits/${HEAD.commit}`, `${root}/pulls/42`]);
   for (const { init } of h.calls) {
     assert.deepEqual([init.method, init.redirect, init.body], ['GET', 'manual', undefined]);
     assert.equal(new Headers(init.headers).has('authorization'), false);
@@ -74,6 +76,25 @@ test('두 커밋: 머리와 갈라진 커밋을 각각의 트리와 함께 답�
   assert.deepEqual(h.logs, [{ event: 'olive_link_pull', result: 'pinned' }]);
   const draft = setup({ answer: path => (path.includes('/pulls/') ? json({ ...PULL, draft: true }) : good(path)) });
   assert.deepEqual(await draft.read(), { ...PINNED, draft: true });
+});
+
+test('큰 PR: 비교의 첫 쪽이 상한을 넘어도 두 커밋을 답하고, 비교에 파일이 실려 와도 답과 기록에 싣지 않는다', async () => {
+  const files = [{ filename: MARK, patch: 'x'.repeat(PUBLIC_RESPONSE_LIMIT_BYTES) }];
+  const large = setup({ answer: (path, nth) => {
+    const page = Number(new URL(large.calls[nth - 1]!.url).searchParams.get('page') ?? '1');
+    return path.includes('/compare/') && page === 1 ? json({ ...COMPARISON, files }) : good(path);
+  } });
+  assert.deepEqual(await large.read(), PINNED);
+  const carried = setup({ answer: path => (path.includes('/compare/') ? json({ ...COMPARISON, files: [{ filename: MARK, patch: MARK }] }) : good(path)) });
+  assert.deepEqual(await carried.read(), PINNED);
+});
+
+test('이름을 이어받은 저장소: 번호가 정책과 다르면 저장소만 읽고 그 저장소의 PR은 요청하지 않는다', async () => {
+  const other = { ...REPOSITORY, id: 4243 };
+  const h = setup({ answer: path => (path.includes('/pulls/') ? json({ ...PULL, head: { ...PULL.head, repo: other }, base: { ...PULL.base, repo: other } }) : path === `/repos/${NAME}` ? json(other) : good(path)) });
+  assert.deepEqual(await h.read(), no('read_failed'));
+  assert.deepEqual(h.calls.map(call => new URL(call.url).pathname), [`/repos/${NAME}`]);
+  assert.deepEqual(h.logs, [{ event: 'olive_link_pull', result: 'read_failed', code: 'repository_mismatch' }]);
 });
 
 test('정책: 목록에 없는 저장소는 GitHub에 묻지 않고 거절한다. 대소문자가 다른 이름도 목록에 없다', async () => {
@@ -123,19 +144,24 @@ test('비공개: 정책이 비공개라고 적은 저장소는 묻지 않고, �
   const listed = setup({ listed: { visibility: 'private' } });
   assert.deepEqual(await listed.read(), no('repository_not_public'));
   assert.equal(listed.calls.length, 0);
-  const said = setup({ answer: () => json({ ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, private: true } } }) });
+  const said = setup({ answer: () => json({ ...REPOSITORY, private: true }) });
   assert.deepEqual(await said.read(), no('repository_not_public'));
   assert.equal(said.calls.length, 1);
+  // 저장소를 읽은 뒤 비공개로 바뀌었다.
+  const turned = setup({ answer: path => (path.includes('/pulls/') ? json({ ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, private: true } } }) : good(path)) });
+  assert.deepEqual(await turned.read(), no('repository_not_public'));
+  assert.equal(turned.calls.length, 2);
   const hidden = setup({ answer: () => json({ message: MARK }, { status: 404 }) });
   assert.deepEqual(await hidden.read(), no('repository_not_public'));
-  assert.equal(hidden.calls.length, 2);
+  assert.equal(hidden.calls.length, 1);
 });
 
-test('없는 번호: PR이 404이고 저장소가 정책의 그 저장소일 때만 pull_not_found다. 저장소를 읽지 못했거나 다른 저장소면 read_failed다', async () => {
-  const withRepository = (answer: () => Response) => setup({ answer: path => (path.includes('/pulls/') ? json({}, { status: 404 }) : answer()) });
+test('없는 번호: PR이 404이고 다시 읽은 저장소가 정책의 그 저장소일 때만 pull_not_found다. 그 사이 사라졌으면 repository_not_public, 읽지 못했거나 다른 저장소면 read_failed다', async () => {
+  const withRepository = (again: () => Response) => setup({ answer: (path, nth) => (path.includes('/pulls/') ? json({}, { status: 404 }) : nth === 1 ? json(REPOSITORY) : again()) });
   const h = withRepository(() => json(REPOSITORY));
   assert.deepEqual(await h.read(), no('pull_not_found'));
-  assert.deepEqual(h.calls.map(call => new URL(call.url).pathname), [`/repos/${NAME}/pulls/42`, `/repos/${NAME}`]);
+  assert.deepEqual(h.calls.map(call => new URL(call.url).pathname), [`/repos/${NAME}`, `/repos/${NAME}/pulls/42`, `/repos/${NAME}`]);
+  assert.deepEqual(await withRepository(() => json({}, { status: 404 })).read(), no('repository_not_public'));
   assert.deepEqual(await withRepository(() => json({ ...REPOSITORY, id: 9001 })).read(), no('read_failed'));
   assert.deepEqual(await withRepository(() => json({}, { status: 403 })).read(), no('read_failed'));
   assert.deepEqual(await withRepository(() => json({}, { status: 301 })).read(), no('read_failed'));
@@ -146,9 +172,9 @@ test('닫혔거나 병합된 PR과 fork에서 온 PR은 커밋을 읽지 않고 
     [{ state: 'closed' }, 'pull_closed'], [{ state: 'closed', merged: true }, 'pull_closed'],
     [{ head: { ...PULL.head, repo: { ...REPOSITORY, id: 77 } } }, 'pull_from_fork'], [{ head: { ...PULL.head, repo: null } }, 'pull_from_fork'],
   ] as const) {
-    const h = setup({ answer: () => json({ ...PULL, ...changed }) });
+    const h = setup({ answer: path => (path.includes('/pulls/') ? json({ ...PULL, ...changed }) : good(path)) });
     assert.deepEqual(await h.read(), no(reason), JSON.stringify(changed).slice(0, 60));
-    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls.length, 2);
   }
 });
 
@@ -158,25 +184,27 @@ test('도중에 바뀜: 두 커밋을 읽는 사이 새 커밋, 대상 브랜치
     { draft: true }, { state: 'closed' }, { head: { ...PULL.head, repo: null } },
   ];
   for (const changed of changes) {
-    const h = setup({ answer: (path, nth) => (nth === 4 ? json({ ...PULL, ...changed }) : good(path)) });
+    const h = setup({ answer: (path, nth) => (nth === 5 ? json({ ...PULL, ...changed }) : good(path)) });
     assert.deepEqual(await h.read(), no('pull_changed'), JSON.stringify(changed).slice(0, 60));
-    assert.equal(h.calls.length, 4);
+    assert.equal(h.calls.length, 5);
     assert.deepEqual(h.logs, [{ event: 'olive_link_pull', result: 'pull_changed' }]);
   }
   // 제목과 본문만 바뀐 것은 커밋과 상관없다.
-  const words = setup({ answer: (path, nth) => (nth === 4 ? json({ ...PULL, title: `${MARK} 2`, body: null }) : good(path)) });
+  const words = setup({ answer: (path, nth) => (nth === 5 ? json({ ...PULL, title: `${MARK} 2`, body: null }) : good(path)) });
   assert.deepEqual(await words.read(), PINNED);
 });
 
 test('다른 것의 응답: 저장소의 번호나 이름, PR 번호, 비교의 기준, 커밋이 물은 것과 다르면 read_failed다', async () => {
   const cases: [number, unknown, string][] = [
-    [1, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, id: 4243 } } }, 'repository_mismatch'],
-    [1, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, full_name: 'example-org/renamed' } } }, 'repository_mismatch'],
-    [1, { ...PULL, number: 43 }, 'pull_mismatch'],
-    [2, { ...COMPARISON, base_commit: { sha: BASE.commit } }, 'compare_mismatch'],
-    [3, { ...COMMIT, sha: BASE.commit }, 'commit_mismatch'],
-    [4, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, id: 4243 } } }, 'repository_changed'],
-    [4, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, private: true } } }, 'repository_changed'],
+    [1, { ...REPOSITORY, id: 4243 }, 'repository_mismatch'],
+    [1, { ...REPOSITORY, full_name: 'example-org/renamed' }, 'repository_mismatch'],
+    [2, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, id: 4243 } } }, 'repository_mismatch'],
+    [2, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, full_name: 'example-org/renamed' } } }, 'repository_mismatch'],
+    [2, { ...PULL, number: 43 }, 'pull_mismatch'],
+    [3, { ...COMPARISON, base_commit: { sha: BASE.commit } }, 'compare_mismatch'],
+    [4, { ...COMMIT, sha: BASE.commit }, 'commit_mismatch'],
+    [5, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, id: 4243 } } }, 'repository_changed'],
+    [5, { ...PULL, base: { ...PULL.base, repo: { ...REPOSITORY, private: true } } }, 'repository_changed'],
   ];
   for (const [at, wrong, code] of cases) {
     const h = setup({ answer: (path, nth) => (nth === at ? json(wrong) : good(path)) });
@@ -193,10 +221,11 @@ test('GitHub의 오류·한도·리다이렉트와 규칙과 다른 응답은 �
     ['JSON 아님', () => new Response(`<html>${MARK}`)],
     ['빈 객체', () => json({})],
     ['끊김', () => Promise.reject(new TypeError(MARK))],
-    ['크기 초과', () => json({ ...PULL, ...COMPARISON, ...COMMIT, pad: 'x'.repeat(PUBLIC_RESPONSE_LIMIT_BYTES) })],
+    ['크기 초과', () => json({ ...REPOSITORY, ...PULL, ...COMPARISON, ...COMMIT, pad: 'x'.repeat(PUBLIC_RESPONSE_LIMIT_BYTES) })],
   ];
-  for (const at of [1, 2, 3, 4]) {
-    for (const [name, answer] of [...bad, ...(at === 1 ? [] : [['http 404', () => new Response(MARK, { status: 404 })] as [string, () => Response]])]) {
+  // 저장소와 처음 PR의 404는 까닭이 따로 있다.
+  for (const at of [1, 2, 3, 4, 5]) {
+    for (const [name, answer] of [...bad, ...(at <= 2 ? [] : [['http 404', () => new Response(MARK, { status: 404 })] as [string, () => Response]])]) {
       const h = setup({ answer: (path, nth) => (nth === at ? answer() : good(path)) });
       assert.deepEqual(await h.read(), no('read_failed'), `${at} ${name}`);
       assert.equal(h.calls.length, at, `${at} ${name}`);
@@ -205,13 +234,13 @@ test('GitHub의 오류·한도·리다이렉트와 규칙과 다른 응답은 �
 });
 
 test('시한과 닫힘: 물음 하나의 읽기를 모두 합쳐 재고, 연결이 닫히거나 종료하면 돌던 읽기를 끊고 더 읽지 않는다', async () => {
-  // 읽기 하나는 시한 안에 끝나지만 넷의 합은 넘는다.
+  // 읽기 하나는 시한 안에 끝나지만 다섯의 합은 넘는다.
   const slow = (async (url: string, init: RequestInit) => {
     await Promise.race([new Promise(resolve => { setTimeout(resolve, 200); }), hangUntilAborted(init.signal!)]);
     return good(new URL(url).pathname);
   }) as typeof fetch;
   assert.deepEqual(await setup({ send: slow, timeoutMs: 600 }).read(), no('read_failed'));
-  for (const at of [1, 2, 3, 4]) for (const by of ['closed', 'shutdown'] as const) {
+  for (const at of [1, 2, 3, 4, 5]) for (const by of ['closed', 'shutdown'] as const) {
     const stop = new AbortController();
     const h = setup({ ...(by === 'shutdown' ? { shutdown: stop.signal } : {}), answer: (path, nth) => {
       if (nth === at) { setImmediate(() => { stop.abort(); }); return hangUntilAborted(h.calls[nth - 1]!.init.signal!); }
