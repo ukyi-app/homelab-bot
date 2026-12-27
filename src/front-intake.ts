@@ -65,8 +65,17 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
   }
   return { request: request.join('\n').trim(), quoted };
 }
-// 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다.
-export const withoutMention = (text: string, bot?: string) => bot ? text.replaceAll(`<@${bot}>`, '').replaceAll(`<@!${bot}>`, '') : text;
+// 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다. 번호가 옆 글자와 붙어 다른 번호가 될 자리("#12<@ID>3번")에만 빈칸 하나를 둔다.
+// 이어진 멘션은 한 묶음으로 보고, <@ID>를 빼야 드러나는 <@!ID>도 묶음에 든다. bot은 숫자뿐인 snowflake라 정규식에 그대로 넣는다.
+export function withoutMention(text: string, bot?: string): string {
+  if (!bot) return text;
+  const plain = `<@${bot}>`;
+  const mentions = new RegExp(`(?:${plain}|${[...`<@!${bot}>`].join(`(?:${plain})*`)})+`, 'g');
+  return text.replace(mentions, (run: string, at: number) => {
+    const sides = [text[at - 1] ?? ' ', text[at + run.length] ?? ' '];
+    return sides.every(side => /\S/.test(side)) && sides.some(side => /[0-9#]/.test(side)) ? ' ' : '';
+  });
+}
 const hasMention = (text: string, bot: string) => text.includes(`<@${bot}>`) || text.includes(`<@!${bot}>`);
 // 멘션으로 부른 글인지(채널, 활성 대화가 아닌 스레드·DM). 프레임 mentions의 봇은 글 속 멘션이나 봇 글에 단 답장의 알림에서 온다.
 // Discord는 인용 속 멘션도 mentions에 싣고, 답장의 참조 글(referenced_message)을 싣지 않을 때도 있어 replyTo만으로는 답장을 다 알아보지 못한다.
