@@ -164,9 +164,10 @@ export function restrictGitHubWrite(request: unknown, expected: { repository: st
   return parsed.data;
 }
 // 리뷰 게시의 발송 한 길 묶음(src/outbound.ts). 실제 전송(github-review-io)은 이 묶음으로만 보낸다.
-export interface ReviewOutbound { payload: OutboundPayload; check: OutboundCheck; revision: OutboundPorts['revision']; ledger: OutboundPorts['ledger'] }
+export interface ReviewOutbound { payload: OutboundPayload; check: OutboundCheck; revision: OutboundPorts['revision']; ledger: OutboundPorts['ledger']; ready?: () => void }
 // 게시자가 넘기는 묶음 조건: 검사 때의 정책 판, 보낼 때 다시 읽을 판, 발송함 대조, 최종 바이트의 공개 검사(reviewPublicScan).
-export interface ReviewGuard { policyRevision: string; revision: OutboundPorts['revision']; ledger: OutboundPorts['ledger']; scan: PublicScan }
+// ready: 요청을 내기 바로 앞에서 기다림 없이 부른다. 던지면 보내지 않는다. 이 칸이 있으면 401에도 다시 보내지 않고 게시자에게 돌려준다.
+export interface ReviewGuard { policyRevision: string; revision: OutboundPorts['revision']; ledger: OutboundPorts['ledger']; scan: PublicScan; ready?: () => void }
 const reviewOutbound = new WeakMap<GitHubWrite, ReviewOutbound>();
 export const outboundOf = (write: GitHubWrite): ReviewOutbound | undefined => reviewOutbound.get(write);
 export class RestrictedGitHub {
@@ -175,7 +176,8 @@ export class RestrictedGitHub {
   async createReview(request: unknown, expected: { repository: string; pr: number; head: string }, guard: ReviewGuard): Promise<{ id: number }> {
     const write = restrictGitHubWrite(request, expected);
     const payload = finalPayload({ kind: 'github', method: write.method, path: write.path }, write.body);
-    reviewOutbound.set(write, { payload, check: checkOutbound(payload, { policyRevision: guard.policyRevision, scan: guard.scan }), revision: guard.revision, ledger: guard.ledger });
+    reviewOutbound.set(write, { payload, check: checkOutbound(payload, { policyRevision: guard.policyRevision, scan: guard.scan }), revision: guard.revision, ledger: guard.ledger,
+      ...(guard.ready ? { ready: guard.ready } : {}) });
     return this.transport(write);
   }
 }

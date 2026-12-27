@@ -4,7 +4,8 @@
 // 후보 하나에 리뷰가 하나인 근거 셋. 봇이 둘 겹쳐 떠도 같다.
 //   선점: 행을 고르는 UPDATE가 시도 번호(attempts)와 만료를 적고, 뒤의 쓰기와 확정은 그 번호가 아직 자기 것일 때만 한다.
 //   시작: 리뷰 요청은 "시작했다"를 커밋한 뒤에만 나간다(#permit). 시작을 적은 행은 다시 보내지 않고 찾기만 한다(#locate).
-//   표식: 본문의 표식이 후보의 지문에서 정해져, 같은 후보가 다른 작업으로 다시 와도 달린 리뷰를 찾는다.
+//   표식: 본문의 표식은 작업 ID에서 정해진다. 작업 ID는 밖에 나가지 않아 달기 전에는 누구도 같은 표식을 쓸 수 없다. 같은 후보가 다른 작업으로 다시 오면
+//   장부에서 앞 작업을 찾는다(#earlier).
 import { z } from 'zod';
 import { isWriteBlocked } from './blocked-repositories.js';
 import { DEFAULTS, Denied, PolicyUnavailable } from './contracts.js';
@@ -27,9 +28,9 @@ import { OutboundRefused } from './outbound.js';
 import type { PolicyGate } from './policy.js';
 import { GitHubError, RestrictedGitHub, ReviewPolicySource, reviewMarker, reviewPublicScan } from './review.js';
 import type { GitHubReader, ReviewContext } from './review.js';
-import { pullReferences, samePull } from './review-request.js';
+import { pullReferences, samePull, writtenPulls } from './review-request.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
-import { STOP_GATED_KEY } from './store.js';
+import { REVIEW_POSTED_KEY, REVIEW_SAY_KEY } from './store.js';
 import type { Store } from './store.js';
 
 const RETRY_MIN_MS = 5_000;
@@ -62,7 +63,7 @@ const defer = (reason: string, extra: Omit<Defer, 'kind' | 'reason'> = {}): Step
 
 const Pull = z.object({ number: z.number().int(), state: z.string(), head: z.object({ sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }),
   base: z.object({ repo: z.object({ id: z.number().int(), full_name: z.string(), private: z.boolean() }) }) });
-const Reviews = z.array(z.object({ body: z.string().nullable() }));
+const Reviews = z.array(z.object({ body: z.string().nullable(), commit_id: z.string().nullable() }));
 
 export interface ReviewerPorts {
   db: Pick<Database, 'query' | 'transaction'>;
@@ -79,23 +80,25 @@ export interface ReviewerPorts {
 interface OpenReview {
   jobId: string; inputJobId: string; digest: string; runId: string | null; stopGeneration: number; executionGeneration: number; deadlineAt: number;
   attempt: number; inline: boolean; startedAt: number | null; summary: ReviewSummary | null;
+  // 이 시도의 선점이 끝나는 때. 늘릴 때마다 표와 함께 고친다.
+  leaseUntil: number;
 }
-const FACTS = 'repository, repo_id, pr_number, verdict, p0, p1, p2, p3';
+const FACTS = 'repository, repo_id, pr_number, head_commit, verdict, p0, p1, p2, p3';
 const Num = z.string().regex(/^[0-9]{1,16}$/).transform(Number).refine(Number.isSafeInteger);
 const Row = z.object({ job_id: z.string(), input_job_id: z.string(), candidate_digest: z.string(), run_id: z.string().nullable(), stop_generation: Num, execution_generation: Num, deadline_at: Num,
-  attempts: z.number(), inline: z.boolean(), started_at: Num.nullable(), repository: z.string().nullable(), repo_id: Num.nullable(), pr_number: z.number().nullable(),
+  attempts: z.number(), inline: z.boolean(), started_at: Num.nullable(), repository: z.string().nullable(), repo_id: Num.nullable(), pr_number: z.number().nullable(), head_commit: z.string().nullable(),
   verdict: z.enum(['pass', 'changes_requested', 'cannot_review']).nullable(), p0: z.number().nullable(), p1: z.number().nullable(), p2: z.number().nullable(), p3: z.number().nullable() });
-function reviewOf(raw: unknown): OpenReview {
+function reviewOf(raw: unknown, leaseUntil: number): OpenReview {
   const row = Row.parse(raw);
-  const { repository, repo_id: repoId, pr_number: number, verdict, p0, p1, p2, p3 } = row;
-  const summary = repository === null || repoId === null || number === null || verdict === null || p0 === null || p1 === null || p2 === null || p3 === null ? null
-    : { repository, repoId, number, verdict, counts: { P0: p0, P1: p1, P2: p2, P3: p3 } };
+  const { repository, repo_id: repoId, pr_number: number, head_commit: head, verdict, p0, p1, p2, p3 } = row;
+  const summary = repository === null || repoId === null || number === null || head === null || verdict === null || p0 === null || p1 === null || p2 === null || p3 === null ? null
+    : { repository, repoId, number, head, verdict, counts: { P0: p0, P1: p1, P2: p2, P3: p3 } };
   return { jobId: row.job_id, inputJobId: row.input_job_id, digest: row.candidate_digest, runId: row.run_id, stopGeneration: row.stop_generation, executionGeneration: row.execution_generation,
-    deadlineAt: row.deadline_at, attempt: row.attempts, inline: row.inline, startedAt: row.started_at, summary };
+    deadlineAt: row.deadline_at, attempt: row.attempts, inline: row.inline, startedAt: row.started_at, summary, leaseUntil };
 }
-const summaryOf = (content: ReviewContent): ReviewSummary => ({ repository: content.repository, repoId: content.repository_id, number: content.number, verdict: content.verdict, counts: content.counts });
-const factsOf = ({ repository, repoId, number, verdict, counts }: ReviewSummary) => [repository, repoId, number, verdict, counts.P0, counts.P1, counts.P2, counts.P3];
-const markerKey = (digest: string): string => `front-review:${digest}`;
+const summaryOf = (content: ReviewContent): ReviewSummary => ({ repository: content.repository, repoId: content.repository_id, number: content.number, head: content.head_commit, verdict: content.verdict, counts: content.counts });
+const factsOf = ({ repository, repoId, number, head, verdict, counts }: ReviewSummary) => [repository, repoId, number, head, verdict, counts.P0, counts.P1, counts.P2, counts.P3];
+const markerKey = (jobId: string): string => `front-review:${jobId}`;
 
 // 아직 아무것도 보내지 않았을 때의 실패. 다시 해도 같은 답인 것만 확정한다.
 function unsentFailure(error: unknown, now: number): Step {
@@ -155,14 +158,16 @@ export class FrontReviewer {
       + ' AND ((w.next_attempt_at <= $1::bigint AND ($3::boolean OR w.started_at IS NOT NULL)) OR (j.deadline_at <= $1::bigint AND w.started_at IS NULL))'
       + ' ORDER BY w.next_attempt_at, j.received_at, w.job_id LIMIT 1 FOR UPDATE OF w SKIP LOCKED)'
       + ' RETURNING r.job_id, o.input_job_id, o.candidate_digest, o.run_id, o.stop_generation::text, o.execution_generation::text, o.deadline_at::text, r.attempts, r.inline, r.started_at::text,'
-      + ' r.repository, r.repo_id::text, r.pr_number, r.verdict, r.p0, r.p1, r.p2, r.p3', [now, now + LEASE_MS, linked])).rows[0];
-    return row && reviewOf(row);
+      + ' r.repository, r.repo_id::text, r.pr_number, r.head_commit, r.verdict, r.p0, r.p1, r.p2, r.p3', [now, now + LEASE_MS, linked])).rows[0];
+    return row && reviewOf(row, now + LEASE_MS);
   }
   // 이 시도가 아직 이 행을 쥐고 있으면 선점을 늘린다. 만료된 선점은 잃은 것으로 본다.
   async #hold(db: Pick<Database, 'query'>, job: OpenReview): Promise<boolean> {
     const now = this.ports.now();
-    return (await db.query("UPDATE front_reviews r SET lease_until = $3::bigint FROM front_output_jobs o WHERE r.job_id = $1 AND o.job_id = r.job_id AND o.state = 'open' AND r.attempts = $2"
+    const held = (await db.query("UPDATE front_reviews r SET lease_until = $3::bigint FROM front_output_jobs o WHERE r.job_id = $1 AND o.job_id = r.job_id AND o.state = 'open' AND r.attempts = $2"
       + ' AND r.lease_until > $4::bigint RETURNING r.job_id', [job.jobId, job.attempt, now + LEASE_MS, now])).rows.length === 1;
+    if (held) job.leaseUntil = now + LEASE_MS;
+    return held;
   }
 
   // ---- 확인 ----
@@ -188,10 +193,10 @@ export class FrontReviewer {
     // 달 글은 문단을 접고 글자를 끼워 넣은 것이라 받은 글 그대로도 본다. 상한에 걸려 싣지 않는 지적까지 본다.
     const fields = (['path', 'title', 'detail'] as const).map(name => content.findings.map(finding => finding[name] ?? ''));
     if (scan(fields.flat(), { values: content.findings.flatMap(({ path, title, detail }) => [path, title ?? '', detail ?? '']), fields })) return refuse('public_check');
-    const rendered = renderReview(content, limits, markerKey(job.digest), job.inline);
+    const rendered = renderReview(content, limits, markerKey(job.jobId), job.inline);
     if (!rendered) return refuse('publish_limit');
 
-    if (await this.#exists(content.repository, content.number, job.digest)) return { kind: 'posted', summary: summaryOf(content), found: true };
+    const earlier = await this.#earlier(job, summaryOf(content));
     // PR은 보내기 바로 앞에서 읽는다. 위의 조회보다 먼저 읽으면 그사이에 올라온 커밋을 놓친다.
     const pull = Pull.parse(await this.#reader.pullRequest(repo.fullName, content.number));
     const { base, head } = pull;
@@ -200,6 +205,7 @@ export class FrontReviewer {
     if (pull.state !== 'open') return refuse('pull_closed');
     if (head.repo?.id !== repo.id) return refuse('pull_from_fork');
     if (head.sha !== content.head_commit) return refuse('head_moved');
+    if (earlier) return { kind: 'posted', summary: summaryOf(content), found: true };
     return this.#post({ job, channel, input, content, context, scan, rendered });
   }
 
@@ -210,9 +216,10 @@ export class FrontReviewer {
     let source: Awaited<ReturnType<FrontOliveDesk['request']>>;
     try { source = await this.ports.desk.request(input); } catch (error) { return defer('source_unreadable', { detail: error instanceof Error ? error.name : 'unknown' }); }
     if (source.state !== 'text') return source.state === 'gone' ? refuse('source_gone') : defer('source_unready');
-    const [first, ...rest] = pullReferences(source.text);
+    const [first, ...rest] = writtenPulls(source.text);
     if (!first) return refuse('link_missing');
-    if (rest.some(each => !samePull(each, first))) return refuse('link_ambiguous');
+    // 다른 사이트의 주소 안에 든 PR은 달 근거가 못 되지만, 어느 PR인지 흐리는 근거는 된다.
+    if ([...rest, ...pullReferences(source.text)].some(each => !samePull(each, first))) return refuse('link_ambiguous');
     const [owner, repo] = content.repository.split('/') as [string, string];
     return samePull(first, { owner, repo, number: content.number }) ? null : refuse('link_mismatch');
   }
@@ -233,19 +240,30 @@ export class FrontReviewer {
         catch (error) { stopped = defer(error instanceof CommitWithdrawn ? 'disconnected' : 'gate_unreadable'); }
         started = stopped === null;
         return started;
-      } } });
+      } },
+      ready: () => {
+        stopped = this.#late(job, channel);
+        if (stopped) throw new Denied();
+      } });
       return { kind: 'posted', summary, found: false };
     } catch (error) {
       if (stopped) return stopped;
       if (error instanceof OutboundRefused) return error.reason === 'public_check' ? refuse('public_check') : error.reason === 'policy_changed' ? defer('policy_changed') : refuse('github_rejected', `outbound_${error.reason}`);
-      if (!started) return unsentFailure(error, this.ports.now());
       // 답을 잃었거나 GitHub이 처리하다 실패했다. 달렸을 수 있으므로 다시 보내지 않고 찾는다.
-      if (!(error instanceof GitHubError) || error.status >= 500 || error.status === 408) return defer('review_unknown', { detail: error instanceof GitHubError ? `http_${error.status}` : 'response' });
+      if (started && (!(error instanceof GitHubError) || error.status >= 500 || error.status === 408)) return defer('review_unknown', { detail: error instanceof GitHubError ? `http_${error.status}` : 'response' });
       // 어느 줄이 틀렸는지는 답에 확실히 나오지 않는다. 줄 댓글을 모두 본문으로 옮겨 한 번 더 보낸다.
-      if (error.status === 422 && rendered.comments.length) return defer('line_rejected', { unsent: true, flat: true, until: this.ports.now() });
-      const step = error.status === 404 ? refuse('github_rejected', 'http_404') : unsentFailure(error, this.ports.now());
+      if (started && error instanceof GitHubError && error.status === 422 && rendered.comments.length) return defer('line_rejected', { unsent: true, flat: true, until: this.ports.now() });
+      const step = error instanceof GitHubError && error.status === 404 ? refuse('github_rejected', 'http_404') : unsentFailure(error, this.ports.now());
       return step.kind === 'defer' ? { ...step, unsent: true } : step;
     }
+  }
+  // 시작을 커밋한 뒤 요청을 내기 바로 앞에서, 기다림 없이 본다. COMMIT의 답을 오래 기다린 사이 선점이 끝났으면 다른 시도가 이 행을 끝내고 같은 후보의
+  // 다음 작업까지 달았을 수 있다. 요청은 나가지 않았으므로, 행이 아직 이 시도의 것이면 시작을 지운다(#finish가 시도 번호로 가른다).
+  #late(job: OpenReview, channel: ReplyChannel): Step | null {
+    const now = this.ports.now();
+    if (now >= job.leaseUntil) return { ...LOST, unsent: true };
+    if (now >= job.deadlineAt) return refuse('expired');
+    return channel.open() ? null : defer('disconnected', { unsent: true });
   }
 
   // 보내기 직전의 허가. 선점, 기한, 입력, 정지와 두 세대, 연결을 한 트랜잭션에서 보고 같은 트랜잭션에서 시작을 적는다.
@@ -259,11 +277,11 @@ export class FrontReviewer {
       if ('kind' in gate) return gate;
       if ((await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [gate.actorId])).rows.length) return refuse('denied');
       // 같은 후보를 실은 다른 작업이 먼저 시작했으면 기다렸다가 그 리뷰를 찾는다. 잠금은 두 작업이 서로를 못 본 채 함께 시작하지 않게 한다.
-      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [markerKey(job.digest)]);
+      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`front-review:${job.digest}`]);
       const rival = (await tx.query('SELECT 1 FROM front_reviews r JOIN front_output_jobs o ON o.job_id = r.job_id WHERE o.candidate_digest = $1 AND r.job_id <> $2 AND r.started_at IS NOT NULL'
         + " AND (o.state = 'open' OR o.outcome = 'posted') LIMIT 1", [job.digest, job.jobId])).rows.length > 0;
       if (rival) return defer('review_busy');
-      await tx.query(`UPDATE front_reviews SET started_at = $2, (${FACTS}) = ROW($3, $4::bigint, $5::integer, $6, $7::integer, $8::integer, $9::integer, $10::integer) WHERE job_id = $1`, [job.jobId, this.ports.now(), ...factsOf(summary)]);
+      await tx.query(`UPDATE front_reviews SET started_at = $2, (${FACTS}) = ROW($3, $4::bigint, $5::integer, $6, $7, $8::integer, $9::integer, $10::integer, $11::integer) WHERE job_id = $1`, [job.jobId, this.ports.now(), ...factsOf(summary)]);
       passed = true;
       return null;
     // 지난 것으로 본 뒤 연결이 닫혔거나 기한이 지났으면 COMMIT하지 않는다. 그 앞의 거절에는 걸지 않는다: 까닭이 연결 끊김으로 바뀐다.
@@ -274,17 +292,26 @@ export class FrontReviewer {
   async #locate(job: OpenReview, startedAt: number): Promise<Step> {
     const summary = job.summary!;
     let found: boolean;
-    try { found = await this.#exists(summary.repository, summary.number, job.digest); }
-    catch (error) { return defer('review_unreadable', { detail: error instanceof GitHubError ? `http_${error.status}` : error instanceof Error ? error.name : 'unknown', ask: this.ports.now() >= job.deadlineAt }); }
+    try { found = await this.#exists(summary, [job.jobId]); }
+    catch (error) {
+      const wait = error instanceof GitHubError ? error.retryAfterMs : 0;
+      return defer('review_unreadable', { ...(wait ? { until: this.ports.now() + wait } : {}), detail: error instanceof GitHubError ? `http_${error.status}` : error instanceof Error ? error.name : 'unknown', ask: this.ports.now() >= job.deadlineAt });
+    }
     if (found) return { kind: 'posted', summary, found: true };
     return this.ports.now() - startedAt >= REVIEW_SETTLE_MS ? refuse('review_lost') : defer('review_unknown');
   }
-  // 이 후보의 표식이 있는 리뷰가 PR에 있는가. 표식은 지문의 해시라 달기 전에는 다른 사람이 알 수 없다. 끝까지 읽지 못했으면 던진다.
-  async #exists(repository: string, number: number, digest: string): Promise<boolean> {
-    const marker = reviewMarker(markerKey(digest));
+  // 같은 후보를 실은 앞 작업이 이미 달았는가. 장부의 성공을 믿고, 못 달았다고 끝난 작업은 늦게 달렸을 수 있어 PR에서 그 표식을 찾는다.
+  async #earlier(job: OpenReview, summary: ReviewSummary): Promise<boolean> {
+    const rows = (await this.ports.db.query<{ job_id: string; outcome: string | null }>('SELECT r.job_id, o.outcome FROM front_reviews r JOIN front_output_jobs o ON o.job_id = r.job_id'
+      + ' WHERE o.candidate_digest = $1 AND r.job_id <> $2 AND r.started_at IS NOT NULL', [job.digest, job.jobId])).rows;
+    return rows.some(row => row.outcome === 'posted') || (rows.length > 0 && this.#exists(summary, rows.map(row => row.job_id)));
+  }
+  // 이 작업들이 그 커밋에 단 리뷰가 PR에 있는가. 끝까지 읽지 못했으면 던진다.
+  async #exists({ repository, number, head }: ReviewSummary, jobIds: readonly string[]): Promise<boolean> {
+    const markers = jobIds.map(jobId => reviewMarker(markerKey(jobId)));
     for (let page = 1; page <= DEFAULTS.recoveryPages; page++) {
       const reviews = Reviews.parse(await this.#reader.reviews(repository, number, page));
-      if (reviews.some(review => review.body?.includes(marker))) return true;
+      if (reviews.some(review => review.commit_id === head && markers.some(marker => review.body?.includes(marker)))) return true;
       if (reviews.length < 100) return false;
     }
     throw new Error('review_list_too_long');
@@ -304,17 +331,18 @@ export class FrontReviewer {
         const at = step.until ?? now + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (count - 1));
         await tx.query('UPDATE front_reviews SET retry_reason = $2, retry_count = $3, next_attempt_at = $4, lease_until = NULL, inline = inline AND $5::boolean,'
           + ' started_at = CASE WHEN $6::boolean THEN NULL ELSE started_at END WHERE job_id = $1', [job.jobId, reason, count, Math.max(at, now), !step.flat, step.unsent === true]);
-        if (step.ask) await this.#say(tx, job, REVIEW_TEXT.unresolved, `review-check:${job.jobId}`);
+        if (step.ask) await this.#say(tx, job, REVIEW_TEXT.unresolved, `${REVIEW_SAY_KEY}check:${job.inputJobId}:${job.jobId}`);
         return true;
       }
       const summary = step.kind === 'posted' ? step.summary : null;
       await tx.query('UPDATE front_reviews SET lease_until = NULL WHERE job_id = $1', [job.jobId]);
-      if (summary) await tx.query(`UPDATE front_reviews SET (${FACTS}) = ROW($2, $3::bigint, $4::integer, $5, $6::integer, $7::integer, $8::integer, $9::integer) WHERE job_id = $1`, [job.jobId, ...factsOf(summary)]);
+      if (summary) await tx.query(`UPDATE front_reviews SET (${FACTS}) = ROW($2, $3::bigint, $4::integer, $5, $6, $7::integer, $8::integer, $9::integer, $10::integer) WHERE job_id = $1`, [job.jobId, ...factsOf(summary)]);
       await tx.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = $2, refusal = $3, pr_number = $4, publish_repo = $5, settled_at = $6, lease_until = NULL WHERE job_id = $1",
         [job.jobId, summary ? 'posted' : 'not_posted', summary ? null : reason, summary?.number ?? null, summary?.repoId ?? null, now]);
       const notice = step.kind === 'refuse' ? REVIEW_REFUSALS[step.code] : null;
       const content = summary ? reviewPosted(summary) : notice && REVIEW_TEXT[notice];
-      if (content) await this.#say(tx, job, content, `review:${job.jobId}`, summary !== null);
+      // 같은 부탁의 같은 후보는 작업이 달라도 요약이 하나다.
+      if (content) await this.#say(tx, job, content, summary ? `${REVIEW_POSTED_KEY}${job.inputJobId}:${job.digest}` : `${REVIEW_SAY_KEY}refused:${job.inputJobId}:${job.jobId}`, summary !== null);
       return true;
     });
     // 선점을 잃은 시도의 결과는 적지 않는다. 이 시도가 리뷰를 달았어도 시작이 적혀 있어 다음 시도가 찾는다.
@@ -327,13 +355,13 @@ export class FrontReviewer {
   }
 
   // 결과를 적은 트랜잭션 안에서 부탁한 글에 답장으로 한 줄을 넣는다. 답 글과 같은 규칙이다: 거둔 부탁과 멈춘 동안에는 내지 않고, 요약은 부탁이 만료된 뒤에도
-  // 내지 않는다. 키의 머리가 STOP_GATED_KEY라 넣은 뒤에 멈춰도 게시자가 내지 않는다.
+  // 내지 않는다. 게시자가 키의 머리(store.ts의 REVIEW_SAY_KEY)를 보고 보내기 직전에 정지와 취소와 만료를 다시 본다.
   async #say(tx: Database, job: OpenReview, content: string, key: string, summary = false): Promise<void> {
     const input = await inputById(tx, job.inputJobId);
     if (!input || input.outcome === 'refused' || input.outcome === 'lapsed' || await inputWithdrawn(tx, input.jobId) || (summary && this.ports.now() >= input.expiresAt)) return;
     const ledger = await readStopLedger(tx);
     if (ledger.state !== 'unreadable' && !intakeOpen(ledger)) return;
-    await this.ports.store.enqueue({ key: STOP_GATED_KEY + key, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
+    await this.ports.store.enqueue({ key, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
       payload: { kind: 'message', channel: input.channelId, content, classification: 'safe_summary', replyTo: input.messageId } }, tx);
   }
 }

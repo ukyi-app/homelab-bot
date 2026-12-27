@@ -142,16 +142,28 @@ export class GitHubAppAuth {
   constructor(app: GitHubAppCredentials, api: GitHubApi, now: () => number = Date.now) {
     this.#app = app; this.#api = api; this.#now = now;
   }
-  async withToken<T>(repo: BoundRepository, scope: TokenScope, call: (token: string) => Promise<T>): Promise<T> {
-    const key = `${repo.installationId}:${repo.id}:${repo.fullName}:${scope}`;
+  #key(repo: BoundRepository, scope: TokenScope): string { return `${repo.installationId}:${repo.id}:${repo.fullName}:${scope}`; }
+  #fresh(key: string): { token: string } | undefined {
+    const entry = this.#cache.get(key);
+    return entry && this.#now() < entry.expiresAt - REFRESH_MARGIN_MS ? entry : undefined;
+  }
+  // 쓸 토큰을 미리 받아 둔다. 보내기 직전의 확인과 요청 사이에 발급을 기다리지 않게 한다.
+  async prepare(repo: BoundRepository, scope: TokenScope): Promise<void> {
+    const key = this.#key(repo, scope);
+    if (!this.#fresh(key)) await this.#issue(key, repo, scope);
+  }
+  // resend가 거짓이면 401에서 그 토큰만 버리고 던진다. 요청마다 허가를 다시 받아야 하는 호출자가 쓴다.
+  async withToken<T>(repo: BoundRepository, scope: TokenScope, call: (token: string) => Promise<T>, resend = true): Promise<T> {
+    const key = this.#key(repo, scope);
     const attempt = async (token: string) => {
       try { return await call(token); } catch (error) {
         if (error instanceof GitHubError && error.status === 401 && this.#cache.get(key)?.token === token) this.#cache.delete(key);
         throw error;
       }
     };
-    const entry = this.#cache.get(key);
-    if (!entry || this.#now() >= entry.expiresAt - REFRESH_MARGIN_MS) return attempt(await this.#issue(key, repo, scope));
+    const entry = this.#fresh(key);
+    if (!entry) return attempt(await this.#issue(key, repo, scope));
+    if (!resend) return attempt(entry.token);
     // 만료 전에 철회된 캐시 토큰일 수 있다. 401은 처리되지 않은 요청이라 새 토큰으로 한 번만 다시 보낸다.
     try { return await attempt(entry.token); } catch (error) {
       if (!(error instanceof GitHubError && error.status === 401)) throw error;

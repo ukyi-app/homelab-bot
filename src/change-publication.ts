@@ -218,8 +218,10 @@ export function publicScan(policy: ScanPolicy & { metadata: boolean }): PublicSc
   return (texts, parts) => {
     // 칸 사이에 쪼개 실은 값을 잇는다: 칸 이름을 뺀 값 전체와, 같은 칸 이름의 값끼리(리뷰 본문 + 댓글 본문들, 경로들).
     // base64로 감싼 토큰·전각 숫자 같은 바꾼 꼴은 탐지기 한계라 잡지 못한다(출처 label 차단이 우선이다).
-    const joined = parts ? [parts.values.join(''), ...parts.fields.map(field => field.join(''))] : [texts.join('')];
-    if (texts.some(hasSecret) || joined.some(hasSecret)) return 'secret_detected';
+    const lists = parts ? [parts.values, ...parts.fields] : [texts];
+    const joined = lists.map(list => list.join(''));
+    // 비밀은 칸을 그냥 붙인 글과 줄바꿈으로 이은 글에서 모두 찾는다. 경계가 두 글에서 다르다.
+    if (texts.some(hasSecret) || joined.some(hasSecret) || lists.some(list => hasSecret(list.join('\n')))) return 'secret_detected';
     if (texts.some(text => hasMarker(text, markers)) || joined.some(text => hasMarker(text, markers))) return 'internal_marker';
     if (policy.metadata && texts.map(stripInvisible).some(text => METADATA_PATTERNS.some(pattern => pattern.test(text)))) return 'metadata_sensitive';
     return null;
@@ -290,12 +292,44 @@ export class PublicReceipts {
 
 // 탐지기는 완전성 증거가 아니다. 출처 label 차단이 우선이고 이 검사는 추가 방어다.
 // 아래 두 목록이나 scanPublicText의 판정을 바꾸면 olive의 사본과 표본도 함께 바꾼다(test/fixtures/olive-public-check/SOURCE.md).
-const SECRET_PATTERNS = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\b[a-z0-9-]+\.ts\.net\b/i,
-  /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
+// 경계는 원문의 앞뒤 글자로 보고, 영문자와 숫자만 낱말로 친다.
+const START = '(?<![A-Za-z0-9])';
+const END = '(?![A-Za-z0-9])';
+// 값의 글자 사이에 낄 수 있는 것: 문자열 연결, 줄바꿈, 글 꾸밈(\x60은 백틱). 점·콜론은 호스트·IP의 글자라 넣지 않는다.
+const GAP = String.raw`["'\x60+,\s\\*~\[\]]*`;
+// 머리글과 칸 이름을 보는 꼴에는 글 꾸밈만 낀다. 따옴표와 줄바꿈까지 이으면 이름만 적은 평범한 글이 막힌다.
+const MARKUP = String.raw`_*~\x60\\\[\]`;
+const spread = (atoms: Iterable<string>, gap = GAP): string => [...atoms].join(gap);
+const marked = (atoms: string): string => spread(atoms, `[${MARKUP}]*`);
+const run = (atom: string, count: number): string => `(?:${atom}${GAP}){${count - 1}}${atom}`;
+const OCTET = String.raw`\d(?:${GAP}\d){0,2}`;
+const SHARED = [['6', '[4-9]'], ['[7-9]', '\\d'], ['1', '[01]', '\\d'], ['1', '2', '[0-7]']].map(atoms => spread(atoms)).join('|');
+const SECRET_PATTERNS = [
+  new RegExp(START + spread([`(?:${spread(['g', 'h', '[pousr]'])}|${spread('github_pat')})`, '_', run('[A-Za-z0-9_]', 20)])),
+  new RegExp(START + spread(['s', 'k', '-', run('[A-Za-z0-9_-]', 20)])),
+  new RegExp(spread(['[a-z0-9-]', '\\.', 't', 's', '\\.', 'n', 'e', 't']) + END, 'i'),
+  new RegExp(START + spread(['1', '0', '0', '\\.', `(?:${SHARED})`, '\\.', OCTET, '\\.', OCTET]) + END),
+  new RegExp(`${marked('-----BEGIN')}[${MARKUP}]* [A-Z ${MARKUP}]*${marked('PRIVATE KEY-----')}`),
+  new RegExp(`${START}${marked('refreshtoken')}[${MARKUP}]*["']\\s*:`),
+];
 // 공개 metadata·경로·브랜치에만 쓴다. 코드 안의 숫자·사설 IP까지 막으면 평범한 변경이 막힌다.
 const METADATA_PATTERNS = [/(?<![0-9a-f])\d{17,20}(?![0-9a-f])/, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/, /(?:^|[^A-Za-z0-9_])\/(?:home|Users|root)\//,
   /\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, /\b192\.168\.\d{1,3}\.\d{1,3}\b/, /\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b/];
 const stripInvisible = (text: string) => text.replace(/\p{Cf}/gu, '');
+// GitHub이 글로 푸는 HTML 문자 참조. 이름은 값에 쓰이거나 값 사이에 낄 수 있는 글자만 둔다.
+const REFERENCES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", lowbar: '_', UnderBar: '_', period: '.', colon: ':', comma: ',', plus: '+', ast: '*', midast: '*', grave: '`',
+  DiacriticalGrave: '`', bsol: '\\', lsqb: '[', lbrack: '[', rsqb: ']', rbrack: ']', nbsp: ' ', Tab: '\t', NewLine: '\n', shy: '', zwj: '', zwnj: '', ZeroWidthSpace: '', NoBreak: '' };
+const readReferences = (text: string) => text.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]{2,16}));/g, (whole, decimal?: string, hex?: string, name?: string) => {
+  if (name !== undefined) return Object.hasOwn(REFERENCES, name) ? REFERENCES[name]! : whole;
+  const point = decimal !== undefined ? Number(decimal) : Number.parseInt(hex!, 16);
+  return point <= 0x10ffff ? String.fromCodePoint(point) : whole;
+});
+// 비밀과 표식을 찾을 글의 모양들: 원문, 문자 참조를 푼 글, 링크의 주소를 접어 앞뒤가 이어진 글. 셋을 모두 본다.
+function readings(text: string): string[] {
+  const visible = stripInvisible(text);
+  const read = stripInvisible(readReferences(visible));
+  return [...new Set([visible, read, read.replace(/\]\([^()\n]*\)/g, ']')])];
+}
 // after에서 메타데이터 꼴에 맞는 조각 가운데 before(보이지 않는 글자를 뺀 원문)에 그대로 없는 것이 있는가.
 // 같은 글을 다른 꼴로 바꿔 실을 때(이스케이프를 푸는 재직렬화) 바꾸면서 생긴 꼴만 가려내는 데 쓴다.
 export function newMetadata(before: string, after: string): boolean {
@@ -303,8 +337,6 @@ export function newMetadata(before: string, after: string): boolean {
   return METADATA_PATTERNS.some(pattern => [...stripInvisible(after).matchAll(new RegExp(pattern.source, `${pattern.flags}g`))]
     .some(match => !visible.includes(match[0])));
 }
-// 문자열 연결로 쪼갠 토큰을 잇는다. 점·콜론은 남겨 호스트·IP 형태를 유지한다.
-const joinPieces = (text: string) => text.replace(/["'`+,\s\\]+/g, '');
 const alnumOnly = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
 function markerEncodings(marker: string): string[] {
   const bytes = Buffer.from(marker);
@@ -314,11 +346,10 @@ function decodeUrlEncoding(text: string): string {
   return text.replace(/%[0-9a-f]{2}/gi, match => String.fromCharCode(Number.parseInt(match.slice(1), 16)));
 }
 function hasSecret(text: string): boolean {
-  const visible = stripInvisible(text);
-  return SECRET_PATTERNS.some(pattern => pattern.test(visible) || pattern.test(joinPieces(visible)));
+  return readings(text).some(reading => SECRET_PATTERNS.some(pattern => pattern.test(reading)));
 }
-function hasMarker(text: string, markers: readonly string[]): boolean {
-  const visible = stripInvisible(text);
+const hasMarker = (text: string, markers: readonly string[]): boolean => markers.length > 0 && readings(text).some(reading => readingHasMarker(reading, markers));
+function readingHasMarker(visible: string, markers: readonly string[]): boolean {
   const lowered = visible.toLowerCase();
   const decoded = decodeUrlEncoding(visible).toLowerCase();
   const squashed = alnumOnly(visible);

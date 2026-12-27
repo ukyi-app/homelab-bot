@@ -22,6 +22,28 @@ function collect(text: string): PullReference[] {
 }
 // owner 원문에 적힌 PR들. 링크와 짧은 꼴을 모두 본다.
 export const pullReferences = (text: string): PullReference[] => collect(text);
+// 주소를 통째로 읽어, 사람이 GitHub PR로 적은 것만 찾는다. 다른 사이트의 주소 안에 든 PR 꼴은 넣지 않는다. 주소 뒤에 붙은 조사와 문장 부호는 받는다.
+const HOSTS: readonly string[] = ['github.com', 'www.github.com'];
+const PULL_PATH = new RegExp(String.raw`^/(${NAME})/(${NAME})/pull/(${NUMBER})(?![A-Za-z0-9-])`);
+// 앞에 이것이 있으면 앞에서 시작한 다른 주소의 안이다.
+const INSIDE_ADDRESS = /[/=]|\w\.\w/;
+function addressed(address: string): PullReference[] {
+  let url: URL;
+  try { url = new URL(address); } catch { return []; }
+  const match = ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && HOSTS.includes(url.host) ? PULL_PATH.exec(url.pathname) : null;
+  return match ? [{ owner: match[1]!, repo: match[2]!, number: Number(match[3]) }] : [];
+}
+export function writtenPulls(text: string): PullReference[] {
+  return text.split(/\s+/).flatMap(word => {
+    const at = word.search(/[a-z][a-z0-9+.-]*:\/\//i);
+    const before = at < 0 ? word : word.slice(0, at);
+    const bare = at < 0 ? /^[(<["'`]*((?:www\.)?github\.com\/[^<>"`]*)/i.exec(word)?.[1] : undefined;
+    const short = [...before.matchAll(SHORT)].filter(match => !INSIDE_ADDRESS.test(before.slice(0, match.index)))
+      .map(match => ({ owner: match[1] ?? REVIEW_REQUEST_ORGANIZATION, repo: match[2]!, number: Number(match[3]) }));
+    const linked = bare !== undefined ? addressed(`https://${bare}`) : at < 0 || INSIDE_ADDRESS.test(before.replace(SHORT, '')) ? [] : addressed(word.slice(at).split(/[<>"`]/)[0]!);
+    return [...short, ...linked];
+  }).filter(ref => named(ref.owner) && named(ref.repo));
+}
 // 모델이 고른 대상 하나. 링크, <소유자>/<저장소>#<번호>, <소유자>/<저장소>/pull/<번호>를 받는다. 그 밖의 꼴이나 둘 이상이면 없다.
 export function pullTarget(target: string): PullReference | undefined {
   const value = target.trim();

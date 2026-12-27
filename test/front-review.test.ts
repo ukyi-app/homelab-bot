@@ -25,9 +25,11 @@ import { digestOf } from '../src/olive-control-canonical.js';
 import type { CandidateFetchOutcome } from '../src/olive-control-candidates.js';
 import { PolicyGate } from '../src/policy.js';
 import type { Policy } from '../src/policy.js';
+import { reviewMarker } from '../src/review.js';
 import type { ReviewPolicy } from '../src/review.js';
 import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { STOP_GATED_KEY, Store } from '../src/store.js';
+import { writtenPulls } from '../src/review-request.js';
 import { FAKE_APP_KEY, REPO } from './change-github-fake.js';
 import { nextMessageId, sha256 } from './front-publication-harness.js';
 import { localDatabase } from './helpers.js';
@@ -87,6 +89,8 @@ class ReviewGitHub {
   tokens: unknown[] = [];
   faults: { place: RegExp; fault: Fault }[] = [];
   before?: (at: string) => Promise<void>;
+  // 자격을 발급하기 바로 앞에서 부른다.
+  issuing?: () => Promise<void>;
   constructor(private readonly now: () => number) {}
   fail(place: RegExp, fault: Fault): void { this.faults.push({ place, fault }); }
   count(place: RegExp): number { return this.requests.filter(({ at }) => place.test(at)).length; }
@@ -97,6 +101,7 @@ class ReviewGitHub {
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
     if (/access_tokens$/.test(at)) {
       this.tokens.push(body);
+      await this.issuing?.();
       return json({ token: 'fixture-token', expires_at: new Date(this.now() + 3_600_000).toISOString(), permissions: body.permissions, repository_selection: 'selected', repositories: [{ id: REPO.id, full_name: REPO.fullName }] }, 201);
     }
     await this.before?.(at);
@@ -141,8 +146,9 @@ async function setup(options: { review?: Partial<ReviewPolicy>; receive?: Pick<F
   const gate = PolicyGate.fixed(policyOf(options.review), db, now);
   const ledger = new FrontReplies({ db, now, log, ...(options.receive ?? { review: true }) });
   const app = { appId: '12345', privateKey: FAKE_APP_KEY };
+  const reviewer = () => new FrontReviewer({ db, link: { replyChannel: () => link.up ? channel : null }, gate, store, desk, app, now, log, send: github.send });
   // 부를 때마다 새로 만들어 재시작 뒤처럼 메모리가 비어 있게 한다. 다른 게시기의 요청 도중에 부르면 겹쳐 뜬 다른 봇이다.
-  const step = () => new FrontReviewer({ db, link: { replyChannel: () => link.up ? channel : null }, gate, store, desk, app, now, log, send: github.send }).step();
+  const step = () => reviewer().step();
   const offer = async (digest: string, inputJobId: string, kind = 'pull_request_review') => {
     const body = { job_id: randomUUID(), kind, candidate_digest: digest, run_id: randomUUID(), input_job_id: inputJobId, stop_generation: 0, execution_generation: 3 };
     const job = { job_id: body.job_id, action: 'publication_candidate', request_digest: digestOf(body) };
@@ -164,7 +170,7 @@ async function setup(options: { review?: Partial<ReviewPolicy>; receive?: Pick<F
   const row = async (jobId: string) => (await db.query<Record<string, unknown>>('SELECT o.state, o.outcome, o.refusal, o.pr_number, r.retry_reason, r.inline, r.started_at IS NOT NULL AS started FROM front_output_jobs o LEFT JOIN front_reviews r ON r.job_id = o.job_id WHERE o.job_id = $1', [jobId])).rows[0]!;
   const notices = async () => (await db.query<{ key: string; payload: { content: string; channel: string; replyTo: string } }>('SELECT idempotency_key AS key, payload FROM outbox ORDER BY created_at, id')).rows;
   const texts = async () => (await notices()).map(({ payload }) => payload.content);
-  return { db, clock, now, github, contents, link, said, logs, log, store, gate, ledger, app, channel, step, offer, ask, row, notices, texts };
+  return { db, clock, now, github, contents, link, said, logs, log, store, gate, ledger, app, channel, reviewer, step, offer, ask, row, notices, texts };
 }
 type Setup = Awaited<ReturnType<typeof setup>>;
 // 정한 요청의 바로 앞에서 한 번만 끼어든다. 끼어든 일이 다시 요청을 보내도 되부르지 않는다.
@@ -228,6 +234,40 @@ test('게시: 리뷰어가 쓴 글은 사람을 부르거나 이슈, 주소, HTM
   assert.match(written, /셋째/);
 });
 
+test('게시: 제목과 설명의 표기는 글자로 나가고, 경로의 HTML은 코드 칸이 깨져도 열리지 않는다', async () => {
+  const s = await setup();
+  const odd = finding({ title: '표기 `', detail: '설명', path: '<b>문서</b>&lt;i&gt;', from_line: null, to_line: null });
+  const marks = finding({ title: '확인 [자료] \\', detail: '[자료]: //example.invalid/doc/ 와 &#64;someone, _www.example.invalid_ __init__' });
+  for (const flat of [false, true]) {
+    await s.ask(reviewOf({ findings: [marks, odd, ...['# 큰 제목', '- 목록', '12. 목록', '> 인용', '~~~ 울타리'].map(detail => finding({ severity: 'P3', from_line: null, to_line: null, title: '처음', detail }))], left_out: 0 , omitted: { binary: flat ? 1 : 0, rules: 0 } }));
+    if (flat) s.github.fail(POSTED, { status: 422 });
+    await s.step();
+    if (flat) await s.step();
+    const review = s.github.reviews.at(-1)!;
+    assert.equal(review.comments.length, flat ? 0 : 1);
+    const written = [review.body.split('\n').slice(1).join('\n'), ...review.comments.map(({ body }) => body)].join('\n');
+    // 코드 칸을 빼고 남은 글에는 이스케이프하지 않은 표기가 없다. 칸을 여닫는 것은 코드가 쓴 백틱뿐이다.
+    const outside = written.replace(/(?<!\\)`[^`\n]*`/g, '');
+    assert.doesNotMatch(outside.replace(/\\[\\`*_~[\]|#>.-]/g, '').replace(/\*\*\[P[0-3]\] /g, ''), /[`[\]_~<]|&(?!amp;)/);
+    assert.match(written, /확인 \\\[자료\\\] \\\\\*\*/);
+    assert.match(written, /^\\\[자료\\\]: \/\/example/m);
+    assert.match(written, /&amp;#\u200b64;someone/);
+    assert.doesNotMatch(written, /^(?:#|- |\d+\. |>|~~~)|<[a-z/]|www\./m);
+    assert.match(written, /^\\# 큰 제목/m);
+    assert.match(written, /^12\\\. 목록/m);
+  }
+});
+
+test('링크 읽기: 주소는 통째로 읽어 호스트와 경로를 보고, 짧은 꼴은 주소 밖에서만 받는다', () => {
+  const pull = { owner: 'o', repo: 'r', number: 42 };
+  for (const text of ['https://github.com/o/r/pull/42', 'https://github.com/o/r/pull/42를 봐줘', '(https://github.com/o/r/pull/42)', '[글](https://github.com/o/r/pull/42).', '<https://github.com/o/r/pull/42>', 'HTTPS://GitHub.com/o/r/pull/42/files?w=1#x',
+    '링크:https://www.github.com/o/r/pull/42', 'github.com/o/r/pull/42', '이거 o/r#42 봐줘', '이거o/r#42', '`o/r#42`']) assert.deepEqual(writtenPulls(text), [pull], text);
+  for (const text of ['https://example.invalid/github.com/o/r/pull/42', 'https://example.invalid/?u=https://github.com/o/r/pull/42', 'https://example.invalid/#o/r#42', 'https://example.invalid/(o/r#42)', 'example.invalid/github.com/o/r/pull/42',
+    'example.invalid/https://github.com/o/r/pull/42', 'example.invalid/(o/r#42)', 'https://github.com@example.invalid/o/r/pull/42', 'https://github.com.example.invalid/o/r/pull/42', 'https://notgithub.com/o/r/pull/42', 'https://gist.github.com/o/r/pull/42',
+    'https://github.com:8443/o/r/pull/42', 'ftp://github.com/o/r/pull/42', 'https://github.com/x/o/r/pull/42', 'https://github.com/o/r/pull/42abc', 'https://github.com/o/r/issues/42', 'https://github.com/o/r/pull/042']) assert.deepEqual(writtenPulls(text), [], text);
+  assert.deepEqual(writtenPulls('[o/r#42](https://github.com/o/r/pull/43)').map(({ number }) => number), [42, 43]);
+});
+
 // ---- 막기 ----
 
 test('링크 대조: 후보의 PR이 관리자가 새로 쓴 말의 PR 하나와 같을 때만 단다', async () => {
@@ -237,6 +277,9 @@ test('링크 대조: 후보의 PR이 관리자가 새로 쓴 말의 PR 하나와
     ['링크가 없다', '아까 그 PR 리뷰해 줘', 'link_missing'],
     ['여럿이다', `${LINK} 이랑 https://github.com/${REPO.fullName}/pull/43 리뷰해 줘`, 'link_ambiguous'],
     ['경보가 만든 입력이다', LINK, 'link_missing', { source: 'alert' }],
+    ['다른 사이트의 주소다', `https://example.invalid/github.com/${REPO.fullName}/pull/${NUMBER} 확인해 줘`, 'link_missing'],
+    ['다른 사이트의 주소가 다른 PR을 담았다', `${LINK} https://example.invalid/github.com/${REPO.fullName}/pull/43`, 'link_ambiguous'],
+    ['한 낱말에 두 주소를 붙였다', `${LINK},https://github.com/${REPO.fullName}/pull/43`, 'link_ambiguous'],
     ['같은 PR을 두 꼴로 적었다', `${LINK}/files 리뷰해 줘. ${REPO.fullName.toUpperCase()}#${NUMBER} 말이야`, null],
   ];
   const s = await setup();
@@ -330,8 +373,15 @@ test('비밀: 어느 지적의 어느 칸에 있어도 리뷰 전체를 달지 �
     await s.step();
     assert.equal((await s.row(x.job.job_id)).refusal, 'public_check', name);
   }
+  // 화면에서 값이 그대로 읽히는 꾸밈들. 첫 지적과 상한에 걸려 빠지는 지적 어느 쪽에 있어도 막는다.
+  const dressed = [`_${SECRET}_`, `__${SECRET}__`, `**${half}**${SECRET.slice(20)}`, `키 ${half}~~${SECRET.slice(20)}~~`, `key ${half}\n${SECRET.slice(20)}`, SECRET.replace('_', '&#95;'), `${SECRET.slice(0, 12)}[${SECRET.slice(12, 20)}](//x)${SECRET.slice(20)}`];
+  for (const detail of dressed) for (const left of [false, true]) {
+    const x = await s.ask(reviewOf({ findings: left ? [finding(), finding({ severity: 'P3', detail })] : [finding({ detail })] }));
+    await s.step();
+    assert.equal((await s.row(x.job.job_id)).refusal, 'public_check', detail.replaceAll('Z', ''));
+  }
   assert.equal(s.github.count(/^POST/), 0);
-  assert.deepEqual(await s.texts(), cases.map(() => REVIEW_TEXT.secret));
+  assert.deepEqual(await s.texts(), Array.from({ length: cases.length + dressed.length * 2 }, () => REVIEW_TEXT.secret));
   assert.doesNotMatch(JSON.stringify([s.logs, (await s.db.query('SELECT * FROM front_reviews')).rows]), new RegExp(`${half}|corp-host`));
 });
 
@@ -411,7 +461,7 @@ test('답을 잃음: 찾아볼 수 없으면 없다고 하지 않고 열어 두�
 });
 
 test('잠깐의 실패: 보내지 않은 것이 확실하면 다시 보내고 리뷰는 하나다', async () => {
-  for (const [place, fault] of [[PULL_READ, { status: 502 }], [LISTED, 'lost'], [POSTED, { status: 429, headers: { 'retry-after': '30' } }], [POSTED, { status: 403, headers: { 'retry-after': '30' } }], [POSTED, { status: 401 }]] as [RegExp, Fault][]) {
+  for (const [place, fault] of [[PULL_READ, { status: 502 }], [PULL_READ, 'lost'], [POSTED, { status: 429, headers: { 'retry-after': '30' } }], [POSTED, { status: 403, headers: { 'retry-after': '30' } }], [POSTED, { status: 401 }]] as [RegExp, Fault][]) {
     const s = await setup();
     const x = await s.ask();
     s.github.fail(place, fault);
@@ -432,9 +482,159 @@ test('같은 후보가 다른 작업으로 다시 와도 새로 달지 않고 �
   await s.step();
   assert.deepEqual(await s.ledger.lookup(second.job), { state: 'confirmed', result: { outcome: 'posted', pr_number: NUMBER } });
   assert.equal(s.github.count(POSTED), 1);
+  // 같은 부탁의 같은 후보라 요약도 하나다. 같은 후보라도 다른 부탁이면 그 부탁에 따로 답한다.
+  assert.deepEqual(await s.texts(), [SUMMARY]);
+  const other = await s.ask();
+  await s.step();
+  assert.deepEqual([(await s.row(other.job.job_id)).outcome, s.github.count(POSTED), await s.texts()], ['posted', 1, [SUMMARY, SUMMARY]]);
+});
+
+test('표식: 다른 사람이 단 글로 달았다고 하지 않는다. 장부에 없는 표식은 세지 않고, 앞서 단 후보도 PR을 먼저 대조한다', async () => {
+  const s = await setup();
+  const first = await s.ask(reviewOf({ verdict: 'pass', findings: [] }));
+  // 후보의 내용과 지문을 아는 사람이 만들 수 있는 표식.
+  s.github.reviews.push({ id: 1, commit_id: HEAD, body: reviewMarker(`front-review:${first.digest}`), event: 'COMMENT', comments: [] });
+  await s.step();
+  assert.deepEqual([(await s.row(first.job.job_id)).outcome, s.github.count(POSTED)], ['posted', 1]);
+  s.github.pull.head.sha = 'b'.repeat(40);
+  const second = await s.offer(first.digest, first.input.jobId);
+  await s.step();
+  assert.deepEqual([(await s.row(second.job.job_id)).refusal, s.github.count(POSTED)], ['head_moved', 1]);
+});
+
+test('표식: 답을 잃은 뒤에는 이 작업이 그 커밋에 단 리뷰만 찾고, 머리가 바뀌어도 찾는다', async () => {
+  const s = await setup();
+  const x = await s.ask();
+  s.github.fail(POSTED, 'lost_after_apply');
+  await s.step();
+  const [mine] = s.github.reviews.splice(0);
+  s.github.reviews.push({ ...mine!, commit_id: 'c'.repeat(40) });
+  // 커밋은 같지만 후보의 내용만 알면 만들 수 있는 표식.
+  s.github.reviews.push({ ...mine!, body: reviewMarker(`front-review:${x.digest}`) });
+  s.github.pull.head.sha = 'b'.repeat(40);
+  s.clock.t += 60_000;
+  await s.step();
+  assert.equal((await s.row(x.job.job_id)).state, 'open');
+  s.github.reviews.push(mine!);
+  s.clock.t += 60_000;
+  await s.step();
+  assert.deepEqual([(await s.row(x.job.job_id)).outcome, s.github.count(POSTED)], ['posted', 1]);
+});
+
+test('표식: 못 달았다고 끝낸 뒤에 늦게 달린 리뷰가 있으면 같은 후보의 다음 작업이 그것을 찾는다', async () => {
+  const s = await setup();
+  const first = await s.ask();
+  s.github.fail(POSTED, 'lost_after_apply');
+  await s.step();
+  const late = s.github.reviews.splice(0);
+  s.clock.t += REVIEW_SETTLE_MS;
+  await s.step();
+  assert.equal((await s.row(first.job.job_id)).refusal, 'review_lost');
+  s.github.reviews.push(...late);
+  const second = await s.offer(first.digest, first.input.jobId);
+  await s.step();
+  assert.deepEqual([(await s.row(second.job.job_id)).outcome, s.github.count(POSTED)], ['posted', 1]);
+});
+
+test('자격 거절: 401 뒤에는 앞의 허가로 다시 보내지 않고, 다음 시도에서 PR과 정지와 취소와 기한을 모두 다시 본다', async () => {
+  const cases: [string, ReviewRefusal | null, (s: Setup, inputJobId: string) => Promise<unknown>][] = [
+    ['그대로', null, async () => {}],
+    ['취소', 'input_withdrawn', (s, inputJobId) => insertCancel(s.db, { inputJobId, messageId: nextMessageId() }, s.clock.t)],
+    ['정지', 'intake_closed', s => stop(s)],
+    ['머리가 바뀜', 'head_moved', async s => { s.github.pull.head.sha = 'b'.repeat(40); }],
+    ['기한', 'expired', async s => { s.clock.t += PUBLICATION_WINDOW_MS; }],
+  ];
+  for (const [name, code, run] of cases) {
+    const s = await setup();
+    // 한 게시기가 이어서 돈다. 첫 리뷰가 받은 자격을 둘째가 쓴다.
+    const reviewer = s.reviewer();
+    await s.ask();
+    await reviewer.step();
+    const issued = s.github.tokens.length;
+    const x = await s.ask(reviewOf({ findings: [finding({ title: name })] }));
+    s.github.fail(POSTED, { status: 401 });
+    interrupt(s, POSTED, () => run(s, x.input.jobId));
+    await reviewer.step();
+    assert.deepEqual([s.github.count(POSTED), s.github.tokens.length, s.github.reviews.length], [2, issued, 1], name);
+    assert.deepEqual([(await s.row(x.job.job_id)).state, (await s.row(x.job.job_id)).started], ['open', false], name);
+    s.clock.t += 60_000;
+    await reviewer.step();
+    const row = await s.row(x.job.job_id);
+    assert.deepEqual([row.outcome, row.refusal, s.github.reviews.length], code ? ['not_posted', code, 1] : ['posted', null, 2], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('자격: 쓸 자격은 허가를 받기 전에 받아 둔다. 발급을 기다리는 사이 온 취소가 리뷰를 막는다', async () => {
+  const s = await setup();
+  const x = await s.ask();
+  s.github.issuing = async () => { if (s.github.tokens.length === 2) await insertCancel(s.db, { inputJobId: x.input.jobId, messageId: nextMessageId() }, s.clock.t); };
+  await s.step();
+  assert.deepEqual([s.github.tokens.length, (await s.row(x.job.job_id)).refusal, s.github.count(POSTED)], [2, 'input_withdrawn', 0]);
+});
+
+test('조회의 한도: 답을 잃은 뒤에도 GitHub이 정한 만큼 기다리고, 기한이 지난 확인 부탁은 그대로 낸다', async () => {
+  const s = await setup();
+  const x = await s.ask();
+  s.github.fail(POSTED, 'lost_after_apply');
+  await s.step();
+  s.clock.t += PUBLICATION_WINDOW_MS;
+  s.github.fail(LISTED, { status: 429, headers: { 'retry-after': '600' } });
+  await s.step();
+  assert.deepEqual([(await s.row(x.job.job_id)).retry_reason, await s.texts()], ['review_unreadable', [REVIEW_TEXT.unresolved]]);
+  s.clock.t += 599_000;
+  assert.equal(await s.step(), false);
+  s.clock.t += 1_000;
+  await s.step();
+  assert.deepEqual([(await s.row(x.job.job_id)).outcome, s.github.count(LISTED), s.github.count(POSTED)], ['posted', 2, 1]);
 });
 
 // ---- 다시 뜸과 겹침 ----
+
+// 시작을 적은 트랜잭션이 커밋된 뒤, 그 답이 게시기에 닿기 전에 한 번 끼어든다.
+function delayStart(real: Database): { database: Database; hold(run: () => Promise<unknown>): void } {
+  let held: (() => Promise<unknown>) | undefined;
+  return { hold: run => { held = run; }, database: { query: (sql, params) => real.query(sql, params), transaction: async (fn, deadline) => {
+    let starts = false;
+    const value = await real.transaction(tx => fn({ transaction: tx.transaction, query: (sql, params) => { starts ||= sql.startsWith('UPDATE front_reviews SET started_at'); return tx.query(sql, params); } } as Database), deadline);
+    if (starts && held) { const run = held; held = undefined; await run(); }
+    return value;
+  } } };
+}
+// A의 시작이 커밋된 뒤 A가 멈춘다. B가 못 달았다고 끝내고 같은 후보의 다음 작업으로 단 다음 A가 깨어난다.
+async function wakesLate(s: Setup, hold: (run: () => Promise<unknown>) => void, bytes = reviewOf()): Promise<void> {
+  const posts = s.github.count(POSTED);
+  const first = await s.ask(bytes);
+  let second!: Awaited<ReturnType<Setup['offer']>>;
+  hold(async () => {
+    s.clock.t += REVIEW_SETTLE_MS;
+    await s.step();
+    assert.equal((await s.row(first.job.job_id)).refusal, 'review_lost');
+    second = await s.offer(first.digest, first.input.jobId);
+    await s.step();
+  });
+  await s.step();
+  assert.deepEqual([(await s.row(first.job.job_id)).refusal, (await s.row(second.job.job_id)).outcome, s.github.count(POSTED) - posts], ['review_lost', 'posted', 1]);
+}
+
+test('늦게 깨어남: 시작을 커밋한 답이 선점보다 늦게 오면 보내지 않는다. 행이 아직 자기 것이면 시작을 지우고 다시 한다', async () => {
+  const local = await localDatabase();
+  opened.push(local);
+  const { database, hold } = delayStart(local.db);
+  const s = await setup({ database });
+  await wakesLate(s, hold);
+  for (const [name, run, reason] of [['선점', async () => { s.clock.t += 120_000; }, 'claim_lost'], ['연결', async () => { s.link.up = false; }, 'disconnected']] as const) {
+    const posts = s.github.count(POSTED);
+    const x = await s.ask(reviewOf({ findings: [finding({ title: name })] }));
+    hold(run);
+    await s.step();
+    assert.deepEqual([(await s.row(x.job.job_id)).retry_reason, (await s.row(x.job.job_id)).started, s.github.count(POSTED) - posts], [reason, false, 0], name);
+    s.link.up = true;
+    s.clock.t += 60_000;
+    await s.step();
+    assert.deepEqual([(await s.row(x.job.job_id)).outcome, s.github.count(POSTED) - posts], ['posted', 1], name);
+  }
+});
 
 test('겹침: 한 행은 한 시도만 쥐고, 선점을 넘긴 시도는 리뷰를 보내지 않는다', async () => {
   for (const wait of [0, 121_000]) {
@@ -525,6 +725,25 @@ test('요약: 리뷰를 보내는 사이 취소되거나 멈추거나 만료되�
   assert.ok((await s.notices()).every(({ key }) => key.startsWith(STOP_GATED_KEY)));
 });
 
+test('발송함: 넣은 뒤에 취소하면 어느 글도 내지 않고, 원문이 만료되면 달았다는 요약만 내지 않는다', async () => {
+  const cancel = (s: Setup, inputJobId: string) => insertCancel(s.db, { inputJobId, messageId: nextMessageId() }, s.clock.t);
+  const expire = async (s: Setup) => { s.clock.t += INPUT_RETENTION_MS; };
+  for (const [name, posts, run, outcome] of [['그대로', true, async () => {}, 'dispatched'], ['취소', true, cancel, 'blocked'], ['만료', true, expire, 'blocked'], ['정지', true, (s: Setup) => stop(s), 'blocked'],
+    ['못 단 까닭과 취소', false, cancel, 'blocked'], ['못 단 까닭과 만료', false, expire, 'dispatched']] as const) {
+    const s = await setup();
+    if (!posts) s.github.pull.state = 'closed';
+    const x = await s.ask();
+    await s.step();
+    assert.deepEqual(await s.texts(), [posts ? SUMMARY : REVIEW_TEXT.closed], name);
+    // 다른 부탁의 취소는 이 글을 막지 않는다.
+    await cancel(s, (await s.ask(reviewOf(), 'x')).input.jobId);
+    await run(s, x.input.jobId);
+    const claimed = (await s.store.claimDelivery())!;
+    assert.equal(await s.store.dispatchDelivery(claimed), outcome, name);
+    await opened.pop()!.pg.close();
+  }
+});
+
 // ---- 받기와 스위치 ----
 
 test('받기: 꺼져 있으면 예전과 같은 행으로 바로 끝내고, 켜진 스위치의 종류만 연다', async () => {
@@ -589,16 +808,16 @@ test('이관 039: 처지가 반쯤 찬 행과 대조할 PR 없이 시작한 행�
     const row: Record<string, unknown> = { job_id: randomUUID(), next_attempt_at: 1, ...values };
     return local.db.query(`INSERT INTO front_reviews(${Object.keys(row).join(',')}) VALUES (${Object.keys(row).map((_, at) => `$${at + 1}`).join(',')})`, Object.values(row));
   };
-  const facts = { repository: REPO.fullName, repo_id: REPO.id, pr_number: 1, verdict: 'pass', p0: 0, p1: 0, p2: 0, p3: 0 };
+  const facts = { repository: REPO.fullName, repo_id: REPO.id, pr_number: 1, head_commit: HEAD, verdict: 'pass', p0: 0, p1: 0, p2: 0, p3: 0 };
   await insert({});
   await insert(facts);
   await insert({ ...facts, started_at: 2, lease_until: 3 });
-  for (const bad of [{ started_at: 2 }, { ...facts, p3: null }, { ...facts, verdict: 'approve' }, { ...facts, repo_id: 0 }, { retry_reason: '글이 섞인 까닭' }]) await assert.rejects(insert(bad), /check constraint/, JSON.stringify(bad));
+  for (const bad of [{ started_at: 2 }, { ...facts, p3: null }, { ...facts, head_commit: null }, { ...facts, head_commit: 'main' }, { ...facts, verdict: 'approve' }, { ...facts, repo_id: 0 }, { retry_reason: '글이 섞인 까닭' }]) await assert.rejects(insert(bad), /check constraint/, JSON.stringify(bad));
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다. PGlite는 연결이 하나라 함께 고르는 것과 잠금을 기다리는 순서를 보지 못한다.
 const PG_SOCKET = process.env.HOMELAB_TEST_PG_SOCKET;
-test('실제 PostgreSQL: 두 봇이 함께 골라도 리뷰는 하나이고, 허가가 입력을 잠근 동안 온 취소는 시작이 커밋될 때까지 기다린다', { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+test('실제 PostgreSQL: 두 봇이 함께 골라도 리뷰는 하나이고, 허가가 입력을 잠근 동안 온 취소는 시작이 커밋될 때까지 기다리며, 늦게 깨어난 시도와 취소한 부탁의 글은 나가지 않는다', { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
   const pg = (await import('pg')).default;
   const { Postgres, migrate } = await import('../src/database.js');
   const admin = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: 'postgres', max: 1 });
@@ -612,11 +831,11 @@ test('실제 PostgreSQL: 두 봇이 함께 골라도 리뷰는 하나이고, 허
     await migrate(real);
     const seen: string[] = [];
     let onLock: (() => Promise<void>) | undefined;
-    const database: Database = { query: (sql, params) => real.query(sql, params), transaction: (fn, deadline) => real.transaction(tx => fn({ ...tx, transaction: tx.transaction, query: async (sql, params) => {
+    const { database, hold } = delayStart({ query: (sql, params) => real.query(sql, params), transaction: (fn, deadline) => real.transaction(tx => fn({ ...tx, transaction: tx.transaction, query: async (sql, params) => {
       const result = await tx.query(sql, params);
       if (/^LOCK TABLE front_stop_ledger/.test(sql)) { const run = onLock; onLock = undefined; await run?.(); }
       return result as never;
-    } } as Database), deadline) };
+    } } as Database), deadline) });
     const s = await setup({ database });
     const first = await s.ask();
     const second = await s.offer(first.digest, first.input.jobId);
@@ -634,6 +853,19 @@ test('실제 PostgreSQL: 두 봇이 함께 골라도 리뷰는 하나이고, 허
     await s.step();
     await cancel;
     assert.deepEqual([seen, (await s.row(x.job.job_id)).outcome, s.github.count(POSTED)], [['permit', 'cancel'], 'posted', 2]);
+
+    await wakesLate(s, hold, reviewOf({ findings: [finding({ title: '늦게 깨어남' })] }));
+
+    // 발송함에 든 요약은 다른 연결이 커밋한 취소를 발송 직전에 본다. 취소가 없는 부탁의 요약은 나간다.
+    const outcomes: string[] = [];
+    for (let row = await s.store.claimDelivery(); row; row = await s.store.claimDelivery()) {
+      const inputJobId = row.idempotency_key.split(':')[2]!;
+      const cancelled = (await real.query('SELECT 1 FROM front_input_cancels WHERE input_job_id = $1', [inputJobId])).rows.length > 0;
+      if (!cancelled && !outcomes.includes('blocked')) await insertCancel(real, { inputJobId, messageId: nextMessageId() }, s.clock.t);
+      else if (cancelled) assert.fail('취소한 부탁의 글이 발송함에 들어갔다');
+      outcomes.push(await s.store.dispatchDelivery(row));
+    }
+    assert.deepEqual([outcomes[0], outcomes.includes('dispatched')], ['blocked', true]);
   } finally {
     await pool?.end().catch(() => {});
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});

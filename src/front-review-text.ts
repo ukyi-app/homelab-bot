@@ -6,7 +6,7 @@ import type { ReviewContent, ReviewContentFinding } from './front-review-content
 import { code, reviewMarker, sentence } from './review.js';
 import type { ReviewPolicy } from './review.js';
 
-export interface ReviewSummary { repository: string; repoId: number; number: number; verdict: ReviewContent['verdict']; counts: ReviewContent['counts'] }
+export interface ReviewSummary { repository: string; repoId: number; number: number; head: string; verdict: ReviewContent['verdict']; counts: ReviewContent['counts'] }
 export type ReviewComment = { path: string; line: number; side: 'RIGHT'; body: string };
 
 const VERDICT_TEXT: Readonly<Record<ReviewContent['verdict'], string>> = {
@@ -17,9 +17,13 @@ const VERDICT_TEXT: Readonly<Record<ReviewContent['verdict'], string>> = {
 const countText = (counts: ReviewContent['counts']): string => `지적 ${totalOf(counts)}건(${REVIEW_SEVERITIES.map(severity => `${severity} ${counts[severity]}`).join(', ')})`;
 
 const ZWSP = '\u200b';
-// neutralizePublicText는 멘션, 이슈 번호, HTML, 주소의 ://를 끊는다. GitHub은 www.로 시작하는 말과 [글](//주소)도 링크로 만들므로 함께 끊는다.
-// 문단 처음의 울타리는 닫는 짝이 없으면 뒤의 지적까지 코드로 삼킨다.
-const plain = (value: string): string => neutralizePublicText(value).replaceAll('](', `]${ZWSP}(`).replace(/\bwww(?=\.)/gi, match => match + ZWSP).replace(/^(?=```|~~~)/, ZWSP);
+// GitHub이 스스로 링크로 만드는 것 가운데 neutralizePublicText가 남기는 것. 글 꾸밈의 밑줄 바로 뒤에서도 링크가 된다.
+const unlinked = (value: string): string => neutralizePublicText(value).replaceAll('](', `]${ZWSP}(`).replace(/(?<![A-Za-z0-9])(?:www(?=\.)|GH(?=-\d))/gi, match => match + ZWSP);
+// 리뷰어의 글을 Markdown이 아니라 글로 싣는다. 참조 정의, 링크, 코드, 문자 참조가 되는 글자와 줄 처음에서 제목, 인용, 목록을 여는 글자를 이스케이프한다.
+// 짝이 안 맞는 백틱 하나가 뒤에 오는 경로의 코드 칸을 깨므로 칸마다 따로 한다.
+const plain = (value: string): string => unlinked(value.replaceAll('&', '&amp;').replace(/[\\`*_~[\]|]/g, '\\$&').replace(/^(\d{1,9})(?=[.)])/, '$1\\').replace(/^(?=[#>+=-])/, '\\'));
+// 경로는 코드 칸에 넣지만, 칸이 깨져도 HTML이나 링크가 되지 않게 한다. 코드 칸에서는 이스케이프가 그대로 보이므로 폭 없는 글자로만 끊는다.
+const pathText = (value: string): string => code(unlinked(value.replaceAll('<', `<${ZWSP}`).replaceAll('&', `&${ZWSP}`)).replaceAll('&lt;', '<'));
 const linesOf = ({ from_line: from, to_line: to }: ReviewContentFinding): string => from === null ? '' : from === to ? `${from}` : `${from}-${to}`;
 const title = (finding: ReviewContentFinding): string => `**[${finding.severity}] ${finding.title === null ? '글에 비밀로 보이는 값이 있어 내용을 싣지 않았어요' : plain(finding.title)}**`;
 const detail = (finding: ReviewContentFinding): string => finding.detail === null ? '' : `\n${plain(sentence(finding.detail))}${finding.cut ? ' (뒤가 길어 잘렸어요)' : ''}`;
@@ -35,7 +39,7 @@ export function renderReview(content: ReviewContent, limits: NonNullable<ReviewP
       const lines = linesOf(finding);
       if (inline && finding.to_line !== null && finding.title !== null && comments.length < limits.maxInlineComments) {
         comments.push({ path: finding.path, line: finding.to_line, side: 'RIGHT', body: `${title(finding)}${finding.from_line === finding.to_line ? '' : ` · ${lines}줄`}\n${detail(finding)}` });
-      } else listed.push(`${title(finding)} · ${code(finding.path)}${lines ? `:${lines}` : ''}${detail(finding)}`);
+      } else listed.push(`${title(finding)} · ${pathText(finding.path)}${lines ? `:${lines}` : ''}${detail(finding)}`);
     }
     const { omitted } = content;
     const left = content.left_out + sorted.length - count;

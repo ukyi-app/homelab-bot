@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { publicReceiptScan, renderPublication, scanPublicPayload } from '../src/change-publication.js';
+import { publicReceiptScan, publicScan, renderPublication, scanPublicPayload } from '../src/change-publication.js';
 import type { PublicPayload } from '../src/change-publication.js';
 import { ChangePrivateInputs } from '../src/change-store.js';
 import { REPO, publishEnv } from './change-github-fake.js';
 import type { PublishEnv } from './change-github-fake.js';
 import { CONVERSATION, OWNER, fixtureBrief, fixtureBundle, fixtureMetadata, ok } from './change-store-fixture.js';
 import { localDatabase } from './helpers.js';
+import { discordScan } from '../src/public-check.js';
 
 // DATA-01. canary는 모두 합성이다. 진짜 토큰·호스트·ID를 쓰지 않는다.
 const MARKER = 'fixture-private-canary-7f3a';
@@ -69,6 +70,33 @@ test('T19 B3 DATA-01: 분할·인코딩한 값도 막는다', () => {
   blocked(inFile(encodeURIComponent(`${MARKER}@`).replaceAll('-', '%2D')), 'internal_marker');
   // 무력화용 폭 없는 문자로 숨겨도 본다.
   blocked(inBody(`fixture${String.fromCodePoint(0x200b)}-private-canary-7f3a`), 'internal_marker');
+});
+
+test('공개 전 검사: 변경 게시와 카드와 리뷰가 같은 기준으로 막고, 낱말 경계와 이어 붙이기만 보던 기준이 막는 글은 모두 막는다', () => {
+  // 판정의 하한으로 굳혀 둔 기준. 운영 규칙과 함께 고치지 않는다.
+  const floor = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\b[a-z0-9-]+\.ts\.net\b/i,
+    /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
+  const below = (text: string) => [text, text.replace(/["'`+,\s\\]+/g, '')].some(shape => floor.some(pattern => pattern.test(shape)));
+  const scans: [string, (text: string) => string | null][] = [
+    ['변경 게시의 본문', text => { const result = scanPublicPayload(payload(inBody(text)), POLICY); return result.ok ? null : result.reason; }],
+    ['변경 게시의 파일', text => { const result = scanPublicPayload(payload(inFile(text)), POLICY); return result.ok ? null : result.reason; }],
+    ['카드', text => discordScan({})([text])],
+    ['리뷰', text => publicScan({ internalMarkers: [], metadata: false })([text], { values: [text], fields: [[text]] })],
+  ];
+  const values = [TOKEN, `github_pat_${'x1'.repeat(15)}`, `sk-${'y2'.repeat(15)}`, ['fixture-node', 'fixture-tail', 'ts', 'net'].join('.'), [100, 72, 13, 24].join('.')];
+  let held = 0;
+  for (const value of values) for (const at of [2, 3, 5, 8, value.length - 1]) for (const [open, close] of [['', ''], ['_', '_'], ['__', '__'], ['*', '*'], ['~~', '~~'], ['`', '`'], ['" + "', ''], ['\n', ''], ['[', '](//x)'], ['&#42;', '&ast;']] as const) {
+    for (const before of ['', '값 ', 'key ', '_', 'x_', '(']) for (const after of ['', ' 이다', '_', '.', ' end']) {
+      // 밑줄은 토큰과 호스트의 글자라 값의 가운데가 아니라 바깥에만 두른다.
+      const text = before + (open.startsWith('_') ? `${open}${value}${close}` : `${value.slice(0, at)}${open}${value.slice(at)}${close}`) + after;
+      if (below(text)) held++;
+      for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${JSON.stringify([open, before, after, at, value.slice(0, 3)])}`);
+    }
+  }
+  assert.ok(held > 1_000);
+  for (const text of ['"refresh_token": 1', "{'refresh_token' : 1}", '-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN **PRIVATE** KEY-----', '"_refresh_token_": 1']) for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${text}`);
+  // 낱말의 뒷부분이나 짧은 이름은 값이 아니다.
+  for (const text of ['disk-usage-of-the-longest-volume', '**task-queue-handler-implementation**', '`ghp_` 로 시작한다', 'refresh_token 칸', 'foo.ts 와 .net', '100.72 는 비율', '[문서](docs/a.md) 를 *본다*']) for (const [name, scan] of scans) assert.equal(scan(text), null, `${name}: ${text}`);
 });
 
 test('T19 B3 DATA-01: 공개 metadata·경로에는 사용자·내부 식별자를 못 싣는다', () => {
