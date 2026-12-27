@@ -238,10 +238,13 @@ test('R08 실제 PostgreSQL: 기한 트랜잭션이 transaction_timeout으로 �
   const ctx = await database();
   try {
     const deadline = () => ({ expiresAt: Date.now() + 100, now: Date.now });
+    const PID = 'SELECT pg_backend_pid() AS pid';
+    const failed = new Set<number>();
+    const mark = async (tx: Pick<Postgres, 'query'>) => { failed.add((await tx.query<{ pid: number }>(PID)).rows[0]!.pid); };
     for (let round = 0; round < 3; round++) {
       // 문장 사이에서 기한이 지나면 진행 중인 질의가 없어 FATAL이 그대로 클라이언트 error 이벤트가 된다.
       await assert.rejects(ctx.db.transaction(async tx => {
-        await tx.query('SELECT 1');
+        await mark(tx);
         await new Promise(resolve => setTimeout(resolve, 300));
         await tx.query('SELECT 2');
       }, deadline()));
@@ -250,13 +253,41 @@ test('R08 실제 PostgreSQL: 기한 트랜잭션이 transaction_timeout으로 �
       try {
         await holder.query('BEGIN');
         await holder.query('LOCK TABLE external_task_link_fence IN ACCESS EXCLUSIVE MODE');
-        await Promise.allSettled(Array.from({ length: 4 }, () => ctx.db.transaction(tx => tx.query('SELECT * FROM external_task_link_fence'), deadline())));
+        const blocked = await Promise.allSettled(Array.from({ length: 4 }, () => ctx.db.transaction(async tx => {
+          await mark(tx);
+          await tx.query('SELECT * FROM external_task_link_fence');
+        }, deadline())));
+        assert.deepEqual(blocked.map(result => result.status), Array(4).fill('rejected'));
       } finally { await holder.query('ROLLBACK'); holder.release(); }
     }
-    // 죽은 연결을 풀이 다시 내주지 않는다. 풀 크기보다 많이 돌려 모든 자리를 거치게 한다.
-    for (let attempt = 0; attempt < 16; attempt++) assert.equal((await ctx.db.transaction(tx => tx.query<{ one: number }>('SELECT 1 AS one'))).rows[0]!.one, 1);
+    assert.ok(failed.size > 0);
+    // 기한에 걸린 연결을 풀이 다시 내주지 않는다. 풀은 마지막에 돌려받은 연결부터 내주므로, 모든 자리를 보려면 한꺼번에 빌려야 한다.
+    const slots = await Promise.all(Array.from({ length: ctx.pool.options.max }, () => ctx.pool.connect()));
+    try {
+      const pids = await Promise.all(slots.map(async client => (await client.query<{ pid: number }>(PID)).rows[0]!.pid));
+      assert.equal(new Set(pids).size, ctx.pool.options.max);
+      assert.deepEqual(pids.filter(pid => failed.has(pid)), []);
+    } finally { for (const client of slots) client.release(); }
     const who = await ctx.attach('after-fatal');
     assert.equal((await post(ctx, who, eventBody(who, ctx.store.now()))).outcome, 'accepted');
+  } finally { await ctx.close(); }
+});
+
+test('R08 실제 PostgreSQL: 기한 트랜잭션이 풀 크기보다 많이 한꺼번에 실패해도 기다리던 대여가 이어지고 서버 세션이 남지 않는다', { skip }, async () => {
+  const ctx = await database();
+  try {
+    const max = ctx.pool.options.max;
+    let entered = 0;
+    const results = await Promise.allSettled(Array.from({ length: max * 5 }, () => ctx.db.transaction(async () => {
+      entered++;
+      throw new Error('fixture_failed');
+    }, { expiresAt: Date.now() + 30_000, now: Date.now })));
+    assert.deepEqual(new Set(results.map(result => result.status === 'rejected' && (result.reason as Error).message)), new Set(['fixture_failed']));
+    assert.equal(entered, max * 5);
+    assert.equal(ctx.pool.waitingCount, 0);
+    // 세는 질의가 쓰는 연결 하나만 남는다. 버린 세션은 서버에서 조금 늦게 사라진다.
+    await until(async () => await ctx.count(`pg_stat_activity WHERE datname=current_database() AND backend_type='client backend'`) === 1);
+    assert.equal(ctx.pool.totalCount, 1);
   } finally { await ctx.close(); }
 });
 
