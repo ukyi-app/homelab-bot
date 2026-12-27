@@ -608,9 +608,9 @@ test('채널 글이 거절된 경보는 받는 수에 남지 않는다', async (
 
 // ---- 열린 스레드 안의 글이 막힐 때
 
-for (const [label, fates, open] of [
-  ['429가 거듭됨', Array<Fate>(DEFAULTS.maxRetries + 1).fill(429), 1], ['403', [403], 1], ['스레드가 지워져 404', [404], 2],
-] as [string, Fate[], number][]) test('스레드의 첫 글이 막히면(' + label + ') 다음 울림은 ' + (open === 1 ? '같은 스레드에 글을 보낸다' : '글과 스레드를 새로 연다'), async () => {
+for (const [label, fates] of [
+  ['429가 거듭됨', Array<Fate>(DEFAULTS.maxRetries + 1).fill(429)], ['403', [403]],
+] as [string, Fate[]][]) test('스레드의 첫 글이 막히면(' + label + ') 다음 울림은 같은 스레드에 글을 보낸다', async () => {
   const h = await setup();
   h.discord.fates.post.push('ok', ...fates);
   await h.receive();
@@ -619,8 +619,59 @@ for (const [label, fates, open] of [
   h.f.advance(MINUTE);
   await h.receive();
   await h.receive({ status: 'resolved' });
-  const filled = [NAME, FIRED, RESOLVED];
-  assert.deepEqual([h.discord.posts(), h.discord.rooms()], open === 1 ? [[FIRED], [filled]] : [[FIRED, FIRED], [[NAME], filled]]);
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[FIRED], [[NAME, FIRED, RESOLVED]]]);
+});
+
+for (const expired of [false, true]) test('지운 스레드로 가던 울림은 다음 알림을 기다리지 않고 새 채널 글과 새 스레드로 나간다' + (expired ? '(그 전에 풀림이 모름으로 만료됨)' : ''), async () => {
+  const h = await setup();
+  await h.receive();
+  if (expired) h.discord.fates.post.push('lost');
+  await h.receive({ status: 'resolved' });
+  h.discord.close(h.discord.threads[0]!.id);
+  if (expired) { h.f.advance(DEFAULTS.unknownDeliveryMs); await h.later(1); }
+  await h.receive({ severity: 'critical' });
+  const again = 'KubePodNotReady 경보가 울렸어요. (심각, 네임스페이스 app)';
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[FIRED, again], [['KubePodNotReady, 심각, app', again]]]);
+  await h.receive({ severity: 'critical', status: 'resolved' });
+  assert.deepEqual(h.discord.rooms(), [['KubePodNotReady, 심각, app', again, again.replace('울렸', '풀렸')]]);
+});
+
+test('지운 스레드로 울림 둘이 밀려 있어도 새 글과 새 스레드는 하나이고 마지막 울림을 싣는다', async () => {
+  const h = await setup();
+  await h.receive();
+  h.discord.close(h.discord.threads[0]!.id);
+  const more = { also: [{ alertname: 'OOMKilled', severity: 'warning', namespace: 'app' }] };
+  await h.ingress.receive(group({ severity: 'critical' }));
+  h.f.advance(1);
+  await h.ingress.receive(group(more));
+  await h.publish();
+  const both = FIRED + '\nOOMKilled 경보가 울렸어요. (경고, 네임스페이스 app)';
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[FIRED, FIRED + ' 외 1건'], [[NAME, both]]]);
+});
+
+test('다시 보낸 울림이 또 404면 거기서 멈추고, 다음 울림이 새로 연다', async () => {
+  const h = await setup();
+  h.discord.fates.post.push('ok', 404, 'ok', 404);
+  await h.receive();
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[FIRED, FIRED], [[NAME], [NAME]]]);
+  await h.receive();
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[FIRED, FIRED, FIRED], [[NAME], [NAME], [NAME, FIRED]]]);
+});
+
+test('지운 스레드로 풀림만 가면 새로 열지 않고, 울림과 풀림이 함께 밀려 있었으면 채널에 울림, 새 스레드에 풀림이 남는다', async () => {
+  const h = await setup();
+  await h.receive();
+  h.discord.close(h.discord.threads[0]!.id);
+  await h.receive({ status: 'resolved' });
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[FIRED], []]);
+  await h.receive();
+  h.discord.close(h.discord.threads[0]!.id);
+  await h.ingress.receive(group({ severity: 'critical' }));
+  h.f.advance(1);
+  await h.ingress.receive(group({ severity: 'critical', status: 'resolved' }));
+  await h.publish();
+  assert.deepEqual([h.discord.posts().slice(2), h.discord.rooms()], [['KubePodNotReady 경보가 울렸어요. (심각, 네임스페이스 app)'],
+    [['KubePodNotReady, 심각, app', 'KubePodNotReady 경보가 풀렸어요. (심각, 네임스페이스 app)']]]);
 });
 
 // 묶는 라벨이 바뀌어 두 묶음의 채널 글이 같아졌을 때.

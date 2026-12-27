@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { DEFAULTS, Denied, DiscordRejected, DiscordUnauthorized, HistoryGap, PolicyUnavailable, RateLimited, ScopeSchema } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { controlText, taskLaneClosedText } from './control-format.js';
+import { lockAlertAdmission } from './alert-diagnosis.js';
 import { alertThreadName, storedAlert } from './alert-threads.js';
+import { resendFiring, resentOpening } from './alerts.js';
 import { errorInfo, jsonLog } from './log.js';
 import type { Log } from './log.js';
 import { CHANGE_TEXT, PUBLISH_TEXT } from './change-commands.js';
@@ -909,8 +911,12 @@ export class DiscordPublisher {
         await store.audit('delivery_public_check_blocked', row.id, { attempt: row.attempt });
       });
       else if (error instanceof DiscordRejected) await this.store.atomic(async store => {
+        const resend = error.status === 404 && row.payload.resend;
+        // confirm과 같은 잠금 차례다: 경보 수신의 잠금이 먼저고 발송함의 행이 나중이다.
+        if (resend) await lockAlertAdmission(store.db);
         await store.deliveryState(row, 'blocked');
         await store.audit('discord_delivery_rejected', row.id, { status: error.status });
+        if (resend) await resendFiring(store, row);
       });
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
@@ -1095,14 +1101,15 @@ export class DiscordPublisher {
           ON CONFLICT DO NOTHING`, [id, row.owner_id, JSON.stringify(scope), externalId, store.now()]);
         await store.ownedConversation(scope, row.owner_id, true);
         await store.db.query('UPDATE events SET conversation_id=$2,scope=$3 WHERE id=$1', [row.payload.content, id, JSON.stringify(scope)]);
-        const event = (await store.db.query<{ payload: { command?: string; urgent?: boolean; group?: string; text: string } }>(
+        const event = (await store.db.query<{ payload: { command?: string; urgent?: boolean; group?: string; text: string; alert?: unknown } }>(
           'SELECT payload FROM events WHERE id=$1', [row.payload.content])).rows[0]!;
         if (event.payload.command === 'alert') {
           const key = `incident-summary:${row.id}`;
           await store.db.query('UPDATE incidents SET conversation_id=$2,delivery_key=$3 WHERE group_key=$1', [event.payload.group, id, key]);
           await store.db.query('UPDATE events SET accepted=true WHERE id=$1', [row.payload.content]);
           await store.enqueue({ key, actor: row.owner_id, scope, conversation: id, revision: row.policy_revision, services: current.service_ids,
-            payload: { kind: 'message', channel: externalId, content: event.payload.text, classification: 'safe_summary' } });
+            payload: { kind: 'message', channel: externalId, content: event.payload.text, classification: 'safe_summary',
+              ...(storedAlert(event.payload.alert)?.status === 'firing' && !resentOpening(row.idempotency_key) ? { resend: true } : {}) } });
         } else {
           // 스레드를 만드는 사이 작업 레인이 닫혔다. 이미 만든 스레드에 이유를 남긴다. 던지면 이 전달이 unknown으로 남아 되풀이된다.
           try {

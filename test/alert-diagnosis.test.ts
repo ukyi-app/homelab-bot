@@ -195,7 +195,7 @@ test('경고가 심각으로 바뀌면 새 울림이고, 심각인 채 관리자
   const gone = h.f.rest.threads[0]!.id;
   const send = h.f.rest.sendMessage.bind(h.f.rest);
   h.f.rest.sendMessage = async (channel, body) => { if (channel === gone) throw new DiscordRejected(404); return send(channel, body); };
-  // 심각이 이어지면서 줄만 바뀐 글이 지워진 스레드로 가다 막히고, 그다음 되풀이가 새 스레드를 연다.
+  // 심각이 이어지면서 줄만 바뀐 글이 지워진 스레드로 가다 막혀 새 스레드로 나가고, 그다음 되풀이는 거기서 끝난다.
   const both = { alerts: [{ severity: 'critical', status: 'firing' }, { severity: 'warning', status: 'firing' }] };
   await h.alert('NodeFilesystemAlmostFull', both);
   await h.alert('NodeFilesystemAlmostFull', both);

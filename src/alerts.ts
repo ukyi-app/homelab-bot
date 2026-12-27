@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { PolicyGate } from './policy.js';
 import { ALERT_POST_KEY } from './store.js';
-import type { Store } from './store.js';
+import type { Delivery, Store } from './store.js';
 import { DEFAULTS, Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
+import type { Database } from './database.js';
 import { ALERT_DIAGNOSIS_ANCHOR, lockAlertAdmission, reserveSeat, targetOf } from './alert-diagnosis.js';
 import type { CriticalAlert, Seat } from './alert-diagnosis.js';
-import { alertLines, alertPostLine, pickNamedAlerts } from './alert-threads.js';
+import { alertLines, alertPostLine, pickNamedAlerts, storedAlert } from './alert-threads.js';
 import type { AlertRecord } from './alert-threads.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
@@ -111,7 +112,7 @@ export class AlertIngress {
           WHERE conversation_id=$1 AND payload->>'command'='alert' AND payload->>'group'=$2`, [thread, key, JSON.stringify(record)]);
         await this.store.enqueue({ key: deliveryKey, actor: p.owner, scope: conversation.scope,
           conversation: thread, revision: p.revision, services,
-          payload: { kind: 'message', channel: conversation.scope.channel, content, classification: 'safe_summary' } }, tx);
+          payload: { kind: 'message', channel: conversation.scope.channel, content, classification: 'safe_summary', ...(record?.status === 'firing' ? { resend: true } : {}) } }, tx);
         return;
       }
       if (pendingThread) {
@@ -131,13 +132,35 @@ export class AlertIngress {
       // 전제: Alertmanager가 alertname과 namespace로 묶어(homelab alertmanager.yml의 group_by) 묶음이 다르면 이 줄도 다르다. 같으면 응답을 잃은 두 글을 가르지 못해
       // 기한까지 모름으로 남는다. 건수만 싣는 service 경보의 글은 묶음끼리 같을 수 있어 채널 글 없이 표식 이름의 스레드부터 연다.
       const opening = { actor: p.owner, scope, conversation: conversationId, revision: p.revision, services };
-      const after = named && ALERT_POST_KEY + deliveryKey;
-      if (after) await this.store.enqueue({ ...opening, key: after,
-        payload: { kind: 'message', channel: scope.channel, content: alertPostLine(named.alerts, alert.status), classification: 'safe_summary' } }, tx);
-      await this.store.enqueue({ ...opening, key: deliveryKey,
-        payload: { kind: 'thread', channel: scope.channel, content: id, classification: 'safe_summary', ...(after ? { after } : {}) } }, tx);
+      await enqueueOpening(this.store, { ...opening, key: deliveryKey }, id, named && alertPostLine(named.alerts, alert.status), tx);
     });
     // 커밋된 자리만 적는다.
     if (seat) this.log('alert_diagnosis', { ...seat });
   }
+}
+// 스레드 행을 넣는다. line이 있으면 채널 글을 함께 넣고 스레드는 그 글에서 연다. event는 스레드 이름과 첫 글을 담은 events 행이다.
+async function enqueueOpening(store: Store, opening: Omit<Parameters<Store['enqueue']>[0], 'payload'>, event: string, line: string | undefined, tx?: Database): Promise<void> {
+  const payload = { channel: opening.scope.channel, classification: 'safe_summary' } as const;
+  const after = line === undefined ? undefined : ALERT_POST_KEY + opening.key;
+  if (after) await store.enqueue({ ...opening, key: after, payload: { ...payload, kind: 'message', content: line! } }, tx);
+  await store.enqueue({ ...opening, payload: { ...payload, kind: 'thread', content: event, ...(after ? { after } : {}) } }, tx);
+}
+const RESEND = ':resend:';
+// 다시 보내려고 연 스레드인가. 그 첫 글은 다시 보내지 않는다.
+export const resentOpening = (key: string): boolean => key.includes(RESEND);
+// 지워진 스레드로 가다 막힌 울림(row)을 새 채널 글과 새 스레드로 보낸다. 부르는 쪽이 lockAlertAdmission을 먼저 잡은 트랜잭션이어야 한다.
+// 그 묶음의 스레드를 이미 새로 열었거나 여는 중이면 그 스레드가 마지막 경보를 싣는다. 키의 둘째 칸은 묶음의 키여야 한다(alert-diagnosis.ts stillFiring).
+export async function resendFiring(store: Store, row: Delivery): Promise<void> {
+  const lost = (await store.db.query<{ group_key: string; event: string; alert: unknown }>(`SELECT i.group_key,e.id AS event,e.payload->'alert' AS alert
+    FROM incidents i JOIN events e ON e.conversation_id=i.conversation_id AND e.payload->>'command'='alert' AND e.payload->>'group'=i.group_key
+    WHERE i.conversation_id=$1 AND NOT EXISTS (SELECT 1 FROM outbox o JOIN events p ON p.id=o.payload->>'content'
+      WHERE p.payload->>'group'=i.group_key AND o.payload->>'kind'='thread' AND o.state IN ('pending','sending','unknown'))`, [row.conversation_id])).rows[0];
+  const record = storedAlert(lost?.alert);
+  if (!lost || !record) return;
+  const key = `incident:${lost.group_key}${RESEND}${row.id}`;
+  const scope: Scope = { ...row.scope, kind: 'channel', channel: row.scope.parent!, parent: null };
+  await store.db.query("UPDATE events SET payload=payload || jsonb_build_object('text',$2::text) WHERE id=$1", [lost.event, alertLines(record.alerts, record.status)]);
+  await store.db.query('UPDATE incidents SET delivery_key=$2 WHERE group_key=$1', [lost.group_key, key]);
+  await enqueueOpening(store, { key, actor: row.owner_id, scope, conversation: store.scopeId(scope), revision: row.policy_revision, services: row.service_ids },
+    lost.event, alertPostLine(record.alerts, 'firing'));
 }

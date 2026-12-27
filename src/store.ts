@@ -36,7 +36,9 @@ export interface Delivery {
     buttons?: OutboxButton[];
     // 선행 글의 message_key. 그 글의 모든 쪽이 끝(sent·blocked·failed)나기 전에는 이 글을 집지 않는다(claimDelivery).
     // 같은 message_key의 쪽 순서만으로는 다른 글 사이의 순서가 지켜지지 않는다(앞 글의 뒤 쪽이 늦어지면 뒤 글이 먼저 나간다).
-    after?: string };
+    after?: string;
+    // 경보 스레드 안의 울림. 스레드가 지워져 404로 막히면 새 채널 글과 새 스레드로 한 번 다시 보낸다(alerts.ts resendFiring).
+    resend?: true };
   state: string; external_id: string | null; lease_token: string; attempt: number;
   // 발송 한 길이 이 행으로 보낸 최종 payload의 sha256(admitOutbound).
   sent_digest?: string | null;
