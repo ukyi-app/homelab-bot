@@ -140,7 +140,7 @@ test('판을 바꿔 다시 떠도 먼저 저장한 입력은 다시 와도 새�
 
     // 첫 싣기는 답을 받지 못하고, 감독이 모른다고 하면 같은 지문으로 다시 싣는다.
     const sent: { action: string; body: Record<string, unknown>; digest: unknown }[] = [];
-    const follower = new InputFollower({ db: h.db, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0, forget: async () => {} }, {
+    const follower = new InputFollower({ db: h.db, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0, forget: async () => {} }, {
       closed: () => false, agreed: () => true,
       request: async (action, body, ref) => {
         const digest = (ref as { request_digest: string }).request_digest;

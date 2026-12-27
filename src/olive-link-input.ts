@@ -8,6 +8,7 @@ import { ALERT_INPUT_SEND_MS, cancelBody, inputBody, inputById, inputWithdrawn, 
 import type { CancelJob, InputJob, InputTable } from './front-input-jobs.js';
 import { LINK_ENVELOPE_TTL_MS } from './front-link-jobs.js';
 import type { Database } from './database.js';
+import { settleUnqueued } from './front-refused-notice.js';
 import type { Log } from './log.js';
 import { adoptExecutionGeneration } from './olive-control-generations.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
@@ -15,6 +16,7 @@ import type { Job } from './olive-control.js';
 import { digestOf } from './olive-control-canonical.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
+import type { Store } from './store.js';
 
 // 새 전송을 시작해도 되는 남은 시간의 문턱. 원문 보관소의 같은 이름 값(FRONT_RAW_SEND_MARGIN_MS)과 같고 시험이 대조한다.
 // 보관소 모듈(node:fs)을 링크에 들이지 않으려고 값을 다시 둔다.
@@ -28,6 +30,8 @@ export interface InputChannel {
 }
 export interface InputFollowerDeps {
   db: Pick<Database, 'query'>;
+  // 감독이 큐에 넣지 않은 입력의 끝과 관리자 안내를 한 트랜잭션에 적는 자리.
+  store: Pick<Store, 'atomic'>;
   log: Log;
   now: () => number;
   resendMinMs: number;
@@ -177,12 +181,14 @@ export class InputFollower {
   }
 
   async #settle(table: InputTable, jobId: string, outcome: Parameters<typeof settleJob>[3], input?: InputJob): Promise<'settled'> {
-    const changed = await settleJob(this.deps.db, table, jobId, outcome, this.deps.now());
+    const unqueued = input && (outcome === 'refused' || outcome === 'lapsed') ? outcome : null;
+    const changed = input && unqueued ? await settleUnqueued(this.deps.store, input, unqueued, this.deps.now())
+      : await settleJob(this.deps.db, table, jobId, outcome, this.deps.now());
     this.#wait.delete(jobId);
     this.#sent.delete(jobId);
     if (changed) this.deps.log('olive_link_input_settled', { action: table === 'front_input_jobs' ? 'input_submit' : 'input_cancel', outcome });
     // 감독이 큐에 넣지 않은 입력의 원문은 더 쓸 곳이 없다.
-    if (changed && input && (outcome === 'refused' || outcome === 'lapsed')) await this.deps.forget?.(input.sourceRef);
+    if (changed && input && unqueued) await this.deps.forget?.(input.sourceRef);
     return 'settled';
   }
 

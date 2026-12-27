@@ -15,6 +15,7 @@ import type { DiscordApi } from '../src/discord-protocol.js';
 import { FrontHistory } from '../src/front-history.js';
 import { inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
+import { settleUnqueued } from '../src/front-refused-notice.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import { replyDeliveryKey, replyMarker } from '../src/front-reply-sender.js';
@@ -550,6 +551,22 @@ test('출처 표: 어느 입력에 어느 말과 답을 붙였는지 ID만 남�
   assert.deepEqual(after.quoted, []);
   assert.equal([...h.raw.values()].some(bytes => bytes.includes('잊을')), false);
   assert.ok(clean.put);
+});
+
+test('감독이 거절한 부탁과 그 거절 안내는 앞말에 붙지 않고, 다음 부탁은 앞말을 생략하지 않는다', async () => {
+  const h = await open({ replies: true });
+  const first = await h.say('먼저 한 부탁');
+  await h.reply(first.id, ['먼저 한 답']);
+  h.advance(MIN);
+  const refused = await h.say('거절된 부탁', { queued: false });
+  assert.equal(await settleUnqueued(h.f.store, await h.job(refused.id), 'refused', h.f.now()), true);
+  const notice = (await h.db.query<{ payload: { content: string } }>("SELECT payload FROM outbox WHERE idempotency_key = $1", [`front-refused:${refused.id}`])).rows[0]!;
+  h.discord.post('fixture-chat', BOT, `${notice.payload.content}\n-# ref:0123456789abcdef01234567`);
+  h.advance(MIN);
+  const next = await h.say('다시 하는 부탁');
+  assert.equal(next.quoted.length, 1);
+  assert.match(next.quoted[0]!, /먼저 한 부탁[\s\S]*먼저 한 답/);
+  assert.doesNotMatch(next.quoted[0]!, /거절된 부탁|처리하지 못했어요/);
 });
 
 test('원자성: 출처를 적지 못하면 입력 행도 없고 원문도 잊는다', async () => {

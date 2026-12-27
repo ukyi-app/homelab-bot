@@ -317,7 +317,7 @@ export class OliveLink {
     const follower = new StopFollower({ db: this.#ports.db, store: this.#ports.store, log: this.#ports.log, now: this.#ports.now, monotonic: this.#ports.monotonic,
       resendMinMs: this.#periods.resendMinMs, resendMaxMs: this.#periods.resendMaxMs, counts: this.#stops,
       lockHoldMs: this.#periods.lockHoldMs, replyMs: this.#periods.stopRecordReplyMs }, channel);
-    const inputs = new InputFollower({ db: this.#ports.db, log: this.#ports.log, now: this.#ports.now, resendMinMs: this.#periods.resendMinMs,
+    const inputs = new InputFollower({ db: this.#ports.db, store: this.#ports.store, log: this.#ports.log, now: this.#ports.now, resendMinMs: this.#periods.resendMinMs,
       resendMaxMs: this.#periods.resendMaxMs, forget: this.#ports.forgetRaw }, {
       closed: () => conn.closed || this.#conn !== conn,
       agreed: () => conn.handshake === 'agreed',

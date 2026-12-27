@@ -20,6 +20,8 @@ export const ACCEPTED_TEXT = '부탁을 받았어요.';
 
 // 행은 controls에 둔다. 함정: 머리를 `reaction:`으로 시작하면 옛 대화 경로의 동기화(reactions.ts)가 자기 행으로 읽는다.
 const KEY = 'front-reaction:';
+// 접수 글의 발송함 키 머리. 말 입구의 고정 안내와 같다(front-intake.ts).
+const ACK_KEY = 'front:';
 // 행 하나를 맞추는 동안 쥐는 시간. 요청 둘의 전송 제한보다 길어야 다른 봇이 같은 행을 함께 바꾸지 않는다.
 const LEASE_MS = 30_000;
 // 받은 뒤 이 안에 👀를 달지 못하면 글로 대신한다.
@@ -68,6 +70,15 @@ interface Row { channel: string; since: number; next: number; attempt: number; e
 export function receivedMark(message: { id: string; channel: string }, now: number): ControlRow {
   const row: Row = { channel: message.channel, since: now, next: 0, attempt: 0, eyes: 'none' };
   return { key: KEY + message.id, value: row };
+}
+// 아직 나가지 않은 접수 글을 거두고, 그 말을 접수를 알린 적 없는 것으로 되돌린다. 거절 안내를 넣는 트랜잭션이 부른다(front-refused-notice.ts):
+// 둘 다 보이면 서로 어긋난다. 안내가 막히면 아래 루프가 접수 글을 다시 정한다. 이미 보내기 시작한 접수 글은 그대로 둔다.
+export async function takeBackAck(tx: Pick<Database, 'query'>, message: { id: string; channel: string }, now: number): Promise<void> {
+  const taken = (await tx.query("DELETE FROM outbox WHERE idempotency_key = $1 AND state = 'pending' AND payload->>'content' = $2 RETURNING id",
+    [ACK_KEY + message.id, ACCEPTED_TEXT])).rows.length;
+  if (!taken) return;
+  const mark = receivedMark(message, now);
+  await tx.query("INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = controls.value - 'told'", [mark.key, JSON.stringify(mark.value)]);
 }
 // 보통 답이 아닌 답 글을 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다.
 export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind): Promise<void> {
@@ -253,6 +264,8 @@ export class FrontReactions {
     // 지울 👀도 달 ✅도 없으면 행을 남길 까닭이 없다.
     const done = eyes === 'none' && !ANSWER_MARK_POSSIBLE.has(reason);
     const told = await this.ports.db.transaction(async tx => {
+      // 감독의 거절이 같은 때 적히면 거절 안내와 접수 글이 서로를 보지 못하고 둘 다 나간다. 입력 행을 잠가 차례를 세운다.
+      await tx.query('SELECT 1 FROM front_input_jobs WHERE message_id = $1 FOR UPDATE', [held.message]);
       const input = await inputByMessage(tx, held.message);
       if (!input) throw new Error('front_input_jobs_malformed');
       const now = this.ports.now();
@@ -264,7 +277,7 @@ export class FrontReactions {
       }
       if (!await (done ? this.#drop(held, tx) : this.#write(held, { told: true, eyes, attempt: 0, next: 0 }, tx)) || due === 'no') return false;
       // 게시자가 보내기 직전에 지금 정책으로 다시 인가하고 판을 덮어쓴다.
-      await this.ports.store.enqueue({ key: `front:${held.message}`, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
+      await this.ports.store.enqueue({ key: ACK_KEY + held.message, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
         payload: { kind: 'message', channel: input.channelId, content: ACCEPTED_TEXT, classification: 'safe_summary', replyTo: held.message } }, tx);
       return true;
     });
