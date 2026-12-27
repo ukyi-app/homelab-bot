@@ -25,12 +25,12 @@ import type { ReviewSummary } from './front-review-text.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { githubReviewIO, policyRepositories } from './github-review-io.js';
 import type { Log } from './log.js';
+import { isSamePull, readNamedPull } from './olive-named-pull.js';
 import { OutboundRefused } from './outbound.js';
 import type { PublicScan } from './outbound.js';
 import type { PolicyGate } from './policy.js';
 import { GitHubError, RestrictedGitHub, ReviewPolicySource, reviewMarker, reviewPublicScan } from './review.js';
 import type { GitHubReader, ReviewContext } from './review.js';
-import { askedPull, samePull } from './review-request.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import { REVIEW_POSTED_KEY, REVIEW_SAY_KEY } from './store.js';
 import type { Store } from './store.js';
@@ -218,10 +218,10 @@ export class FrontReviewer {
     let source: Awaited<ReturnType<FrontOliveDesk['request']>>;
     try { source = await this.ports.desk.request(input); } catch (error) { return defer('source_unreadable', { detail: error instanceof Error ? error.name : 'unknown' }); }
     if (source.state !== 'text') return source.state === 'gone' ? refuse('source_gone') : defer('source_unready');
-    const asked = askedPull(source.text);
+    const asked = readNamedPull(source.text);
     if (asked.state !== 'one') return refuse(asked.state === 'none' ? 'link_missing' : 'link_ambiguous');
     const [owner, repo] = content.repository.split('/') as [string, string];
-    return samePull(asked.pull, { owner, repo, number: content.number }) ? null : refuse('link_mismatch');
+    return isSamePull(asked.pull, { owner, repo, number: content.number }) ? null : refuse('link_mismatch');
   }
 
   // ---- 달기와 찾기 ----
