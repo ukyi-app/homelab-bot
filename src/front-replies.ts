@@ -26,7 +26,7 @@ export const MAX_REPLY_PAGES = 32;
 export const MAX_OPEN_REPLIES = 64;
 
 // 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
-const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'open_limit', 'out_of_scope'] as const;
+export const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'open_limit', 'out_of_scope'] as const;
 type Refusal = typeof REFUSALS[number];
 type Plan = { state: 'open'; deadline: number } | { state: 'confirmed'; outcome: 'refused' | 'not_posted'; refusal: Refusal; deadline: number | null };
 // 받은 효과 하나의 결과. 지표·기록의 라벨로만 쓴다.
@@ -67,6 +67,7 @@ export interface FrontRepliesPorts { db: Db; now: () => number; log: Log; publis
 
 export class FrontReplies {
   readonly #counts = new Map<string, number>();
+  readonly #refusals = new Map<string, number>();
   readonly #lookups = { found: 0, unknown: 0 };
 
   constructor(private readonly ports: FrontRepliesPorts) {}
@@ -108,6 +109,7 @@ export class FrontReplies {
     });
     const key = `${action}|${result}`;
     this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
+    if (action === 'reply_candidate' && refusal) this.#refusals.set(refusal, (this.#refusals.get(refusal) ?? 0) + 1);
     this.ports.log('olive_link_output_recorded', { action, result, ...(refusal ? { reason: refusal } : {}) });
     return status;
   }
@@ -121,6 +123,9 @@ export class FrontReplies {
     else this.#lookups.found++;
     return status;
   }
+
+  // 받자마자 거절로 확정한 답 글의 까닭마다의 수. 발송기를 거치지 않아 발송기의 수에는 없다(front-reply-metrics.ts가 더한다).
+  refusals(): ReadonlyMap<string, number> { return this.#refusals; }
 
   metrics(): string {
     const lines = OUTPUT_ACTIONS.flatMap(action => RECEIVED.map(result =>
