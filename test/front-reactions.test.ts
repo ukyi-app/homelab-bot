@@ -82,7 +82,7 @@ class FakeDiscord {
   take(): string[] { return this.calls.splice(0); }
 }
 
-async function setup() {
+async function setup(options: { withoutRef?: boolean } = {}) {
   const local = await localDatabase();
   opened.push(local);
   const { db } = local;
@@ -105,8 +105,8 @@ async function setup() {
     in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: contents.get(digest)!.length, chunk_b64url: contents.get(digest)!.toString('base64url') } } }) };
   const ledger = new FrontReplies({ db, now: f.now, log });
   const kinds = new ReplyKinds();
-  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, kinds });
-  const publisher = new DiscordPublisher(f.store, f.gate, protocol, log);
+  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, kinds, withoutRef: options.withoutRef });
+  const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
   const boot = (over: Database = db) => {
@@ -280,6 +280,22 @@ test('👀가 거절되면 접수 글로 한 번만 대신하고, 다시 떠도 
     assert.deepEqual(h.api.take(), [post(MEMO, id)]);
     await opened.pop()!.pg.close();
   }
+});
+
+test('ref를 끈 봇은 접수 글, 취소 답, 거절 안내, 답에 ref 없이 글만 보낸다', async () => {
+  const h = await setup({ withoutRef: true });
+  h.api.before = call => { if (call.startsWith('PUT')) throw new DiscordRejected(403); };
+  const id = await h.ask();
+  await h.react();
+  await h.publish();
+  await h.reply(id, MEMO);
+  await h.ask('하나 더 봐 줘');
+  await h.front.receive(h.say('취소'));
+  await h.publish();
+  await h.open('다른 것도 봐 줘');
+  await h.link('refused');
+  await h.publish();
+  assert.deepEqual(h.api.posted.map(row => row.content), [FRONT_TEXT.accepted, MEMO, FRONT_TEXT.cancelled, REFUSED_TEXT]);
 });
 
 test('결과를 모르는 실패는 세 번까지 다시 하고 글로 한 번 대신하며, 붙었을 수 있는 👀는 끝에서 지운다', async () => {

@@ -64,6 +64,19 @@ test('이름을 실은 글: 스레드 이름과 글에 이름·심각도·네임
   assert.equal(await h.count('jobs'), 0);
 });
 
+test('ref를 끈 봇: 경보 글에는 ref가 없고, 스레드 이름의 표식은 남아 응답을 잃은 스레드를 그 이름으로 찾는다', async () => {
+  const h = await setup();
+  const publisher = new DiscordPublisher(h.f.store, h.f.gate, h.f.rest, h.log, true, false, undefined, true);
+  await h.ingress.receive(group({ name: 'AdGuardDown', severity: 'critical' }));
+  h.f.rest.loseResponse = true;
+  await publisher.deliver();
+  assert.equal(h.f.rest.messages.length, 0);
+  await publisher.reconcile();
+  while (await publisher.deliver()) { /* 보낼 것이 없을 때까지 */ }
+  assert.deepEqual(h.f.rest.messages.map(m => m.body.content), ['AdGuardDown 경보가 울렸어요. (심각)']);
+  assert.deepEqual(h.f.rest.threads.map(t => t.body.name.replace(/[0-9a-f]{24}$/, '')), ['AdGuardDown, 심각 homelab-']);
+});
+
 test('표에 없는 이름, 원장·봇·올리브 자신의 경보, 심각도가 warning·critical이 아닌 경보는 글이 없고, 모르는 이름만 기록에 드러난다', async () => {
   const h = await setup();
   for (const input of [{ name: 'HomelabBotLedgerFailed', severity: 'critical' }, { name: 'HomelabBotOutboxUnknown' }, { name: 'OlivePodsUpWhileStopped', severity: 'critical' },
