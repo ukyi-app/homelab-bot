@@ -21,8 +21,8 @@ export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answ
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
 // 취소 말에 ✅를 달지 못할 때 대신 내는 글.
 export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
-// 답이나 안내가 이미 나갔거나 전에 취소한 부탁을 취소할 때 내는 글. 접수대와 아래 루프가 같은 키로 먼저 넣는 쪽이 이기므로 두 곳의 글이 같아야 한다.
-export const CANCELLED_AFTER_TEXT = '제 기록의 마지막 부탁은 이미 답이나 안내가 나갔거나 취소한 것이에요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
+// 답이나 안내가 이미 나갔거나 전에 취소한 부탁을 취소할 때 내는 글. 보내기가 늦어지는 사이 새 부탁이 올 수 있어 취소를 받은 때의 일로만 말한다. 접수대와 아래 루프가 같은 키로 먼저 넣는 쪽이 이기므로 두 곳의 글이 같아야 한다.
+export const CANCELLED_AFTER_TEXT = '취소를 받았을 때 제 기록의 마지막 부탁은 이미 답이나 안내가 나갔거나 취소한 상태였어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
 
 // 행은 controls에 둔다. 함정: 머리를 `reaction:`으로 시작하면 옛 대화 경로의 동기화(reactions.ts)가 자기 행으로 읽는다.
 const KEY = 'front-reaction:';
