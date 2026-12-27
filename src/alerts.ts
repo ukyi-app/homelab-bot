@@ -6,7 +6,7 @@ import { DEFAULTS, Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
 import { ALERT_DIAGNOSIS_ANCHOR, lockAlertAdmission, reserveSeat, targetOf } from './alert-diagnosis.js';
 import type { CriticalAlert, Seat } from './alert-diagnosis.js';
-import { alertLines, pickNamedAlerts } from './alert-threads.js';
+import { alertLines, alertPostLine, pickNamedAlerts } from './alert-threads.js';
 import type { AlertRecord } from './alert-threads.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
@@ -25,6 +25,8 @@ const AlertSchema = z.object({
 export const ALERT_TEXT = Object.freeze({
   relayed: (status: string, count: number) => `경보 ${status}: ${count}건이에요. 원문은 게시하지 않았어요. 복원할 수 있는지는 아직 확인하지 않았어요.`,
 });
+// 스레드 행의 키에서 그 스레드를 여는 채널 글의 키.
+const postKeyOf = (threadKey: string) => `incident-post:${threadKey}`;
 export class AlertIngress {
   // named: 경보 스레드 스위치(config.alertThreads). 켜면 service 라벨 대신 이름 허용 표로 고르고 글에 이름을 싣는다.
   // diagnose: 새로 울린 심각 경보에 자동 진단의 자리를 쓴다(alert-diagnosis.ts). named일 때만 본다.
@@ -88,7 +90,10 @@ export class AlertIngress {
       const thread = named && (pendingThread || previous?.state === 'blocked') ? null : old.conversation_id;
       // 울린 글이 나간 적 없는 경보의 풀림은 새 스레드로 알리지 않는다.
       if (named && alert.status === 'resolved' && !thread && !pendingThread) return;
-      const pending = (await tx.query<{ count: string }>("SELECT count(*) FROM outbox WHERE state IN ('pending','sending')")).rows[0]!;
+      // 채널 글을 기다리는 스레드 행은 세지 않는다. 경보 하나가 두 자리를 쓰면 한꺼번에 받는 수가 절반이 된다.
+      const pending = (await tx.query<{ count: string }>(`SELECT count(*) FROM outbox o WHERE o.state IN ('pending','sending')
+        AND NOT (o.payload->>'kind'='thread' AND EXISTS (SELECT 1 FROM outbox post WHERE post.message_key=o.payload->>'after'
+          AND post.state IN ('pending','sending','unknown')))`)).rows[0]!;
       if (Number(pending.count) >= DEFAULTS.maxQueue) throw new Error('alert_queue_full');
       const deliveryKey = thread ? `alert:${key}:${fingerprint}:${old.count + 1}` : pendingThread ? pendingThread.idempotency_key : `incident:${key}:${old.count + 1}`;
       // 앞 글의 경보와 견주므로 아래에서 그 기록을 바꾸기 전에 한다. 자리를 쓰지 못해도 알림은 그대로 나간다.
@@ -107,7 +112,8 @@ export class AlertIngress {
       }
       if (pendingThread) {
         await tx.query('UPDATE events SET payload=$2 WHERE id=$1', [pendingThread.payload.content, payload]);
-        await tx.query('UPDATE outbox SET service_ids=$2 WHERE id=$1', [pendingThread.id, JSON.stringify(services)]);
+        // 채널 글도 함께 바꾼다. 앞 알림의 서비스가 정책에서 빠지면 그 글이 막히고, 글이 막히면 합친 경보까지 나가지 못한다.
+        await tx.query('UPDATE outbox SET service_ids=$2 WHERE id=$1 OR message_key=$3', [pendingThread.id, JSON.stringify(services), postKeyOf(pendingThread.idempotency_key)]);
         return;
       }
       const id = randomUUID();
@@ -118,8 +124,13 @@ export class AlertIngress {
         VALUES ($1,'alertmanager',$1,$2,$3,$4,$5,$6,$7)`, [id, `alert:${key}:${fingerprint}:${old.count + 1}`, p.owner,
         JSON.stringify(scope), conversationId, this.store.now(), payload]);
       await tx.query('UPDATE incidents SET delivery_key=$2 WHERE group_key=$1', [key, deliveryKey]);
-      await this.store.enqueue({ key: deliveryKey, actor: p.owner, scope, conversation: conversationId,
-        revision: p.revision, services, payload: { kind: 'thread', channel: scope.channel, content: id, classification: 'safe_summary' } }, tx);
+      // 채널에 글을 먼저 올리고 그 글에서 스레드를 연다. 그 스레드의 ID는 글의 ID와 같아, 만들기의 응답을 잃어도 이름으로 짐작하지 않고 찾는다.
+      const post = { actor: p.owner, scope, conversation: conversationId, revision: p.revision, services };
+      const postKey = postKeyOf(deliveryKey);
+      await this.store.enqueue({ ...post, key: postKey, payload: { kind: 'message', channel: scope.channel,
+        content: named ? alertPostLine(named.alerts, alert.status) : content, classification: 'safe_summary' } }, tx);
+      await this.store.enqueue({ ...post, key: deliveryKey,
+        payload: { kind: 'thread', channel: scope.channel, content: id, classification: 'safe_summary', after: postKey } }, tx);
     });
     // 커밋된 자리만 적는다.
     if (seat) this.log('alert_diagnosis', { ...seat });

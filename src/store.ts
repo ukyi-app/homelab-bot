@@ -29,7 +29,8 @@ export interface Delivery {
     replyTo?: string;
     // owner 호출. 작업 질문, 작업 완료·실패, 변경 미리보기, 변경 실패 넷만 켠다. 게시자는 첫 쪽에서 owner 한 사람만 부른다.
     ownerCall?: true;
-    // kind=thread: 이 owner 메시지에서 스레드를 연다. 없으면 표식 이름의 독립 스레드다('/' 명령·경보).
+    // kind=thread: 이 메시지에서 스레드를 연다. owner의 멘션이거나, after가 가리키는 채널 글이다(게시자가 그 글이 나간 뒤 적는다, openFrom).
+    // fromMessage도 after도 없으면 표식 이름의 독립 스레드다('/' 명령, 채널 글 없이 저장된 경보 행).
     fromMessage?: string;
     // 버튼 한 줄. 여러 쪽으로 나뉘는 글이면 마지막 쪽에만 남는다. id는 discord-protocol BUTTONS 표의 custom_id 모양이어야 한다.
     buttons?: OutboxButton[];
@@ -835,6 +836,14 @@ export class Store {
       [row.id, row.lease_token, reason, count, store.now() + delay]);
       if (previous.pause_reason !== reason) await store.audit('delivery_paused', row.id, { reason });
     });
+  }
+  // after가 가리키는 채널 글의 ID를 스레드 행에 적고 돌려준다. 그 글이 나가지 않았거나 lease를 잃었으면 undefined다.
+  // 보내기 전에 적는다: 만들기의 응답을 잃으면 대조가 이 ID로만 스레드를 찾는다.
+  async openFrom(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<string | undefined> {
+    return (await this.db.query<{ id: string }>(`UPDATE outbox o SET payload=jsonb_set(o.payload,'{fromMessage}',to_jsonb(post.external_id))
+      FROM outbox post WHERE o.id=$1 AND o.lease_token=$2 AND o.state='sending' AND o.payload->>'kind'='thread'
+      AND post.message_key=o.payload->>'after' AND post.page_index=0 AND post.state='sent' AND post.external_id IS NOT NULL
+      RETURNING post.external_id AS id`, [row.id, row.lease_token])).rows[0]?.id;
   }
   async ackNotice(id: string): Promise<void> {
     const event = (await this.db.query<{ actor_id: string; scope: Scope; conversation_id: string;

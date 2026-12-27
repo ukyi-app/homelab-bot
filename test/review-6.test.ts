@@ -137,10 +137,10 @@ test('4314746177 직접 저장·오염된 context·실행 claim·control outbox�
 test('4314746177 경보 groupKey도 owner별 새 세대로 격리', async () => {
   const ingress = new AlertIngress(f.store, f.gate);
   const alert = { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'fixture-fp', labels: { service: service.id, severity: 'warning' } }] };
-  await ingress.receive(alert); await f.publisher.deliver();
+  await ingress.receive(alert); await f.publisher.deliver(); await f.publisher.deliver();
   const first = (await rows('incidents'))[0]!;
   f.policy.owner = 'fixture-next-owner'; f.policy.revision = 'fixture-v2';
-  await ingress.receive(alert); await f.publisher.deliver(); await f.publisher.deliver();
+  await ingress.receive(alert); for (let i = 0; i < 4; i++) await f.publisher.deliver();
   assert.equal((await rows('incidents')).length, 2);
   assert.equal(f.rest.threads.length, 2);
   assert.equal((await rows('conversations')).find(c => c.id === first.conversation_id)!.owner_id, 'fixture-owner');

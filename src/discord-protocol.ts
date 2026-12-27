@@ -151,10 +151,16 @@ export class DiscordProtocol implements DiscordRest {
     return this.api.request(method, path, body);
   }
   async findDelivery(channel: string, marker: string, kind: 'message' | 'thread', from?: string): Promise<{ id: string } | undefined> {
-    // 메시지에서 여는 스레드는 그 메시지에 이미 스레드가 달렸는지(message.thread)로 대조한다. 원문이 지워졌으면 404가 그대로 올라간다.
+    // 메시지에서 여는 스레드는 그 메시지에 이미 스레드가 달렸는지(message.thread)로 대조한다.
     if (kind === 'thread' && from !== undefined) {
-      const message = SourceSchema.parse(await this.api.request('GET', `/channels/${part(channel)}/messages/${part(from)}`));
-      return message.id === from && message.thread ? { id: message.thread.id } : undefined;
+      try {
+        const message = SourceSchema.parse(await this.api.request('GET', `/channels/${part(channel)}/messages/${part(from)}`));
+        return message.id === from && message.thread ? { id: message.thread.id } : undefined;
+      } catch (error) {
+        if (!(error instanceof DiscordRejected) || error.status !== 404) throw error;
+        // 메시지를 지워도 거기서 연 스레드는 남고, 그 ID는 메시지의 ID와 같다. 스레드도 없으면 404가 그대로 올라간다.
+        return (await this.channel(from)).parent_id === channel ? { id: from } : undefined;
+      }
     }
     if (kind === 'thread') {
       const c = await this.channel(channel);

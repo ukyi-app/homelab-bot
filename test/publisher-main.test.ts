@@ -62,6 +62,12 @@ class FakeRest implements DiscordApi {
       this.channels.set(id, { id, type: 11, guild_id: GUILD, parent_id: decodeURIComponent(m[1]!) });
       return { id };
     }
+    // 글에서 연 스레드의 ID는 그 글의 ID다.
+    if (method === 'POST' && (m = path.match(/^\/channels\/([^/]+)\/messages\/([^/]+)\/threads$/))) {
+      const id = decodeURIComponent(m[2]!);
+      this.channels.set(id, { id, type: 11, guild_id: GUILD, parent_id: decodeURIComponent(m[1]!) });
+      return { id };
+    }
     if (method === 'POST' && /^\/channels\/[^/]+\/messages$/.test(path)) return { id: `fixture-message-${++this.next}` };
     if (method === 'GET' && (m = path.match(/^\/channels\/([^/]+)\/messages\?(.*)$/))) {
       return this.history(decodeURIComponent(m[1]!), new URLSearchParams(m[2]).get('after') ?? '0');
@@ -201,7 +207,7 @@ test('T16b 진입점 8081: 경보 수신은 Discord 연결 전에도 저장, 그
   assert.equal((await post('/alerts')).status, 202);
   assert.equal(await count('incidents'), 1);
   const rows = (await database.db.query<{ state: string; idempotency_key: string }>('SELECT state,idempotency_key FROM outbox')).rows;
-  assert.equal(rows.length, 1); assert.equal(rows[0]!.state, 'pending'); assert.match(rows[0]!.idempotency_key, /^incident:/);
+  assert.deepEqual(rows.map(row => [row.state, row.idempotency_key.split(':')[0]]), [['pending', 'incident-post'], ['pending', 'incident']]);
   assert.equal(gw.connections.length, 0); assert.equal(rest.calls.length, 0);
 });
 
@@ -217,14 +223,17 @@ test('경보 스레드 진입점: 켜면 8081로 온 이름만 있는 경보가 
   await ready();
   await post(on);
   const posts = (path: RegExp) => rest.calls.filter(c => c.method === 'POST' && path.test(c.path));
-  await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 1);
+  const inThread = /^\/channels\/fixture-message-\d+\/messages$/;
+  await until(() => posts(inThread).length === 1);
+  const [posted] = posts(new RegExp(`^/channels/${NOTIFY}/messages$`));
+  assert.match((posted!.body as { content: string }).content, /^AdGuardDown 경보가 울렸어요\. \(심각\)\n-# ref:/);
   const [thread] = posts(/\/threads$/);
-  assert.equal(thread!.path, `/channels/${NOTIFY}/threads`);
-  assert.match((thread!.body as { name: string }).name, /^AdGuardDown, 심각 homelab-/);
-  const [summary] = posts(/\/fixture-new-thread-\d+\/messages$/);
+  assert.match(thread!.path, new RegExp(`^/channels/${NOTIFY}/messages/fixture-message-\\d+/threads$`));
+  assert.equal((thread!.body as { name: string }).name, 'AdGuardDown, 심각');
+  const [summary] = posts(inThread);
   assert.match((summary!.body as { content: string }).content, /^AdGuardDown 경보가 울렸어요\. \(심각\)\n-# ref:/);
   gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', { id: '9101', type: 0, channel_id: summary!.path.split('/')[2], guild_id: GUILD, author: { id: OWNER }, content: '봐 줘', mentions: [] });
-  await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 2);
+  await until(() => posts(inThread).length === 2);
   assert.equal((posts(/\/messages$/).at(-1)!.body as { message_reference?: { message_id: string } }).message_reference?.message_id, '9101');
 });
 

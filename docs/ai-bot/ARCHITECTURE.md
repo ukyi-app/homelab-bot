@@ -429,8 +429,18 @@ outbox UUID별 멱등 키에서 24자 nonce와 게시 marker를 만든다. 응�
 스레드 이름을 제한 조회한다. 못 찾았다고 재게시하지 않는다.
 
 **표식·답장·스레드(C07, AC-12).** 일반 문장의 marker는 끝 줄 Discord 작은 글씨 `-# ref:<marker>`(32자)다. 대조(`hasMarker`)는 이 꼬리와 배포 전 꼬리 `[ref:<marker>]`를 모두 찾는다(배포 순간 unknown으로 남은 옛 글). JSON 본문의 marker 필드 규칙은 그대로다. 본문 상한 1900자에 owner 호출 머리(`<@id> `, 최대 24자)와 꼬리를 더해도 2000자 안이다.
-outbox 페이로드(`Delivery.payload`)에 세 칸이 있다. `replyTo`는 답장할 owner 메시지 ID다. `Store.finish`·`Store.fail`이 그 job을 만든 event가 일반 메시지이고 답과 같은 채널에 있을 때만 채운다(명령에는 답할 메시지가 없고, 채널 멘션은 그 메시지에서 스레드를 열었으니 따로 답장하지 않는다). 게시자는 첫 쪽에만 `message_reference{message_id, fail_if_not_exists:false}`와 `replied_user:false`를 건다. 원문이 지워졌으면 Discord가 일반 글로 게시해 답이 막히지 않는다. `ownerCall`은 작업 브리지(질문·완료·실패)와 `change-runtime`(미리보기·실패)만 켠다. 게시자는 첫 쪽 앞에 `<@owner> `를 붙이고 `users: [owner]`만 허용한다. CHANGE 자식 job의 실패 안내는 부모 변경 실패 알림이 부르므로 켜지 않는다. `fromMessage`(kind=thread)는 채널 멘션 메시지 ID다. 게시자는 `POST /channels/{c}/messages/{m}/threads`로 그 메시지에서 스레드를 열고, 제목은 게시 때 events 원문에서 멘션·채널·역할·이모지·시각 표기와 마크업을 빼고 공백을 줄인 앞 40자(비면 "새 대화")다. 원문 제목을 outbox에 두지 않는 것은 outbox 본문 정리가 그 칸을 모르기 때문이다. 응답 유실 뒤에는 `GET /channels/{c}/messages/{m}`의 `thread`가 있으면 그 스레드로 확정하고 다시 만들지 않는다. '/' 명령과 경보는 지금처럼 `homelab-<marker>` 이름의 독립 스레드이고 이름으로 대조한다.
-메시지 스레드 ID 규칙 확인(2026-11-10, https://docs.discord.com/developers/resources/channel "Start Thread from Message"): "The id of the created thread will be the same as the id of the source message, and as such a message can only have a single thread created from it." 같은 문서에 이미 스레드가 있을 때의 오류 코드는 적혀 있지 않아, 대조는 오류 코드가 아니라 메시지의 `thread` 칸(https://docs.discord.com/developers/resources/message, "the thread that was started from this message")으로 한다. 실제 응답 모양과 작은 글씨 표시(`-#`는 개발자 문서에 없고 Discord 앱 마크다운이다)는 S5(C24)에서 본다.
+outbox 페이로드(`Delivery.payload`)에 세 칸이 있다. `replyTo`는 답장할 owner 메시지 ID다. `Store.finish`·`Store.fail`이 그 job을 만든 event가 일반 메시지이고 답과 같은 채널에 있을 때만 채운다(명령에는 답할 메시지가 없고, 채널 멘션은 그 메시지에서 스레드를 열었으니 따로 답장하지 않는다). 게시자는 첫 쪽에만 `message_reference{message_id, fail_if_not_exists:false}`와 `replied_user:false`를 건다. 원문이 지워졌으면 Discord가 일반 글로 게시해 답이 막히지 않는다. `ownerCall`은 작업 브리지(질문·완료·실패)와 `change-runtime`(미리보기·실패)만 켠다. 게시자는 첫 쪽 앞에 `<@owner> `를 붙이고 `users: [owner]`만 허용한다. CHANGE 자식 job의 실패 안내는 부모 변경 실패 알림이 부르므로 켜지 않는다. `fromMessage`(kind=thread)는 채널 멘션 메시지 ID다. 게시자는 `POST /channels/{c}/messages/{m}/threads`로 그 메시지에서 스레드를 열고, 제목은 게시 때 events 원문에서 멘션·채널·역할·이모지·시각 표기와 마크업을 빼고 공백을 줄인 앞 40자(비면 "새 대화")다. 원문 제목을 outbox에 두지 않는 것은 outbox 본문 정리가 그 칸을 모르기 때문이다. 응답 유실 뒤에는 `GET /channels/{c}/messages/{m}`의 `thread`가 있으면 그 스레드로 확정하고 다시 만들지 않는다. 메시지가 지워졌으면(404) 같은 ID의 채널을 읽어 부모 채널까지 맞을 때만 확정한다. '/' 명령은 `homelab-<marker>` 이름의 독립 스레드이고 이름으로 대조한다. 경보는 아래 "경보의 채널 글과 스레드"다.
+메시지 스레드 ID 규칙 확인(2026-11-10, https://docs.discord.com/developers/resources/channel "Start Thread from Message"): "The id of the created thread will be the same as the id of the source message, and as such a message can only have a single thread created from it." 이미 스레드가 있을 때의 오류 코드는 오류 표(https://docs.discord.com/developers/topics/opcodes-and-status-codes)에 160004로 있지만 HTTP 상태는 적혀 있지 않다. 그래서 대조는 오류 코드가 아니라 메시지의 `thread` 칸(https://docs.discord.com/developers/resources/message, "the thread that was started from this message")으로 한다. 실제 응답 모양과 작은 글씨 표시(`-#`는 개발자 문서에 없고 Discord 앱 마크다운이다)는 S5(C24)에서 본다.
+**경보의 채널 글과 스레드.** 새 경보 묶음은 알림 채널에 한 줄을 먼저 올리고 그 글에서 스레드를 연다. 스레드의 ID는 글의 ID와 같아 이름으로 짐작하지 않는다. 스레드 이름은 `KubePodNotReady, 경고, app` 꼴이고 표식, 번호, 시각이 없다. 전체 경보는 스레드의 첫 글에 있다.
+
+- **행 둘:** 수신 한 트랜잭션이 채널 글(`incident-post:<스레드 키>`)과 스레드(`after` 가 그 글)를 함께 넣는다. 스레드는 글이 확정된 뒤에 잡고, 보내기 전에 글의 ID를 `fromMessage` 에 적는다(`Store.openFrom`).
+- **글이 나가지 못하면** 스레드도 `blocked` 로 닫는다. 다음 알림이 둘을 새로 만든다.
+- **만들기가 400이면** 글을 한 번 읽는다. 사람이 먼저 연 스레드라도 있으면 그것을 쓴다. 없으면 거절로 닫고, 읽지 못하면 거절로 닫지 않는다.
+- **글과 스레드가 둘 다 404면** 없다고 단정하지 않고 결과 모름으로 24시간 둔다.
+- **스레드를 끝내 열지 못하면** 채널의 한 줄만 남는다. 풀림은 Discord에 나가지 않고 자동 진단은 버린다. 울림 알림이 올 때마다 채널 글이 하나씩 는다(Alertmanager의 되풀이 간격마다, 묶음이 바뀔 때마다).
+- **옛 행:** `after` 가 없는 경보 스레드 행은 표식 이름으로 열고 찾는다. 설정이 아니라 행의 모양으로 가른다.
+- **`service` 라벨로 고른 경보**도 같은 길이다. 스레드 이름은 "경보"이고 채널 글은 건수 글이다. 이 경보는 `ALERT_THREADS` 와 상관없이 나간다.
+
 대조 중 429는 즉시 루프를 중단하고 전역 다음 대조 시각을 DB에 기록한다. 재기동해도
 최소 1초 또는 retry_after 중 긴 쪽을 기다린다. 기존 unknown의 24시간 기한은 연장하지 않는다.
 HTTP 429의 global 필드를 보존하며 true면 controls.discord_global_after에 더 긴 중지 시각을 기록한다.
@@ -438,7 +448,7 @@ HTTP 429의 global 필드를 보존하며 true면 controls.discord_global_after�
 받은 global 429도 같은 시각을 갱신한다. 대기 때문에 생략한 ACK는 시각을 연장하지 않고 기존 만료 안내를 쓴다.
 이미 시작된 다른 요청을 소급 취소하지는 않는다. 실제 다중 프로세스 경합/Discord 제한 실측은 T16b다.
 외부 생성 ID가 없는 unknown 전달은 별도 **100건/24시간** 한도로 유지하며 초과·만료 시 감사 기록 후 blocked로 닫는다.
-경보 backpressure는 pending/sending만 센다. 서로 다른 groupKey도 공통 alert_admission 행을
+경보 backpressure는 pending/sending만 센다. 채널 글을 기다리는 스레드 행은 세지 않아 경보 하나가 한 자리만 쓴다. 서로 다른 groupKey도 공통 alert_admission 행을
 잠근 뒤 count와 삽입을 한 transaction에서 실행해 동시 경보 수락의 상한 검사를 직렬화한다. unknown 지표 경보 연결은 T16b다. Discord의 exactly-once를 보증하지 않는다.
 경보의 pending/sending/unknown thread는 재사용하고 blocked는 새 수신의 세대 키로 대체한다.
 incidents.delivery_key가 마지막 전달을 추적하므로 thread 생성 전후 모두 차단 뒤 동일 fingerprint를 다시 수락한다.
@@ -1498,7 +1508,7 @@ set = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "<작업 HOME>", LANG = "C
 
 ### 보낸 글을 ref 줄 없이 찾기
 
-Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_LOOKUP=on` 이면 그것으로 못 찾은 글을 다른 두 길로 찾고, 두 길이 `ref:` 와 같은 글을 짚는지 센다. 이 스위치는 글을 바꾸지 않는다. 줄을 빼는 것은 아래 "ref 줄을 달지 않기"다. 코드는 `src/sent-lookup.ts` 다. 스레드는 이름의 표식으로 찾으므로 다루지 않는다.
+Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_LOOKUP=on` 이면 그것으로 못 찾은 글을 다른 두 길로 찾고, 두 길이 `ref:` 와 같은 글을 짚는지 센다. 이 스위치는 글을 바꾸지 않는다. 줄을 빼는 것은 아래 "ref 줄을 달지 않기"다. 코드는 `src/sent-lookup.ts` 다. 스레드는 연 메시지의 ID나 이름의 표식으로 찾으므로 다루지 않는다.
 
 | 경우 | 결과 |
 |---|---|
@@ -1532,7 +1542,7 @@ Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_L
 | 전체가 JSON이고 다시 직렬화하면 글자가 달라지는 쪽(`{ "a": 1 }`, `[1e400]`) | 줄을 다는 봇과 같은 바이트로 보낸다(답은 끝의 줄, 발송함은 `{ref,data}`). 견주는 digest가 다시 직렬화한 글의 것이라, 없으면 다른 글과 digest가 같거나 앞 이미지가 잰 digest와 어긋난다 |
 | 다듬으면 빈 쪽 | 줄을 단다. Discord가 공백을 다듬어 빈 글로 거절하면 뒤 쪽과 마지막 쪽의 버튼까지 나가지 못한다 |
 | 다듬으면 표식으로 읽히는 쪽(끝이 지금 꼬리나 옛 `[ref:…]`, 또는 전체가 `{ref,data}` JSON) | 줄을 단다. 옛 글의 `ref:` 를 그대로 옮긴 답이면, 그 `ref:` 를 찾는 옛 행이 이 글을 자기 글로 확정한다 |
-| 경보와 '/' 스레드의 이름 끝 `homelab-<24자>` | 그대로 둔다. 스레드 만들기에는 nonce가 없어 응답을 잃으면 이름으로만 찾는다 |
+| '/' 스레드와 채널 글 없이 저장된 경보 스레드의 이름에 있는 `homelab-<24자>` | 그대로 둔다. 스레드 만들기에는 nonce가 없어 응답을 잃으면 이름으로만 찾는다 |
 
 - **줄을 다는 예외는 `needsRef` 하나가 정한다:** 두 발송기가 함께 쓰고, 표식은 찾을 때와 같은 함수로 읽는다. 쪽 나누기, 쪽에 적는 digest, 공백뿐인 답의 처리는 줄을 다는 봇과 같다. 공백뿐인 답은 줄만 보이는 글로 나간다.
 - **찾는 차례:** 이 프로세스가 줄 없이 보낸 글은 `ref:` 로 찾는 조회를 건너뛴다. 이미 받은 nonce가 하나로 짚으면 채널을 읽지 않고 그 글로 확정하고, nonce가 없으면 작성자로 찾는다. 확정 직전의 검사는 같다. 그래서 `ref:` 조회의 GET이 거듭 실패하거나 채널이 429로 쉬는 중이어도 nonce로 확정된다. 줄 없이 보냈는지는 지금 설정이 아니라 마지막으로 보낸 바이트로 안다. 줄을 달고 나간 글과, 다시 떠서 기억이 없는 글은 전처럼 `ref:` 로 먼저 찾는다.

@@ -38,6 +38,9 @@ export const ALERT_THREAD_TEXT = Object.freeze({
 });
 export const alertLines = (alerts: readonly NamedAlert[], status: AlertStatus): string =>
   alerts.map(alert => ALERT_THREAD_TEXT.line(alert, status)).join('\n');
+// 스레드를 여는 채널 글. 경보가 여럿이어도 한 줄이다: 쪽이 나뉘면 어느 쪽에서 스레드를 열지 정할 수 없다. 전체는 스레드의 첫 글에 있다.
+export const alertPostLine = (alerts: readonly NamedAlert[], status: AlertStatus): string =>
+  ALERT_THREAD_TEXT.line(alerts[0]!, status) + (alerts.length > 1 ? ` 외 ${alerts.length - 1}건` : '');
 
 // 라벨 묶음에서 글에 실을 경보를 고른다. 같은 이름·심각도·네임스페이스는 하나로 합친다(파드마다 다른 경보도 글은 한 줄이다).
 export function pickNamedAlerts(labels: readonly AlertLabels[], log: Log): { alerts: NamedAlert[]; matched: number } {
@@ -75,11 +78,15 @@ export function alertRecordText(record: AlertRecord): string {
 
 // Discord 스레드 이름의 상한(문자).
 const THREAD_NAME_MAX = 100;
-// 표식 이름을 끝에 남긴다: 결과를 모르는 스레드를 이 꼬리로 찾고(discord-protocol.ts findDelivery), 같은 이름의 다른 스레드와 바이트가 갈린다.
-export function alertThreadName(record: AlertRecord | undefined, markerName: string): string {
+// 이름 없는 경보(service 라벨로 고른 경보)의 스레드 이름. 그 글처럼 경보라는 것만 말하고 라벨은 싣지 않는다.
+export const ALERT_THREAD_FALLBACK = '경보';
+// 채널 글에서 여는 스레드는 그 글의 ID로 찾으므로 이름에 아무것도 붙이지 않는다. markerName은 채널 글 없이 저장된 행에만 준다:
+// 그런 스레드는 결과를 모르면 이 꼬리로 찾는다(discord-protocol.ts findDelivery).
+export function alertThreadName(record: AlertRecord | undefined, markerName?: string): string {
   const first = record?.alerts[0];
-  if (!first) return markerName;
+  if (!first) return markerName ?? ALERT_THREAD_FALLBACK;
   const head = [first.name, SEVERITY[first.severity], ...(first.namespace ? [first.namespace] : [])].join(', ');
+  if (markerName === undefined) return head.slice(0, THREAD_NAME_MAX).trimEnd();
   return `${head.slice(0, THREAD_NAME_MAX - markerName.length - 1)} ${markerName}`;
 }
 

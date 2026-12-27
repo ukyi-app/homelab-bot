@@ -124,12 +124,13 @@ test('R2-05 혼합 경보 그룹은 지원 항목만 게시하고 제외 건수 
   const supported = { fingerprint: 'supported', labels: { service: service.id, severity: 'warning' } };
   const unsupported = { fingerprint: 'unsupported', labels: { service: 'unregistered', severity: 'page' } };
   await ingress.receive({ groupKey: 'mixed', status: 'firing', alerts: [supported, unsupported] });
-  assert.equal((await rows('outbox')).length, 1);
+  assert.equal((await rows('outbox')).length, 2);
   assert.equal((await rows('audit'))[0]!.detail.count, 1);
-  await f.publisher.deliver(); await f.publisher.deliver();
-  assert.ok(f.rest.messages[0]!.body.content.startsWith(ALERT_TEXT.relayed('firing', 1)));
+  await f.publisher.deliver(); await f.publisher.deliver(); await f.publisher.deliver();
+  // 채널 글과 스레드의 첫 글.
+  for (const message of f.rest.messages) assert.ok(message.body.content.startsWith(ALERT_TEXT.relayed('firing', 1)));
   await ingress.receive({ groupKey: 'mixed', status: 'firing', alerts: [supported, { ...unsupported, fingerprint: 'changed' }] });
-  await f.publisher.deliver(); assert.equal(f.rest.messages.length, 1); assert.equal(f.requests.length, 0);
+  await f.publisher.deliver(); assert.equal(f.rest.messages.length, 2); assert.equal(f.requests.length, 0);
 });
 test('R2-06 일시 중지는 변화 때만 감사, 재시작에도 backoff 유지·복구', async () => {
   await enqueue(); f.setPolicyUnavailable(true);
