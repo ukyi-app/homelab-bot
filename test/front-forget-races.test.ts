@@ -193,7 +193,7 @@ async function whileCancelling<T>(end: End, start: () => Promise<T>, outlast = f
     return written;
   }, deadline) }, null, f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
   const cancelled = desk.cancel({ messageId: nextId(), channelId: thread.channel, actorId: f.policy.owner });
-  if (end === 'COMMIT') assert.equal(await cancelled, 'recorded');
+  if (end === 'COMMIT') assert.equal(await cancelled, 'marked');
   else await assert.rejects(cancelled, error => error === undone);
   return { order, result: await work };
 }
