@@ -17,17 +17,21 @@ export const SENT_LOOKUP = Object.freeze({
   entries: 1_000,
   keepMs: 3_600_000,
   // ID를 안 뒤 이만큼 기다렸다가 한 번 센다. nonce가 이미 맞았어도 기다린다: 같은 nonce의 둘째 글이 늦게 올 수 있다.
-  // 그때까지 nonce가 없으면 까닭을 가르고 author로 한 번 찾아본다.
+  // 그때까지 nonce가 없으면 까닭을 가른다. nonce가 왔든 안 왔든 author로도 찾아 견준다.
   waitMs: 60_000,
-  // 그 확인이 쌍둥이나 조회 실패에 막히면 이만큼까지 다시 본다. 쌍둥이는 대개 잠시 보내는 중인 행이라 곧 풀린다.
+  // nonce가 없는 글의 확인이 쌍둥이나 조회 실패에 막히면 이만큼까지 다시 본다. 쌍둥이는 대개 잠시 보내는 중인 행이라 곧 풀린다.
   retryMs: 300_000,
   // 봇의 시계와 Discord의 시계가 어긋날 수 있는 폭. 찾는 범위의 앞뒤에 더한다.
   skewMs: 60_000,
   // author 찾기가 쓰는 GET의 상한(미끄럼 창). 한 번의 찾기는 많아야 OWN_POST_PAGES번이다.
   requests: 30,
+  // 그 가운데 세기만 하는 확인이 쓸 수 있는 몫. 나머지는 늘 결과 모름 글을 메우는 찾기에 남는다.
+  countRequests: 15,
   requestWindowMs: 600_000,
-  // 한 박자에 author로 확인할 글 수. nonce가 온 글은 조회가 없어 세지 않는다.
+  // 한 박자에 author로 확인할 글 수. nonce가 온 글은 거의 모든 글이라 하나씩만 한다:
+  // 종료는 도는 박자가 끝나기를 기다리고, 조회가 몰리면 429가 그 채널의 발송까지 쉬게 한다.
   perStep: 5,
+  confirmedPerStep: 1,
 });
 export const SENT_LOOKUP_TICK_MS = 5_000;
 
@@ -39,7 +43,7 @@ export interface Found { id: string; by: 'nonce' | 'author' }
 type NonceReason = 'restarted' | 'expired' | 'evicted' | 'new_session' | 'offline' | 'timeout' | 'two_messages' | 'other_channel' | 'other_message';
 type Undecided = 'no_digest' | 'early' | 'rival' | 'budget' | 'incomplete' | 'none' | 'many';
 type Verdict = { id: string } | Undecided;
-type AuthorResult = 'unused' | 'unchecked' | 'failed' | 'same' | 'different' | Undecided;
+type AuthorResult = 'unchecked' | 'failed' | 'same' | 'different' | Undecided;
 
 interface Watch { post: Post; id: string; by: 'response' | 'ref'; due: number; until: number }
 // session은 이 프로세스가 그 글을 보내기 시작한 때의 Gateway 세션 번호다. 없으면 이 프로세스가 보낸 기억이 없다.
@@ -102,7 +106,7 @@ export class SentLookup {
   readonly #entries = new Map<string, Entry>();
   readonly #startedAt: number;
   #session = 0;
-  #requests: number[] = [];
+  #requests: { at: number; filling: boolean }[] = [];
   readonly #counts = { requests: 0, posts: new Map<string, number>(), filled: new Map<string, number>(), undecided: new Map<string, number>() };
 
   constructor(private readonly ports: SentLookupPorts) { this.#startedAt = ports.now(); }
@@ -111,7 +115,12 @@ export class SentLookup {
   connected(): void { this.#session++; }
 
   // 전송 바로 앞에서 부른다. 이벤트는 POST 응답보다 먼저 올 수 있다.
-  begin(nonce: string): void { this.#entry(nonce).session = this.#session; }
+  // 기록의 나이도 지금부터 다시 센다: 첫 시도의 나이로 버리면 다시 보낸 글이 응답을 기다리는 사이 이미 받은 이벤트를 잃는다.
+  begin(nonce: string): void {
+    const entry = this.#entry(nonce);
+    entry.session = this.#session;
+    entry.at = this.ports.now();
+  }
 
   // 자기 글의 이벤트. Gateway 이벤트 차례 안에서 부르므로 메모리만 쓴다: DB를 기다리면 뒤 이벤트가 밀린다.
   seen(message: { id: string; channel: string; nonce: unknown }): void {
@@ -129,7 +138,7 @@ export class SentLookup {
     const entry = this.#entry(post.nonce);
     entry.at = now;
     entry.watch = { post, id, by, due, until: due };
-    // 수가 넘치면 Map의 앞에서부터 버리므로 맨 뒤로 옮긴다.
+    // 빈 기록이 없으면 Map의 앞에서부터 버리므로 맨 뒤로 옮긴다.
     this.#entries.delete(post.nonce);
     this.#entries.set(post.nonce, entry);
   }
@@ -172,17 +181,21 @@ export class SentLookup {
     this.ports.log('sent_lookup_filled', { kind: post.kind, by: found.by });
   }
 
-  // 정리 박자. 기한이 된 글을 센다. 기다려도 nonce가 돌아오지 않은 글만 author로 한 번 찾아 정답과 견준다.
+  // 정리 박자. 기한이 된 글을 author로 찾아 정답과 견주고 센다. 결과는 적기만 하고 글의 상태에는 쓰지 않는다.
+  // nonce가 온 글은 미루지 않는다: 세기의 몫이 없거나 채널이 쉬는 중이면 unchecked로 적는다.
   async step(): Promise<void> {
     const now = this.ports.now();
     this.#prune(now);
     const due = [...this.#entries].filter(([, entry]) => entry.watch && entry.watch.due <= now);
     let asked = 0;
+    let confirmed = 0;
     for (const [nonce, entry] of due) {
       const watch = entry.watch;
-      if (!watch || (!entry.seen && asked++ >= SENT_LOOKUP.perStep)) continue;
+      if (!watch) continue;
+      const spent = entry.seen !== undefined && !this.#spare(false);
+      if (!spent && (entry.seen ? confirmed++ >= SENT_LOOKUP.confirmedPerStep : asked++ >= SENT_LOOKUP.perStep)) continue;
       const reason = this.#missing(entry);
-      const author = entry.seen ? 'unchecked' : await this.#check(watch);
+      const author = spent ? 'unchecked' : await this.#check(watch, !entry.seen);
       // 찾는 사이 상한에 밀려 이미 적혔거나 ID를 새로 받았다.
       if (entry.watch !== watch) continue;
       if (author === 'later' && !entry.seen) { watch.due = this.ports.now() + SENT_LOOKUP.waitMs; continue; }
@@ -199,7 +212,7 @@ export class SentLookup {
       for (const [nonce, entry] of [...this.#entries]) {
         const watch = entry.watch;
         if (!watch) continue;
-        const author = over || entry.seen ? 'unchecked' : await Promise.race([this.#check(watch), cut]);
+        const author = over || entry.seen ? 'unchecked' : await Promise.race([this.#check(watch, true), cut]);
         if (entry.watch === watch) this.#settle(nonce, entry, 'restarted', author === 'later' ? 'unchecked' : author);
       }
     } finally { clearTimeout(timer); }
@@ -214,10 +227,16 @@ export class SentLookup {
   #entry(nonce: string): Entry {
     let entry = this.#entries.get(nonce);
     if (!entry) {
+      // 새 기록도 아직 비어 있어, 넣은 뒤에 고르면 그것이 버려질 수 있다.
+      if (this.#entries.size >= SENT_LOOKUP.entries) this.#evict();
       this.#entries.set(nonce, entry = { at: this.ports.now() });
-      if (this.#entries.size > SENT_LOOKUP.entries) this.#drop(this.#entries.entries().next().value!, 'evicted');
     }
     return entry;
+  }
+  // 이벤트를 받은 기록을 버리면 뒤에 온 둘째 글이 첫 글로 보여 어긋남을 일치로 센다. 그래서 이벤트도 ID도 없는 기록부터 버린다.
+  #evict(): void {
+    const rows = [...this.#entries];
+    this.#drop(rows.find(([, entry]) => !entry.seen && !entry.watch) ?? rows[0]!, 'evicted');
   }
   #prune(now: number): void {
     for (const row of this.#entries) if (now - row[1].at >= SENT_LOOKUP.keepMs) this.#drop(row, this.#missing(row[1]));
@@ -230,8 +249,8 @@ export class SentLookup {
     if (entry.session !== this.#session) return 'new_session';
     return this.ports.online() ? 'timeout' : 'offline';
   }
-  // 기록을 버리고, ID를 아는 글이면 한 번 센다. missing과 found는 nonce가 오지 않은 글에만 쓴다.
-  #settle(nonce: string, entry: Entry, missing: NonceReason, found: AuthorResult): void {
+  // 기록을 버리고, ID를 아는 글이면 한 번 센다. missing은 nonce가 오지 않은 글에만 쓴다.
+  #settle(nonce: string, entry: Entry, missing: NonceReason, author: AuthorResult): void {
     const { seen, watch } = entry;
     this.#entries.delete(nonce);
     delete entry.watch;
@@ -239,7 +258,6 @@ export class SentLookup {
     const { post: { kind, channel }, id, by } = watch;
     const reason = (seen ? conflict(seen, id, channel) : missing) ?? 'none';
     const result = !seen ? 'missing' : reason === 'none' ? 'same' : 'different';
-    const author = seen ? 'unused' : found;
     bump(this.#counts.posts, `kind="${kind}",by="${by}",nonce="${result}",reason="${reason}",author="${author}"`);
     this.ports.log('sent_lookup_post', { kind, by, nonce: result, reason, author });
   }
@@ -248,17 +266,18 @@ export class SentLookup {
     if (reason !== 'early') this.ports.log('sent_lookup_undecided', { kind: post.kind, reason });
   }
 
-  async #check(watch: Watch): Promise<AuthorResult | 'later'> {
+  // again: 쌍둥이나 조회 실패에 막히면 나중에 다시 본다. 아니면 막힌 결과를 그대로 돌려준다.
+  async #check(watch: Watch, again: boolean): Promise<AuthorResult | 'later'> {
     const { post } = watch;
     try {
       if (await this.ports.store.discordPauseUntil(post.channel) > this.ports.now()) return 'later';
       const verdict = await this.#author(post, await this.#target(this.ports.db, post.ref), watch.until, false);
       if (typeof verdict !== 'string') return verdict.id === watch.id ? 'same' : 'different';
-      return verdict === 'budget' || (verdict === 'rival' && this.#again(watch)) ? 'later' : verdict;
+      return verdict === 'budget' || (verdict === 'rival' && again && this.#again(watch)) ? 'later' : verdict;
     } catch (error) {
       if (error instanceof RateLimited) { await this.ports.store.recordRateLimit(error, post.channel).catch(() => {}); return 'later'; }
       this.ports.log('sent_lookup_failed', errorInfo(error));
-      return this.#again(watch) ? 'later' : 'failed';
+      return again && this.#again(watch) ? 'later' : 'failed';
     }
   }
   #again(watch: Watch): boolean { return this.ports.now() < watch.until + SENT_LOOKUP.retryMs; }
@@ -271,7 +290,7 @@ export class SentLookup {
     const discord = this.ports.discord();
     if (!discord) return 'budget';
     let refused = false;
-    const { complete, posts } = await discord.ownPosts(target.channel, startOf(target), idAt(until), () => { const ok = this.#take(); refused ||= !ok; return ok; });
+    const { complete, posts } = await discord.ownPosts(target.channel, startOf(target), idAt(until), () => { const ok = this.#take(filling); refused ||= !ok; return ok; });
     if (!complete) return refused ? 'budget' : 'incomplete';
     const matched = posts.filter(one => {
       const texts = bodies(one.content);
@@ -283,11 +302,14 @@ export class SentLookup {
     const left = matched.filter(one => !taken.has(one.id));
     return left.length === 1 ? { id: left[0]!.id } : left.length ? 'many' : 'none';
   }
-  #take(): boolean {
+  #spare(filling: boolean): boolean {
     const now = this.ports.now();
-    this.#requests = this.#requests.filter(at => now - at < SENT_LOOKUP.requestWindowMs);
-    if (this.#requests.length >= SENT_LOOKUP.requests) return false;
-    this.#requests.push(now);
+    this.#requests = this.#requests.filter(({ at }) => now - at < SENT_LOOKUP.requestWindowMs);
+    return this.#requests.length < SENT_LOOKUP.requests && (filling || this.#requests.filter(one => !one.filling).length < SENT_LOOKUP.countRequests);
+  }
+  #take(filling: boolean): boolean {
+    if (!this.#spare(filling)) return false;
+    this.#requests.push({ at: this.ports.now(), filling });
     this.#counts.requests++;
     return true;
   }
