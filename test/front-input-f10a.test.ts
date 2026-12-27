@@ -27,7 +27,9 @@ import { INPUT_SEND_MARGIN_MS, InputFollower, syncExecutionGeneration } from '..
 import type { InputChannel } from '../src/olive-link-input.js';
 import { startPublisher } from '../src/main.js';
 import type { LinkTimers } from '../src/olive-link.js';
+import { receivedMark } from '../src/front-reactions.js';
 import { fixture, localDatabase, thread } from './helpers.js';
+import { Trace, boot as bootLive } from './t20-harness.js';
 import { publisherConfig } from './t20-harness.js';
 
 // O08 F10a 현관 말 → 감독 접수: 이관 033의 제약, B-F05 바이트·digest, 말 입구의 입력·취소 갈래와 조건, 링크의 싣기·조회·확정(수신 루프 밖),
@@ -206,14 +208,16 @@ test('입력 조건: 링크 인사·보관소 준비·보관소 설정·원장 �
     assert.deepEqual(await h.rows(), [], name);
     await h.d.close();
   }
-  // 넷이 맞으면 배정하고 받았다는 고정 안내다. outbox에 원문은 없다.
+  // 넷이 맞으면 배정하고 글 없이 반응할 말로만 적는다. 원문은 어디에도 적지 않는다.
   const h = await intake();
   assert.equal((await h.front.receive(say('배포 하나 봐 줘'))).outcome, 'submitted');
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted]);
+  assert.deepEqual(await h.outbox(), []);
   assert.equal(h.store!.state.puts.length, 1);
   assert.equal((await h.rows()).length, 1);
   assert.equal(h.link.kicks, 1);
-  assert.doesNotMatch(JSON.stringify((await h.d.db.query('SELECT payload FROM outbox')).rows), /배포 하나/);
+  const marks = (await h.d.db.query("SELECT key, value FROM controls WHERE key LIKE 'front-reaction:%'")).rows;
+  assert.equal(marks.length, 1);
+  assert.doesNotMatch(JSON.stringify(marks), /배포 하나/);
   // 정지가 풀린 세대면 본문의 정지 세대는 그 세대다.
   const r = await intake();
   await r.stop('stop_prepared', 2); await r.stop('stopped', 2); await r.stop('release_prepared', 2); await r.stop('released', 2);
@@ -284,7 +288,7 @@ test('같은 메시지: 다시 오면 같은 job_id·참조·digest·만료를 �
   assert.deepEqual(await openInputs(h.d.db), first);
   assert.equal(h.store!.state.puts.length, 1);
   assert.deepEqual(h.store!.state.forgets, []);
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted]);
+  assert.deepEqual(await h.outbox(), []);
 });
 
 test('보관소 실패: put이 실패하면 받을 수 없음 안내, 행 0, 경보 기록이고 다음 확인 전까지 입력 갈래가 닫힌다', async () => {
@@ -324,7 +328,7 @@ test('행 넣기 예외: 커밋된 뒤의 예외면 원문을 남기고, 행이 
     const { db: real } = await db();
     let thrown = false;
     const faulty = { query: (async (sql: string, params?: unknown[]) => {
-      if (sql.startsWith('INSERT INTO front_input_jobs')) {
+      if (sql.includes('INSERT INTO front_input_jobs')) {
         // 커밋 응답 전에 연결이 끊긴 것처럼: 서버에서는 들어갔을 수도(after·reread), 아닐 수도(before) 있다.
         if (mode !== 'before') await real.query(sql, params);
         thrown = true;
@@ -376,7 +380,7 @@ test('취소: 인용 밖 "아니"만 같은 대화·같은 사람의 마지막 �
   assert.deepEqual(elsewhere.outcome === 'cancel' && elsewhere.result, 'none');
   // 정지 중의 새 부탁은 지금의 정지 안내다.
   await h.front.receive(say('넷째 부탁'));
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted, FRONT_TEXT.accepted, FRONT_TEXT.accepted, FRONT_TEXT.cancelled, FRONT_TEXT.cancelled,
+  assert.deepEqual(await h.outbox(), [FRONT_TEXT.cancelled, FRONT_TEXT.cancelled,
     FRONT_TEXT.nothingToCancel, FRONT_TEXT.stopped]);
   // 관리 요청 거절이 취소보다 먼저다.
   assert.equal((await h.front.receive(say('비상 정지 걸어'))).outcome, 'admin_refused');
@@ -714,7 +718,7 @@ test('꺼짐(env 없음·명시적 off) 게시 서버: 보관소 열기·보관�
     assert.deepEqual(s.calls, { open: 0, timers: 0, connect: 0, readFile: 0 }, JSON.stringify(off));
     assert.deepEqual([store.state.puts.length, store.state.purges, store.state.forgets.length, store.state.closed], [0, 0, 0, 0]);
     assert.equal(logs.filter(l => l.event.startsWith('front_raw') || l.event.startsWith('front_input')).length, 0);
-    assert.doesNotMatch(metrics, /front_input|front_raw|source_fetch|source_unanswered/);
+    assert.doesNotMatch(metrics, /front_input|front_raw|front_ack|front_reaction|source_fetch|source_unanswered/);
   }
   // 켜짐 대조군: 같은 주입 자리로 보관소를 한 번 열고, 첫 정리를 돌고, 접수대 타이머를 건다.
   const { makePki, FRONT_DOOR_NS } = await import('./olive-link-certs.js');
@@ -734,8 +738,42 @@ test('꺼짐(env 없음·명시적 off) 게시 서버: 보관소 열기·보관�
   assert.equal(store.state.closed, 1);
   assert.deepEqual(logs.find(l => l.event === 'front_raw')?.fields, { mode: 'configured' });
   assert.match(metrics, /homelab_bot_front_input_ready 1/);
+  assert.match(metrics, /homelab_bot_front_ack_fallback_total\{reason="forbidden"\} 0\n/);
   // 원문 조회 응답기도 켜짐에서만 조립된다(지표가 그 근거).
   assert.match(metrics, /homelab_bot_olive_link_source_fetch_total\{result="chunk"\} 0\n/);
+});
+
+test('켜짐 진입점: 반응 요청이 401을 받아도 답 발송과 수신의 전송은 멈추지 않아 접수 글이 나간다', async () => {
+  const { makePki, FRONT_DOOR_NS } = await import('./olive-link-certs.js');
+  const pki = makePki();
+  const leaf = pki.frontDoor();
+  const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem,
+    '/v/sign': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    '/v/sup': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+  const { oliveLink } = loadPublisherConfig({ ...BASE_ENV, ...ON_ENV, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
+  const d = await db();
+  for (const messageId of ['8201', '8202']) {
+    await insertInput(d.db, { messageId, scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: Date.now(),
+      stopGeneration: 0, mark: receivedMark({ id: messageId, channel: chat.channel }, Date.now()) }, Date.now());
+  }
+  const reactions: string[] = [];
+  const posts: string[] = [];
+  const send: typeof fetch = async (url, init) => {
+    const path = String(url).replace('https://discord.com/api/v10', '');
+    if (path.startsWith('http')) throw new Error('fixture_offline');
+    if (path.includes('/reactions/')) { reactions.push(`${init!.method} ${path}`); return new Response(null, { status: 401 }); }
+    if (init!.method === 'POST') {
+      const { content, message_reference } = JSON.parse(init!.body as string) as { content: string; message_reference?: { message_id: string } };
+      posts.push(`${content.split('\n')[0]} -> ${message_reference?.message_id}`);
+      return Response.json({ id: `90000000000000000${posts.length}` });
+    }
+    return Response.json([]);
+  };
+  const live = await bootLive(d.db, publisherConfig({ oliveLink }), new Trace(), { discord: undefined, send,
+    oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } });
+  try { await waitFor(() => posts.length === 2); } finally { await live.close(); }
+  assert.deepEqual(posts.sort(), ['8201', '8202'].map(id => `${FRONT_TEXT.accepted} -> ${id}`));
+  assert.equal(reactions.length, 1);
 });
 
 test('꺼짐 말 입구: 접수대가 없으면 "아니"와 새 부탁 모두 지금의 고정 안내이고 outbox 행이 바이트까지 같다(시각·ID 고정)', async () => {
@@ -754,6 +792,7 @@ test('꺼짐 말 입구: 접수대가 없으면 "아니"와 새 부탁 모두 �
   assert.deepEqual(rows, ['8101', '8102', '8103'].map(expected));
   assert.deepEqual((await d.db.query('SELECT * FROM front_input_jobs')).rows, []);
   assert.deepEqual((await d.db.query('SELECT * FROM front_input_cancels')).rows, []);
+  assert.deepEqual((await d.db.query("SELECT key FROM controls WHERE key LIKE 'front-reaction:%'")).rows, []);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다.

@@ -427,7 +427,7 @@ export class FrontApprovals {
 // 카드에 대한 말이 아니라고 보고 보통 말로 넘긴 글의 기록.
 const PLAIN = 'plain';
 // 이 메시지를 처음에 어떻게 다뤘는가. 처음이면 null이다. 카드의 판정과 그 답 글은 함께 커밋되므로 한 문장으로 읽고 판정을 앞세운다: 나눠 읽으면 답 글만 보고
-// 보통 말로 잘못 안다. 스위치가 꺼져 있을 때 받은 글은 판정 행이 없어 답 글(front:<ID>)로, 답을 넣기 전에 끊긴 것은 입력과 취소의 행으로 안다.
+// 보통 말로 잘못 안다. 스위치가 꺼져 있을 때 받은 글은 판정 행이 없어 답 글(front:<ID>)로, 글 없이 반응만 다는 접수와 답을 넣기 전에 끊긴 것은 입력과 취소의 행으로 안다.
 async function handledAs(db: Db, messageId: string): Promise<string | null> {
   return (await db.query<{ result: string | null }>("SELECT COALESCE((SELECT result FROM front_approval_words WHERE message_id = $1), CASE WHEN EXISTS (SELECT 1 FROM outbox WHERE idempotency_key = 'front:' || $1::text)"
     + ` OR EXISTS (SELECT 1 FROM front_input_jobs WHERE message_id = $1) OR EXISTS (SELECT 1 FROM front_input_cancels WHERE message_id = $1) THEN '${PLAIN}' END) AS result`, [messageId])).rows[0]?.result ?? null;

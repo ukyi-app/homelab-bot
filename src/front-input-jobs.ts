@@ -124,11 +124,14 @@ export async function inputByMessage(db: Db, messageId: string): Promise<InputJo
   return all(rows, inputOf)?.[0] ?? null;
 }
 
+// controls에 함께 넣을 행 하나.
+export interface ControlRow { key: string; value: object }
 // 입력 하나를 배정한다. 같은 메시지 행이 이미 있으면 쓰지 않고 false다(두 처리가 겹쳐도 하나). 부른 쪽은 다시 읽어 실제 행을 쓴다.
 // now는 말을 실제로 받은 때다(created_at). receivedAt은 붙인 앞말에 맞춰 그보다 이를 수 있다.
-// context는 이 입력의 원문에 사본으로 든 앞 입력들이다(035). 입력 행과 한 문장이라 둘 다 커밋되거나 둘 다 없다.
+// context는 이 입력의 원문에 사본으로 든 앞 입력들이다(035). mark는 접수를 알릴 반응 행이다(front-reactions.ts).
+// 둘 다 입력 행과 한 문장이라 함께 커밋되거나 함께 없고, 이미 배정한 메시지에는 쓰지 않는다.
 export async function insertInput(db: Db, spec: { messageId: string; scope: Scope; actorId: string; sourceRef: string; sourceDigest: string;
-  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[]; source?: InputSource }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[]; source?: InputSource; mark?: ControlRow }, now: number, jobId: string = randomUUID()): Promise<boolean> {
   const source = spec.source ?? 'admin';
   const expiresAt = spec.receivedAt + INPUT_RETENTION_MS;
   const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, source, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
@@ -138,12 +141,17 @@ export async function insertInput(db: Db, spec: { messageId: string; scope: Scop
   const params: unknown[] = [jobId, spec.messageId, spec.scope.channel, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
     requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind, source];
   const context = spec.context ?? [];
-  const rows = (await (context.length
-    ? db.query(`WITH ins AS (${insert}), ctx AS (INSERT INTO front_input_context(input_job_id, from_input_job_id, with_reply)`
-      + ' SELECT ins.job_id, origin.job_id, origin.with_reply FROM ins, unnest($16::text[], $17::boolean[]) AS origin(job_id, with_reply))'
-      + ' SELECT job_id FROM ins', [...params, context.map(origin => origin.inputJobId), context.map(origin => origin.withReply)])
-    : db.query(insert, params))).rows;
-  return rows.length === 1;
+  const parts = [`ins AS (${insert})`];
+  if (context.length) {
+    const at = params.push(context.map(origin => origin.inputJobId), context.map(origin => origin.withReply));
+    parts.push('ctx AS (INSERT INTO front_input_context(input_job_id, from_input_job_id, with_reply)'
+      + ` SELECT ins.job_id, origin.job_id, origin.with_reply FROM ins, unnest($${at - 1}::text[], $${at}::boolean[]) AS origin(job_id, with_reply))`);
+  }
+  if (spec.mark) {
+    const at = params.push(spec.mark.key, JSON.stringify(spec.mark.value));
+    parts.push(`mark AS (INSERT INTO controls(key, value) SELECT $${at - 1}::text, $${at}::jsonb FROM ins ON CONFLICT DO NOTHING)`);
+  }
+  return (await db.query(`WITH ${parts.join(', ')} SELECT job_id FROM ins`, params)).rows.length === 1;
 }
 
 // 링크가 아직 확정하지 않은 행. 만든 차례대로다(취소는 그 입력 뒤에 만들어진다). 꼴이 틀린 행이 있으면 null.

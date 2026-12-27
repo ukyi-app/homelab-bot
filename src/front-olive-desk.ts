@@ -7,6 +7,7 @@ import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
 import type { InputJob, InputSource } from './front-input-jobs.js';
 import { FrontRawBytesError, frontRawRequest } from './front-raw-bytes.js';
+import { receivedMark } from './front-reactions.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
@@ -144,7 +145,9 @@ export class FrontOliveDesk {
     try {
       inserted = await insertInput(this.db, { messageId: message.messageId, scope: message.scope, actorId: message.actorId,
         sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration, source: message.source,
-        context: kept.flatMap(piece => piece.from ?? []) }, arrivedAt);
+        context: kept.flatMap(piece => piece.from ?? []),
+        // 접수를 반응으로 알리는 것은 관리자의 말뿐이다. 스스로 맡긴 진단에는 반응할 말이 없다.
+        ...((message.source ?? 'admin') === 'admin' ? { mark: receivedMark({ id: message.messageId, channel: message.scope.channel }, arrivedAt) } : {}) }, arrivedAt);
     } catch (error) {
       // 질의가 던져도 서버에서는 커밋됐을 수 있다(커밋 응답 전에 연결이 끊김). 다시 읽어 이 참조를 쓰는 행이 없다고 확인될 때만 잊는다.
       // 다시 읽지 못하면 잊지 않는다: 행이 가리키는 원문을 지우면 그 입력은 끝까지 원문 없이 남고, 행 없는 원문은 168시간 만료에 정리된다.

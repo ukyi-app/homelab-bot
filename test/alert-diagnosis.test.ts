@@ -120,7 +120,7 @@ test('심각 경보가 울리면 그 경보 글에 달릴 감독 입력 하나�
   const job = (await inputByMessage(h.db, post!.id))!;
   assert.equal(parseInputSubmit(inputBody(job)).source, 'alert');
   assert.deepEqual([job.guildId, job.parentId, job.scopeKind], ['fixture-guild', NOTIFY, 'thread']);
-  // 스레드에는 경보 글뿐이다. "부탁을 받았어요" 같은 안내는 관리자의 말에만 단다.
+  // 스레드에는 경보 글뿐이다. 접수의 표시(반응이나 대신하는 글)는 관리자의 말에만 단다.
   assert.deepEqual(h.lines(), ['AdGuardDown 경보가 울렸어요. (심각, 네임스페이스 dns)']);
   assert.deepEqual(await h.seats(), [{ korea_day: koreaDay(START), seq: 1, state: 'submitted', reason: null }]);
 });
