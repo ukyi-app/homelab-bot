@@ -9,6 +9,7 @@ import { MemoryService } from '../src/memory.js';
 import type { DeletionEntry, DeletionLedger } from '../src/memory.js';
 import { MemoryCommands } from '../src/memory-commands.js';
 import { MockDiscord, event, fixture } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 기억 명령(B4)을 실제 PostgreSQL 다중 연결에서 본다. PGlite는 transaction을 직렬화해 동시 도착을 만들 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다.
@@ -28,7 +29,6 @@ class ReplyDiscord extends MockDiscord {
     this.replies.push({ id: e.id, content });
   }
 }
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function setup() {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
   const name = `t20b4_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
@@ -43,12 +43,7 @@ async function setup() {
   const ingress = new DiscordIngress(f.store, f.gate, rest, true, undefined, () => {}, new MemoryCommands(memory, () => 'ready', () => false, f.now));
   return { db, f, rest, ingress, close: async () => {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

@@ -1,0 +1,53 @@
+# 실제 PostgreSQL이 드는 시험만 돌린다. 연결이 하나인 PGlite로는 경합과 잠금을 볼 수 없고, build의 test 단계에는 서버가 없어
+# 이 시험들을 건너뛴다. 하나라도 건너뛰면 실패로 끝내는 판정은 tools/pg-tests.mjs에 있다.
+# build와 갈라 둔 까닭: Dockerfile 단계에 서버를 넣으면 main push의 빌드도 그만큼 늦어진다.
+name: postgres
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: postgres-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    # tools/pg-tests.mjs의 전체 시한보다 길어야 한다.
+    timeout-minutes: 20
+    env:
+      # 주 판은 운영 DB(homelab의 CNPG)와 같은 18이다. Renovate가 없어 사람이 올린다.
+      POSTGRES_IMAGE: docker.io/library/postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 시험 이미지(Dockerfile source 단계)
+        run: docker build --platform linux/amd64 --target source --tag bot-source .
+
+      - name: PostgreSQL 띄우기
+        # 서버와 시험은 망 없이 소켓 볼륨으로만 만난다. 시험 데이터는 버리므로 메모리에 두고 fsync를 끈다.
+        run: |
+          docker run --detach --name postgres --network none \
+            --volume pg-socket:/var/run/postgresql --tmpfs /var/lib/postgresql \
+            --env POSTGRES_HOST_AUTH_METHOD=trust \
+            "$POSTGRES_IMAGE" -c max_connections=300 -c fsync=off
+          # 이미지는 초기화하는 동안 소켓만 여는 임시 서버를 띄웠다 내린다. TCP로 물어야 진짜 서버가 뜬 때를 안다.
+          for _ in $(seq 60); do
+            if docker exec postgres pg_isready --quiet --host 127.0.0.1 --username postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs postgres
+          echo "::error::PostgreSQL이 60초 안에 뜨지 않았다"
+          exit 1
+
+      - name: 실제 PostgreSQL 시험
+        run: |
+          docker run --rm --init --network none \
+            --volume pg-socket:/var/run/postgresql \
+            --env HOMELAB_TEST_PG_SOCKET=/var/run/postgresql \
+            bot-source node tools/pg-tests.mjs
+
+      - name: PostgreSQL 기록
+        if: failure()
+        run: docker logs --tail 200 postgres

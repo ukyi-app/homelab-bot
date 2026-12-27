@@ -18,8 +18,11 @@ USER node
 COPY --chown=node:node package.json package-lock.json .npmrc ./
 RUN npm ci
 
-FROM deps AS test
+# 저장소 파일까지 담은 단계. 실제 PostgreSQL 시험(.github/workflows/postgres.yaml)이 이 단계로 컨테이너를 띄운다.
+FROM deps AS source
 COPY --chown=node:node . .
+
+FROM source AS test
 RUN npm run check && npm test
 
 FROM deps AS runtime

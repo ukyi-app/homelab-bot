@@ -177,7 +177,7 @@ test('4316750325 /retry도 scheduler 잠금 아래 queued 상한을 지키고 �
 // PGlite는 연결이 하나라 행 잠금 대기(교착)를 재현할 수 없다. 트랜잭션마다 잠금을 잡는 문장의 순서를 기록해
 // 제어 경로(대화 행 FOR UPDATE → 스케줄러 행)와 같은지 본다. jobs·outbox 삽입은 conversation_id 외래 키 검사로
 // 대화 행 KEY SHARE를 잡고 이것은 제어 경로가 먼저 잡은 FOR UPDATE와 충돌하므로 대화 행에 닿는 문장으로 센다.
-// 실제 다중 연결 재현은 test/review-9-pg.test.ts다(HOMELAB_TEST_PG_SOCKET).
+// 실제 다중 연결 재현은 test/review-9-pg.test.ts다.
 function lockLog(db: Database) {
   const transactions: string[][] = [];
   const kind = (sql: string) => /FROM controls WHERE key='scheduler' FOR UPDATE/.test(sql) ? 'scheduler'

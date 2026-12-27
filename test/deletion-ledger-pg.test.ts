@@ -12,6 +12,7 @@ import { MemoryService } from '../src/memory.js';
 import type { DocumentSource } from '../src/memory.js';
 import { fixture, thread } from './helpers.js';
 import { initLedger } from './ledger-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 원장의 배타 소유권(세션 advisory lock)과 세대 묶음을 실제 PostgreSQL로 본다. PGlite는 연결이 하나라 배타를 만들 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. 실행 방법은 VERIFICATION T20 절에 있다.
@@ -47,12 +48,7 @@ async function setup() {
   return { name, pool, db, make, lockHolders, close: async () => {
     for (const ledger of ledgers.splice(0)) await ledger.close().catch(() => {});
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin!.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin!, name);
   } };
 }
 async function ledgerDir(prefix: string, generation?: string) {

@@ -5,11 +5,11 @@ import pg from 'pg';
 import { Postgres, migrate } from '../src/database.js';
 import { typingStart } from '../src/typing.js';
 import { event, fixture } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL: 입력 중 힌트가 job 행 잠금을 오래 기다리지 않고 짧은 기한 안에 버려지는지 본다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
 const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 test('TYP-PG-01 실제 PostgreSQL: job 행이 잠겨 있으면 1.5초 안에 힌트를 버리고 작업은 그대로, 풀리면 다시 미룸', { skip }, async () => {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
@@ -41,12 +41,7 @@ test('TYP-PG-01 실제 PostgreSQL: job 행이 잠겨 있으면 1.5초 안에 힌
     assert.equal(await typingStart(f.store, f.gate, hint, log), 1);
   } finally {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

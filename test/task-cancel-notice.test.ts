@@ -9,6 +9,7 @@ import { taskQuestionId } from '../src/task-contracts.js';
 import { event, fixture, localDatabase } from './helpers.js';
 import { allRows, codexSession, control, conversationId, hang, jobs, lane, reply, task, until } from './task-lane-fixture.js';
 import type { Fixture } from './task-lane-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 작업이 cancelled로 확정되면 그 스레드에 안내가 한 번 간다. 안내는 상태를 바꾸는 트랜잭션에서 outbox에 들어간다.
 let database: Awaited<ReturnType<typeof localDatabase>>;
@@ -244,12 +245,7 @@ test('실제 PostgreSQL: 취소 확정과 제어·접수가 겹쳐도 교착 없
     }
   } finally {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

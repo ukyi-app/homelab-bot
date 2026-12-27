@@ -38,6 +38,7 @@ import { commitRelease, commitStop, intakeOpen, prepareRelease, prepareStop, rea
 import { Store } from '../src/store.js';
 import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F10b-2b 감독 답 글 발송: B-F04 엄격 해석, 다시 받기(candidate_fetch)·조립, 사전 관문·마지막 관문(admit), 쪽 나누기·쪽 수 상한·쪽 지문,
 // 결과 모름 대조와 정리 박자, 429 되돌림, 물러남·조회 예산·Discord 일시정지, D-236(글자가 DB·매개변수·기록에 0), 링크 루프백, 정적 간선.
@@ -1383,7 +1384,7 @@ async function withRealPg(run: (database: Database) => Promise<void>): Promise<v
     await run(database);
   } finally {
     await pool?.end().catch(() => {});
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 }

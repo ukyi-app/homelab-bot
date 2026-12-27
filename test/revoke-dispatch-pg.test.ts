@@ -9,13 +9,14 @@ import type { Scope } from '../src/contracts.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { Store } from '../src/store.js';
 import { event, fixture, thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // T26(A02) 실제 PostgreSQL 두 연결 경합. 게시자는 한 연결에서 멈춰 있고, 그동안 수신이 다른 연결에서 /revoke를 끝까지 커밋한다.
-// 기준점은 dispatchDelivery의 UPDATE 한 문장이다. 그 전에 커밋된 철회는 REST 0, 그 뒤의 철회는 이미 시작한 발송을 막지 못한다.
+// 기준점은 dispatchDelivery의 UPDATE 한 문장이다. 그 전에 커밋된 철회는 REST 0이다. 그 뒤라도 보내기 직전의 재인가(sendOutbound의 revision)보다
+// 먼저 커밋되면 REST 0이고, 재인가를 지난 뒤의 철회는 이미 시작한 발송을 막지 못한다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
 const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const chat: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null };
 const notifications: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-notifications', parent: null };
 
@@ -69,12 +70,7 @@ async function setup() {
   };
   return { db, pool, f, kinds, publisherOn, state, revoke, close: async () => {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }
@@ -120,11 +116,27 @@ test('C32 실제 PostgreSQL: 인가 뒤 다른 연결의 관리 기능 차단이
   } finally { await close(); }
 });
 
-test('T26 실제 PostgreSQL 한계: dispatch가 먼저면 보낸 뒤 철회돼도 되돌리지 못하고 confirm이 unknown으로 남긴다', { skip }, async () => {
+test('실제 PostgreSQL: dispatch 뒤라도 보내기 직전의 재인가보다 먼저 커밋된 철회면 REST 0, blocked', { skip }, async () => {
   const { db, f, kinds, publisherOn, state, revoke, close } = await setup();
   try {
     await kinds.message();
     const held = pausing(db, sql => /^WITH gate AS/.test(sql));
+    const delivering = publisherOn(held.db).deliver();
+    await held.paused;
+    await revoke('revoke-before-reauthorize');
+    held.release();
+    await delivering;
+    assert.equal(f.rest.messages.length, 0);
+    assert.equal(await state(), 'blocked');
+  } finally { await close(); }
+});
+
+test('T26 실제 PostgreSQL 한계: 보내기 직전의 재인가가 먼저면 보낸 뒤 철회돼도 되돌리지 못하고 confirm이 unknown으로 남긴다', { skip }, async () => {
+  const { db, f, kinds, publisherOn, state, revoke, close } = await setup();
+  try {
+    await kinds.message();
+    // 발송함 대조가 전송 전의 마지막 질의다. 재인가는 그 앞에서 끝났다.
+    const held = pausing(db, sql => /^UPDATE outbox o SET sent_digest=/.test(sql));
     const delivering = publisherOn(held.db).deliver();
     await held.paused;
     await revoke('revoke-after-dispatch');

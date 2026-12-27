@@ -196,4 +196,7 @@ sandbox 작업자는 모델만 실행한다. 대화와 리뷰는 실행 자리 �
 npm ci
 npm run check
 npm test
+HOMELAB_TEST_PG_SOCKET=<유닉스 소켓 디렉터리> node tools/pg-tests.mjs
 ```
+
+`npm test` 는 PostgreSQL 없이 돌고, 실제 PostgreSQL이 드는 시험은 건너뛴다. `tools/pg-tests.mjs` 는 그 시험들이 든 파일만 돌리고, 하나라도 건너뛰거나 끝까지 돌지 않은 파일이 있으면 실패한다. PR에서는 `build` 검사가 앞의 것을, `postgres` 검사(`.github/workflows/postgres.yaml`)가 뒤의 것을 돌린다.

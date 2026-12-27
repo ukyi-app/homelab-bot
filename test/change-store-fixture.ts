@@ -95,6 +95,14 @@ export function failure<T>(result: StoreResult<T>, reason: string): void {
   assert.equal(result.ok, false, `실패여야 한다: ${reason}`);
   if (!result.ok) assert.equal(result.reason, reason);
 }
+// 이관 030 앞의 스키마는 옛 브랜치 이름만 받고 지금 코드는 새 이름만 만든다. 옛 스키마에 행을 넣는 시험이 그때의 이름으로 넣게 바꾼다.
+export function legacyBranches(db: Database): Database {
+  return {
+    query: (sql, params) => db.query(sql, params && sql.startsWith('INSERT INTO change_generations(change_id,generation,repo_id,base_branch,branch,')
+      ? params.with(4, `bot/change/${params[0]}/g${params[1]}`) : params),
+    transaction: (fn, deadline) => db.transaction(tx => fn(legacyBranches(tx)), deadline),
+  };
+}
 export async function seedConversation(db: Database) {
   await db.query(`INSERT INTO conversations(id,owner_id,scope,channel_id,created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
     [CONVERSATION, OWNER, JSON.stringify({ guild: 'fixture-guild', channel: 'fixture-thread', parent: 'fixture-chat', kind: 'thread' }), 'fixture-thread', 1]);

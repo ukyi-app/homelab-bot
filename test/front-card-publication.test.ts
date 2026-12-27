@@ -13,6 +13,7 @@ import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { CHANGES, OWNER, PULL_MADE, THREAD, branches, bundleOf, interrupt, nextMessageId, pullLink, setup, sha256 } from './front-publication-harness.js';
 import type { Change } from './front-publication-harness.js';
 import { MockDiscord } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 확인 카드와 초안 PR 게시를 이은 길. 카드는 실제 발송 길로 띄우고, 관리자의 말은 실제 판정으로 받고, GitHub과 Discord만 가짜다.
 // 게시기는 step마다 새로 만들므로 모든 시험이 다시 뜬 봇으로 잇는다.
@@ -280,7 +281,7 @@ test('실제 PostgreSQL: 두 봇이 같은 승인을 함께 다뤄도 PR 요청�
     assert.deepEqual([(await s.row(x.id)).outcome, s.github.mutations(PULL_MADE).length, await s.states()], ['posted', 1, ['spent']]);
   } finally {
     await pool?.end().catch(() => {});
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

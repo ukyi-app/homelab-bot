@@ -25,6 +25,7 @@ import { Store } from '../src/store.js';
 import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
 import type { Pki } from './olive-link-certs.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F3b 링크의 정지·풀기 효과: 루프백 임시 포트의 실제 TLS 1.3 위에 감독 장부의 정지 규칙(세대·준비 칸·작업 기록·답 없는 거절)을 흉내 낸
 // 가짜 감독을 두고, 관리 진입점(링크 켜짐)과 링크가 같은 PGlite 원장·작업 표를 쓴다. 키는 시험이 만든 키로 직접 봉한다(공유 표본에 기대지 않는다).
@@ -2199,7 +2200,7 @@ async function pgBackend(run: (b: Backend) => Promise<void>): Promise<void> {
     await run({ kind: 'pg', db, hooked, control });
   } finally {
     await Promise.all(pools.map(p => bounded(p.end(), 3000, 'pool end').catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 }

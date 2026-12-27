@@ -7,6 +7,7 @@ import type { Database } from '../src/database.js';
 import { PROPOSAL_TEXT } from '../src/proposals.js';
 import { Store } from '../src/store.js';
 import { harness, PROJECT } from './c13-proposal-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // C13 실행 확인 버튼의 중복 클릭. 실제 PostgreSQL 두 연결에서 첫 클릭이 제안 행을 잡고 멈춘 사이 둘째 클릭이 들어온다.
 // PGlite는 transaction을 직렬화해 행 잠금 대기를 만들 수 없다. HOMELAB_TEST_PG_SOCKET이 없으면 건너뛴다.
@@ -63,12 +64,7 @@ test('실제 PostgreSQL: 같은 "할게요"를 두 연결에서 겹쳐 눌러도
     assert.deepEqual([row.state, row.result_job], ['confirmed', jobs[0]!.id]);
   } finally {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

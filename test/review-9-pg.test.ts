@@ -8,6 +8,7 @@ import type { Database } from '../src/database.js';
 import { MODEL_QUEUE_LIMIT, Store } from '../src/store.js';
 import type { Scope } from '../src/contracts.js';
 import { event, fixture, thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL 다중 연결 잠금 시험이다. PGlite는 transaction을 직렬화해 행 잠금 대기를 만들 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. 실행 방법은 VERIFICATION T20 절과 같다.
@@ -43,13 +44,7 @@ async function setup() {
   await db.query("INSERT INTO controls VALUES ('scheduler','false') ON CONFLICT DO NOTHING");
   return { db, f, close: async () => {
     await pool.end();
-    // 풀을 닫은 직후에는 세션이 남아 있을 수 있다. 빠질 때까지 다시 시도한다.
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

@@ -6,6 +6,7 @@ import { Postgres, migrate } from '../src/database.js';
 import { FrontApprovals, spendApproval } from '../src/front-approval.js';
 import { insertCancel, insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
 import { fixture, thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 확인 카드의 두 연결 경합. 잠금을 기다린 문장이 무엇을 보는지는 연결이 하나인 PGlite로 볼 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다.
@@ -56,7 +57,7 @@ async function setup() {
   };
   return { db, f, approvals, ask, request, shown, say, states, whileLocked, close: async () => {
     await pool.end();
-    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

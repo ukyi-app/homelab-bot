@@ -17,6 +17,7 @@ import type { TaskWorkerPort } from '../src/task-bridge.js';
 import type { TaskV2Request } from '../src/task-contracts.js';
 import { CONVERSATION, driveTo, failure, fixtureManifest, fixtureManifestFiles, fixturePatch, git, hex, insertChildJob, ok, seedConversation } from './change-store-fixture.js';
 import { localDatabase } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // CHANGE 보존 정리의 선정과 삭제 사이 경합(A09, DECISIONS T31). 선정은 잠금 밖이라 그사이 합법적인 상태 전이를 끼워 넣고,
 // 정리가 부모 잠금 뒤 선정 조건 전체를 다시 봐서 새로 시작된 보존 기간의 데이터를 남기는지 본다.
@@ -273,7 +274,7 @@ async function pgEnv(): Promise<Env> {
   const clock = { now: T };
   return {
     purgeDb: new Postgres(purgePool), ownerDb, clock, store: new ChangeStore(ownerDb, () => clock.now),
-    close: async () => { await purgePool.end(); await ownerPool.end(); await admin.query(`DROP DATABASE ${name}`); await admin.end(); },
+    close: async () => { await purgePool.end(); await ownerPool.end(); await dropDatabase(admin, name); await admin.end(); },
   };
 }
 for (const [name, scenario] of SCENARIOS) {
