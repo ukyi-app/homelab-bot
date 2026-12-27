@@ -7,6 +7,9 @@ import { REPO, publishEnv } from './change-github-fake.js';
 import type { PublishEnv } from './change-github-fake.js';
 import { CONVERSATION, OWNER, fixtureBrief, fixtureBundle, fixtureMetadata, ok } from './change-store-fixture.js';
 import { localDatabase } from './helpers.js';
+import { discordScan, freeTextRisk } from '../src/public-check.js';
+import { reviewPublicScan } from '../src/review.js';
+import type { ReviewPolicy } from '../src/review.js';
 
 // DATA-01. canary는 모두 합성이다. 진짜 토큰·호스트·ID를 쓰지 않는다.
 const MARKER = 'fixture-private-canary-7f3a';
@@ -34,6 +37,9 @@ const withoutReceipt = (result: ReturnType<typeof scanPublicPayload>, file = 'ex
   return rest;
 };
 const inBody = (body: string) => ({ publication: { ...fixtureMetadata(), body } });
+// 값의 앞머리와 닮은 이름 뒤에 옵션, 목록, 다른 이름이 오는 운영 답의 흔한 글.
+const ORDINARY = ['id_ed25519_sk-github\nid_ed25519_sk-github.pub', 'ru-RU\nsk-SK\nsl-SI\nsv-SE\nth-TH\ntr-TR\nuk-UA\n\n7개 모두 지원합니다.', 'ssh -i ~/.ssh/id_ed25519_sk -o StrictHostKeyChecking=yes example.org',
+  '~/.ssh/id_ed25519_sk\n--------------------\n2026-12-27', '["ru-RU","sk-SK","sl-SI","sv-SE","th-TH","tr-TR","uk-UA"]', 'numpy\nsk-learn\nscikit-learn-intelex', 'env: vault_github_pat_for_homelab_bot_repository', '[문서](docs/a.md) 를 *본다*'];
 
 test('T19 B3 DATA-01: 깨끗한 공개 payload는 지난다', () => {
   assert.deepEqual(withoutReceipt(scanPublicPayload(payload(), POLICY)), { ok: true });
@@ -69,6 +75,36 @@ test('T19 B3 DATA-01: 분할·인코딩한 값도 막는다', () => {
   blocked(inFile(encodeURIComponent(`${MARKER}@`).replaceAll('-', '%2D')), 'internal_marker');
   // 무력화용 폭 없는 문자로 숨겨도 본다.
   blocked(inBody(`fixture${String.fromCodePoint(0x200b)}-private-canary-7f3a`), 'internal_marker');
+});
+
+test('운영 글의 공개 전 검사: 변경 게시, 카드, 현관 답, 옛 자동 리뷰는 고정한 기준이 막는 글만 막는다', () => {
+  // 운영 규칙과 함께 고치지 않는 사본. 현관 답은 오탐 하나로 답 전체를 잃으므로, 덜 막는 변경뿐 아니라 더 막는 변경도 여기서 드러나야 한다.
+  const floor = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\b[a-z0-9-]+\.ts\.net\b/i,
+    /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
+  const expected = (...texts: string[]) => [...texts, texts.join('')].flatMap(text => [text, text.replace(/["'`+,\s\\]+/g, '')]).some(shape => floor.some(pattern => pattern.test(shape))) ? 'secret_detected' : null;
+  const review = reviewPublicScan({ internalMarkers: [] as string[] } as ReviewPolicy, []);
+  const scans: [string, (text: string) => string | null][] = [
+    ['변경 게시의 본문', text => { const result = scanPublicPayload(payload(inBody(text)), POLICY); return result.ok ? null : result.reason; }],
+    ['변경 게시의 파일', text => { const result = scanPublicPayload(payload(inFile(text)), POLICY); return result.ok ? null : result.reason; }],
+    ['카드', text => discordScan({})([text])],
+    ['현관 답', text => freeTextRisk(text, {})],
+    ['옛 자동 리뷰', text => review([text], { values: [text], fields: [[text]] })],
+  ];
+  const seen = { secret_detected: 0, passed: 0 };
+  const check = (text: string) => {
+    seen[expected(text) ?? 'passed']++;
+    for (const [name, scan] of scans) assert.equal(scan(text), expected(text), `${name}: ${JSON.stringify(text.replaceAll(TOKEN, 'TOKEN'))}`);
+  };
+  const values = [TOKEN, `github_pat_${'x1'.repeat(15)}`, `sk-${'y2'.repeat(15)}`, ['fixture-node', 'fixture-tail', 'ts', 'net'].join('.'), [100, 72, 13, 24].join('.')];
+  for (const value of values) for (const at of [3, 8, value.length - 1]) for (const join of ['', '" + "', '\n', ', ', '**', '&#42;']) for (const before of ['', 'key ', '_', '(']) for (const after of ['', '_', '.', ' end']) {
+    const [head, tail] = [before + value.slice(0, at) + join, value.slice(at) + after];
+    check(head + tail);
+    // 리뷰는 칸 사이도 이어 본다.
+    assert.equal(review([head, tail], { values: [head, tail], fields: [[head, tail]] }), expected(head, tail));
+  }
+  for (const text of ['"refresh_token": 1', "{'refresh_token' : 1}", '-----BEGIN RSA PRIVATE KEY-----', '"_refresh_token_": 1', '{"has_refresh_token": true}', ...ORDINARY]) check(text);
+  assert.ok(seen.secret_detected > 300 && seen.passed > 300, JSON.stringify(seen));
+  for (const text of ORDINARY) assert.equal(expected(text), null, text);
 });
 
 test('T19 B3 DATA-01: 공개 metadata·경로에는 사용자·내부 식별자를 못 싣는다', () => {

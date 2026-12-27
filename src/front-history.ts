@@ -247,13 +247,13 @@ export class FrontHistory {
     return { said, dropped };
   }
 
-  // 말마다 감독이 낸 답 글과 그 Discord 쪽.
+  // 말마다 감독이 낸 답 글과 그 Discord 쪽. 시작 글도 고른다: 관리자가 본 말이고, 빼면 맡긴 일이 돌고 있는 부탁이 답을 확인하지 못한 것으로 적힌다.
   async #replies(said: readonly Said[]): Promise<Map<string, Reply[]>> {
     const rows = (await this.ports.db.query<{ job_id: string; input_job_id: string; outcome: string | null; state: string | null; external_id: string | null;
       delivery_key: string | null; bare: boolean }>(
       'SELECT o.job_id, o.input_job_id, o.outcome, p.state, p.external_id, p.delivery_key, p.shown_digest IS NOT NULL AS bare'
       + ' FROM front_output_jobs o LEFT JOIN front_reply_pages p ON p.job_id = o.job_id'
-      + " WHERE o.action = 'reply_candidate' AND o.purpose = 'answer' AND o.input_job_id = ANY($1::text[])"
+      + " WHERE o.action = 'reply_candidate' AND o.input_job_id = ANY($1::text[])"
       + ' ORDER BY o.received_at, o.job_id, p.page_index', [said.map(row => row.jobId)])).rows;
     const jobs = new Map<string, Reply>();
     const byInput = new Map<string, Reply[]>();

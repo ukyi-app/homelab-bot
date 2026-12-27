@@ -7,6 +7,7 @@ import type { EventInput, Scope } from '../src/contracts.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { FrontIntake } from '../src/front-intake.js';
 import { PASSED_OVER_AFTER_MS, INPUT_RETENTION_MS, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
+import { FOLLOW_UP_MS } from '../src/front-reactions.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskIntake, FrontRawPort } from '../src/front-olive-desk.js';
 import { PLAIN_LOOKUPS, plainLookup } from '../src/plain-lookup.js';
@@ -155,6 +156,15 @@ test('기록의 상태마다의 글: 확인 전, 맡김, 답 도착, 끝남', as
     // 접수 확정을 놓친 채 답이 먼저 오면 올리브가 받은 것은 분명하다.
     ['확정 전에 답이 옴', async h => h.answer(await h.input(), 'open'), `${ONE} 이 부탁은 답이 도착했고 보내는 일이 아직 끝나지 않았어요.`],
     ['시작 글만 거절됨', async h => h.answer(await h.input({ outcome: 'queued' }), 'refused', 'start'), ONE],
+    ['시작 글을 보내는 중', async h => h.answer(await h.input({ outcome: 'queued' }), 'open', 'start'), ONE],
+    ['시작 글이 나감', async h => h.answer(await h.input({ outcome: 'queued' }), 'posted', 'start'), ONE],
+    // 접수 표시(front-reactions.ts)가 👀를 거두는 때와 같다.
+    ['시작 글이 나가고 두 시간 직전', async h => { await h.answer(await h.input({ outcome: 'queued' }), 'posted', 'start'); h.f.advance(FOLLOW_UP_MS - 1); }, ONE],
+    ['시작 글이 나가고 두 시간', async h => { await h.answer(await h.input({ outcome: 'queued' }), 'posted', 'start'); h.f.advance(FOLLOW_UP_MS); }, NONE],
+    ['시작 글 뒤 답이 도착', async h => { const id = await h.input({ outcome: 'queued' }); await h.answer(id, 'posted', 'start'); await h.answer(id, 'open'); }, `${ONE} ${ARRIVED}`],
+    ['시작 글 뒤 답이 나감', async h => { const id = await h.input({ outcome: 'queued' }); await h.answer(id, 'posted', 'start'); await h.answer(id, 'posted'); }, NONE],
+    ['확정 전에 시작 글이 옴', async h => h.answer(await h.input(), 'open', 'start'), ONE],
+    ['경보 진단의 시작 글이 나감', async h => h.answer(await h.input({ outcome: 'queued', source: 'alert' }), 'posted', 'start'), `${NONE} ${ALERT}`],
     ['답이 나감', async h => h.answer(await h.input({ outcome: 'queued' }), 'posted'), NONE],
     ['답을 보내지 못하고 끝남', async h => h.answer(await h.input({ outcome: 'queued' }), 'refused'), NONE],
     ['첫 답 뒤 둘째 답이 도착', async h => { const id = await h.input({ outcome: 'queued' }); await h.answer(id, 'posted'); await h.answer(id, 'open'); },
@@ -233,7 +243,10 @@ test('넘어갔다고 말하는 것은 접수가 확정된 뒤에 온 다른 부
   const cases: [string, (h: H) => Promise<unknown>, string][] = [
     ['진단이 이틀째 돌고 뒤에 온 부탁이 없음', async h => { await first(h); h.f.advance(48 * HOUR); }, ONE],
     ['뒤의 부탁도 줄에서 기다림', async h => { await first(h); await later(h); h.f.advance(48 * HOUR); }, TWO],
-    ['뒤의 부탁에 시작 글만 옴', async h => { await first(h); await h.answer(await later(h), 'refused', 'start', START + 120_000); h.f.advance(48 * HOUR); }, TWO],
+    // 시작 글은 그 부탁의 답은 아니지만, 올리브가 앞의 부탁을 지나 그 부탁을 처리했다는 근거다.
+    ['뒤의 부탁에 시작 글만 옴', async h => { await first(h); await h.answer(await later(h), 'refused', 'start', START + 120_000); h.f.advance(48 * HOUR); },
+      `제 기록으로는 답을 기다리거나 답을 보내는 중인 부탁이 1개 있어요. 12월 26일 21:31에 들어왔어요. ${passedText('12월 26일 21:30')} ${AGAIN}`],
+    ['앞의 부탁에 시작 글이 나가고 뒤의 부탁에 답이 옴', async h => { await h.answer(await first(h), 'posted', 'start', START + 30_000); await answered(h, await later(h)); }, ONE],
     // 접수 답을 놓쳐 다시 실은 부탁은 먼저 받았어도 감독의 줄에서는 뒤일 수 있다.
     ['접수가 뒤의 부탁을 받은 뒤에야 확정됨', async h => { await first(h, { settledAt: START + 90_000 }); await answered(h, await later(h)); }, ONE],
     ['접수가 뒤의 부탁보다 먼저 확정됐지만 뒤의 부탁을 받은 때보다는 늦음', async h => {

@@ -309,6 +309,7 @@ const ALLOWED: Record<string, number> = {
   "github-writer.ts: method: 'POST'": 1,
   // 리뷰 요청 객체의 모양(본문은 RestrictedGitHub·finalPayload를 지나 바이트로만 나간다).
   "review.ts: method: 'POST'": 1,
+  "front-review.ts: method: 'POST'": 1,
   "github-review-io.ts: method: 'POST'": 2,
   // GitHub 읽기(GET)와 App 토큰 발급(POST /app/...), 그리고 응답 대조용 URL. 저장소 쓰기가 아니다.
   'github-review-io.ts: api.call(': 6,

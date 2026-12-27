@@ -96,8 +96,8 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
-    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 40]);
-    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 11);
+    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39, 40]);
+    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 12);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
     await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
@@ -369,7 +369,7 @@ test('받기: 감독 접수 확정을 아직 모르는 입력(033 open)의 답 �
   assert.equal((await row(d, x.job.job_id))!.state, 'open');
 });
 
-test('받기: 바로 거절(모르는 입력·접수 거절·lapsed·취소·만료·start·열린 답 글 상한)은 refused로 확정하고, 축소 밖 셋은 카드 refused·게시 not_posted·진행 refused다', async () => {
+test('받기: 바로 거절(모르는 입력·접수 거절·lapsed·취소·만료·열린 답 글 상한)은 목적 칸과 상관없이 refused로 확정하고, 축소 밖 셋은 카드 refused·게시 not_posted·진행 refused다', async () => {
   const { db: d } = await db();
   const clock = { t: NOW + 1_000 };
   const { replies: r, logs } = replies(d, () => clock.t);
@@ -379,9 +379,9 @@ test('받기: 바로 거절(모르는 입력·접수 거절·lapsed·취소·만
   await insertCancel(d, { inputJobId: withdrawn.jobId, messageId: '7777' }, NOW);
   const old = await input(d, 'queued', NOW - 168 * 3_600_000);
   const queued = await input(d);
-  const cases: [ReturnType<typeof reply>, string][] = [[reply(randomUUID()), 'unknown_input'], [reply(refused.jobId), 'input_refused'],
-    [reply(lapsed.jobId), 'input_refused'], [reply(withdrawn.jobId), 'input_withdrawn'], [reply(old.jobId), 'input_expired'],
-    [reply(queued.jobId, { purpose: 'start' }), 'purpose_start']];
+  const cases = ['answer', 'start'].flatMap((purpose): [ReturnType<typeof reply>, string][] => [[reply(randomUUID(), { purpose }), 'unknown_input'],
+    [reply(refused.jobId, { purpose }), 'input_refused'], [reply(lapsed.jobId, { purpose }), 'input_refused'], [reply(withdrawn.jobId, { purpose }), 'input_withdrawn'],
+    [reply(old.jobId, { purpose }), 'input_expired']]);
   for (const [x, reason] of cases) {
     assert.deepEqual(await r.receive(x.job, x.body), { state: 'confirmed', result: { outcome: 'refused' } }, reason);
     assert.equal((await row(d, x.job.job_id))!.refusal, reason);
@@ -400,11 +400,17 @@ test('받기: 바로 거절(모르는 입력·접수 거절·lapsed·취소·만
   for (const [x, outcome] of [...cases.map(([y]) => [y, 'refused'] as const), ...others]) {
     assert.deepEqual(await restarted.lookup(x.job), { state: 'confirmed', result: { outcome } });
   }
-  // 열린 답 글 상한.
-  for (let i = 0; i < MAX_OPEN_REPLIES; i++) { const x = reply(queued.jobId); assert.deepEqual(await r.receive(x.job, x.body), { state: 'pending' }); }
-  const over = reply(queued.jobId);
-  assert.deepEqual(await r.receive(over.job, over.body), { state: 'confirmed', result: { outcome: 'refused' } });
-  assert.equal((await row(d, over.job.job_id))!.refusal, 'open_limit');
+  // 열린 답 글 상한. 시작 글도 보내는 줄의 한 자리를 쓴다.
+  for (let i = 0; i < MAX_OPEN_REPLIES; i++) {
+    const x = reply(queued.jobId, { purpose: i % 2 ? 'answer' : 'start' });
+    assert.deepEqual(await r.receive(x.job, x.body), { state: 'pending' });
+    assert.deepEqual(await r.lookup(x.job), { state: 'pending' });
+  }
+  for (const purpose of ['answer', 'start']) {
+    const over = reply(queued.jobId, { purpose });
+    assert.deepEqual(await r.receive(over.job, over.body), { state: 'confirmed', result: { outcome: 'refused' } });
+    assert.equal((await row(d, over.job.job_id))!.refusal, 'open_limit');
+  }
   // 기록에는 고정 낱말만 남는다.
   assert.ok(logs.every(l => l.event === 'olive_link_output_recorded' && Object.keys(l.fields).every(k => ['action', 'result', 'reason'].includes(k))));
 });

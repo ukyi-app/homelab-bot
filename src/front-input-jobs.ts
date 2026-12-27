@@ -174,6 +174,8 @@ export async function inputById(db: Db, jobId: string): Promise<InputJob | null 
 // 뒤에 온 입력의 첫 답이 닿은 때부터 앞 입력을 답 없이 넘어간 것으로 볼 때까지의 여유. 올리브 감독이 받아 둔 앞 입력의 답이 전송에 실패해
 // 뒤의 답보다 늦게 오는 구간을 덮는다: 다시 내기는 64초 이하로 쉬며 묻기와 싣기를 하고 한 번에 25초까지 기다려, 연결이 살아 있으면 3분 안에 닿는다.
 export const PASSED_OVER_AFTER_MS = 10 * 60_000;
+// 시작 알림 뒤의 답을 기다리는 시간. 지나면 접수 표시는 👀를 거두고 waitingInputs는 세지 않는다. 본체가 결과를 기다리는 가장 긴 시간(변경과 리뷰를 이어서 할 때)보다 길다.
+export const FOLLOW_UP_MS = 2 * 3_600_000;
 // 한 사람의 입력 가운데 현관이 아직 답을 끝내지 못한 것의 수. 글·참조·대화 ID는 고르지 않는다.
 // 끝난 것: 취소가 적힘, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
 // 감독은 답 없이 넘어간 입력을 알려 오지 않는다. 그래서 뒤의 입력에 온 답으로 안다: 감독은 받은 차례대로 하나씩 세션에 넣고, 답은 지금 처리하는
@@ -182,6 +184,8 @@ export const PASSED_OVER_AFTER_MS = 10 * 60_000;
 // 함정: "뒤"는 앞 입력의 접수가 확정된 뒤에 받은 입력이다. created_at끼리나 settled_at끼리 견주면 접수 답을 놓쳐 다시 실은 입력에서 감독의 차례와 어긋난다.
 // 함정: 뒤의 입력에 답이 오기 전에는 넘어갔어도 기다리는 것으로 센다. 여유가 지난 뒤에도 연결이 거듭 끊기면 늦은 답이 올 수 있고, 오면 passedOver에서 빠진다.
 // 첫 답 뒤에 이어지는 일은 여기에 없다.
+// 시작 글(purpose start)은 답이 아니다: 시작 글만 나간 입력은 FOLLOW_UP_MS까지 기다리는 것으로 세고, 넘어간 것으로 보지 않는다. 뒤의 입력에 닿은 시작 글은
+// 답처럼 앞 입력이 넘어갔다는 근거다.
 export interface WaitingInputs {
   // 관리자의 말. elsewhere·unconfirmed·arrived는 그 가운데 다른 대화의 것, 감독이 받았다는 확정이 없는 것, 답이 왔고 보내기가 끝나지 않은 것이다.
   requests: number; elsewhere: number; unconfirmed: number; arrived: number;
@@ -194,20 +198,23 @@ export interface WaitingInputs {
 }
 export async function waitingInputs(db: Db, who: { actorId: string; channelId: string }, now: number): Promise<WaitingInputs> {
   // waiting은 MATERIALIZED여야 한다: 펼쳐지면 passed_over를 쓰는 집계마다 answered의 전체 이력 조인이 되풀이된다.
-  const row = (await db.query<Record<string, unknown>>("WITH answers AS (SELECT input_job_id, bool_or(state = 'open') AS open, min(received_at) AS first_at FROM front_output_jobs"
-    + " WHERE action = 'reply_candidate' AND purpose = 'answer' GROUP BY input_job_id),"
-    + ' answered AS (SELECT max(i.created_at) AS at FROM answers a JOIN front_input_jobs i ON i.job_id = a.input_job_id WHERE a.first_at <= $4),'
-    + ' waiting AS MATERIALIZED (SELECT i.source, i.channel_id, i.state, i.created_at, a.open IS TRUE AS arrived,'
-    + " (i.source = 'admin' AND a.input_job_id IS NULL AND i.settled_at < (SELECT at FROM answered)) IS TRUE AS passed_over"
-    + ' FROM front_input_jobs i LEFT JOIN answers a ON a.input_job_id = i.job_id'
+  const row = (await db.query<Record<string, unknown>>("WITH replies AS (SELECT input_job_id, bool_or(state = 'open') FILTER (WHERE purpose = 'answer') AS open, min(received_at) AS first_at,"
+    + " bool_or(purpose = 'start' AND outcome IS DISTINCT FROM 'refused') AS started, max(settled_at) FILTER (WHERE purpose = 'start' AND outcome = 'posted') AS started_at"
+    + " FROM front_output_jobs WHERE action = 'reply_candidate' GROUP BY input_job_id),"
+    + ' answered AS (SELECT max(i.created_at) AS at FROM replies a JOIN front_input_jobs i ON i.job_id = a.input_job_id WHERE a.first_at <= $4),'
+    + ' waiting AS MATERIALIZED (SELECT i.source, i.channel_id, i.created_at, a.open IS TRUE AS arrived,'
+    + " (i.state = 'open' AND a.input_job_id IS NULL) AS unconfirmed,"
+    + " (i.source = 'admin' AND a.open IS NULL AND a.started IS NOT TRUE AND i.settled_at < (SELECT at FROM answered)) IS TRUE AS passed_over"
+    + ' FROM front_input_jobs i LEFT JOIN replies a ON a.input_job_id = i.job_id'
     + " WHERE i.actor_id = $1 AND i.expires_at > $3 AND (i.state = 'open' OR i.outcome = 'queued') AND a.open IS NOT FALSE"
+    + ' AND (a.open IS NOT NULL OR a.started_at IS NULL OR a.started_at > $5)'
     + ' AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id))'
     + " SELECT (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS requests, (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over AND channel_id <> $2))::text AS elsewhere,"
-    + " (count(*) FILTER (WHERE source = 'admin' AND state = 'open' AND NOT arrived))::text AS unconfirmed,"
+    + " (count(*) FILTER (WHERE source = 'admin' AND unconfirmed))::text AS unconfirmed,"
     + " (count(*) FILTER (WHERE source = 'admin' AND arrived))::text AS arrived, (min(created_at) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS oldest,"
     + " (count(*) FILTER (WHERE passed_over))::text AS passed_over, (count(*) FILTER (WHERE passed_over AND channel_id <> $2))::text AS passed_elsewhere,"
     + " (min(created_at) FILTER (WHERE passed_over))::text AS passed_oldest, (max(created_at) FILTER (WHERE passed_over))::text AS passed_newest,"
-    + " (count(*) FILTER (WHERE source = 'alert'))::text AS alerts FROM waiting", [who.actorId, who.channelId, now, now - PASSED_OVER_AFTER_MS])).rows[0];
+    + " (count(*) FILTER (WHERE source = 'alert'))::text AS alerts FROM waiting", [who.actorId, who.channelId, now, now - PASSED_OVER_AFTER_MS, now - FOLLOW_UP_MS])).rows[0];
   const [requests, elsewhere, unconfirmed, arrived, alerts, passed, passedElsewhere] = [row?.requests, row?.elsewhere, row?.unconfirmed, row?.arrived, row?.alerts,
     row?.passed_over, row?.passed_elsewhere].map(value => count(value, 0));
   const [oldestAt, passedOldest, passedNewest] = [row?.oldest, row?.passed_oldest, row?.passed_newest].map(value => count(value, 0));

@@ -279,7 +279,8 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
       throw error;
     }
     try {
-      return parse(ReviewCreated, await sendOutbound(sealed.payload, sealed.check, { revision: sealed.revision, ledger: sealed.ledger, wire: githubWire(repo) }));
+      if (sealed.ready) await auth.prepare(repo, 'write');
+      return parse(ReviewCreated, await sendOutbound(sealed.payload, sealed.check, { revision: sealed.revision, ledger: sealed.ledger, wire: githubWire(repo, sealed.ready) }));
     } catch (error) {
       // deliver는 전송 시작 뒤의 5xx를 응답 유실로 보고 다시 보내지 않는다. 토큰 단계 실패는 POST 전이라 그렇게 잃으면 안 된다.
       if (error instanceof GitHubTokenError && (error.status >= 500 || error.status === 408)) throw new GitHubError(429, Math.max(error.retryAfterMs, NOT_SENT_RETRY_MS));
@@ -347,8 +348,9 @@ export function githubReviewIO(options: { app: GitHubAppCredentials; repositorie
   const notSent = (code: string) => ({ kind: 'not_sent', code }) as const;
   // 발송 한 길의 GitHub 전송 자리. 저장소 쓰기는 POST만이다.
   // 토큰은 전송 자리 안에서 받는다. 검사 결과는 한 번만 쓰이므로 401 뒤 새 토큰으로 다시 보내는 일(withToken)도 이 호출 안에서 끝나야 한다.
-  const githubWire = (repo: BoundRepository): OutboundWire => ({
-    wire: (method, path, body) => method === 'POST' ? auth.withToken(repo, 'write', token => api.call('POST', path, token, body)) : Promise.reject(new Denied()) });
+  // ready가 있는 쓰기는 요청마다 허가를 받는다. 앞의 허가로 다시 보내지 않도록 401을 그대로 올린다.
+  const githubWire = (repo: BoundRepository, ready?: () => void): OutboundWire => ({
+    wire: (method, path, body) => method === 'POST' ? auth.withToken(repo, 'write', token => { ready?.(); return api.call('POST', path, token, body); }, !ready) : Promise.reject(new Denied()) });
   const guidance: GuidanceReviewPort = {
     async post(raw) {
       const parsed = GuidanceInput.safeParse(raw);

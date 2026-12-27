@@ -55,6 +55,7 @@ async function migrate(pg: PGlite): Promise<void> {
   await pg.exec(await readFile('migrations/036_alert_diagnosis.sql', 'utf8'));
   await pg.exec(await readFile('migrations/037_front_publications.sql', 'utf8'));
   await pg.exec(await readFile('migrations/038_front_approval.sql', 'utf8'));
+  await pg.exec(await readFile('migrations/039_front_reviews.sql', 'utf8'));
   await pg.exec(await readFile('migrations/040_shown_digest.sql', 'utf8'));
 }
 // PGlite는 새 DB마다 initdb를 돌려 CPU를 1초 넘게 쓴다. 파일(프로세스)마다 첫 DB만 그렇게 만들고 이관까지 마친 폴더를 떠 두었다가
