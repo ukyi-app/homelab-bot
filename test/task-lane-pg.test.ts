@@ -14,6 +14,7 @@ import { TASK_RETENTION, taskQuestionId } from '../src/task-contracts.js';
 import { event, fixture, thread } from './helpers.js';
 import { FakeTaskWorker, OTHER_STORAGE, PLAN, allRows, answer, answerOnAbort, codexBridge, codexSession, conversationId, expiredWhileWaiting, hang, jobs, lane, laneRow, reply, retainedThenStorageReplaced, task, until } from './task-lane-fixture.js';
 import type { Fixture } from './task-lane-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL 다중 연결 경합. PGlite는 transaction을 직렬화해 행 잠금 대기를 만들 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다(test/review-9-pg.test.ts와 같은 방식).
@@ -47,13 +48,7 @@ async function setup() {
   await db.query("INSERT INTO controls VALUES ('scheduler','false') ON CONFLICT DO NOTHING");
   return { db, f, close: async () => {
     await pool.end();
-    // 풀을 닫은 직후에는 세션이 남아 있을 수 있다. 빠질 때까지 다시 시도한다.
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

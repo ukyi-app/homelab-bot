@@ -9,6 +9,7 @@ import { Postgres, migrate } from '../src/database.js';
 import { advisoryLedgerLock, lockClient } from '../src/ledger-lock.js';
 import { initLedger } from './ledger-fixture.js';
 import { Trace, boot, ledgerState, pendingAlert, publisherConfig, waitFor } from './t20-harness.js';
+import { dropDatabase } from './drop-database.js';
 
 // 기동 장벽의 원장 잠금 경합을 실제 PostgreSQL로 본다. 진입점이 직접 만드는 원장(전용 연결 advisory lock)을 그대로 쓴다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. 실행 방법은 VERIFICATION T20 절에 있다.
@@ -35,12 +36,7 @@ async function database() {
     WHERE l.locktype='advisory' AND l.granted AND d.datname=$1`, [name])).rows.map(r => r.application_name);
   return { name, url, db, lockHolders, close: async () => {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin!.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin!, name);
   } };
 }
 

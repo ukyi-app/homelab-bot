@@ -9,6 +9,7 @@ import type { StoreResult } from '../src/change-store.js';
 import { MIGRATIONS, Postgres, appliedMigrations, migrationVersion } from '../src/database.js';
 import { runMigrations } from '../src/migrate-main.js';
 import { recordChangeNotes } from '../src/change-guidance.js';
+import { dropDatabase } from './drop-database.js';
 import {
   CONVERSATION, OWNER, REPO_ID, driveTo, fixtureExpected, fixtureManifest, fixtureManifestFiles, fixturePatch, fixtureResult, fixtureReview, git, hex, insertChildJob, newEvent, ok, seedConversation,
 } from './change-store-fixture.js';
@@ -27,12 +28,7 @@ async function emptyDatabase() {
   const pool = (max: number) => { const p = new pg.Pool({ host: socket, user: 'postgres', database: name, max }); pools.push(p); return p; };
   return { pool, close: async () => {
     await Promise.all(pools.map(p => p.end()));
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }
