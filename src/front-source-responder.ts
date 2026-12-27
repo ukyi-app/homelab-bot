@@ -1,10 +1,10 @@
 // 감독의 입력 원문 조회(source_fetch)에 답하는 현관 처리기. 링크(olive-link.ts)가 받기 줄 밖에서 부르고, 링크가 꺼졌으면 만들지 않는다.
 // 계약의 확인 순서를 따른다: 이 현관이 낸 입력 행(033) 한 건 → 감독 접수 확정 → 취소 → 권한·대화 소유자 → 정지 → 만료 → (경보 진단이면) 아직 진단할
-// 때인가 → 보관소 읽기 → 조각 → 읽은 뒤 다시 확인 → 보내기.
+// 때인가 → 보관소 읽기 → 조각 → (경보 진단이면) 원문을 내준다는 표시 → 읽은 뒤 다시 확인 → 보내기.
 // 답은 조각 아니면 같은 { state: 'unavailable' } 하나다. 미발행·접수 거절·취소·다른 대화·다른 참조·삭제·잊음·만료·정지를 선로에서 가르지 않는다
 // (가르면 다른 대화의 입력이 있었는지가 샌다). 근거(입력 행·정책·원장·보관소)를 읽지 못했거나 손상이 의심되면 답하지 않는다(감독에는 모름).
 // 원문 바이트·base64는 기록·지표·예외에 싣지 않는다. 기록에는 고정 사유 코드만 남긴다.
-import type { StaleAlert } from './alert-diagnosis.js';
+import type { WaitedAlerts } from './alert-diagnosis.js';
 import { Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
 import type { Database } from './database.js';
@@ -33,8 +33,8 @@ export interface SourceResponderPorts {
   raw: () => SourceReader | null;
   now: () => number;
   log: Log;
-  // 경보 진단의 입력이 아직 진단할 때인지 보고, 아니면 취소를 적는다(alert-diagnosis.ts의 dropStaleAlert). 자동 진단을 켠 봇만 준다.
-  staleAlert?: (job: InputJob) => Promise<StaleAlert>;
+  // 기다리던 경보 진단을 버릴지 가르는 면(alert-diagnosis.ts의 waitedAlerts). 자동 진단을 켠 봇만 준다.
+  alerts?: WaitedAlerts;
 }
 // 링크가 넘기는 연결 하나의 면. closed는 그 연결이 닫혔거나 다른 연결로 바뀌었는가.
 export interface SourceChannel {
@@ -108,12 +108,8 @@ export class FrontSourceResponder {
     if (job.outcome !== 'queued') return unavailable('not_queued');
     const before = await this.#standing(job, job.expiresAt);
     if (before) return before;
-    if (job.source === 'alert' && this.ports.staleAlert) {
-      const stale = await this.ports.staleAlert(job);
-      if (stale === 'withdrawn') return unavailable('withdrawn');
-      // 취소가 적혔는지 모른 채 원문을 주면 시작한 진단이 끊길 수 있다. 감독이 다시 물을 때 취소를 읽고 가른다.
-      if (stale === 'unknown') return unanswered('input_unreadable');
-    }
+    const alerts = job.source === 'alert' ? this.ports.alerts : undefined;
+    if (await alerts?.dropStale(job)) return this.#withdrawn(job);
     const raw = this.ports.raw();
     if (!raw) return unanswered('not_ready');
     let record: SourceRecord | null;
@@ -131,6 +127,8 @@ export class FrontSourceResponder {
     // 끝이 아닌 조각은 늘 SOURCE_CHUNK_MAX_BYTES를 채운다(감독 검증기가 덜 찬 중간 조각을 거절한다).
     const chunk = record.bytes.subarray(fetch.offset, Math.min(fetch.offset + SOURCE_CHUNK_MAX_BYTES, total));
     const expiresAt = Math.min(job.expiresAt, record.expiresAt);
+    // 아래 확인보다 먼저 적는다: 적는 사이 커밋된 취소를 그 확인이 읽는다.
+    try { await alerts?.markGiven(job); } catch { return unanswered('input_unreadable'); }
     // 읽은 뒤에 다시 본다: 읽는 사이 취소·자격 상실·정지·만료가 확정됐으면 이 조각은 내지 않는다.
     const after = await this.#standing(job, expiresAt);
     if (after) return after;
@@ -145,7 +143,7 @@ export class FrontSourceResponder {
     let withdrawn: boolean;
     try { withdrawn = await inputWithdrawn(this.ports.db, job.jobId); } catch { return unanswered('input_unreadable'); }
     // 관리자가 거둔 부탁의 원문은 내주지 않는다(취소가 열렸든 확정됐든).
-    if (withdrawn) return unavailable('withdrawn');
+    if (withdrawn) return this.#withdrawn(job);
     const scope = inputScope(job);
     try { await this.ports.gate.authorize(job.actorId, scope); }
     catch (error) { return error instanceof Denied ? unavailable('denied') : unanswered('policy_unreadable'); }
@@ -162,6 +160,12 @@ export class FrontSourceResponder {
     // 만료 정각부터 지난 것이다.
     if (this.ports.now() >= expiresAt) return unavailable('expired');
     return null;
+  }
+
+  // 경보 진단의 취소는 적은 때 링크를 깨우지 못했을 수 있어(커밋 결과를 모름) 볼 때마다 깨운다. 취소가 실리지 않으면 감독의 대기열이 이 입력에서 멈춘다.
+  #withdrawn(job: InputJob): Verdict {
+    if (job.source === 'alert') this.ports.alerts?.kick();
+    return unavailable('withdrawn');
   }
 
   #unanswered(code: UnansweredCode, error?: string): void {

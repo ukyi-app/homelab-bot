@@ -24,6 +24,8 @@ export function remaining(deadline: TransactionDeadline): number {
   if (ms <= 0) throw new DeadlineExceeded();
   return ms;
 }
+// transaction()이 잠금 하나를 기다리는 시한.
+export const LOCK_WAIT_MS = 1_000;
 export interface Database {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
   transaction<T>(fn: (tx: Database) => Promise<T>, deadline?: TransactionDeadline): Promise<T>;
@@ -103,7 +105,7 @@ export class Postgres implements Database {
         await client.query(`SET LOCAL idle_in_transaction_session_timeout = '${remaining(deadline)}ms'`);
       }
       await client.query("SET LOCAL statement_timeout = '1500ms'");
-      await client.query("SET LOCAL lock_timeout = '1000ms'");
+      await client.query(`SET LOCAL lock_timeout = '${LOCK_WAIT_MS}ms'`);
       const value = await fn(tx);
       await budget();
       if (deadline?.commitIf && !deadline.commitIf()) throw new CommitWithdrawn();

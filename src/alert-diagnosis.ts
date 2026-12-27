@@ -1,6 +1,6 @@
 // 심각 경보의 자동 진단(ALERT_THREADS=diagnose). 시작할지는 모델이 아니라 여기의 코드가 정한다.
 // 셋으로 나뉜다: 경보를 받는 트랜잭션에서 하루 자리를 먼저 쓰고(reserveSeat), 커밋된 자리를 감독 입력으로 내고(step), 감독이 그 원문을 물을 때
-// 아직 진단할 때인지 본다(dropStaleAlert).
+// 아직 진단할 때인지 본다(waitedAlerts).
 // 관리자가 부탁한 진단은 말 입구(front-intake.ts)로 가고 이 표를 읽지도 쓰지도 않는다. 그래서 세지도 막히지도 않는다.
 import { ALERT_DIAGNOSIS, koreaDay } from './alert-diagnosis-limits.js';
 import { alertPost, requestNotice, stepNotice } from './alert-diagnosis-notice.js';
@@ -10,7 +10,7 @@ import { alertRecordText, storedAlert, storedAlerts } from './alert-threads.js';
 import type { AlertRecord, NamedAlert } from './alert-threads.js';
 import { Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { DeadlineExceeded } from './database.js';
+import { DeadlineExceeded, LOCK_WAIT_MS } from './database.js';
 import type { Database } from './database.js';
 import { INPUT_RETENTION_MS, inputByMessage, insertCancel } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
@@ -202,51 +202,59 @@ async function openNames(tx: Tx, day: number, names: string[], current?: number)
   }).filter(name => name.held || name.used < ALERT_DIAGNOSIS.perAlertDay);
 }
 
-export type StaleAlert = 'diagnose' | 'withdrawn' | 'unknown';
-export interface StaleAlertPorts {
-  db: Pick<Database, 'transaction'>; now: () => number; log: Log;
-  // 새 취소 행을 싣게 링크를 깨운다. again이면 다음 박자에도 한 번 더 읽는다.
-  kick: (again: boolean) => void;
+export interface WaitedAlertPorts {
+  db: Database; now: () => number; log: Log;
+  // 새 취소 행을 싣게 링크를 깨운다.
+  kick: () => void;
 }
-// 판정 하나의 시한. 감독이 원문 조각 하나를 기다리는 시간보다 짧아야 한다: 넘으면 판정이 끝나도 답이 늦어 버려진다.
-export const STALE_CHECK_MS = 2_000;
-// 감독이 경보 입력의 원문을 물을 때, 처음 울린 때부터 너무 오래 기다렸거나 그사이 모두 풀렸으면 진단을 버린다(취소 행과 진단 행을 함께 적는다).
-// diagnose면 원문을 준다. withdrawn이면 취소가 적혔다. unknown이면 취소가 커밋됐는지 모르니 이번 물음에 답하지 않는다. 던지지 않는다.
-// 함정: 감독이 원문을 묻는 순간에만 부른다. 취소는 도는 진단도 끊는데, 봇은 그 순간에만 진단이 아직 시작 전임을 안다(감독은 처리 위치 뒤의 입력을
-// 세션에 넣기 직전에만 묻는다). 처리 위치를 지난 입력의 원문을 감독이 다시 묻게 되면 이 전제가 깨져 여기서 도는 진단을 끊는다.
-// 읽지 못하거나 시한을 넘기면 진단하는 쪽이다. 그때 뒤늦게 취소가 커밋되면 방금 시작한 진단이 끊기므로, 포기한 판정은 커밋하지 못하게 막는다.
-export async function dropStaleAlert(ports: StaleAlertPorts, job: Pick<InputJob, 'jobId' | 'messageId'>): Promise<StaleAlert> {
-  const { db, now, log, kick } = ports;
+// 응답기(front-source-responder.ts)가 경보 입력의 원문을 물은 때 부르는 면.
+export interface WaitedAlerts {
+  dropStale(job: AlertInput): Promise<boolean>;
+  markGiven(job: AlertInput): Promise<void>;
+  kick(): void;
+}
+type AlertInput = Pick<InputJob, 'jobId' | 'messageId'>;
+// 판정 하나의 시한. 경보 수신이 같은 잠금을 기다리는 시간보다 짧아야 한다: 길면 판정이 느린 동안 온 경보 알림이 저장되지 못한다.
+export const STALE_CHECK_MS = LOCK_WAIT_MS - 200;
+// 감독이 경보 입력의 원문을 물을 때, 처음 울린 때부터 너무 오래 기다렸거나 그사이 모두 풀렸으면 진단을 버린다.
+// 원문을 한 번이라도 내준 진단은 다시 판정하지 않는다: 취소는 도는 진단도 끊는데, 봇은 내준 뒤에 진단이 시작했는지 모른다.
+// 판정과 표시는 같은 진단 행을 잠가 하나씩만 커밋된다. 표시가 먼저면 판정이 물러나고, 취소가 먼저면 응답기가 표시한 뒤의 확인에서 취소를 읽는다.
+export function waitedAlerts({ db, now, log, kick }: WaitedAlertPorts): WaitedAlerts {
   const elapsed = () => performance.now();
-  let phase: 'judging' | 'committing' | 'abandoned' = 'judging';
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const judged = db.transaction(tx => judgeStale(tx, now, job), { expiresAt: elapsed() + STALE_CHECK_MS, now: elapsed,
-      commitIf: () => { if (phase === 'abandoned') return false; phase = 'committing'; return true; } });
-    // 풀의 연결을 기다리는 동안에는 트랜잭션의 기한이 걸리지 않아 여기서도 센다.
-    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DeadlineExceeded()), STALE_CHECK_MS); });
-    const verdict = await Promise.race([judged, late]);
-    if (verdict === 'diagnose') return 'diagnose';
-    if (verdict !== 'withdrawn') log('alert_diagnosis_sent', { result: 'dropped', ...verdict });
-    kick(false);
-    return 'withdrawn';
-  } catch (error) {
-    const unknown = phase as string === 'committing';
-    if (!unknown) phase = 'abandoned';
-    log('alert_diagnosis_check_failed', { result: unknown ? 'unknown' : 'diagnose', error: error instanceof DeadlineExceeded ? 'timeout' : error instanceof Error ? error.name : 'unknown' });
-    if (!unknown) return 'diagnose';
-    // 커밋됐다면 다음 물음은 취소를 보고 거절할 뿐 링크를 깨우지 않는다. 취소가 실리지 않으면 감독의 대기열이 이 입력에서 멈춘다.
-    kick(true);
-    return 'unknown';
-  } finally { clearTimeout(timer); }
+  return {
+    kick,
+    // 버렸으면 true. 던지지 않는다: 읽지 못하거나 시한을 넘기거나 커밋 결과를 모르면 false이고, 정말 버렸는지는 markGiven 뒤의 확인이 가른다.
+    async dropStale(job) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const judged = db.transaction(tx => judgeStale(tx, now, job), { expiresAt: elapsed() + STALE_CHECK_MS, now: elapsed, discard: true }).then(verdict => {
+          if (typeof verdict === 'object') log('alert_diagnosis_sent', { result: 'dropped', ...verdict });
+          return verdict !== 'diagnose';
+        });
+        // 풀의 연결을 기다리는 동안에는 트랜잭션의 기한이 걸리지 않아 여기서도 센다.
+        const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DeadlineExceeded()), STALE_CHECK_MS); });
+        return await Promise.race([judged, late]);
+      } catch (error) {
+        log('alert_diagnosis_check_failed', { error: error instanceof DeadlineExceeded ? 'timeout' : error instanceof Error ? error.name : 'unknown' });
+        return false;
+      } finally { clearTimeout(timer); }
+    },
+    // 원문을 보내기 전에 부른다. 적지 못하면 던지고, 그때 원문을 주면 뒤의 판정이 시작한 진단을 끊을 수 있다.
+    // 표시는 submitted인데 sending이 아닌 것이다. 감독이 물었으면 접수된 입력이라, 접수를 아직 적지 못한 행(reserved)도 함께 submitted로 맞춘다.
+    async markGiven(job) {
+      await db.query("UPDATE alert_diagnoses SET state = 'submitted', sending = false, settled_at = COALESCE(settled_at, $2)"
+        + " WHERE message_id = $1 AND state <> 'dropped' AND (sending OR state = 'reserved')", [job.messageId, now()]);
+    },
+  };
 }
 
 // 경보 수신과 같은 잠금을 먼저 잡는다: 안 그러면 막 다시 울린 경보가 이 진단 때문에 "얼마 전에 진단했다"로 걸러진 직후 이 진단이 버려질 수 있다.
-async function judgeStale(tx: Tx, now: () => number, job: Pick<InputJob, 'jobId' | 'messageId'>): Promise<'diagnose' | 'withdrawn' | { reason: 'too_old' | 'resolved'; waitedMs: number }> {
+async function judgeStale(tx: Tx, now: () => number, job: AlertInput): Promise<'diagnose' | 'withdrawn' | { reason: 'too_old' | 'resolved'; waitedMs: number }> {
   await lockAlertAdmission(tx);
-  const row = (await tx.query<{ korea_day: number; seq: number; started_at: string; state: string }>('SELECT korea_day, seq, started_at::text AS started_at, state'
+  const row = (await tx.query<{ korea_day: number; seq: number; started_at: string; state: string; sending: boolean }>('SELECT korea_day, seq, started_at::text AS started_at, state, sending'
     + ' FROM alert_diagnoses WHERE message_id = $1 FOR UPDATE', [job.messageId])).rows[0];
-  if (!row || row.state === 'dropped') return 'diagnose';
+  // submitted인데 sending이 아니면 원문을 이미 내줬다(markGiven). 이 잠금을 커밋까지 쥐므로 그사이 표시가 끼지 못한다.
+  if (!row || row.state === 'dropped' || (row.state === 'submitted' && !row.sending)) return 'diagnose';
   const at = now();
   const waitedMs = at - whole(row.started_at);
   const reason = waitedMs >= ALERT_DIAGNOSIS.waitWithinMs ? 'too_old' : await stillFiring(tx, row) ? null : 'resolved';
@@ -260,10 +268,11 @@ async function judgeStale(tx: Tx, now: () => number, job: Pick<InputJob, 'jobId'
 // 진단에 실은 경보가 하나라도 지금 울리는가. 알 수 없으면 울린다고 본다: 실은 경보나 그 묶음의 행이 없거나, 그 묶음의 마지막 알림을 적지 못했다.
 // 적지 못한 알림은 그 경보의 묶음에서만 본다. 다른 묶음까지 보면 풀림을 놓쳐 울림으로 남은 묶음 하나가 모든 경보의 풀림을 가린다.
 async function stillFiring(tx: Tx, { korea_day, seq }: { korea_day: number; seq: number }): Promise<boolean> {
-  // 경보 글의 키는 모두 둘째 칸이 묶음의 키다(alerts.ts).
+  // 경보 글의 키는 둘째 칸이 묶음의 키다(alerts.ts). 새 스레드의 첫 글만 둘째 칸이 스레드 발송 행의 ID라(discord.ts의 incident-summary) 그 행의 키에서 읽는다.
   const targets = (await tx.query<{ name: string; target: string; status: string | null; trusted: boolean }>(
     'SELECT t.name, t.target, i.status, COALESCE(f.notified = i.count, false) AS trusted FROM alert_diagnosis_targets t'
-    + " LEFT JOIN incidents i ON i.group_key = split_part(t.post_key, ':', 2) LEFT JOIN alert_firing f ON f.group_key = i.group_key"
+    + " LEFT JOIN outbox o ON t.post_key LIKE 'incident-summary:%' AND o.id = split_part(t.post_key, ':', 2)"
+    + " LEFT JOIN incidents i ON i.group_key = split_part(COALESCE(o.idempotency_key, t.post_key), ':', 2) LEFT JOIN alert_firing f ON f.group_key = i.group_key"
     + ' WHERE t.korea_day = $1 AND t.seq = $2', [korea_day, seq])).rows;
   if (!targets.length || targets.some(({ status, trusted }) => status === null || (status === 'firing' && !trusted))) return true;
   const firing = (await tx.query<{ key: string }>('SELECT k.key FROM incidents i JOIN alert_firing f ON f.group_key = i.group_key AND f.notified = i.count,'

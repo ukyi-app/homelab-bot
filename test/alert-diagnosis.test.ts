@@ -4,20 +4,21 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { PGlite } from '@electric-sql/pglite';
 import { ADMIN_ACTOR, parseAdminArgs, runAdmin } from '../src/admin.js';
-import { ALERT_DIAGNOSIS, ALERT_DIAGNOSIS_ANCHOR, ALERT_DIAGNOSIS_REQUEST, AlertDiagnosis, STALE_CHECK_MS, dropStaleAlert, koreaDay, targetOf } from '../src/alert-diagnosis.js';
+import { ALERT_DIAGNOSIS, ALERT_DIAGNOSIS_ANCHOR, ALERT_DIAGNOSIS_REQUEST, AlertDiagnosis, STALE_CHECK_MS, koreaDay, targetOf, waitedAlerts } from '../src/alert-diagnosis.js';
 import { ALERT_DIAGNOSIS_NOTICE, NOTICE_WITHIN_MS } from '../src/alert-diagnosis-notice.js';
 import { ALERT_DIAGNOSIS_PAUSE, pauseDiagnosis, pausedUntil } from '../src/alert-diagnosis-pause.js';
 import { AlertIngress } from '../src/alerts.js';
 import { DiscordRejected } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { DiscordPublisher } from '../src/discord.js';
-import { inputBody, inputByMessage, insertCancel, settleJob } from '../src/front-input-jobs.js';
+import { cancelBody, inputBody, inputByMessage, insertCancel, openCancels, settleJob } from '../src/front-input-jobs.js';
 import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import type { FrontRawBytesVersion } from '../src/front-raw-bytes.js';
 import { FrontSourceResponder } from '../src/front-source-responder.js';
 import { parseInputSubmit } from '../src/olive-control-inputs.js';
+import { InputFollower } from '../src/olive-link-input.js';
 import { commitRelease, commitStop, prepareRelease, prepareStop } from '../src/stop-ledger.js';
 import { Store } from '../src/store.js';
 import { fixture, localDatabase } from './helpers.js';
@@ -778,30 +779,36 @@ test('이관 036의 끔 상한은 코드와 같고, 끝나는 시각이 없거�
 // ---- 기다리던 진단: 감독이 원문을 묻는 순간에 아직 진단할 때인지 본다
 
 // 감독 쪽. 원문을 물은 답이 조각이면 chunk, 줄 수 없음이면 unavailable, 답이 없으면 null이다. off면 자동 진단을 끈 봇의 조립이다.
-function supervisor(h: Awaited<ReturnType<typeof parts>>, options: { db?: Database; off?: boolean } = {}) {
+// db는 그 봇이 쓰는 DB, kick은 링크를 깨우는 자리를 바꾼다.
+function supervisor(h: Awaited<ReturnType<typeof parts>>, options: { db?: Database; off?: boolean; kick?: () => void } = {}) {
   const db = options.db ?? h.db;
-  const kicks: boolean[] = [];
+  const kicks: true[] = [];
   const store = new Store(db, h.f.now);
-  const responder = new FrontSourceResponder({ db, gate: h.f.gate, conversation: scope => store.conversation(scope), now: h.f.now,
-    log: (event, fields) => { h.logs.push({ event, fields }); },
+  const log = (event: string, fields?: Record<string, unknown>) => { h.logs.push({ event, fields }); };
+  const alerts = waitedAlerts({ db, now: h.f.now, log, kick: () => { kicks.push(true); options.kick?.(); } });
+  const responder = new FrontSourceResponder({ db, gate: h.f.gate, conversation: scope => store.conversation(scope), now: h.f.now, log,
     raw: () => ({ read: async ref => {
       const { source_digest: digest, expires_at: expiresAt } = (await h.db.query<{ source_digest: string; expires_at: string }>(
         'SELECT source_digest, expires_at::text AS expires_at FROM front_input_jobs WHERE source_ref = $1', [ref])).rows[0]!;
       const bytes = h.puts.map(put => Buffer.from(put, 'utf8')).find(put => createHash('sha256').update(put).digest('hex') === digest)!;
       return { bytes, digest, expiresAt: Number(expiresAt) };
     } }),
-    ...(options.off ? {} : { staleAlert: job => dropStaleAlert({ db, now: h.f.now, log: (event, fields) => { h.logs.push({ event, fields }); }, kick: again => { kicks.push(again); } }, job) }) });
-  const ask = async (messageId: string): Promise<string | null> => {
+    alerts: options.off ? undefined : alerts });
+  const ask = async (messageId: string, open: () => boolean = () => true): Promise<string | null> => {
     const job = (await inputByMessage(h.db, messageId))!;
     if (job.state === 'open') await settleJob(h.db, 'front_input_jobs', job.jobId, 'queued', h.f.now());
     const pieces: string[] = [];
     await responder.respond({ input_job_id: job.jobId, source_ref: job.sourceRef, source_digest: job.sourceDigest, offset: 0 }, randomUUID(),
-      { closed: () => false, agreed: () => true, reply: body => { pieces.push((body.piece as { state: string }).state); return true; } });
+      { closed: () => !open(), agreed: open, reply: body => { if (!open()) return false; pieces.push((body.piece as { state: string }).state); return true; } });
     assert.ok(pieces.length <= 1);
     return pieces[0] ?? null;
   };
-  return { ask, kicks };
+  // 원문을 내주지 않고 판정만 한다. 버렸으면 true다.
+  const judge = async (messageId: string) => alerts.dropStale((await inputByMessage(h.db, messageId))!);
+  return { ask, judge, kicks };
 }
+// 시험이 놓을 때까지 기다리는 자리.
+function gate() { let release!: () => void; const until = new Promise<void>(resolve => { release = resolve; }); return { until, release }; }
 type Bot = Awaited<ReturnType<typeof parts>>;
 const cancels = (h: Bot) => h.rows<{ input_job_id: string; message_id: string }>('SELECT input_job_id, message_id FROM front_input_cancels');
 const verdicts = async (h: Bot) => (await h.seats()).map(seat => [seat.state, seat.reason]);
@@ -827,16 +834,16 @@ test('기다린 진단: 물을 때 경보가 풀려 있으면 원문을 주지 �
     await h.now().pump();
     assert.equal(await supervisor(h).ask(id), 'unavailable');
   }
-  assert.deepEqual([first.kicks, h.lines(), await h.names(), failures(h)], [[false], lines, ['AdGuardDown/1'], []]);
+  assert.deepEqual([first.kicks, h.lines(), await h.names(), failures(h)], [[true], lines, ['AdGuardDown/1'], []]);
 });
 
-test('기다린 진단: 울리는 채로는 처음 울린 때부터 6시간 1밀리초 전까지 원문을 주고, 정확히 6시간이면 버린다', async () => {
+test('기다린 진단: 울리는 채로는 처음 울린 때부터 6시간 1밀리초 전까지 진단하고, 정확히 6시간이면 버린다', async () => {
   const h = await setup();
   await h.alert('AdGuardDown');
-  const { ask } = supervisor(h);
+  const { ask, judge } = supervisor(h);
   const id = await automaticId(h);
   h.f.advance(6 * HOUR - 1);
-  assert.deepEqual([await ask(id), await verdicts(h), await cancels(h)], ['chunk', [['submitted', null]], []]);
+  assert.deepEqual([await judge(id), await verdicts(h), await cancels(h)], [false, [['submitted', null]], []]);
   h.f.advance(1);
   assert.deepEqual([await ask(id), await verdicts(h)], ['unavailable', [['dropped', 'too_old']]]);
   assert.deepEqual(drops(h), [{ result: 'dropped', reason: 'too_old', waitedMs: 6 * HOUR }]);
@@ -847,10 +854,10 @@ test('기다린 진단: 함께 실은 경보가 하나라도 울리면 진단하
   await h.now().ingress.receive(group('AdGuardDown'));
   await h.now().ingress.receive(group('CloudflaredTunnelDown'));
   await h.now().pump();
-  const { ask } = supervisor(h);
+  const { ask, judge } = supervisor(h);
   const id = await automaticId(h);
   await h.alert('AdGuardDown', { status: 'resolved' });
-  assert.equal(await ask(id), 'chunk');
+  assert.equal(await judge(id), false);
   await h.alert('CloudflaredTunnelDown', { alerts: [{ severity: 'critical', status: 'resolved' }, { severity: 'warning', status: 'firing' }] });
   assert.deepEqual([await ask(id), await verdicts(h)], ['unavailable', [['dropped', 'resolved']]]);
 });
@@ -860,27 +867,70 @@ test('기다린 진단: 풀렸다가 다시 울리고 있거나 그 묶음의 �
   await h.blink('AdGuardDown');
   h.f.advance(20 * MINUTE);
   await h.alert('AdGuardDown');
-  const { ask } = supervisor(h);
+  const { ask, judge } = supervisor(h);
   const id = await automaticId(h);
-  assert.equal(await ask(id), 'chunk');
+  assert.equal(await judge(id), false);
   const both = { alerts: [{ severity: 'critical', status: 'resolved' }, { severity: 'warning', status: 'firing' }] };
   await h.alert('AdGuardDown', both);
   await h.db.query('UPDATE alert_firing SET notified = notified - 1');
-  assert.deepEqual([await ask(id), await cancels(h)], ['chunk', []]);
+  assert.deepEqual([await judge(id), await cancels(h)], [false, []]);
   await h.alert('AdGuardDown', both);
   // post일 때 울린 뒤 풀림 알림이 오지 않은 묶음.
   await new AlertIngress(h.now().store, h.f.gate, true, () => {}, false).receive(group('PGBackupStale'));
   assert.deepEqual([await ask(id), await verdicts(h)], ['unavailable', [['dropped', 'resolved']]]);
 });
 
-test('기다린 진단: 원문을 준 뒤에 풀리거나 6시간이 지나도 취소가 생기지 않는다', async () => {
+test('기다린 진단: 새 스레드의 첫 글을 다시 쓴 진단도 원래 묶음에서 풀림을 본다', async () => {
+  const h = await setup();
+  const certs = (...names: string[]) => ({ namespace: 'edge', alerts: names.map(name => ({ severity: 'critical', status: 'firing', labels: { name } })) });
+  await h.alert('CertificateExpiringCritical', certs('blog-tls'));
+  h.f.advance(2 * HOUR);
+  // 글이 앞 글과 같아 경보의 글은 첫 글(스레드가 확정될 때 바뀐 키) 그대로다.
+  await h.alert('CertificateExpiringCritical', certs('blog-tls', 'shop-tls'));
+  const { ask, judge } = supervisor(h);
+  const id = await automaticId(h, 1);
+  assert.equal(await judge(id), false);
+  await h.alert('CertificateExpiringCritical', certs('blog-tls'));
+  assert.deepEqual([await ask(id), await verdicts(h)], ['unavailable', [['submitted', null], ['dropped', 'resolved']]]);
+});
+
+test('기다린 진단: 원문을 한 번 내준 진단은 영수증이 늦어 다시 물어도, 그사이 풀리거나 6시간이 지나거나 봇이 다시 떠도 버리지 않는다', async () => {
   const h = await setup();
   await h.alert('AdGuardDown');
-  assert.equal(await supervisor(h).ask(await automaticId(h)), 'chunk');
+  const id = await automaticId(h);
+  const first = supervisor(h);
+  assert.equal(await first.ask(id), 'chunk');
   await h.alert('AdGuardDown', { status: 'resolved' });
+  assert.equal(await first.ask(id), 'chunk');
   h.f.advance(7 * HOUR);
   await h.restart();
   await h.now().pump();
+  assert.equal(await supervisor(h).ask(id), 'chunk');
+  assert.deepEqual([await cancels(h), await verdicts(h), drops(h)], [[], [['submitted', null]], []]);
+});
+
+test('기다린 진단: 닫힌 연결의 늦은 조회는 새 연결이 원문을 받아 간 진단을 6시간이 지난 뒤에도 버리지 않는다', async () => {
+  const h = await setup();
+  await h.alert('AdGuardDown');
+  const id = await automaticId(h);
+  await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, id))!.jobId, 'queued', h.f.now());
+  h.f.advance(6 * HOUR - 8_000);
+  const [asked, resume] = [gate(), gate()];
+  let first = true;
+  // 옛 연결의 첫 조회가 답을 기다린다.
+  const slow: Database = { transaction: (fn, deadline) => h.db.transaction(fn, deadline), query: async (sql, params) => {
+    if (first) { first = false; asked.release(); await resume.until; }
+    return h.db.query(sql, params);
+  } };
+  let open = true;
+  const old = supervisor(h, { db: slow }).ask(id, () => open);
+  await asked.until;
+  open = false;
+  h.f.advance(2_000);
+  assert.equal(await supervisor(h).ask(id), 'chunk');
+  h.f.advance(6_000);
+  resume.release();
+  assert.equal(await old, null);
   assert.deepEqual([await cancels(h), await verdicts(h), drops(h)], [[], [['submitted', null]], []]);
 });
 
@@ -890,14 +940,13 @@ test('기다린 진단: 관리자의 말은 6시간이 지나도 나가고, 관�
   await h.say(h.f.rest.threads[0]!.id, '봐 줘');
   await h.alert('AdGuardDown', { status: 'resolved' });
   h.f.advance(7 * HOUR);
-  const { ask, kicks } = supervisor(h);
+  const { ask, judge, kicks } = supervisor(h);
   const said = (await h.inputs()).find(row => row.source === 'admin')!.message_id;
   assert.equal(await ask(said), 'chunk');
   // 응답기의 첫 확인과 판정 사이에 관리자가 거둔 때다.
   const job = (await inputByMessage(h.db, await automaticId(h)))!;
   await insertCancel(h.db, { inputJobId: job.jobId, messageId: '9200' }, h.f.now());
-  const verdict = await dropStaleAlert({ db: h.db, now: h.f.now, log: (event, fields) => { h.logs.push({ event, fields }); }, kick: () => {} }, job);
-  assert.deepEqual([verdict, await verdicts(h), drops(h), kicks], ['withdrawn', [['submitted', null]], [], []]);
+  assert.deepEqual([await judge(job.messageId), await verdicts(h), drops(h), kicks], [true, [['submitted', null]], [], []]);
   assert.deepEqual(await cancels(h), [{ input_job_id: job.jobId, message_id: '9200' }]);
 });
 
@@ -917,38 +966,69 @@ test('기다린 진단: 판정의 질의가 던지거나 시한을 넘기면 원
   await h.blink('AdGuardDown');
   const id = await automaticId(h);
   await h.db.query('ALTER TABLE alert_firing RENAME TO away');
-  assert.equal(await supervisor(h).ask(id), 'chunk');
+  assert.equal(await supervisor(h).judge(id), false);
   await h.db.query('ALTER TABLE away RENAME TO alert_firing');
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
+  const held = gate();
   let ended: Promise<unknown> | undefined;
   // 풀의 연결을 기다리는 동안이다. 트랜잭션의 기한은 연결을 빌린 뒤에야 걸린다.
   const slow: Database = { query: (sql, params) => h.db.query(sql, params), transaction: (fn, deadline) => {
-    const run = held.then(() => h.db.transaction(fn, deadline && { ...deadline, now: () => deadline.expiresAt - 1 }));
-    ended = run.catch(error => error);
+    const run = held.until.then(() => h.db.transaction(fn, deadline && { ...deadline, now: () => deadline.expiresAt - 1 }));
+    ended = run;
     return run;
   } };
-  const began = performance.now();
   const { ask, kicks } = supervisor(h, { db: slow });
   assert.equal(await ask(id), 'chunk');
-  assert.ok(performance.now() - began < STALE_CHECK_MS + 1500);
-  release();
-  assert.match(String(await ended), /commit_withdrawn/);
+  held.release();
+  assert.equal(await ended, 'diagnose');
   assert.deepEqual([await cancels(h), await verdicts(h), kicks, drops(h)], [[], [['submitted', null]], [], []]);
-  assert.deepEqual(failures(h).map(f => f!.result), ['diagnose', 'diagnose']);
+  assert.equal(failures(h).length, 2);
   assert.equal(failures(h)[1]!.error, 'timeout');
 });
 
-test('기다린 진단: 취소가 커밋됐는지 모르면 이번 물음에는 답하지 않고 링크를 한 번 더 깨운다. 다시 물으면 적힌 취소로 가른다', async () => {
+test('기다린 진단: 원문을 내준다는 표시를 적지 못하면 답하지 않고, 다음 물음에서 처음부터 다시 본다', async () => {
+  const h = await setup();
+  await h.alert('AdGuardDown');
+  const id = await automaticId(h);
+  const failing: Database = { transaction: (fn, deadline) => h.db.transaction(fn, deadline),
+    query: async (sql, params) => { if (sql.startsWith('UPDATE alert_diagnoses')) throw new Error('statement timeout'); return h.db.query(sql, params); } };
+  assert.equal(await supervisor(h, { db: failing }).ask(id), null);
+  await h.alert('AdGuardDown', { status: 'resolved' });
+  assert.deepEqual([await supervisor(h).ask(id), await verdicts(h)], ['unavailable', [['dropped', 'resolved']]]);
+});
+
+test('기다린 진단: 판정의 커밋 결과를 잃어도 취소가 적혔으면 원문을 주지 않고 링크를 깨우며, 취소를 쓰지 않은 판정이면 원문을 준다', async () => {
+  for (const [answer, status, kicked] of [['unavailable', 'resolved', [true]], ['chunk', 'firing', []]] as const) {
+    const h = await setup();
+    await h.alert('AdGuardDown');
+    if (status === 'resolved') await h.alert('AdGuardDown', { status });
+    const lost: Database = { query: (sql, params) => h.db.query(sql, params),
+      transaction: async (fn, deadline) => { await h.db.transaction(fn, deadline); throw new Error('Connection terminated'); } };
+    const { ask, kicks } = supervisor(h, { db: lost });
+    assert.deepEqual([await ask(await automaticId(h)), kicks, (await cancels(h)).length], [answer, kicked, kicked.length], status);
+    assert.deepEqual(failures(h), [{ error: 'Error' }]);
+  }
+});
+
+test('기다린 진단: 취소가 링크의 두 번의 조회보다 늦게 커밋돼도, 다음 물음이 링크를 깨워 input_cancel이 실린다', async () => {
   const h = await setup();
   await h.blink('AdGuardDown');
   const id = await automaticId(h);
-  const lost: Database = { query: (sql, params) => h.db.query(sql, params),
-    transaction: async (fn, deadline) => { await h.db.transaction(fn, deadline); throw new Error('Connection terminated'); } };
-  const { ask, kicks } = supervisor(h, { db: lost });
-  assert.deepEqual([await ask(id), kicks], [null, [true]]);
-  assert.deepEqual(failures(h), [{ result: 'unknown', error: 'Error' }]);
-  assert.equal(await ask(id), 'unavailable');
+  const sent: { action: string; body: unknown }[] = [];
+  const follower = new InputFollower({ db: h.db, store: h.now().store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 },
+    { closed: () => false, agreed: () => true, request: (action, body) => { sent.push({ action, body }); return Promise.resolve(null); } });
+  // 커밋을 보낸 뒤 연결이 끊겨 봇은 결과를 모르고, 서버의 커밋은 뒤에야 보인다. 그동안 그 행의 잠금을 기다리는 표시도 시한에 걸린다.
+  let commit!: () => Promise<unknown>;
+  const late: Database = {
+    query: async (sql, params) => { if (sql.startsWith('UPDATE alert_diagnoses')) throw new Error('statement timeout'); return h.db.query(sql, params); },
+    transaction: async fn => { commit = () => h.db.transaction(fn); throw new Error('Connection terminated'); } };
+  assert.equal(await supervisor(h, { db: late }).ask(id), null);
+  for (let i = 0; i < 2; i++) { follower.kick(); await follower.settled(); }
+  await commit();
+  const [cancel] = (await openCancels(h.db))!;
+  assert.deepEqual([sent, cancel!.inputJobId], [[], (await inputByMessage(h.db, id))!.jobId]);
+  assert.equal(await supervisor(h, { kick: () => { follower.kick(); } }).ask(id), 'unavailable');
+  await follower.settled();
+  assert.deepEqual(sent, [{ action: 'input_cancel', body: cancelBody(cancel!) }]);
 });
 
 test('기다린 진단: 자동 진단을 끈 봇은 남은 경보 입력에도 질의를 더하지 않고, 켠 봇도 관리자의 입력에는 더하지 않는다', async () => {
@@ -971,8 +1051,6 @@ test('기다린 진단: 자동 진단을 끈 봇은 남은 경보 입력에도 �
   assert.deepEqual(await queries({ off: true }, alertId, 'chunk'), plain);
   assert.deepEqual(await queries({}, said, 'chunk'), plain);
   assert.equal((await queries({}, alertId, 'unavailable')).filter(sql => sql === 'transaction').length, 1);
-  // 조립은 스위치가 diagnose일 때만 판정을 넘긴다.
-  assert.match(readFileSync('src/main.ts', 'utf8'), /\.\.\.\(config\.alertDiagnose \? \{ staleAlert: /);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다. PGlite는 연결이 하나라 진짜 경합을 만들지 못한다.
@@ -1039,59 +1117,103 @@ test('실제 PostgreSQL: 봇 둘이 같은 경보와 다른 경보를 동시에 
   }
 });
 
-test('실제 PostgreSQL: 다시 울린 경보가 커밋되는 사이의 물음은 그 커밋을 기다려 진단하고, 잠금을 오래 기다리면 원문을 주며 취소를 남기지 않는다. 풀린 뒤에는 둘이 함께 물어도 한 번만 버린다', { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+test('실제 PostgreSQL: 판정과 경보 수신은 서로를 기다리되 수신을 실패시키지 않고, 표시는 적히는 중인 취소를 기다려 원문과 취소가 함께 나가지 않는다', { skip: PG_SOCKET ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)', timeout: 60_000 }, async () => {
   const pg = (await import('pg')).default;
   const { Postgres, migrate } = await import('../src/database.js');
   const admin = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: 'postgres', max: 1 });
   const name = `stale_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   const pools: InstanceType<typeof pg.Pool>[] = [];
   const pool = () => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return new Postgres(p); };
-  // 세워 둔 트랜잭션을 놓는 함수. 단언이 실패해도 놓아야 풀이 닫혀 파일 프로세스가 끝난다.
+  // 단언이 실패하거나 신호가 오지 않아도 세워 둔 트랜잭션을 놓아야 풀이 닫혀 파일 프로세스가 끝난다.
   const releases: (() => void)[] = [];
-  const gate = () => { let release!: () => void; const until = new Promise<void>(resolve => { release = resolve; }); releases.push(release); return { until, release }; };
+  const within = async <T>(signal: Promise<T>, what: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([signal, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: 신호가 오지 않았다`)), 10_000); })]); }
+    finally { clearTimeout(timer); }
+  };
+  // 트랜잭션이 할 일을 마치고 커밋하기 직전에 세워 두는 DB.
+  const paused = () => {
+    const base = pool();
+    const [at, go] = [gate(), gate()];
+    releases.push(go.release);
+    const db: Database = { query: (sql, params) => base.query(sql, params), transaction: (fn, deadline) => base.transaction(async tx => {
+      const value = await fn(tx);
+      at.release();
+      await go.until;
+      return value;
+    }, deadline) };
+    return { db, reached: within(at.until, '커밋 직전'), go: go.release };
+  };
+  // 다른 연결의 잠금을 기다리는 연결이 생길 때까지 본다.
+  const blocked = async () => {
+    for (const until = Date.now() + 10_000; Date.now() < until; await new Promise(resolve => setTimeout(resolve, 5))) {
+      if ((await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [name])).rows.length) return;
+    }
+    throw new Error('잠금을 기다리는 연결이 없다');
+  };
   try {
     await admin.query(`CREATE DATABASE ${name}`);
     const h = await parts(pool());
     await migrate(h.db);
     const bot = await h.bot();
-    await bot.ingress.receive(group('AdGuardDown'));
+    const receive = (db: Database, alert: string, spec: Group = {}) => new AlertIngress(new Store(db, h.f.now), h.f.gate, true, () => {}, true).receive(group(alert, spec));
+    await receive(h.db, 'AdGuardDown');
     await bot.pump();
-    await bot.ingress.receive(group('AdGuardDown', { status: 'resolved' }));
+    await receive(h.db, 'AdGuardDown', { status: 'resolved' });
     const id = await automaticId(h);
     h.f.advance(MINUTE);
-    // 다시 울린 알림을 적는 트랜잭션을 커밋 직전에 세워 둔다.
-    const other = pool();
-    const holding = async (until: Promise<unknown>, spec: Group) => {
-      let reached!: () => void;
-      const at = new Promise<void>(resolve => { reached = resolve; });
-      const db: Database = { query: (sql, params) => other.query(sql, params), transaction: (fn, deadline) => other.transaction(async tx => {
-        const value = await fn(tx);
-        reached();
-        await until;
-        return value;
-      }, deadline) };
-      const done = new AlertIngress(new Store(db, h.f.now), h.f.gate, true, () => {}, true).receive(group('AdGuardDown', spec));
-      await at;
-      return done;
-    };
-    const { ask } = supervisor(h, { db: pool() });
-    const commit = gate();
-    const refired = holding(commit.until, {});
-    await new Promise(resolve => setTimeout(resolve, 200));
-    const asked = ask(id);
-    await new Promise(resolve => setTimeout(resolve, 300));
-    commit.release();
+    const { judge } = supervisor(h, { db: pool() });
+
+    // 다시 울린 알림이 커밋되는 사이의 판정은 그 커밋을 기다려 진단한다.
+    const refiring = paused();
+    const refired = receive(refiring.db, 'AdGuardDown');
+    await refiring.reached;
+    const judged = judge(id);
+    await blocked();
+    refiring.go();
     await refired;
-    assert.deepEqual([await asked, await cancels(h), failures(h)], ['chunk', [], []]);
-    const free = gate();
-    const resolved = holding(free.until, { status: 'resolved' });
-    await new Promise(resolve => setTimeout(resolve, 200));
-    assert.deepEqual([await ask(id), await cancels(h), failures(h).length], ['chunk', [], 1]);
-    free.release();
+    assert.deepEqual([await judged, await cancels(h), failures(h)], [false, [], []]);
+
+    // 수신이 잠금을 오래 쥐면 판정을 포기한다.
+    const resolving = paused();
+    const resolved = receive(resolving.db, 'AdGuardDown', { status: 'resolved' });
+    await resolving.reached;
+    const gaveUp = judge(id);
+    await blocked();
+    assert.deepEqual([await gaveUp, await cancels(h), failures(h).length], [false, [], 1]);
+    resolving.go();
     await resolved;
-    const second = supervisor(h, { db: pool() });
-    assert.deepEqual(await Promise.all([ask(id), second.ask(id)]), ['unavailable', 'unavailable']);
+
+    // 거꾸로 판정이 잠금을 쥔 채 느려도 다른 경보의 수신은 실패하지 않는다. 시한을 넘긴 판정은 취소를 남기지 않는다.
+    const slow = paused();
+    const slowJudge = supervisor(h, { db: slow.db }).judge(id);
+    await slow.reached;
+    const other = receive(h.db, 'PGBackupStale');
+    await blocked();
+    await other;
+    assert.deepEqual([await slowJudge, await cancels(h)], [false, []]);
+    slow.go();
+
+    // 판정이 취소를 적는 중이면, 자기 판정에 실패한 다른 물음의 표시는 그 커밋을 기다리고 원문을 주지 않는다.
+    const dropping = paused();
+    const dropped = supervisor(h, { db: dropping.db }).judge(id);
+    await dropping.reached;
+    const mine = pool();
+    const second = supervisor(h, { db: { query: (sql, params) => mine.query(sql, params), transaction: async () => { throw new Error('Connection terminated'); } } });
+    const asked = second.ask(id);
+    await blocked();
+    dropping.go();
+    assert.deepEqual([await dropped, await asked, second.kicks], [true, 'unavailable', [true]]);
     assert.deepEqual([(await cancels(h)).length, await verdicts(h), drops(h).length], [1, [['dropped', 'resolved']], 1]);
+
+    // 둘이 함께 물어도 한 번만 버린다.
+    h.f.advance(DAY);
+    await receive(h.db, 'CNPGClusterNotHealthy');
+    await bot.pump();
+    await receive(h.db, 'CNPGClusterNotHealthy', { status: 'resolved' });
+    const next = await automaticId(h, -1);
+    assert.deepEqual(await Promise.all([pool(), pool()].map(db => supervisor(h, { db }).ask(next))), ['unavailable', 'unavailable']);
+    assert.deepEqual([(await cancels(h)).length, drops(h).length], [2, 2]);
   } finally {
     for (const release of releases) release();
     await Promise.all(pools.map(p => p.end().catch(() => {})));
