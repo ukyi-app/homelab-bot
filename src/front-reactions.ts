@@ -21,6 +21,11 @@ export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answ
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
 // 취소 말에 ✅를 달지 못할 때와 답이 이미 나간 부탁을 취소할 때 내는 글.
 export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
+// 취소를 적다가 실패했을 때 말 입구가 내는 글(front-intake.ts). unsure는 적혔는지 끝내 보지 못했다는 뜻이다.
+export const CANCEL_FAILED_TEXT = Object.freeze({
+  unwritten: '취소를 적지 못했어요. 잠시 뒤 다시 보내 주세요.',
+  unsure: '취소가 됐는지 확인하지 못했어요. 잠시 뒤 다시 보내 주세요.',
+});
 
 // 행은 controls에 둔다. 함정: 머리를 `reaction:`으로 시작하면 옛 대화 경로의 동기화(reactions.ts)가 자기 행으로 읽는다.
 const KEY = 'front-reaction:';
@@ -178,6 +183,13 @@ export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: s
   const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack' };
   await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING', [CANCEL_KEY + cancel.id, JSON.stringify(mark)]);
   return !answered;
+}
+
+// 취소를 적지 못했다는 글을 이미 넣은 말인가. 취소를 적는 트랜잭션이 적기 전에 본다: 다시 온 그 말을 적으면 글과 반응이 둘 다 보이고,
+// 그사이 새 부탁이 왔으면 그 부탁을 거둔다.
+export async function cancelFailureTold(tx: Pick<Database, 'query'>, message: string): Promise<boolean> {
+  return (await tx.query("SELECT 1 FROM outbox WHERE idempotency_key = $1 AND payload->>'content' = ANY($2::text[])",
+    [ACK_KEY + message, Object.values(CANCEL_FAILED_TEXT)])).rows.length > 0;
 }
 
 // 접수 글을 낼 자리인가. no: 관리자가 이 부탁의 답 글이나 거절 안내를 봤거나 부탁을 거뒀다. 그 뒤에 온 접수 글은 새 부탁을 받은 것처럼 읽힌다.

@@ -13,7 +13,7 @@ import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseE
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
+import { CANCEL_FAILED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -1444,6 +1444,86 @@ test('같은 취소 말의 두 처리가 겹쳐도 글을 더하지 않는다', 
   const early: Database = { transaction: h.db.transaction, query: async (sql, params) => sql.includes('FROM front_input_cancels') ? { rows: [] } : h.db.query(sql, params) as never };
   assert.equal(await desk(early).cancel(message), 'marked');
   assert.equal(await desk(h.db).cancel({ ...message, messageId: '6983' }), 'already');
+});
+
+// 취소의 시도마다 연결이 끊기는 때. read: 이 말의 취소를 찾을 때. write: 취소를 넣을 때. unsent: COMMIT이 서버에 닿기 전. lost: 커밋됐는데 응답만 잃음.
+// 오류는 pg가 끊긴 연결에 주는 것이고, 때마다 실제 서버와 드라이버가 이렇게 끝나는지는 front-cancel-failed-pg 시험이 본다.
+type CancelFault = 'read' | 'write' | 'unsent' | 'lost';
+function breaking(real: Database, faults: CancelFault[]): Database {
+  const cut = () => new Error('Connection terminated unexpectedly');
+  let fault: CancelFault | undefined;
+  return {
+    query: async (sql, params) => {
+      if (sql.includes('FROM front_input_cancels') && (fault = faults.shift()) === 'read') throw cut();
+      return real.query(sql, params);
+    },
+    transaction: async fn => {
+      const at = fault;
+      const value = await real.transaction(async tx => {
+        const done = await fn(at !== 'write' ? tx : { transaction: tx.transaction, query: async (sql, params) => {
+          if (sql.startsWith('INSERT INTO front_input_cancels')) throw cut();
+          return tx.query(sql, params);
+        } });
+        if (at === 'unsent') throw cut();
+        return done;
+      });
+      if (at === 'lost') throw cut();
+      return value;
+    },
+  };
+}
+
+test('취소를 적다가 실패하면 한 번 더 적고, 그래도 안 되면 글 하나로 알린다. 같은 말이 다시 와도 글과 표시가 더해지지 않는다', async () => {
+  const { unwritten, unsure } = CANCEL_FAILED_TEXT;
+  const cases: [CancelFault[], string | null][] = [
+    [['read'], null], [['write'], null], [['unsent'], null], [['lost'], null], [['lost', 'read'], null],
+    [['write', 'write'], unwritten], [['read', 'write'], unwritten],
+    [['write', 'read'], unsure], [['unsent', 'write'], unsure], [['read', 'read'], unsure],
+  ];
+  for (const [faults, text] of cases) {
+    const name = faults.join(' → ');
+    const h = await setup();
+    const id = await h.ask();
+    const desk = new FrontOliveDesk(breaking(h.db, [...faults]), null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+    let kicks = 0;
+    desk.attach({ agreed: () => true, kickInputs: () => { kicks++; } });
+    const message = h.say('취소');
+    const front = new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {}, desk);
+    assert.equal((await front.receive(message)).outcome, 'cancel', name);
+    const expected = text === null ? CANCELLED : ['👀', '', [text]];
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, message.id), expected, name);
+    // 적힌 취소는 링크가 찾아 감독에 싣는다.
+    if (text === null) assert.ok(kicks > 0, name);
+    // DB가 돌아온 뒤 같은 말이 다시 왔다. 그사이 온 새 부탁도 거두지 않는다.
+    h.f.advance(1);
+    const next = await h.ask();
+    assert.equal((await h.front.receive(message)).outcome, 'cancel', name);
+    await h.settleAll();
+    assert.deepEqual([await h.screen(id, message.id), h.api.marks(next)], [expected, '👀'], name);
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), text === null ? [] : [text], name);
+    // 다시 보낸 취소는 보통 취소다.
+    const again = await h.cancel();
+    await h.settleAll();
+    assert.deepEqual(await h.screen(next, again), CANCELLED, name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('글을 넣을 때까지도 DB가 안 되면 실패를 그대로 알리고 아무것도 남기지 않는다. 돌아온 뒤 다시 보낸 취소는 적힌다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  const cut = async () => { throw new Error('Connection terminated unexpectedly'); };
+  const down: Database = { query: cut, transaction: cut };
+  const front = new FrontIntake(new Store(down, h.f.now), h.f.gate, h.f.reader, undefined, () => {},
+    new FrontOliveDesk(down, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} }));
+  const message = h.say('취소');
+  await assert.rejects(front.receive(message), /Connection terminated unexpectedly/);
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, message.id), ['👀', '', []]);
+  const again = await h.cancel();
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, again), CANCELLED);
 });
 
 test('채널 한정 429가 두 취소에 번갈아 이어져도 다른 말의 접수와 취소를 밀어내지 않는다', async () => {

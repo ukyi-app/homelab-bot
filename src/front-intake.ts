@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
-import { waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
+import { cancelByMessage, waitingInputs } from './front-input-jobs.js';
+import { ACCEPTED_TEXT, CANCEL_FAILED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -159,6 +159,16 @@ export class FrontIntake {
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
     const cancel = !action && this.olive && cancelRequest(request)
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
+    if (cancel === 'unwritten' || cancel === 'unsure') {
+      // 취소가 없는 것을 글과 같은 트랜잭션에서 본다. COMMIT의 응답만 잃은 취소는 반응 루프가 표시로 알리므로 글까지 넣으면 둘 다 보인다.
+      await this.store.db.transaction(async tx => {
+        const written = await cancelByMessage(tx, input.id);
+        if (written === null) throw new Error('front_input_cancels_malformed');
+        if (!written) await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
+          payload: { kind: 'message', channel: input.scope.channel, content: CANCEL_FAILED_TEXT[cancel], classification: 'safe_summary', replyTo: input.id } }, tx);
+      });
+      return { outcome: 'cancel', result: cancel, request, quoted };
+    }
     if (cancel) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
         payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
