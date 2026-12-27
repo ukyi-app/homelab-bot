@@ -131,6 +131,23 @@ test('writer: homelab의 보호 디렉터리는 blob·tree 어느 쪽으로도 �
   assert.equal((await other.writer.createBlobs({ target: TARGET, files: [{ ...FILE, path }] })).kind, 'confirmed');
 });
 
+test('writer: 승인한 보호 경로는 그 대상의 그 경로만 열리고, .github는 승인에 있어도 열리지 않는다', async () => {
+  const github = new FakeGitHub();
+  const approved = new Set(['AGENTS.md', '.github/workflows/x.yaml', 'src/.GitHub/x.yaml']);
+  const { writer } = createGitHubWriter({ app: { appId: '12345', privateKey: FAKE_APP_KEY }, receipts: OPEN_RECEIPTS, repositories: async () => REPOSITORY, authorizeWrite: ALLOW, send: github.send, now: () => github.clock,
+    approvedPaths: target => target.key.changeId === CHANGE ? approved : undefined });
+  const blobs = (path: string, target = TARGET) => writer.createBlobs({ target, files: [FILE, { ...FILE, path }] });
+  const tree = (path: string, target = TARGET) => writer.createTree({ target, baseTree: sha('a'), entries: [TREE_ENTRY, { ...TREE_ENTRY, path }] });
+  const other = { ...TARGET, key: { ...TARGET.key, changeId: OTHER_CHANGE } };
+  for (const make of [blobs, tree]) {
+    for (const path of ['src/AGENTS.md', 'agents.md', 'CODEOWNERS', '.github/workflows/x.yaml', 'src/.GitHub/x.yaml']) await refused(github, () => make(path), 'input_invalid');
+    await refused(github, () => make('AGENTS.md', other), 'input_invalid');
+  }
+  assert.equal((await blobs('AGENTS.md')).kind, 'confirmed');
+  await tree('AGENTS.md');
+  assert.equal(github.mutations(/git\/trees$/).length, 1);
+});
+
 test('T19 B3 writer: 변경 내용 상한을 넘으면 자르지 않고 토큰 발급 전에 멈춘다', async () => {
   const { github, writer } = setup();
   const part = (name: string, size: number) => {

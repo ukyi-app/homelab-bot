@@ -27,7 +27,7 @@ export interface BriefingConfig { time: string | null; timezone: string | null }
 // note는 할 일도 아니고 확인하지 못한 것도 아니지만 글이 나갈 때 함께 알릴 문장이다.
 export interface Observation { observedAt: number; status: 'ok' | 'problem' | 'unsure'; summary: string; alsoUnsure?: true; note?: string }
 export interface ObservationSource {
-  id: string; label: string; kind: 'backup' | 'certificate' | 'scheduled_job'; read(): Promise<Observation>;
+  id: string; label: string; kind: 'backup' | 'certificate' | 'disk' | 'scheduled_job'; read(): Promise<Observation>;
 }
 // 읽지 못하면 던진다. 빈 목록은 읽었는데 없다는 뜻이다.
 export interface PullSource { repository: string; read(): Promise<OpenPull[]> }
@@ -64,7 +64,7 @@ export function validZone(zone: unknown): zone is string {
 }
 class StaleBriefing extends Error { constructor() { super('briefing_target_changed'); } }
 const target = (policy: Policy): Scope => ({ guild: policy.guild, channel: policy.notificationChannel, parent: null, kind: 'channel' });
-const OBSERVED: Record<ObservationSource['kind'], string> = { backup: '백업', certificate: '인증서', scheduled_job: '예약 작업' };
+const OBSERVED: Record<ObservationSource['kind'], string> = { backup: '백업', certificate: '인증서', disk: '디스크', scheduled_job: '예약 작업' };
 // bigint 열에 들어가므로 정수 ms만 받는다. 형식이 틀린 관측은 읽기 불가로 다룬다.
 function valid(value: Observation, now: number): boolean {
   return pastTime(value?.observedAt, now) && ['ok', 'problem', 'unsure'].includes(value.status)

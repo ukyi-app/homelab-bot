@@ -387,7 +387,7 @@ test('BRIEF-01 시간대: 08:50 Asia/Seoul에 한 번, UTC 08:50·08:49:59에는
   at(SLOT); assert.equal(await s.tick(), 'enqueued'); assert.equal(await s.tick(), 'idle');
   const [row] = await briefings();
   assert.equal(row!.idempotency_key, 'briefing:daily-briefing:2027-01-16');
-  assert.match(row!.payload.content, /^\*\*확인된 할 일은 없지만, 확인하지 못한 것이 4개 있어요\.\*\*\n\n→ 밤사이: /);
+  assert.match(row!.payload.content, /^\*\*확인된 할 일은 없지만, 확인하지 못한 것이 5개 있어요\.\*\*\n\n→ 밤사이: /);
   await f.publisher.deliver();
   assert.equal(f.rest.messages[0]!.channel, 'fixture-notifications');
   assert.equal(Number((await rows('schedules'))[0]!.next_run), SLOT + DAY);

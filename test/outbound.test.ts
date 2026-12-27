@@ -321,7 +321,8 @@ const ALLOWED: Record<string, number> = {
   'read-transports.ts: api.github.com': 1,
   // 하루 글의 기다리는 PR: 자격 없이 공개 저장소의 PR 목록을 GET한다. 본문이 없다.
   'briefing-pulls.ts: api.github.com': 1,
-  'repository-base.ts: api.github.com': 1,
+  // 감독의 저장소 기준 조회와 PR 고정 조회가 함께 쓰는 자격 없는 GET.
+  'public-github-read.ts: api.github.com': 1,
   'task-policy.ts: api.github.com': 1,
   // 글이 없는 Discord 쓰기: 👀·반응(@me), typing, '/' 명령 동기화(F5). 기본 URL은 discordHttpApi 한 곳.
   "discord-protocol.ts: request('PUT'": 2,

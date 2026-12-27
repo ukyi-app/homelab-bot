@@ -30,7 +30,7 @@ async function setup() {
     await settleJob(db, 'front_input_jobs', jobId, 'queued', f.now());
     return jobId;
   };
-  const request = (inputJobId: string) => ({ cardJobId: randomUUID(), inputJobId, candidateDigest: 'b'.repeat(64), repository: 'ukyi-app/homelab', base: 'main', title: 't', files: ['infra/a.tf'] });
+  const request = (inputJobId: string) => ({ cardJobId: randomUUID(), inputJobId, candidateDigest: 'b'.repeat(64), repository: 'ukyi-app/homelab', base: 'main', files: ['infra/a.tf'] });
   // 카드 글이 나간 것으로 적는다.
   const shown = async () => { const id = String(++ids); await db.query("UPDATE outbox SET state='sent', external_id=$1 WHERE starts_with(idempotency_key, 'approval-card:') AND state='pending'", [id]); return id; };
   const say = (text: string) => approvals.receive({ id: String(++ids), actor: f.policy.owner, scope: thread, kind: 'message', text }, f.policy);

@@ -4,13 +4,13 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import {
   ACTIONS, adoptExecutionGeneration, assembleCandidate, CANDIDATE_CHUNK_MAX_BYTES, CANDIDATE_MAX_BYTES, CANDIDATE_MAX_CHUNKS,
-  candidateDigestOf, MAX_MESSAGE_BYTES, seal, SealError, SOURCE_CHUNK_MAX_BYTES, SOURCE_MAX_BYTES, SOURCE_MAX_CHUNKS, verify,
+  candidateDigestOf, MAX_MESSAGE_BYTES, PULL_UNAVAILABLE_REASONS, seal, SealError, SOURCE_CHUNK_MAX_BYTES, SOURCE_MAX_BYTES, SOURCE_MAX_CHUNKS, verify,
 } from '../src/olive-control.js';
 import type {
   CandidateChunkReply, CandidateFetchOutcome, Envelope, GenerationAuthority, Party, VerifyContext, VerifyOutcome,
 } from '../src/olive-control.js';
 
-// 입력·이벤트, 출력, 후보 내용, 입력 원문, 저장소 기준 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
+// 입력·이벤트, 출력, 후보 내용, 입력 원문, 저장소 기준, PR 고정 묶음의 표본 밖 경계(관측 묶음은 olive-control-v2-observations.test.ts). 키는 이 파일에서 새로 만든다(표본의 키와 무관). 실제 효과·네트워크·파일 쓰기 없음.
 const KEYS: Record<Party, { publicKey: KeyObject; privateKey: KeyObject }> = {
   'front-door': generateKeyPairSync('ed25519'),
   supervisor: generateKeyPairSync('ed25519'),
@@ -83,7 +83,7 @@ const OUTPUTS: [string, Record<string, unknown>][] = [
 
 // ---- 동작마다 통과하는 본문과 방향 ----
 
-test('묶음 동작 스물: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
+test('묶음 동작 스물둘: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
   const lookups = (action: string, body: Record<string, unknown>) => () => ({ action, job: null, body });
   const cases: [Party, string, unknown, Partial<VerifyContext>][] = [
     ['front-door', 'input_submit', SUBMIT, {}],
@@ -117,8 +117,12 @@ test('묶음 동작 스물: 바른 쪽이 서명하면 통과해 nonce를 한 �
     ['front-door', 'base_reply', {
       in_reply_to: uuidOf(34), repository: 'a/b', base: { state: 'unavailable', reason: 'read_failed' },
     }, { awaiting: lookups('base_lookup', { repository: 'a/b' }) }],
+    ['supervisor', 'pull_lookup', { repository: 'a/b', number: 1 }, {}],
+    ['front-door', 'pull_reply', {
+      in_reply_to: uuidOf(35), repository: 'a/b', number: 1, pull: { state: 'unavailable', reason: 'pull_closed' },
+    }, { awaiting: lookups('pull_lookup', { repository: 'a/b', number: 1 }) }],
   ];
-  assert.equal(cases.length, 20);
+  assert.equal(cases.length, 22);
   const covered = new Set(cases.map(([, action]) => action));
   for (const [name, spec] of ACTIONS) if (spec.bundle !== 'common' && spec.bundle !== 'stop') assert.ok(covered.has(name), name);
   for (const [sender, action, body, over] of cases) {
@@ -623,6 +627,37 @@ test('저장소 기준: 답은 기준이거나 닫힌 까닭이고, 물은 저�
   assert.equal(reply({ state: 'unavailable', reason: 'read_failed', status: 403 }), 'seal:unknown_field');
   for (const awaited of [{ repository: 'A/b' }, { repository: 'a/c' }, {}, null]) assert.equal(reply(pinned, awaited), 'reply_mismatch', JSON.stringify(awaited));
   assert.equal(reply(pinned, { repository: 'a/b' }, 'source_fetch'), 'reply_mismatch');
+});
+
+// ---- PR 고정 ----
+
+test('PR 고정: 묻기는 저장소 이름과 1 이상의 정수 번호만 받는다', () => {
+  const ask = (body: unknown) => judge('supervisor', 'pull_lookup', body);
+  for (const number of [1, Number.MAX_SAFE_INTEGER]) assert.equal(ask({ repository: 'a/b', number }), 'ok', String(number));
+  for (const number of [0, -1, 1.5, '1', null]) assert.equal(ask({ repository: 'a/b', number }), 'seal:body_malformed', JSON.stringify(number));
+  for (const repository of ['a', 'a/..', 'a/b/c', 'a/b#1', null]) assert.equal(ask({ repository, number: 1 }), 'seal:body_malformed', JSON.stringify(repository));
+  assert.equal(ask({ repository: 'a/b' }), 'seal:body_malformed');
+  for (const field of ['ref', 'branch', 'commit', 'head']) assert.equal(ask({ repository: 'a/b', number: 1, [field]: 'main' }), 'seal:unknown_field', field);
+});
+
+test('PR 고정: 답은 두 커밋이거나 닫힌 까닭이고, 남의 글을 실을 칸이 없으며, 물은 저장소와 번호를 되풀이해야 한다', () => {
+  const side = { commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+  const pinned = { state: 'pinned', repository_id: 1, draft: false, base: side, head: side };
+  const reply = (pull: unknown, awaited: unknown = { repository: 'a/b', number: 1 }, action = 'pull_lookup') => judge('front-door', 'pull_reply',
+    { in_reply_to: uuidOf(91), repository: 'a/b', number: 1, pull }, { awaiting: () => ({ action, job: null, body: awaited }) as never });
+  assert.equal(reply(pinned), 'ok');
+  for (const bad of [{ repository_id: 0 }, { draft: 'false' }, { base: null }, { head: { ...side, commit: 'a'.repeat(39) } }, { base: { ...side, tree: 'B'.repeat(40) } }, { state: 'open' }]) {
+    assert.equal(reply({ ...pinned, ...bad }), 'seal:body_malformed', JSON.stringify(bad));
+  }
+  for (const field of ['title', 'body', 'user', 'ref', 'label']) {
+    assert.equal(reply({ ...pinned, [field]: 'x' }), 'seal:unknown_field', field);
+    assert.equal(reply({ ...pinned, head: { ...side, [field]: 'x' } }), 'seal:unknown_field', field);
+  }
+  for (const reason of PULL_UNAVAILABLE_REASONS) assert.equal(reply({ state: 'unavailable', reason }), 'ok', reason);
+  assert.equal(reply({ state: 'unavailable', reason: 'rate_limited' }), 'seal:body_malformed');
+  assert.equal(reply({ state: 'unavailable', reason: 'read_failed', status: 403 }), 'seal:unknown_field');
+  for (const awaited of [{ repository: 'A/b', number: 1 }, { repository: 'a/b', number: 2 }, { repository: 'a/b' }, {}, null]) assert.equal(reply(pinned, awaited), 'reply_mismatch', JSON.stringify(awaited));
+  assert.equal(reply(pinned, { repository: 'a/b', number: 1 }, 'base_lookup'), 'reply_mismatch');
 });
 
 // ---- 실행 세대 받기 ----
