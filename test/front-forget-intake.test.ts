@@ -495,7 +495,7 @@ test('껐다: 켰을 때 적은 잊기가 있어도 "취소"와 카드의 말은
   const card = await h.say('올려', { text: '올려', mention: false });
   assert.deepEqual(await h.answer(card.input.id), [CARD_ANSWERS.withdrawn]);
   const { input } = await h.say('취소');
-  assert.deepEqual([await h.answer(input.id), (await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows], [[FRONT_TEXT.cancelled], [{ input_job_id: target.jobId }]]);
+  assert.deepEqual([await h.answer(input.id), (await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows], [[], [{ input_job_id: target.jobId }]]);
 });
 
 test('꺼짐: "잊어 줘"는 보통 말이라 올리브로 가고, 발송함 행이 바이트까지 다른 보통 말과 같으며, 잊기 표를 쓰지 않는다', async () => {
