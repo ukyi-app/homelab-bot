@@ -346,6 +346,33 @@ test('같은 nonce의 둘째 글이 응답 뒤에 늦게 와도 어긋남으로 
   assert.equal((await h.outbox())[0]!.external_id, own.id);
 });
 
+test('다시 보낸 글: 첫 시도부터 한 시간이 지나거나 기억이 가득 차도 ID를 안 때부터 60초를 채워, 그 안에 온 둘째 글을 어긋남으로 한 번만 센다', async () => {
+  for (const crowded of [false, true]) {
+    const h = await setup();
+    const start = h.f.now();
+    const until = (seconds: number) => h.f.advance(start + seconds * 1_000 - h.f.now());
+    const other = (i: number) => h.lookup.seen({ id: '5', channel: CHAT.channel, nonce: i.toString(16).padStart(24, '0') });
+    h.discord.fate = 'rate';
+    await h.say('one', '하나');
+    await h.publish();
+    assert.equal(h.discord.posts.length, 0);
+    if (crowded) for (let i = 1; i < SENT_LOOKUP.entries; i++) other(i);
+    until(3_590);
+    await h.publish();
+    const own = h.discord.posts[0]!;
+    assert.equal((await h.outbox())[0]!.external_id, own.id);
+    if (crowded) other(0);
+    for (let at = 3_595; at < 3_650; at += 5) {
+      until(at);
+      if (at === 3_605) await h.discord.emit({ ...own, id: String(BigInt(own.id) + 5n) });
+      await h.lookup.step();
+      assert.deepEqual(h.seen('sent_lookup_post'), [], `${crowded} ${at}`);
+    }
+    for (const at of [3_650, 3_655]) { until(at); await h.lookup.step(); }
+    assert.deepEqual(h.seen('sent_lookup_post'), [{ kind: 'outbox_plain', by: 'response', nonce: 'different', reason: 'two_messages', author: 'unused' }]);
+  }
+});
+
 // ---- 응답을 잃음
 
 test('응답을 잃고 ref로 찾음: nonce가 먼저 오든 나중에 오든 안 오든 지금처럼 ref로 확정하고, 새 찾기의 조회는 없다. 옛 꼴 [ref:…]도 같다', async () => {

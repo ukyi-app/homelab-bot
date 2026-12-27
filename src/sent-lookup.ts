@@ -122,9 +122,16 @@ export class SentLookup {
   }
 
   // 그 글의 메시지 ID를 POST 응답이나 ref로 알았다. 이것을 정답으로 두고, 기다리는 기한이 되면 nonce가 같은 글을 짚는지 견준다.
+  // 기록의 나이도 지금부터 다시 센다: 첫 시도의 나이로 버리면 다시 보낸 글은 기한 전에 세어지고, 그 뒤 온 둘째 글을 놓친다.
   placed(post: Post, id: string, by: Watch['by']): void {
-    const due = this.ports.now() + SENT_LOOKUP.waitMs;
-    this.#entry(post.nonce).watch = { post, id, by, due, until: due };
+    const now = this.ports.now();
+    const due = now + SENT_LOOKUP.waitMs;
+    const entry = this.#entry(post.nonce);
+    entry.at = now;
+    entry.watch = { post, id, by, due, until: due };
+    // 수가 넘치면 Map의 앞에서부터 버리므로 맨 뒤로 옮긴다.
+    this.#entries.delete(post.nonce);
+    this.#entries.set(post.nonce, entry);
   }
 
   // ref로 못 찾은 결과 모름 글을 찾는다. 확정은 부른 쪽이 claimable을 같은 트랜잭션에서 다시 본 뒤에 한다. 429는 그대로 던진다.
