@@ -24,6 +24,8 @@ export function receivers(health: Health, alerts: AlertIngress, routes: { github
   log: Log = jsonLog) {
   // 수집은 주기로 불린다. 실패가 이어지는 동안 같은 줄이 쌓이지 않게 시작과 회복만 남긴다.
   let failures = 0;
+  // 로그가 던져도 응답은 나간다. 이 처리기의 거절은 받는 곳이 없어 프로세스가 끝난다.
+  const note = (event: string, detail: () => Record<string, unknown>) => { try { log(event, detail()); } catch { /* 로그 없이 답한다 */ } };
   const app = createServer(async (req, res) => {
     if (req.url === '/github' && routes.github) await routes.github(req, res);
     else if (req.method === 'GET' && req.url === '/readyz') {
@@ -32,10 +34,11 @@ export function receivers(health: Health, alerts: AlertIngress, routes: { github
       // 수집을 먼저 끝낸다. 헤더를 보낸 뒤에 실패하면 503을 쓰는 호출이 다시 던지고, 잡히지 않은 거절로 프로세스가 끝난다.
       let text: string;
       try { text = await health.metrics(); } catch (error) {
-        if (failures++ === 0) log('metrics_failed', errorInfo(error));
+        // DB 오류의 짧은 글은 errorInfo가 우리 코드로 보고 reason에 싣는다. 수집에는 우리 코드가 없어 이름과 code만 남긴다.
+        if (failures++ === 0) note('metrics_failed', () => { const { reason: _, ...info } = errorInfo(error); return info; });
         res.writeHead(503).end(); return;
       }
-      if (failures > 0) { log('metrics_recovered', { failures }); failures = 0; }
+      if (failures > 0) { const count = failures; failures = 0; note('metrics_recovered', () => ({ failures: count })); }
       res.writeHead(200, { 'content-type': 'text/plain' }).end(text);
     } else res.writeHead(404).end();
   });
