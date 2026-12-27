@@ -341,6 +341,28 @@ test('DATA-02 재적용은 ID와 created_at이 둘 다 맞을 때만, 원장을 
   await assert.rejects(closed.open(), /ledger_down/);
   await assert.rejects(closed.search('fixture-owner', thread, '되감긴'), MemoryNotReady);
 });
+// 원장은 잊은 말의 원문 참조도 담는다(front-forget-runner.ts). 이 서비스에는 그런 기억이 없다.
+test('DATA-02 재적용은 기억 표에 없는 원문 참조 항목에 기억·삭제 기록·브리핑을 하나도 바꾸지 않음', async () => {
+  const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() + 1 };
+  await memory.remember('fixture-owner', notifications, config('브리핑에 실린 기억', due));
+  const gone = await memory.remember('fixture-owner', notifications, config('지운 기억', due));
+  assert.equal((await memory.delete('fixture-owner', notifications, gone.id)).status, 'deleted');
+  await scheduler().ensure();
+  at(SLOT); await enqueueWithMemories(['브리핑에 실린 기억']);
+  const tables = ['memories', 'memory_terms', 'memory_exclusions', 'memory_deletions', 'briefing_runs', 'briefing_copies', 'briefing_observations', 'outbox'];
+  const state = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, await rows(table)] as const)));
+  const before = await state();
+  assert.deepEqual([before.memories!.length, before.memory_deletions!.length, before.outbox!.map(row => row.state)], [2, 1, ['pending']]);
+  const audits = (await rows('audit')).length;
+  for (let i = 0; i < 2; i++) await ledger.append({ memoryId: 'front-raw/6b1f0c52-3c0e-4f0a-9d5b-0a4f5f1e2d3c', createdAt: f.now(), deletedAt: f.now() });
+  const restarted = new MemoryService(database.db, f.gate, ledger, documents, f.now);
+  assert.deepEqual(await restarted.open(), { entries: 3, applied: 0 });
+  assert.equal(await restarted.resume(), 0);
+  assert.deepEqual(await state(), before);
+  // 남는 것은 뜰 때마다 적는 재적용 기록 하나뿐이다.
+  assert.deepEqual((await rows('audit')).slice(audits).map(row => row.kind), ['memory_ledger_replayed']);
+  assert.deepEqual((await restarted.search('fixture-owner', notifications, '브리핑')).map(m => m.statement), ['브리핑에 실린 기억']);
+});
 // 부모 경로가 없으면 빈 원장이 아니라 열기 실패(missing)다.
 test('DATA-02 원장 파일: 끊긴 마지막 줄은 무시하고 다음 append 전에 잘라내며, 중간 손상은 닫힘', async () => {
   const torn = await initLedger('torn', { generation });
