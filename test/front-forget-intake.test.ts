@@ -92,7 +92,7 @@ async function open(options: { db?: Database; on?: boolean; ports?: Partial<Forg
   const posts = () => f.rest.messages.map(m => [m.body.content.split('\n')[0], m.body.message_reference?.message_id]);
   // 원문과 원장은 늘 되는 실행기. 지우는 차례 자체는 front-forget-runner.test.ts가 본다.
   const entries: { memoryId: string; createdAt: number; deletedAt: number }[] = [];
-  const runner = (erase: (ref: string) => Promise<boolean> = async () => true) => new FrontForgetRunner({ db, now: f.now, log, raw: () => ({ forget: erase }), finished: (tx, id) => forgets().finished(tx, id),
+  const runner = (erase: (ref: string) => Promise<boolean> = async () => true) => new FrontForgetRunner({ db, now: f.now, log, raw: () => ({ forget: erase }), kick: () => {}, finished: (tx, id) => forgets().finished(tx, id),
     ledger: { append: async entry => { entries.push(entry); }, has: async id => entries.some(entry => entry.memoryId === id), entries: async () => entries } });
   // 감독이 열린 잊기에 모두 답했다.
   const settle = async () => { for (const job of await openForgets(db)) await settleJob(db, 'front_input_forgets', job.jobId, 'recorded', f.now()); };

@@ -264,7 +264,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   // 감독의 원문 조회에 답하는 처리기. 접수대가 있을 때만(링크를 켰을 때만) 만들고, 접수대의 보관소가 준비되지 않았으면 답하지 않는다.
-  const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: createdAt => desk.source(createdAt), now, log })
+  const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.stored(), now, log })
     : undefined;
   const frontReview = frontReviewPrecondition(config);
   if (config.frontReview) log('front_review_gate', frontReview.open ? { state: 'open' } : { state: 'closed', reason: frontReview.reason });
@@ -370,7 +370,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   let forgetDue = false;
   const forget = config.frontForget && desk && t20 ? (() => {
     const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
-    return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, finished: (tx, id) => intake.finished(tx, id) }) };
+    return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, kick: () => { oliveLink?.kickInputs(); }, finished: (tx, id) => intake.finished(tx, id) }) };
   })() : undefined;
   if (forget) desk?.attachForgets(() => forget.runner.ready());
   let briefingEnabled = false;

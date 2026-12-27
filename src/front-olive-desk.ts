@@ -53,8 +53,8 @@ export class FrontOliveDesk {
   #timer: unknown = null;
   #stopped = false;
   #link: DeskLink | null = null;
-  // 잊기를 켰을 때만 있다. from은 이 봇이 뜬 때다.
-  #forgets: { from: number; ready: () => boolean } | null = null;
+  // 잊기를 켰을 때만 있다. 삭제 원장을 다시 적용했는가를 답한다.
+  #forgets: (() => boolean) | null = null;
   readonly #counts = { accepted: 0, unavailable: 0, putFailed: 0, cancels: 0 };
 
   // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
@@ -65,7 +65,7 @@ export class FrontOliveDesk {
   // 링크와 접수대는 서로를 가리킨다. 링크를 만든 뒤 한 번 잇는다.
   attach(link: DeskLink): void { this.#link = link; }
   // 잊기를 켠 봇이 뜰 때 한 번 잇는다. ready는 삭제 원장을 다시 적용했는가다(front-forget-runner.ts).
-  attachForgets(ready: () => boolean): void { this.#forgets = { from: this.now(), ready }; }
+  attachForgets(ready: () => boolean): void { this.#forgets = ready; }
 
   start(): void {
     if (!this.store) { this.log('front_raw', { mode: 'unconfigured' }); return; }
@@ -92,16 +92,16 @@ export class FrontOliveDesk {
 
   // 원문 조회 응답기(front-source-responder.ts)가 읽을 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
   // 같은 보관소 인스턴스라 읽기는 쓰기·정리·잊기와 한 줄로 차례로 돈다.
-  // createdAt은 읽을 말을 받은 때다. 잊기를 켠 봇은 원장을 다시 적용하기 전에는 뜨기 전에 받은 말을 내주지 않는다: 복원으로 돌아온 잊은 말일 수 있다.
-  // 뜬 뒤에 받은 말은 그동안 앞말 없이 저장되므로 내준다. 때를 주지 않으면 뜨기 전의 말로 본다.
-  source(createdAt = -Infinity): Pick<FrontRawPort, 'read'> | null {
-    if (this.#forgets && createdAt < this.#forgets.from && !this.#forgets.ready()) return null;
-    return this.store && this.#ready ? this.store : null;
-  }
+  // 함정: 여기를 삭제 원장으로 막지 않는다. 감독은 줄 맨 앞의 말에 답이 올 때까지 멈추므로, 답하지 않으면 뒤의 새 부탁까지 모두 만료된다.
+  stored(): Pick<FrontRawPort, 'read'> | null { return this.store && this.#ready ? this.store : null; }
+
+  // 앞말(front-history.ts)이 읽을 보관소. 잊기를 켠 봇은 원장을 다시 적용하기 전에는 내주지 않는다: 복원으로 돌아온 잊은 말이 새 말에 붙을 수 있다.
+  // 앞말이 없을 뿐 새 말은 그대로 간다.
+  source(): Pick<FrontRawPort, 'read'> | null { return this.#forgets && !this.#forgets() ? null : this.stored(); }
 
   // 그 입력에 관리자가 새로 쓴 말. gone은 만료됐거나 잊은 것이고, unready는 지금 읽을 수 없는 것이라 다시 물어도 된다. 취소와 정지는 부르는 쪽이 본다.
-  async request(input: Pick<InputJob, 'sourceRef' | 'sourceDigest' | 'expiresAt' | 'createdAt'>): Promise<{ state: 'text'; text: string } | { state: 'gone' | 'unready' }> {
-    const record = await this.source(input.createdAt)?.read(input.sourceRef);
+  async request(input: Pick<InputJob, 'sourceRef' | 'sourceDigest' | 'expiresAt'>): Promise<{ state: 'text'; text: string } | { state: 'gone' | 'unready' }> {
+    const record = await this.stored()?.read(input.sourceRef);
     if (record === undefined) return { state: 'unready' };
     if (record === null) return { state: 'gone' };
     try {

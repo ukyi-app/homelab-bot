@@ -278,9 +278,9 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   const main = readFileSync(`${src}main.ts`, 'utf8');
   assert.equal(main.match(/new FrontHistory\(/g)?.length, 1);
   assert.match(main, /const history = config\.frontHistory && desk && oliveLink \? new FrontHistory\(/);
-  // 원장을 다시 적용하기 전의 가림은 접수대가 하므로, 켠 봇이 접수대에 그 답을 잇고 원문 조회가 받은 때를 넘겨야 한다.
+  // 원장을 다시 적용하기 전의 가림은 접수대의 source가 하므로 켠 봇이 접수대에 그 답을 이어야 한다. 감독의 원문 조회는 가리지 않는 stored를 읽는다.
   assert.match(main, /if \(forget\) desk\?\.attachForgets\(\(\) => forget\.runner\.ready\(\)\);/);
-  assert.match(main, /new FrontSourceResponder\(\{[^}]*raw: createdAt => desk\.source\(createdAt\)/);
+  assert.match(main, /new FrontSourceResponder\(\{[^}]*raw: \(\) => desk\.stored\(\)/);
   assert.match(main, /replies: config\.frontHistory\.replies,/);
   // 잊는 중인 채널에서는 앞말을 읽지 않는다.
   assert.match(main, /new FrontHistory\(\{[^}]*raw: channel => forget\?\.intake\.busy\(channel\) \? null : desk\.source\(\),/);

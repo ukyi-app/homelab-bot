@@ -10,6 +10,7 @@ import pg from 'pg';
 import type { Scope } from '../src/contracts.js';
 import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
+import { LedgerError } from '../src/deletion-ledger.js';
 import type { DeletionEntry } from '../src/deletion-ledger.js';
 import { FORGET_BATCH, FrontForgetRunner } from '../src/front-forget-runner.js';
 import type { ForgetPorts } from '../src/front-forget-runner.js';
@@ -76,7 +77,7 @@ async function setup(options: { db?: Database } = {}) {
   await ledger.open();
   const logs: { event: string; fields?: Record<string, unknown> }[] = [];
   const finished: string[] = [];
-  const ports: ForgetPorts = { db, now: () => clock.t, log: (event, fields) => { logs.push({ event, fields }); }, raw: () => desk.eraser(), ledger, finished: async (_tx, id) => { finished.push(id); } };
+  const ports: ForgetPorts = { db, now: () => clock.t, log: (event, fields) => { logs.push({ event, fields }); }, raw: () => desk.eraser(), ledger, kick: () => {}, finished: async (_tx, id) => { finished.push(id); } };
   return { db, root, dirs, clock, copyDisk, store, desk, faults, ledger, logs, finished, ports,
     runner: (over: Partial<ForgetPorts> = {}) => new FrontForgetRunner({ ...ports, ...over }),
     // 원문을 실제로 넣은 입력 하나. copies는 원문에 붙인 앞말이다.
@@ -462,7 +463,7 @@ test('겹침: 새 말이 앞말을 읽어 간 사이에 그 말을 잊고 지우
   await bed.desk.stop();
 });
 
-test('원장 다시 적용: 잊기 표가 비어도 원장만으로 지운다. 받은 지 7일이 된 항목과 옛 기억 항목은 보지 않고, 원장은 바뀌지 않으며, 못 지운 것은 박자가 다시 한다', async () => {
+test('원장 다시 적용: 잊기 표가 비어도 원장만으로 지우고 그 말의 행을 되살린다. 받은 지 7일이 된 항목과 옛 기억 항목은 보지 않고, 원장은 바뀌지 않으며, 못 지운 것은 박자가 다시 한다', async () => {
   const bed = await setup();
   const [input, blocked, kept] = [await bed.say(), await bed.say(), await bed.say()];
   const memory: DeletionEntry = { memoryId: randomUUID(), createdAt: NOW, deletedAt: NOW };
@@ -478,8 +479,8 @@ test('원장 다시 적용: 잊기 표가 비어도 원장만으로 지운다. �
   assert.deepEqual(tried, [edge, input.sourceRef, blocked.sourceRef]);
   assert.deepEqual([bed.held(input), bed.held(blocked), bed.held(kept)], [0, 2, 2]);
   broken = false;
-  assert.deepEqual(await runner.tick(), { done: 0, left: 0 });
-  assert.deepEqual([bed.held(blocked), bed.held(kept)], [0, 2]);
+  assert.deepEqual(await runner.tick(), { done: 2, left: 0 });
+  assert.deepEqual([bed.held(blocked), bed.held(kept), (await openForgets(bed.db)).map(job => job.inputJobId).sort(), await bed.row(kept)], [0, 2, [input.jobId, blocked.jobId].sort(), undefined]);
   assert.deepEqual(await runner.reapply(), { applied: 0, left: 0 });
   assert.deepEqual(await bed.ledger.entries(), before);
   assert.deepEqual(bed.finished, []);
@@ -487,7 +488,29 @@ test('원장 다시 적용: 잊기 표가 비어도 원장만으로 지운다. �
   await assert.rejects(runner.reapply(), { reason: 'io' });
 });
 
-test('복원: 켠 봇은 원장을 다시 적용할 때까지 뜨기 전에 받은 말을 앞말로도 감독에도 내주지 않는다. 뜬 뒤의 말은 내주고, 못 지운 것이 남아 있으면 계속 내주지 않는다', async () => {
+// 감독이 원문의 첫 조각을 물었을 때 받는 답. 답하지 않으면 비어 있다.
+async function fetchPiece(bed: Bed, input: InputJob): Promise<string[]> {
+  const pieces: string[] = [];
+  const responder = new FrontSourceResponder({ db: bed.db, gate: { authorize: async () => ({}) as never }, conversation: async () => undefined, raw: () => bed.desk.stored(), now: () => bed.clock.t, log: () => {} });
+  await responder.respond({ input_job_id: input.jobId, source_ref: input.sourceRef, source_digest: input.sourceDigest, offset: 0 } as never, 'x', { closed: () => false, agreed: () => true, reply: body => { pieces.push((body.piece as { state: string }).state); return true; } });
+  return pieces;
+}
+// 감독의 대역. 실제 감독처럼 줄 맨 앞의 말만 묻고, 원문을 받거나 그 말의 source_forgotten을 받아야 다음 말로 넘어간다. "줄 수 없음"과 답 없음에는 그대로 멈춘다.
+function supervisor(bed: Bed) {
+  const queue: InputJob[] = [];
+  const processed: string[] = [];
+  const follower = new InputFollower({ db: bed.db, store: new Store(bed.db, () => bed.clock.t), log: () => {}, now: () => bed.clock.t, resendMinMs: 0, resendMaxMs: 0 },
+    { closed: () => false, agreed: () => true, request: async (action, body) => {
+      assert.equal(action, 'source_forgotten');
+      const at = queue.findIndex(input => input.sourceRef === body.source_ref);
+      if (at >= 0) queue.splice(at, 1);
+      return { status: { state: 'confirmed', result: { outcome: 'recorded' } } };
+    } });
+  return { queue, processed, follower,
+    ask: async () => { for (let i = 0; i < 5 && queue.length && (await fetchPiece(bed, queue[0]!))[0] === 'chunk'; i++) processed.push(queue.shift()!.jobId); } };
+}
+
+test('복원: 켠 봇은 원장을 다시 적용할 때까지 앞말을 붙이지 않는다. 감독의 물음에는 답하고, 원장을 읽은 뒤에는 잊은 말만 못 지웠어도 없다고 답한다', async () => {
   const bed = await setup();
   // 잊은 뒤에 DB와 두 폴더를 잊기 전으로 되돌렸다. 근거는 원장에만 있다.
   const forgotten = await bed.say();
@@ -505,24 +528,19 @@ test('복원: 켠 봇은 원장을 다시 적용할 때까지 뜨기 전에 받�
     messages: new Map([message(forgotten, '비밀 이야기'), message(kept, '남은 이야기'), message(fresh, '새 이야기')].filter(([id]) => wanted.has(id))) }) },
     raw: () => bed.desk.source(), agreedSince: () => null, limits: { discordPauseUntil: async () => 0, recordRateLimit: async () => {} }, replies: false, now: () => bed.clock.t, log: () => {}, ...over });
   const attached = async (over: Partial<HistoryPorts> = {}) => ((await history(over).source({ id: '9999999', actor: OWNER, scope: chat }).read(new AbortController().signal)) as { text: string }).text;
-  const fetched = async (input: InputJob) => {
-    const pieces: string[] = [];
-    const responder = new FrontSourceResponder({ db: bed.db, gate: { authorize: async () => ({}) as never }, conversation: async () => undefined, raw: createdAt => bed.desk.source(createdAt), now: () => bed.clock.t, log: () => {} });
-    await responder.respond({ input_job_id: input.jobId, source_ref: input.sourceRef, source_digest: input.sourceDigest, offset: 0 } as never, 'x', { closed: () => false, agreed: () => true, reply: body => { pieces.push((body.piece as { state: string }).state); return true; } });
-    return pieces;
-  };
+  const fetched = (input: InputJob) => fetchPiece(bed, input);
   const seen = async () => [await attached(), await fetched(forgotten), await fetched(kept), await fetched(fresh)];
   const unread = `${HISTORY_TEXT.head}\n${HISTORY_TEXT.unread}`;
-  const closed = [unread, [], [], ['chunk']];
-  assert.deepEqual(await seen(), closed);
-  // 원장을 읽지 못하면 계속 닫혀 있다.
+  // 원장을 읽기 전에는 무엇을 잊었는지 모른다. 앞말만 붙이지 않는다.
+  const early = [unread, ['chunk'], ['chunk'], ['chunk']];
+  assert.deepEqual(await seen(), early);
   bed.faults.read = 'EIO';
   await assert.rejects(runner.reapply());
-  assert.deepEqual(await seen(), closed);
+  assert.deepEqual(await seen(), early);
   bed.faults.read = undefined;
   bed.copyDisk.stuck = true;
   assert.equal((await runner.reapply()).left, 1);
-  assert.deepEqual(await seen(), closed);
+  assert.deepEqual([await seen(), bed.held(forgotten)], [[unread, ['unavailable'], ['chunk'], ['chunk']], 1]);
   bed.copyDisk.stuck = false;
   await runner.tick();
   const [text, ...answers] = await seen();
@@ -534,6 +552,54 @@ test('복원: 켠 봇은 원장을 다시 적용할 때까지 뜨기 전에 받�
   let busy = true;
   assert.equal(await attached({ raw: channel => { channels.push(channel); return busy ? null : bed.desk.source(); }, db: { query: async (sql, params) => { const rows = await bed.db.query(sql, params); if (sql.includes('source_ref')) busy = false; return rows as never; } } }), unread);
   assert.deepEqual([channels, busy], [[chat.channel], false]);
+  await bed.desk.stop();
+});
+
+test('감독의 줄: 원장이 닫혀 있어도 뜨기 전에 받은 부탁과 그 뒤의 새 부탁이 모두 처리된다', async () => {
+  const bed = await setup();
+  const olive = supervisor(bed);
+  const before = await bed.say();
+  bed.clock.t += 60_000;
+  bed.desk.attach({ agreed: () => true, kickInputs: () => {} });
+  bed.desk.start();
+  for (let i = 0; i < 400 && !bed.desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  const runner = bed.runner({ ledger: { has: (...args) => bed.ledger.has(...args), append: entry => bed.ledger.append(entry), entries: async () => { throw new LedgerError('generation_mismatch', 'generation'); } } });
+  bed.desk.attachForgets(() => runner.ready());
+  await assert.rejects(runner.reapply(), { reason: 'generation_mismatch' });
+  await runner.tick();
+  const fresh: InputJob[] = [];
+  for (const messageId of [nextId(), nextId()]) {
+    assert.equal(await bed.desk.submit({ messageId, scope: chat, actorId: OWNER, request: '새 부탁', quoted: [], stopGeneration: 0 }), 'accepted');
+    await settleJob(bed.db, 'front_input_jobs', (await inputByMessage(bed.db, messageId))!.jobId, 'queued', bed.clock.t);
+    fresh.push((await inputByMessage(bed.db, messageId))!);
+  }
+  olive.queue.push(before, ...fresh);
+  await olive.ask();
+  assert.deepEqual([olive.processed, runner.ready()], [[before, ...fresh].map(input => input.jobId), false]);
+  await bed.desk.stop();
+});
+
+test('감독의 줄: 되돌린 DB에 행이 없는 잊은 말이 맨 앞에 있고 그 파일을 지우지 못해도, 원문 없이 다시 잊었다고 알려 뒤의 부탁이 처리된다. 끝은 알리지 않는다', async () => {
+  const bed = await setup();
+  const olive = supervisor(bed);
+  const [forgotten, kept] = [await bed.say(), await bed.say()];
+  await bed.ledger.append(entryOf(forgotten));
+  bed.desk.attach({ agreed: () => true, kickInputs: () => {} });
+  bed.desk.start();
+  for (let i = 0; i < 400 && !bed.desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  bed.copyDisk.stuck = true;
+  const runner = bed.runner({ kick: () => { olive.follower.kick(); } });
+  bed.desk.attachForgets(() => runner.ready());
+  olive.queue.push(forgotten, kept);
+  assert.equal((await runner.reapply()).left, 1);
+  await olive.follower.settled();
+  await olive.ask();
+  assert.deepEqual([olive.processed, olive.queue.length, bed.held(forgotten)], [[kept.jobId], 0, 1]);
+  assert.equal((await runner.reapply()).left, 1);
+  bed.copyDisk.stuck = false;
+  await runner.tick();
+  assert.deepEqual([bed.held(forgotten), await bed.row(forgotten), bed.finished], [0, { removed: true, recorded: true, state: 'confirmed' }, []]);
+  assert.deepEqual(await bed.ledger.entries(), [entryOf(forgotten)]);
   await bed.desk.stop();
 });
 
@@ -550,6 +616,8 @@ test('이 모듈을 가져오는 운영 코드는 스위치를 보고 조립하�
   const src = new URL('../../src/', import.meta.url).pathname;
   const callers = readdirSync(src).filter(name => name.endsWith('.ts') && name !== 'front-forget-runner.ts' && readFileSync(src + name, 'utf8').includes("front-forget-runner.js'"));
   assert.deepEqual(callers, ['main.ts']);
+  // 깨우지 않으면 되살린 잊기 행이 다시 연결할 때까지 감독에 가지 않는다.
+  assert.match(readFileSync(`${src}main.ts`, 'utf8'), /new FrontForgetRunner\(\{[^;]*kick: \(\) => \{ oliveLink\?\.kickInputs\(\); \}/);
 });
 
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;

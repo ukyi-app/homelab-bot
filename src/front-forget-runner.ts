@@ -6,7 +6,7 @@ import type { Clock } from './contracts.js';
 import type { Database } from './database.js';
 import { LedgerError } from './deletion-ledger.js';
 import type { DeletionLedger } from './deletion-ledger.js';
-import { announceForget, countErasures, finishedKey, lastErasure, markErasure, markFinishLogged, pendingErasures, unannouncedForgets, unloggedFinishes } from './front-forgets.js';
+import { announceForget, countErasures, finishedKey, lastErasure, markErasure, markFinishLogged, pendingErasures, restoreForgets, unannouncedForgets, unloggedFinishes } from './front-forgets.js';
 import type { Erasure, ErasurePlace, FinishedForget } from './front-forgets.js';
 import { FRONT_RAW_REF, FrontRawError, frontRawExpiresAt } from './front-raw-store.js';
 import type { FrontRawStore } from './front-raw-store.js';
@@ -30,6 +30,8 @@ export interface ForgetPorts {
   readonly raw: () => Pick<FrontRawStore, 'forget'> | null;
   // 옛 기억과 함께 쓰는 원장(memory.ts). 옛 기억 코드는 기억 표에 없는 ID를 만나면 아무것도 바꾸지 않는다.
   readonly ledger: Pick<DeletionLedger, 'append' | 'has' | 'entries'>;
+  // 되살린 잊기 행을 감독에 실으라고 링크를 깨운다. 기다리지 않는다. 링크의 박자는 남은 일이 있을 때만 표를 읽어, 깨우지 않으면 다시 연결할 때까지 모른다.
+  readonly kick: () => void;
   // 부탁 하나의 행이 모두 끝난 트랜잭션에서 부른다. 던지면 그 트랜잭션이 되돌아가고 다음 박자에 다시 부른다.
   // 함정: 되돌릴 수 없는 일(Discord 쓰기)을 여기서 바로 하면 다시 부를 때 두 번 나간다. tx로 발송함에 넣는다.
   // 원장에 이미 알린 기록이 있으면(DB를 알리기 전으로 되돌렸다) 부르지 않는다.
@@ -66,8 +68,8 @@ export class FrontForgetRunner {
     return this.#running ??= this.#serial(() => this.#round()).finally(() => { this.#running = null; });
   }
 
-  // 원장에 적힌 원문을 다시 지운다. 받은 지 7일이 지난 것은 보관소의 정리가 지우므로 보지 않는다. 옛 기억의 항목은 참조의 꼴이 아니라 고르지 않는다.
-  // 원장을 읽지 못하면 던진다. 그때는 박자가 원장을 읽을 때까지 다시 하고, 그동안 끝을 알리지 않는다.
+  // 원장에 적힌 원문을 다시 지우고, 되돌린 DB에 없는 잊기 행을 되살린다. 받은 지 7일이 지난 것은 보관소의 정리가 지우므로 보지 않는다. 옛 기억의 항목은 참조의 꼴이 아니라 고르지 않는다.
+  // 원장을 읽지 못하거나 행을 되살리지 못하면 던진다. 그때는 박자가 원장을 읽을 때까지 다시 하고, 그동안 끝을 알리지 않는다.
   reapply(): Promise<ForgetReapply> {
     return this.#serial(async () => {
       await this.#load();
@@ -77,7 +79,7 @@ export class FrontForgetRunner {
     });
   }
 
-  // 원장에 적힌 잊은 말의 원문이 모두 지워졌는가. 아니면 복원으로 돌아온 잊은 말을 DB의 행만으로는 알아보지 못한다.
+  // 원장에 적힌 잊은 말의 원문이 모두 지워졌는가. 앞말 붙이기만 이것을 기다린다.
   ready(): boolean { return this.#loaded && this.#unapplied.size === 0; }
 
   #serial<T>(run: () => Promise<T>): Promise<T> {
@@ -92,6 +94,8 @@ export class FrontForgetRunner {
     for (const entry of await this.ports.ledger.entries()) {
       if (FRONT_RAW_REF.test(entry.memoryId) && frontRawExpiresAt(entry.createdAt) > now) this.#unapplied.add(entry.memoryId);
     }
+    // 지우기보다 먼저 적는다. 지우지 못하는 파일이 있어도 그 말은 여기서부터 나가지 않는다.
+    if (this.#unapplied.size && await restoreForgets(this.ports.db, [...this.#unapplied], now)) this.ports.kick();
     this.#loaded = true;
   }
 

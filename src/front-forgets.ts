@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import type { Database } from './database.js';
-import { inputById, inputByMessage } from './front-input-jobs.js';
+import { forgottenSql, inputById, inputByMessage } from './front-input-jobs.js';
 import type { ForgetOutcome, InputJob } from './front-input-jobs.js';
 import { digestOf } from './olive-control-canonical.js';
 
@@ -124,6 +124,21 @@ export async function inheritForget(db: Db, input: Pick<InputJob, 'jobId' | 'sou
   if (!origin) return false;
   await mark(db, [{ inputJobId: input.jobId, sourceRef: input.sourceRef, cause: 'copy' }], origin.request_message_id, now);
   return true;
+}
+
+// 삭제 원장에 적힌 참조 refs 가운데 이 DB에 잊기 행이 없는 말을 다시 잊은 것으로 적고, 적은 수를 돌려준다. DB를 잊기 전으로 되돌리면 행이 사라진다.
+// 까닭: 파일을 다시 지우는 것만으로는 감독의 줄이 움직이지 않는다. 감독은 "줄 수 없음"을 받은 말을 맨 앞에 둔 채 만료까지 다시 묻고, source_forgotten을 받아야 다음 말로 넘어간다.
+// 원장에는 잊으라고 한 글이 없어 그 말의 글 ID를 대신 적는다. 어느 글에 답할지 모르므로 끝을 알린 표식을 함께 넣어 끝 알림을 내지 않는다.
+export async function restoreForgets(db: Pick<Database, 'transaction'>, refs: readonly string[], now: number): Promise<number> {
+  return db.transaction(async tx => {
+    const lost = (await tx.query<{ inputJobId: string; sourceRef: string; messageId: string }>('SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", i.message_id AS "messageId"'
+      + ` FROM front_input_jobs i WHERE i.source_ref = ANY($1::text[]) AND NOT ${forgottenSql('i.job_id')} ORDER BY i.created_at, i.job_id`, [refs])).rows;
+    for (const { inputJobId, sourceRef, messageId } of lost) {
+      await mark(tx, [{ inputJobId, sourceRef, cause: 'asked' }], messageId, now);
+      await tx.query("INSERT INTO controls(key, value) VALUES ($1, jsonb_build_object('at', $2::bigint, 'ledger', true)) ON CONFLICT DO NOTHING", [finishedKey(messageId), now]);
+    }
+    return lost.length;
+  });
 }
 
 // 그 부탁으로 적은 말 하나. 끝을 어디로 누구에게 알릴지 안다: 답장은 같은 대화의 글만 가리키고 사본도 같은 대화의 말이라 어느 줄이든 같은 대화와 사람이다.
