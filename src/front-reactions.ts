@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from './contracts.js';
 import type { Database } from './database.js';
 import type { DiscordRest } from './discord.js';
-import { inputByMessage, inputScope, PASSED_OVER_AFTER_MS } from './front-input-jobs.js';
+import { FOLLOW_UP_MS, inputByMessage, inputScope, PASSED_OVER_AFTER_MS } from './front-input-jobs.js';
 import type { ControlRow, InputJob } from './front-input-jobs.js';
 import { REPLY_NOTICE_TEXT } from './front-reply-notice.js';
 import { errorInfo } from './log.js';
@@ -35,8 +35,7 @@ const RETRY_MAX_MS = 600_000;
 const UNAUTHORIZED_RETRY_MS = 60_000;
 // 답 없이 넘어간 부탁을 찾는 간격. 답의 누적 이력 전체를 훑는 조회라 바퀴마다 하지 않는다.
 export const PASSED_OVER_LOOK_MS = 10_000;
-// 시작 알림 뒤에 답이 오지 않을 때 👀를 거두기까지. 본체가 결과를 기다리는 가장 긴 시간(변경과 리뷰를 이어서 할 때)보다 길다.
-export const FOLLOW_UP_MS = 2 * 3_600_000;
+export { FOLLOW_UP_MS };
 // 발송함의 거절 안내가 나갔는지 다시 보는 간격. 안내가 끝나지 않으면 만든 지 FOLLOW_UP_MS까지만 기다리고 그때 접수 글을 정한다.
 export const NOTICE_LOOK_MS = 5_000;
 
@@ -50,7 +49,8 @@ const WORKING = /조사|진단|고치|변경/;
 // 올리브가 답 대신 보내는 고정 글의 앞머리. olive 저장소 src/session/turn-report.ts 의 FAILURE_NOTICES(턴이 오류로 끝남)와
 // src/session/input.ts 의 WAITING_NOTICES·BLOCKED_NOTICE(말을 넣지 않음)다.
 const NOT_ANSWERED = ['지금은 답하지 못했어요.', '지금은 답할 수 없어요.'];
-// 함정: 감독은 시작 알림도 답과 같은 purpose로 보내 선로의 값으로는 갈리지 않는다. 시작 알림은 모델이 쓰므로 본체 지시가 넣으라는 말(시작했다는 것,
+// 목적 칸(purpose)이 start인 글은 이 판정을 쓰지 않고 시작으로 본다(goalOf). 함정: 목적 칸이 answer여도 답이라고 볼 수 없다. 시작 알림까지 answer로
+// 보내는 감독이 있다. 그 시작 알림은 모델이 쓰므로 본체 지시가 넣으라는 말(시작했다는 것,
 // 길면 몇 분)로 알아본다. 못 알아보면 ✅가 조사가 끝나기 전에 달리고, 답을 시작 알림으로 잘못 보면 ✅ 없이 FOLLOW_UP_MS 뒤 👀만 지워진다.
 export function replyKind(text: string): ReplyKind {
   const said = text.trim();
@@ -87,7 +87,7 @@ export async function noteReplyKind(db: Pick<Database, 'query'>, message: string
     [KEY + message, jobId, kind]);
 }
 
-interface Reply { jobId: string; state: string; outcome: string | null; settledAt: number | null }
+interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; settledAt: number | null }
 interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.
 type Goal = 'waiting' | 'answered' | 'cleared' | 'withdrawn';
@@ -96,7 +96,7 @@ const calledOff = (facts: Facts | undefined): boolean => !facts || facts.revoked
 function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: number): Goal {
   // 거둔 부탁에는 그사이 게시된 답이 있어도 ✅를 달지 않는다.
   if (!facts || calledOff(facts)) return 'withdrawn';
-  const kindOf = (reply: Reply) => row.kinds?.[reply.jobId] ?? 'answer';
+  const kindOf = (reply: Reply) => reply.purpose === 'start' ? 'start' : row.kinds?.[reply.jobId] ?? 'answer';
   const open = facts.replies.some(reply => reply.state === 'open');
   // posted는 마지막 쪽까지 sent일 때만 적힌다(front-reply-sender.ts).
   if (!open && facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) === 'answer')) return 'answered';
@@ -189,27 +189,27 @@ export class FrontReactions {
   // 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다.
   async #facts(messages: string[]): Promise<Map<string, Facts>> {
     const rows = (await this.ports.db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean;
-      reply: string | null; state: string; outcome: string | null; settled_at: string | null }>(
+      reply: string | null; purpose: string; state: string; outcome: string | null; settled_at: string | null }>(
       "SELECT i.message_id, i.expires_at::text AS expires_at, (i.outcome IS NOT NULL AND i.outcome <> 'queued') AS ended,"
       + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn,'
       + ' EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id = i.actor_id) AS revoked,'
-      + ' o.job_id AS reply, o.state, o.outcome, o.settled_at::text AS settled_at FROM front_input_jobs i'
-      + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate' AND o.purpose = 'answer'"
+      + ' o.job_id AS reply, o.purpose, o.state, o.outcome, o.settled_at::text AS settled_at FROM front_input_jobs i'
+      + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'"
       + ' WHERE i.message_id = ANY($1::text[])', [messages])).rows;
     const found = new Map<string, Facts>();
     for (const row of rows) {
       let facts = found.get(row.message_id);
       if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, replies: [] });
-      if (row.reply !== null) facts.replies.push({ jobId: row.reply, state: row.state, outcome: row.outcome, settledAt: row.settled_at === null ? null : Number(row.settled_at) });
+      if (row.reply !== null) facts.replies.push({ jobId: row.reply, purpose: row.purpose, state: row.state, outcome: row.outcome, settledAt: row.settled_at === null ? null : Number(row.settled_at) });
     }
     return found;
   }
-  // 답 없이 넘어간 입력은 감독이 알려 오지 않아 뒤의 입력에 온 답으로 안다. 판단과 여유는 waitingInputs(front-input-jobs.ts)와 같다.
+  // 답 없이 넘어간 입력은 감독이 알려 오지 않아 뒤의 입력에 온 답 글(시작 글도)로 안다. 판단과 여유는 waitingInputs(front-input-jobs.ts)와 같다.
   async #lookPassedOver(unanswered: string[], now: number): Promise<void> {
     if (!unanswered.length || now - this.#passedOverAt < PASSED_OVER_LOOK_MS) return;
     this.#passedOver = new Set((await this.ports.db.query<{ message_id: string }>('SELECT message_id FROM front_input_jobs WHERE message_id = ANY($1::text[])'
       + ' AND settled_at < (SELECT max(i.created_at) FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id'
-      + " WHERE o.action = 'reply_candidate' AND o.purpose = 'answer' AND o.received_at <= $2)", [unanswered, now - PASSED_OVER_AFTER_MS])).rows.map(row => row.message_id));
+      + " WHERE o.action = 'reply_candidate' AND o.received_at <= $2)", [unanswered, now - PASSED_OVER_AFTER_MS])).rows.map(row => row.message_id));
     this.#passedOverAt = now;
   }
 

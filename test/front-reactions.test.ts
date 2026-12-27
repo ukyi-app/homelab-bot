@@ -146,14 +146,14 @@ async function setup() {
     // 게시와 반응 정리를 안내의 끝을 다시 볼 만큼 되풀이한다.
     async settleAll(): Promise<void> { for (let i = 0; i < 4; i++) { await h.publish(); await h.react(h.boot()); f.advance(NOTICE_LOOK_MS); } await h.publish(); },
     // 감독이 답 글 하나를 냈다. 보내지는 않는다.
-    async offer(message: string, text: string): Promise<void> {
+    async offer(message: string, text: string, purpose: 'answer' | 'start' = 'answer'): Promise<void> {
       const bytes = Buffer.from(JSON.stringify({ v: 1, text }));
       contents.set(sha256(bytes), bytes);
-      const body = { job_id: randomUUID(), input_job_id: (await inputByMessage(db, message))!.jobId, purpose: 'answer', candidate_digest: sha256(bytes), stop_generation: 0, execution_generation: 3 };
+      const body = { job_id: randomUUID(), input_job_id: (await inputByMessage(db, message))!.jobId, purpose, candidate_digest: sha256(bytes), stop_generation: 0, execution_generation: 3 };
       assert.deepEqual(await ledger.receive({ job_id: body.job_id, action: 'reply_candidate', request_digest: digestOf(body) }, body), { state: 'pending' });
     },
     async send(): Promise<void> { for (let i = 0; i < 20 && await sender.step(); i++) { /* 한 바퀴씩 */ } },
-    async reply(message: string, text: string): Promise<void> { await h.offer(message, text); await h.send(); },
+    async reply(message: string, text: string, purpose: 'answer' | 'start' = 'answer'): Promise<void> { await h.offer(message, text, purpose); await h.send(); },
     async react(over = reactions): Promise<void> { for (let i = 0; i < 20 && await over.step(); i++) { /* 한 바퀴씩 */ } },
     async publish(): Promise<void> { for (let i = 0; i < 20 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } },
     reconcile: () => publisher.reconcile(),
@@ -840,6 +840,72 @@ test('시작 글이 나간 부탁은 뒤의 부탁에 답이 와도 기다리고
   await h.react();
   await h.publish();
   assert.deepEqual(h.api.take(), [`PUT 👀 ${blocked}`, `DELETE 👀 ${blocked}`, post(REPLY_NOTICE_TEXT.secret, blocked)]);
+});
+
+// 낱말로는 답이나 실패로 읽히는 글이다. 목적 칸이 start면 글을 보지 않는다.
+const NAMED_STARTS = ['맡아 볼게요. 끝나면 말씀드릴게요.', '지금은 답하지 못했어요. 자료를 더 모으는 중이에요.'];
+
+test('목적 칸이 start인 글은 낱말과 상관없이 시작이다: 게시돼도 👀를 두고, 뒤의 답에 ✅를 달고, 답이 없으면 두 시간 뒤 👀만 지운다', async () => {
+  for (const text of NAMED_STARTS) {
+    assert.notEqual(replyKind(text), 'start', text);
+    const h = await setup();
+    const [done, silent] = [await h.ask(), await h.ask()];
+    await h.react();
+    h.api.take();
+    for (const id of [done, silent]) await h.reply(id, text, 'start');
+    await h.react(h.boot());
+    assert.deepEqual(h.api.take(), [post(text, done), post(text, silent)]);
+    await h.reply(done, MEMO);
+    await h.react();
+    assert.deepEqual(h.api.take(), [post(MEMO, done), `DELETE 👀 ${done}`, `PUT ✅ ${done}`]);
+    h.f.advance(FOLLOW_UP_MS - 1);
+    await h.react();
+    assert.deepEqual(h.api.take(), []);
+    h.f.advance(1);
+    await h.react();
+    assert.deepEqual(h.api.take(), [`DELETE 👀 ${silent}`]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('목적 칸이 start인 글도 비밀이 섞이면 나가지 않고, 막힌 답처럼 안내를 내고 👀를 지운다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  await h.react();
+  h.api.take();
+  await h.reply(id, '조사를 시작했어요. 담당자는 someone@example.com 이에요', 'start');
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`DELETE 👀 ${id}`, post(REPLY_NOTICE_TEXT.secret, id)]);
+});
+
+test('목적 칸이 start인 글이 보인 부탁에는 👀를 달지 못해도 접수 글을 덧붙이지 않는다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  await h.reply(id, NAMED_STARTS[0]!, 'start');
+  h.api.before = call => { if (call.startsWith('PUT 👀')) throw new DiscordRejected(403); };
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [post(NAMED_STARTS[0]!, id), `PUT 👀 ${id}`]);
+  assert.deepEqual(await h.outbox(), []);
+});
+
+test('뒤의 부탁에 시작 글이 닿은 것도 앞의 부탁을 넘어갔다는 근거다. 시작 글을 받은 부탁은 넘어간 것이 아니다', async () => {
+  const h = await setup();
+  const [passed, started] = [await h.ask(), await h.ask()];
+  await h.reply(started, NAMED_STARTS[0]!, 'start');
+  h.f.advance(1_000);
+  const last = await h.ask('아 그리고 이것도');
+  await h.react();
+  h.f.advance(1_000);
+  await h.reply(last, NAMED_STARTS[0]!, 'start');
+  h.api.take();
+  h.f.advance(PASSED_OVER_AFTER_MS - 1);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  h.f.advance(PASSED_OVER_LOOK_MS);
+  await h.react();
+  assert.deepEqual(h.api.take(), [`DELETE 👀 ${passed}`]);
 });
 
 test('기다리는 말이 있는 바퀴에 답의 누적 이력을 훑는 조회는 간격마다 한 번이고, 답이 온 말만 남으면 없다', async () => {

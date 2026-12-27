@@ -115,11 +115,11 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   };
   const job = async (messageId: string) => (await inputByMessage(db, messageId))!;
   // 감독의 답 글 하나. 034의 상태 기계를 지나 적고, 보낸 쪽은 Discord에도 둔다.
-  const reply = async (messageId: string, texts: string[], end: 'posted' | 'refused' | 'open' = 'posted', page: 'sent' | 'unknown' | 'blocked' | 'none' = 'sent', only = texts.length) => {
+  const reply = async (messageId: string, texts: string[], end: 'posted' | 'refused' | 'open' = 'posted', page: 'sent' | 'unknown' | 'blocked' | 'none' = 'sent', only = texts.length, purpose: 'answer' | 'start' = 'answer') => {
     const input = await job(messageId);
     const id = randomUUID();
     await db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,"
-      + "deadline_at,next_attempt_at,state) VALUES ($1,'reply_candidate',repeat('a',64),$2,repeat('b',64),'answer',0,1,$3,$4,$3,'open')", [id, input.jobId, f.now(), input.expiresAt]);
+      + "deadline_at,next_attempt_at,state) VALUES ($1,'reply_candidate',repeat('a',64),$2,repeat('b',64),$5,0,1,$3,$4,$3,'open')", [id, input.jobId, f.now(), input.expiresAt, purpose]);
     const posts: Posted[] = [];
     if (page !== 'none') {
       await db.query('UPDATE front_output_jobs SET page_count=$2 WHERE job_id=$1', [id, texts.length]);
@@ -227,6 +227,20 @@ test('ref 줄 없는 답 글: shown_digest가 적힌 쪽만 이어받는다. 적
   for (const text of ['ref 없는 답', '옛 쪽', '새 쪽', 'ref 있는 답']) assert.ok(quoted.includes(text), text);
   assert.equal(quoted.includes('적히지 않은 답'), false);
   assert.equal(quoted.includes('ref:'), false);
+});
+
+test('시작 글(purpose start)도 관리자가 본 말이라 앞말에 남는다: 시작 글뿐이면 그 줄만, 답이 왔으면 둘 다 나간 차례로 옮긴다', async () => {
+  const h = await open({ replies: true });
+  await h.reply((await h.say('첫 부탁')).id, ['조사를 맡겼어요.'], 'posted', 'sent', 1, 'start');
+  h.advance(MIN);
+  const done = await h.say('둘째 부탁');
+  await h.reply(done.id, ['조사를 맡겼어요.'], 'posted', 'sent', 1, 'start');
+  h.advance(5 * MIN);
+  await h.reply(done.id, ['메모리 상한에 걸렸어요.']);
+  h.advance(HOUR);
+  assert.deepEqual((await h.say('어디까지 했어?')).quoted, [[HEAD, '관리자 01-15 17:00: 첫 부탁', '올리브 01-15 17:00: 조사를 맡겼어요.',
+    '관리자 01-15 17:01: 둘째 부탁', '올리브 01-15 17:01: 조사를 맡겼어요.', '올리브 01-15 17:06: 메모리 상한에 걸렸어요.'].join('\n')]);
+  assert.deepEqual((await h.origins()).map(row => row.with_reply), [true, true]);
 });
 
 test('표식 한 줄만 남은 쪽은 shown_digest가 적혀 있어도 답으로 옮기지 않는다: 그 답은 확인하지 못한 것이고 답을 붙였다고 적지도 않는다', async () => {

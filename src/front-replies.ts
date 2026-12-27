@@ -23,7 +23,7 @@ export const MAX_REPLY_PAGES = 32;
 export const MAX_OPEN_REPLIES = 64;
 
 // 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
-const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'purpose_start', 'open_limit', 'out_of_scope'] as const;
+const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'open_limit', 'out_of_scope'] as const;
 type Refusal = typeof REFUSALS[number];
 type Plan = { state: 'open'; deadline: number } | { state: 'confirmed'; outcome: 'refused' | 'not_posted'; refusal: Refusal; deadline: number | null };
 // 받은 효과 하나의 결과. 지표·기록의 라벨로만 쓴다.
@@ -144,8 +144,6 @@ export class FrontReplies {
     if (await inputWithdrawn(tx, input.jobId)) return refuse('input_withdrawn', deadline);
     // 만료 정각부터 지난 것이다(원문 보관소의 가림과 같다).
     if (now >= deadline) return refuse('input_expired', deadline);
-    // start는 진행 표시가 고칠 첫 줄이라 진행 표시가 없는 지금은 보내지 않는다.
-    if (body.purpose !== 'answer') return refuse('purpose_start', deadline);
     const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open' AND deadline_at > $1", [now])).rows[0]?.n;
     if (typeof open !== 'number') throw new Error('output_count_malformed');
     if (open >= MAX_OPEN_REPLIES) return refuse('open_limit', deadline);
