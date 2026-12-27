@@ -262,8 +262,11 @@ test('R08 실제 PostgreSQL: 기한 트랜잭션이 transaction_timeout으로 �
     }
     assert.ok(failed.size > 0);
     // 기한에 걸린 연결을 풀이 다시 내주지 않는다. 풀은 마지막에 돌려받은 연결부터 내주므로, 모든 자리를 보려면 한꺼번에 빌려야 한다.
-    const slots = await Promise.all(Array.from({ length: ctx.pool.options.max }, () => ctx.pool.connect()));
+    // 대여 하나가 실패해도 빌린 나머지를 돌려줘야 ctx.close()의 pool.end()가 끝난다.
+    const loans = await Promise.allSettled(Array.from({ length: ctx.pool.options.max }, () => ctx.pool.connect()));
+    const slots = loans.flatMap(loan => loan.status === 'fulfilled' ? [loan.value] : []);
     try {
+      assert.deepEqual(loans.flatMap(loan => loan.status === 'rejected' ? [loan.reason] : []), []);
       const pids = await Promise.all(slots.map(async client => (await client.query<{ pid: number }>(PID)).rows[0]!.pid));
       assert.equal(new Set(pids).size, ctx.pool.options.max);
       assert.deepEqual(pids.filter(pid => failed.has(pid)), []);
@@ -289,6 +292,41 @@ test('R08 실제 PostgreSQL: 기한 트랜잭션이 풀 크기보다 많이 한�
     await until(async () => await ctx.count(`pg_stat_activity WHERE datname=current_database() AND backend_type='client backend'`) === 1);
     assert.equal(ctx.pool.totalCount, 1);
   } finally { await ctx.close(); }
+});
+
+test('R08 실제 PostgreSQL: 버린 연결의 닫힘이 늦는 사이 새 대여가 풀 크기만큼 와도 서버 접속이 풀 크기를 넘지 않는다', { skip }, async () => {
+  const ctx = await database();
+  const max = ctx.pool.options.max;
+  const late: pg.PoolClient[] = [];
+  // 한 연결만 ROLLBACK의 응답 뒤로 종료 메시지를 보내지 못하게 한다. 서버는 그 세션을 그대로 둔다.
+  const holdClose = (client: pg.PoolClient) => {
+    if (late.length) return;
+    late.push(client);
+    const query = client.query.bind(client) as (sql: string, params?: unknown[]) => Promise<unknown>;
+    client.query = (async (sql: string, params?: unknown[]) => {
+      const result = await query(sql, params);
+      if (sql === 'ROLLBACK') client.connection.stream.cork();
+      return result;
+    }) as unknown as typeof client.query;
+  };
+  let loans: Promise<PromiseSettledResult<pg.PoolClient>[]> | undefined;
+  try {
+    ctx.pool.on('acquire', holdClose);
+    await Promise.allSettled(Array.from({ length: max }, () => ctx.db.transaction(async () => { throw new Error('fixture_failed'); }, { expiresAt: Date.now() + 30_000, now: Date.now })));
+    const borrowed: pg.PoolClient[] = [];
+    loans = Promise.allSettled(Array.from({ length: max }, async () => { const client = await ctx.pool.connect(); borrowed.push(client); return client; }));
+    await until(async () => borrowed.length >= max - 1);
+    // 자리를 일찍 비우면 마지막 대여도 이 사이에 새 연결을 연다. 버린 연결을 기다리는 상한(DISCARD_CLOSE_MS)보다 짧게 본다.
+    await Promise.race([loans, new Promise(resolve => setTimeout(resolve, 100))]);
+    const { rows } = await borrowed[0]!.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend'");
+    assert.equal(rows[0]!.n, max);
+    late[0]!.connection.stream.uncork();
+    assert.deepEqual((await loans).map(loan => loan.status), Array(max).fill('fulfilled'));
+  } finally {
+    late[0]?.connection.stream.uncork();
+    for (const loan of await loans ?? []) if (loan.status === 'fulfilled') loan.value.release();
+    await ctx.close();
+  }
 });
 
 test('R08 실제 PostgreSQL: 동시 /attach는 하나만 키를 내고, 목록·해제가 돌고, seed는 어느 표에도 없다', { skip }, async () => {

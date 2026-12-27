@@ -13,6 +13,9 @@ export interface TransactionDeadline { expiresAt: number; now: () => number; dis
 export class DeadlineExceeded extends Error {
   constructor() { super('inbox_deadline'); }
 }
+// 버리는 연결이 닫히기를 기다리는 상한. 이 동안 풀의 한 자리를 쥐므로, 수신 처리의 마감(contracts.ts의 inboxTimeoutMs)과 봇 종료의 풀 닫기 상한(main.ts)보다 짧아야
+// 닫힘이 오지 않는 연결 때문에 다음 일이나 종료가 실패하지 않는다. 산 서버의 닫힘은 몇 ms면 온다.
+export const DISCARD_CLOSE_MS = 500;
 export class CommitWithdrawn extends Error {
   constructor() { super('commit_withdrawn'); }
 }
@@ -31,6 +34,26 @@ export interface Database {
 export async function useConnectionTimeouts(tx: Pick<Database, 'query'>): Promise<void> {
   await tx.query('SET LOCAL statement_timeout TO DEFAULT');
   await tx.query('SET LOCAL lock_timeout TO DEFAULT');
+}
+// 서버 세션이 닫힌 뒤에 풀의 자리를 비운다. pg-pool의 release(오류)는 닫힘을 기다리지 않고 자리를 비워, 바로 온 대여가 새 연결을 열면
+// 서버의 접속이 잠깐 풀 크기를 넘는다. onError는 부른 쪽이 걸어 둔 error 리스너다. 닫는 중의 오류도 듣는 쪽이 없으면 프로세스가 죽으므로
+// 풀이 자기 리스너를 거는 release 바로 앞에서야 뗀다.
+function closeThenRelease(client: pg.PoolClient, onError: () => void): void {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    clearTimeout(timer);
+    client.removeListener('error', onError);
+    client.release(new Error('transaction_deadline'));
+  };
+  const timer = setTimeout(() => {
+    release();
+    // 풀은 소켓이 닫혀야 줄 선 대여를 깨우고 pool.end()를 끝낸다. 닫힘이 오지 않은 소켓은 여기서 끊어 그 신호를 낸다.
+    client.connection.stream.destroy();
+  }, DISCARD_CLOSE_MS);
+  // 이미 끊긴 연결이면 콜백이 이 호출 안에서 바로 온다.
+  client.end(release);
 }
 export class Postgres implements Database {
   constructor(private readonly pool: pg.Pool) {}
@@ -94,10 +117,14 @@ export class Postgres implements Database {
       throw lost ? new DeadlineExceeded() : error;
     } finally {
       clearTimeout(discardTimer);
-      client.removeListener('error', sessionLost);
       // statement_timeout과 transaction_timeout이 함께 울리면 PostgreSQL은 앞의 것만 오류로 내고 뒤의 표시를 세션에 남긴다. ROLLBACK은 이 표시를
       // 지우지 않아, 같은 연결의 다음 기한 트랜잭션이 자기 기한 전에 끊길 수 있다. 봇에서는 남았는지 볼 수 없어 실패하면 늘 버린다.
-      if (!discarded) client.release(deadline && (failed || lostSession) ? new Error('transaction_deadline') : undefined);
+      // 닫힘은 기다리지 않는다: 부른 쪽은 원래 오류를 바로 받는다.
+      if (!discarded && deadline && (failed || lostSession)) closeThenRelease(client, sessionLost);
+      else {
+        client.removeListener('error', sessionLost);
+        if (!discarded) client.release();
+      }
     }
   }
 }
