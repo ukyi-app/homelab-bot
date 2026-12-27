@@ -16,7 +16,7 @@ import type { DiscordMessageBody, DiscordRest } from '../src/discord.js';
 import { messagePages } from '../src/format.js';
 import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
-import { FrontReplies, MAX_REPLY_PAGES } from '../src/front-replies.js';
+import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES } from '../src/front-replies.js';
 import { parseReplyContent, REPLY_MAX_BYTES } from '../src/front-reply-content.js';
 import { noticeRefusal, REPLY_NOTICES, REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { ADMIT_LEASE_RESERVE_MS, FrontReplySender, REPLY_SENDER_PERIODS, REPLY_SWEEP_MS, replyMarker } from '../src/front-reply-sender.js';
@@ -216,12 +216,12 @@ async function input(d: Database, outcome: InputOutcome | null = 'queued', recei
   if (outcome) await settleJob(d, 'front_input_jobs', job.jobId, outcome, receivedAt);
   return (await inputByMessage(d, messageId))!;
 }
-const replyEffect = (inputJobId: string, candidateDigest: string, execution = 3) => {
-  const body = { job_id: randomUUID(), input_job_id: inputJobId, purpose: 'answer', candidate_digest: candidateDigest, stop_generation: 0, execution_generation: execution };
+const replyEffect = (inputJobId: string, candidateDigest: string, execution = 3, purpose: 'answer' | 'start' = 'answer') => {
+  const body = { job_id: randomUUID(), input_job_id: inputJobId, purpose, candidate_digest: candidateDigest, stop_generation: 0, execution_generation: execution };
   return { body, job: { job_id: body.job_id, action: 'reply_candidate', request_digest: digestOf(body) } };
 };
 
-async function setup(options: { bytes?: Buffer; outcome?: InputOutcome | null; periods?: Partial<ReplySenderPeriods>; database?: Database; scope?: Scope; actor?: string } = {}) {
+async function setup(options: { bytes?: Buffer; outcome?: InputOutcome | null; periods?: Partial<ReplySenderPeriods>; database?: Database; scope?: Scope; actor?: string; purpose?: 'answer' | 'start' } = {}) {
   let d = options.database;
   if (!d) {
     const local = await localDatabase();
@@ -249,8 +249,8 @@ async function setup(options: { bytes?: Buffer; outcome?: InputOutcome | null; p
   const logs: { event: string; fields: Record<string, unknown> }[] = [];
   const log = (event: string, fields: Record<string, unknown> = {}) => { logs.push({ event, fields }); };
   const store = new Store(spy, () => clock.t);
-  const ledger = new FrontReplies({ db: d, now: () => clock.t, log });
-  const x = replyEffect(queued.jobId, digest);
+  const ledger = new FrontReplies({ db: d, now: () => clock.t, log, noticeLimit: (tx, job) => noticeRefusal(tx, store, job, 'open_limit') });
+  const x = replyEffect(queued.jobId, digest, 3, options.purpose);
   assert.deepEqual(await ledger.receive(x.job, x.body), { state: 'pending' });
   const make = () => new FrontReplySender({ db: spy, link, gate, store, discord: () => discord, now: () => clock.t, log, periods: options.periods });
   return { d, spy, params, sqls, queued, bytes, digest, clock, link, discord, gate, logs, store, ledger, x, sender: make(), make };
@@ -958,12 +958,12 @@ const publisherOf = (s: Setup) => new DiscordPublisher(new Store(s.d, () => s.cl
 async function publish(s: Setup, publisher = publisherOf(s)): Promise<void> { for (let i = 0; i < 16 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } }
 const shownNotices = (s: Setup) => s.discord.messages.map(m => m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, '')).filter(text => [SECRET_NOTICE, UNDELIVERED_NOTICE, PARTIAL_NOTICE].includes(text));
 // 같은 입력에 감독이 낸 다른 답.
-async function another(s: Setup, bytes: Buffer, execution = 3): Promise<Setup> {
+async function another(s: Setup, bytes: Buffer, execution = 3, purpose: 'answer' | 'start' = 'answer'): Promise<Setup> {
   const digest = sha256(bytes);
   s.link.contents.set(digest, bytes);
-  let x = replyEffect(s.queued.jobId, digest, execution);
+  let x = replyEffect(s.queued.jobId, digest, execution, purpose);
   // 기한이 같은 답은 정리 박자가 job_id 차례로 닫는다. 늘 앞 답이 먼저 닫히게 한다.
-  while (x.job.job_id <= s.x.job.job_id) x = replyEffect(s.queued.jobId, digest, execution);
+  while (x.job.job_id <= s.x.job.job_id) x = replyEffect(s.queued.jobId, digest, execution, purpose);
   await s.ledger.receive(x.job, x.body);
   return { ...s, x };
 }
@@ -1100,6 +1100,92 @@ test('거절 안내는 입력마다 한 번: 재시작, 같은 답의 다시 내
     await drain(first);
     assert.deepEqual((await notices(first)).map(n => n.content), expected);
   }
+});
+
+test('시작 글(purpose start)은 답과 똑같이 나가고 감독에 posted로 답한다. 비밀·취소·만료·세대·권한으로 막히는 것도 같다', async () => {
+  const s = await setup({ purpose: 'start' });
+  const same = await setup();
+  for (const one of [s, same]) await drain(one);
+  const seen = (one: Setup) => one.discord.messages.map(m => ({ ...m.body, content: m.body.content.replace(/\n-# ref:[0-9a-f]{24}$/, ''), nonce: null, message_reference: { ...m.body.message_reference, message_id: null } }));
+  assert.deepEqual([(await job(s)).outcome, seen(s)], ['posted', seen(same)]);
+  assert.equal(s.discord.messages[0]!.body.message_reference?.message_id, s.queued.messageId);
+  assert.deepEqual(await s.ledger.lookup(s.x.job), { state: 'confirmed', result: { outcome: 'posted' } });
+  const blocks: [string, (one: Setup) => unknown, Buffer?][] = [
+    ['public_check', () => {}, RISKY],
+    ['input_withdrawn', one => insertCancel(one.d, { inputJobId: one.queued.jobId, messageId: '7777' }, NOW)],
+    ['input_expired', one => { one.clock.t = one.queued.expiresAt; }],
+    ['generation_mismatch', one => raiseExecutionGeneration(one.d, 4, NOW)],
+    ['denied', one => one.d.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, NOW])],
+  ];
+  for (const [refusal, arrange, bytes] of blocks) {
+    const blocked = await setup({ purpose: 'start', bytes });
+    await arrange(blocked);
+    await drain(blocked);
+    assert.deepEqual([(await job(blocked)).refusal, blocked.discord.messages.length], [refusal, 0], refusal);
+  }
+});
+
+test('거절 안내와 같은 입력의 시작 글: 시작 글이 나갔거나 열려 있어도 막힌 답의 안내를 내고, 답이 나갔으면 막힌 시작 글의 안내는 내지 않는다', async () => {
+  const s = await setup({ purpose: 'start' });
+  await drain(s);
+  const answer = await another(s, RISKY);
+  await drain(answer);
+  assert.deepEqual([(await job(answer)).refusal, (await notices(s)).map(n => n.content)], ['public_check', [SECRET_NOTICE]]);
+
+  const first = await setup({ bytes: RISKY });
+  first.clock.t += 1;
+  const open = await another(first, VECTOR, 3, 'start');
+  await first.sender.step();
+  assert.deepEqual([(await job(open)).state, (await notices(first)).map(n => n.content)], ['open', [SECRET_NOTICE]]);
+
+  const posted = await setup();
+  await drain(posted);
+  const late = await another(posted, RISKY, 3, 'start');
+  await drain(late);
+  assert.deepEqual([(await job(late)).refusal, await notices(posted)], ['public_check', []]);
+});
+
+test('열린 답 글이 상한이라 받자마자 거절한 답: 시작 글이 나간 부탁이면 안내를 한 번 내고, 시작 글이 없거나 취소했거나 다른 답이 나갔으면 내지 않는다', async () => {
+  const cases: [string, 'start' | 'answer', (s: Setup) => Promise<unknown>, string[]][] = [
+    ['시작 글이 나감', 'start', async () => {}, [UNDELIVERED_NOTICE]],
+    ['answer만 나감', 'answer', async () => {}, []],
+    ['시작 글과 답이 나감', 'start', async s => drain(await another(s, b04('원인은 메모리 부족이에요.'))), []],
+    ['시작 글 뒤 취소', 'start', s => insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: '7777' }, NOW), []],
+  ];
+  for (const [name, purpose, arrange, expected] of cases) {
+    const s = await setup({ purpose });
+    await drain(s);
+    await arrange(s);
+    const busy = await input(s.d);
+    for (let i = 0; i < MAX_OPEN_REPLIES; i++) {
+      const filler = replyEffect(busy.jobId, s.digest);
+      assert.deepEqual(await s.ledger.receive(filler.job, filler.body), { state: 'pending' });
+    }
+    // 시작 글의 거절은 답이 막힌 것이 아니다. 같은 답의 재전달과 다음 답에도 안내는 하나다.
+    const start = replyEffect(s.queued.jobId, s.digest, 3, 'start');
+    await s.ledger.receive(start.job, start.body);
+    assert.deepEqual(await notices(s), [], name);
+    const [late, next] = [replyEffect(s.queued.jobId, s.digest), replyEffect(s.queued.jobId, s.digest)];
+    for (const x of [late, late, next]) assert.deepEqual(await s.ledger.receive(x.job, x.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
+    assert.equal((await job({ ...s, x: late })).refusal, name === '시작 글 뒤 취소' ? 'input_withdrawn' : 'open_limit', name);
+    // 아무 글도 나가지 않은 부탁의 답은 안내 없이 거절만 한다.
+    const silent = replyEffect((await input(s.d)).jobId, s.digest);
+    assert.deepEqual(await s.ledger.receive(silent.job, silent.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
+    assert.deepEqual((await notices(s)).map(n => [n.key, n.content]), expected.map(text => [`front-refused:${s.queued.messageId}`, text]), name);
+  }
+});
+
+test('열린 답 글이 상한이라 거절한 답의 안내를 넣지 못하면 거절도 적지 않아, 다시 온 같은 답이 거절과 안내를 함께 남긴다', async () => {
+  const s = await setup({ purpose: 'start' });
+  await drain(s);
+  const busy = await input(s.d);
+  for (let i = 0; i < MAX_OPEN_REPLIES; i++) { const filler = replyEffect(busy.jobId, s.digest); await s.ledger.receive(filler.job, filler.body); }
+  const late = replyEffect(s.queued.jobId, s.digest);
+  const failing = new FrontReplies({ db: s.d, now: () => s.clock.t, log: () => {}, noticeLimit: async () => { throw new Error('fixture_died'); } });
+  await assert.rejects(failing.receive(late.job, late.body), /fixture_died/);
+  assert.deepEqual([await s.ledger.lookup(late.job), await notices(s)], [{ state: 'unknown' }, []]);
+  await s.ledger.receive(late.job, late.body);
+  assert.deepEqual([(await job({ ...s, x: late })).refusal, (await notices(s)).length], ['open_limit', 1]);
 });
 
 test('거절 안내와 같은 입력의 다른 답: 그 답이 나갔는지 모르거나 다 보이면 내지 않고, 앞쪽만 보이면 보내지 못했다는 말 대신 뒷부분을 못 보냈다고 한다', async () => {
@@ -1514,6 +1600,8 @@ test('정적: 발송 루프와 정리 박자는 링크를 켰을 때만 만들�
   assert.equal(main.match(/new FrontReplySender\(/g)?.length, 1);
   const block = main.slice(main.indexOf('  if (oliveLink) {'));
   assert.match(block, /^ {2}if \(oliveLink\) \{\s*\n {4}const replies = new FrontReplySender\(/);
+  // 상한 거절의 안내는 장부를 만드는 자리에서 잇는다. 빠지면 거절만 남고 관리자에게는 아무것도 가지 않는다.
+  assert.match(main, /new FrontReplies\(\{[^;]*noticeLimit: \(tx, job\) => noticeRefusal\(tx, store, job, 'open_limit'\) \}\)/);
   assert.match(block, /loop\('front_reply_send', \(\) => replies\.step\(\), false\);/);
   assert.match(block, /loop\('front_reply_sweep', \(\) => replies\.sweep\(\), false, deps\.idleMs \?\? REPLY_SWEEP_MS\);/);
   assert.equal(REPLY_SWEEP_MS, 1_000);
