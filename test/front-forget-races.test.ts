@@ -213,7 +213,8 @@ const EXITS: readonly Exit[] = [
     return { input, go: async () => {
       await f.publisher.deliver();
       const { state } = (await db.query<{ state: string }>('SELECT state FROM outbox WHERE idempotency_key LIKE $1', [`${key}%`])).rows[0]!;
-      return [state, f.rest.messages.filter(message => message.body.content.includes(content)).length];
+      // 같은 글을 다시 보내도 messages에는 하나만 남는다(같은 nonce면 있던 글을 돌려준다). 두 번 보낸 것을 보려면 보낸 요청을 센다.
+      return [state, f.rest.wires.filter(wire => wire.method === 'POST' && wire.path === `/channels/${thread.channel}/messages` && JSON.parse(wire.bytes).content.includes(content)).length];
     } };
   } },
   { name: '원문 조각', held: [], sent: ['chunk'], withdrawn: ['unavailable'], open: async () => {
