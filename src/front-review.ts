@@ -30,7 +30,7 @@ import type { PublicScan } from './outbound.js';
 import type { PolicyGate } from './policy.js';
 import { GitHubError, RestrictedGitHub, ReviewPolicySource, reviewMarker, reviewPublicScan } from './review.js';
 import type { GitHubReader, ReviewContext } from './review.js';
-import { pullReferences, samePull, writtenPulls } from './review-request.js';
+import { askedPull, samePull } from './review-request.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import { REVIEW_POSTED_KEY, REVIEW_SAY_KEY } from './store.js';
 import type { Store } from './store.js';
@@ -218,12 +218,10 @@ export class FrontReviewer {
     let source: Awaited<ReturnType<FrontOliveDesk['request']>>;
     try { source = await this.ports.desk.request(input); } catch (error) { return defer('source_unreadable', { detail: error instanceof Error ? error.name : 'unknown' }); }
     if (source.state !== 'text') return source.state === 'gone' ? refuse('source_gone') : defer('source_unready');
-    const [first, ...rest] = writtenPulls(source.text);
-    if (!first) return refuse('link_missing');
-    // 다른 사이트의 주소 안에 든 PR은 달 근거가 못 되지만, 어느 PR인지 흐리는 근거는 된다.
-    if ([...rest, ...pullReferences(source.text)].some(each => !samePull(each, first))) return refuse('link_ambiguous');
+    const asked = askedPull(source.text);
+    if (asked.state !== 'one') return refuse(asked.state === 'none' ? 'link_missing' : 'link_ambiguous');
     const [owner, repo] = content.repository.split('/') as [string, string];
-    return samePull(first, { owner, repo, number: content.number }) ? null : refuse('link_mismatch');
+    return samePull(asked.pull, { owner, repo, number: content.number }) ? null : refuse('link_mismatch');
   }
 
   // ---- 달기와 찾기 ----

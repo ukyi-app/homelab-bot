@@ -29,7 +29,7 @@ import { reviewMarker } from '../src/review.js';
 import type { ReviewPolicy } from '../src/review.js';
 import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { STOP_GATED_KEY, Store } from '../src/store.js';
-import { writtenPulls } from '../src/review-request.js';
+import { askedPull, samePull } from '../src/review-request.js';
 import { FAKE_APP_KEY, REPO } from './change-github-fake.js';
 import { nextMessageId, sha256 } from './front-publication-harness.js';
 import { localDatabase } from './helpers.js';
@@ -259,14 +259,59 @@ test('게시: 제목과 설명의 표기는 글자로 나가고, 경로의 HTML�
   }
 });
 
-test('링크 읽기: 주소는 통째로 읽어 호스트와 경로를 보고, 짧은 꼴은 주소 밖에서만 받는다', () => {
-  const pull = { owner: 'o', repo: 'r', number: 42 };
-  for (const text of ['https://github.com/o/r/pull/42', 'https://github.com/o/r/pull/42를 봐줘', '(https://github.com/o/r/pull/42)', '[글](https://github.com/o/r/pull/42).', '<https://github.com/o/r/pull/42>', 'HTTPS://GitHub.com/o/r/pull/42/files?w=1#x',
-    '링크:https://www.github.com/o/r/pull/42', 'github.com/o/r/pull/42', '이거 o/r#42 봐줘', '이거o/r#42', '`o/r#42`']) assert.deepEqual(writtenPulls(text), [pull], text);
-  for (const text of ['https://example.invalid/github.com/o/r/pull/42', 'https://example.invalid/?u=https://github.com/o/r/pull/42', 'https://example.invalid/#o/r#42', 'https://example.invalid/(o/r#42)', 'example.invalid/github.com/o/r/pull/42',
-    'example.invalid/https://github.com/o/r/pull/42', 'example.invalid/(o/r#42)', 'https://github.com@example.invalid/o/r/pull/42', 'https://github.com.example.invalid/o/r/pull/42', 'https://notgithub.com/o/r/pull/42', 'https://gist.github.com/o/r/pull/42',
-    'https://github.com:8443/o/r/pull/42', 'ftp://github.com/o/r/pull/42', 'https://github.com/x/o/r/pull/42', 'https://github.com/o/r/pull/42abc', 'https://github.com/o/r/issues/42', 'https://github.com/o/r/pull/042']) assert.deepEqual(writtenPulls(text), [], text);
-  assert.deepEqual(writtenPulls('[o/r#42](https://github.com/o/r/pull/43)').map(({ number }) => number), [42, 43]);
+// 올리브의 시험에도 같은 표본이 있다. 두 쪽이 같은 말을 같은 PR로 읽는지 보는 것이라 한쪽만 바꾸지 않는다.
+const SAID = 'example-org/example-app#12';
+const SAID_LINK = 'https://github.com/example-org/example-app/pull/12';
+const TWELVE = { state: 'one', pull: { owner: 'example-org', repo: 'example-app', number: 12 } };
+const STRANGE = ['\uff13', '\u202f', '\u00a0', '\u2009', '\u3164', '\u200b', '\u02bc', '\u02b9', '\u2019', '\u0301', '\u0663', '\u4e09', '\u{1f600}'];
+
+test('PR 읽기 표본: 정한 두 꼴만 읽고, 번호가 흐려지는 말은 전체를 되묻는다', () => {
+  for (const text of [...[' 리뷰해 줘', '를 리뷰해 줘', ', 그리고 이것도 봐 줘', ' (급함)', '를 3번 파일만', '', '.'].map(rest => SAID + rest), `**${SAID}** 봐 줘`, `\`${SAID}\` 하나`,
+    ...[' 봐 줘', '/files', '/files 봐 줘', '?w=1#discussion_r5', '를', '/commits', '/checks를 봐 줘'].map(rest => SAID_LINK + rest), `<${SAID_LINK}>`, `[글](${SAID_LINK})`]) assert.deepEqual(askedPull(text), TWELVE, text);
+  const unread = [...[',345', ' 345', ' 3번 파일만', '\n1. 검토', ...STRANGE, ...STRANGE.map(each => ` ${each}`)].map(rest => SAID + rest), ...['１２', ' 12', '012'].map(number => `example-org/example-app#${number}`),
+    ...['tmp/../12', 'tmp/../12\uff13', 'tmp/../12\u202f', './12', '/12', '%31%32'].map(rest => `https://github.com/example-org/example-app/pull/${rest}`), ...['\uff11', '\u0430'].flatMap(each => [each + SAID, each + SAID_LINK])];
+  // 옳은 표기가 함께 있어도 흐린 자리를 빼고 읽지 않는다.
+  for (const text of unread) for (const said of [text, `${text} 리뷰해 줘`, `${SAID} 리뷰해 줘. ${text}`]) assert.deepEqual(askedPull(said), { state: 'unclear' }, JSON.stringify(said));
+});
+
+test('PR 읽기: 다른 주소, 주소 안의 표기, 해석기가 바꿔 읽는 경로는 되묻고, PR 자리가 없는 말은 없음이다', () => {
+  for (const text of [`이거 ${SAID_LINK}`, `링크:${SAID_LINK}/`, `[${SAID}](${SAID_LINK})`, `[${SAID_LINK}](${SAID_LINK})`, `_${SAID}_`, 'https://GitHub.com/Example-Org/example-app/pull/12를', `# 부탁\n${SAID} 봐 줘`, `src/pull/index.ts 도 ${SAID} 에서 봐 줘`]) {
+    const asked = askedPull(text);
+    assert.ok(asked.state === 'one' && samePull(asked.pull, TWELVE.pull), text);
+  }
+  for (const text of ['http://github.com/o/r/pull/12', 'HTTPS://github.com/o/r/pull/12', 'https://www.github.com/o/r/pull/12', 'github.com/o/r/pull/12', 'https://github.com:443/o/r/pull/12', 'https://a@github.com/o/r/pull/12', 'https://github.com@example.invalid/o/r/pull/12',
+    'https://example.invalid/github.com/o/r/pull/12', 'https://example.invalid/?u=https://github.com/o/r/pull/12', 'https://example.invalid/(o/r#12)', 'example.invalid:o/r#12', 'https://example.invalid/,https://github.com/o/r/pull/12',
+    'https://github.com/x/o/r/pull/12', 'https://github.com/../r/pull/12', 'https://github.com/o//r/pull/12', 'https://github.com/o/r/PULL/12', 'https://github.com/o/r/pull/12abc', 'https://github.com/o/r/pull/12-x', 'https://github.com/o/r/pull/12/other', 'https://github.com/o/r/pull/12345678901',
+    'https://github.com/o/r/pull/12/files/../../13', 'https://github.com/o/r/pull/12/files\\..\\..\\13', 'https://github.com/o/r/pull/12/files?w=%31', 'https://github.com/o/r/pull/12)x/../13', 'https://github.com/o/r/pull/12를/../13', 'https://github.com/o/r/pull/12/files//x', 'https://github.com/o/r/pull/12/files\u200b', 'https://github.com/o/r/pull/12/files 13', 'https://github.com/o/r/pull/12#13',
+    'r#12', '#12', 'o/..#12', 'x/o/r#12', '-o/r#12', '１a_o/r#12', 'o/r#12abc', 'o/r#12 이랑 o/r#13', 'o/r#12 이랑 #13', 'o/r#12,https://github.com/o/r/pull/13']) assert.deepEqual(askedPull(text), { state: 'unclear' }, text);
+  for (const text of ['', '아까 그 PR 리뷰해 줘', '3번 파일만 봐 줘', 'https://github.com/o/r/issues/12', '# 제목']) assert.deepEqual(askedPull(text), { state: 'none' }, text);
+});
+
+test('PR 읽기 전수: 유니코드 글자 하나를 번호 바로 뒤, 한 칸 뒤, 표기 바로 앞에 넣으면 정한 글자에서만 읽는다', () => {
+  const within = (...ranges: [number, number][]) => (code: number) => ranges.some(([from, to]) => code >= from && code <= to);
+  const listed = (characters: string) => (code: number) => code < 0x80 && characters.includes(String.fromCharCode(code));
+  const space = listed(' \t\n\r');
+  const hangul = within([0xac00, 0xd7a3]);
+  const letter = within([0x41, 0x5a], [0x61, 0x7a]);
+  const mark = within([0x21, 0x2f], [0x3a, 0x40], [0x5b, 0x60], [0x7b, 0x7e]);
+  const lead = listed('([<"\'`*_,:;');
+  // 링크 바로 뒤의 이 글자들은 주소를 바꾼다. "/"는 뒤에 빈칸이 오므로 같은 주소다.
+  const other = listed('-%\\');
+  for (const said of [SAID, SAID_LINK]) {
+    const places: [string, (character: string) => string, (code: number) => boolean][] = [
+      ['바로 뒤', each => `${said}${each} 봐 줘`, code => space(code) || hangul(code) || (mark(code) && !(said === SAID_LINK && other(code)))],
+      ['한 칸 뒤', each => `${said} ${each} 봐 줘`, code => space(code) || hangul(code) || mark(code) || letter(code)],
+      ['바로 앞', each => `이거 ${each}${said} 봐 줘`, code => space(code) || hangul(code) || lead(code)],
+    ];
+    for (const [place, write, allowed] of places) {
+      const wrong: string[] = [];
+      for (let code = 0; code <= 0x10ffff; code++) {
+        const asked = askedPull(write(String.fromCodePoint(code)));
+        if ((asked.state === 'one' && samePull(asked.pull, TWELVE.pull)) !== allowed(code)) wrong.push(code.toString(16));
+      }
+      assert.deepEqual(wrong.slice(0, 20), [], `${said} ${place}`);
+    }
+  }
 });
 
 // ---- 막기 ----
@@ -278,9 +323,11 @@ test('링크 대조: 후보의 PR이 관리자가 새로 쓴 말의 PR 하나와
     ['링크가 없다', '아까 그 PR 리뷰해 줘', 'link_missing'],
     ['여럿이다', `${LINK} 이랑 https://github.com/${REPO.fullName}/pull/43 리뷰해 줘`, 'link_ambiguous'],
     ['경보가 만든 입력이다', LINK, 'link_missing', { source: 'alert' }],
-    ['다른 사이트의 주소다', `https://example.invalid/github.com/${REPO.fullName}/pull/${NUMBER} 확인해 줘`, 'link_missing'],
+    ['다른 사이트의 주소다', `https://example.invalid/github.com/${REPO.fullName}/pull/${NUMBER} 확인해 줘`, 'link_ambiguous'],
     ['다른 사이트의 주소가 다른 PR을 담았다', `${LINK} https://example.invalid/github.com/${REPO.fullName}/pull/43`, 'link_ambiguous'],
     ['한 낱말에 두 주소를 붙였다', `${LINK},https://github.com/${REPO.fullName}/pull/43`, 'link_ambiguous'],
+    ['번호 뒤에 다른 숫자가 있다', `${LINK} 3번 파일만`, 'link_ambiguous'],
+    ['짧은 표기로 적었다', `${REPO.fullName}#${NUMBER}를 리뷰해 줘`, null],
     ['같은 PR을 두 꼴로 적었다', `${LINK}/files 리뷰해 줘. ${REPO.fullName.toUpperCase()}#${NUMBER} 말이야`, null],
   ];
   const s = await setup();
