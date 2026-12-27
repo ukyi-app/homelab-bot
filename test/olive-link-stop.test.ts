@@ -2193,6 +2193,7 @@ async function pgBackend(run: (b: Backend) => Promise<void>): Promise<void> {
           const client = await p.connect();
           return { query: (sql: string, params?: unknown[]) => hook(sql, params, () => client.query(sql, params), true),
             on: (...args: Parameters<typeof client.on>) => client.on(...args), removeListener: (...args: Parameters<typeof client.removeListener>) => client.removeListener(...args),
+            end: (closed: () => void) => client.end(closed), connection: client.connection,
             release: (error?: Error) => client.release(serverOnly ? undefined : error) };
         },
       } as unknown as pg.Pool);
@@ -2584,6 +2585,7 @@ for (const [order, shift] of [['버림이 먼저', 400], ['총시한이 먼저',
         const client = await pool.connect();
         if (skew === 0) skew = shift;
         return { on: (...args: Parameters<typeof client.on>) => client.on(...args), removeListener: (...args: Parameters<typeof client.removeListener>) => client.removeListener(...args),
+          end: (closed: () => void) => client.end(closed), connection: client.connection,
           release: (error?: Error) => {
             if (error) { droppedAt = Math.round(performance.now() - started); dropped.open(); }
             client.release(error);
