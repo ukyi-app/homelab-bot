@@ -6,6 +6,7 @@ import { Postgres, migrate } from '../src/database.js';
 import { recordAccount, switchAccount } from '../src/model-accounts.js';
 import { Store } from '../src/store.js';
 import { fixture } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // C22 넘김(C23 할 일 4a): 계정 전환과 겹친 옛 실행의 한도 관측. 실제 PostgreSQL 두 연결에서 본다(PGlite는 트랜잭션을 직렬화해
 // 전환이 커밋 전인 순간에 다른 연결의 관측을 끼울 수 없다). HOMELAB_TEST_PG_SOCKET이 없으면 건너뛴다.
@@ -59,12 +60,7 @@ test('C23 4a 전환 커밋과 겹친 옛 실행의 한도 관측은 새 계정�
     assert.deepEqual((await db.query<{ utilization: number }>("SELECT utilization FROM model_limit_state WHERE id='account'")).rows.map(r => Number(r.utilization)), [0.5]);
   } finally {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });
@@ -81,12 +77,7 @@ async function freshDatabase(prefix: string, fn: (db: Postgres) => Promise<void>
     await fn(db);
   } finally {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   }
 }

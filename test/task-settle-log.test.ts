@@ -10,6 +10,7 @@ import { taskQuestionId } from '../src/task-contracts.js';
 import { fixture, localDatabase, thread } from './helpers.js';
 import { ABSENT, allRows, answer, answerOnAbort, control, lane, laneRow, rejectStart, reply, task, until } from './task-lane-fixture.js';
 import type { Fixture, Script } from './task-lane-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 종료 로그는 DB가 실제로 도달한 상태만 말한다. 전이가 막히면 task_job_finished 대신 task_settle_transition_skipped가 남는다.
 // 사례마다 DB·로그·세션·outbox·세션 공간 정리를 함께 본다. 다중 연결 경합은 test/task-lane-pg.test.ts가 본다.
@@ -424,12 +425,7 @@ test('실제 PostgreSQL: settle과 expire가 겹쳐도 로그는 cancelled가 �
     }
   } finally {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

@@ -20,6 +20,7 @@ import { parseInputSubmit } from '../src/olive-control-inputs.js';
 import { commitRelease, commitStop, prepareRelease, prepareStop } from '../src/stop-ledger.js';
 import { Store } from '../src/store.js';
 import { fixture, localDatabase } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 심각 경보의 자동 진단(ALERT_THREADS=diagnose): 새 울림, 하루 자리, 묶음과 간격, 제외, 보내기와 재시작, 진단하지 않은 까닭의 안내, 잠시 끄기.
 // 보는 것은 감독 입력 표에 생긴 행과 원문 보관소에 넣은 바이트다. 감독과의 전송은 olive-link 시험이 본다.
@@ -832,7 +833,7 @@ test('실제 PostgreSQL: 봇 둘이 같은 경보와 다른 경보를 동시에 
     assert.equal(a.lines().at(-1), 'AdGuardDown 경보가 울렸어요. (심각)');
   } finally {
     await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

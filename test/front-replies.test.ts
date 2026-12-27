@@ -28,6 +28,7 @@ import { Store } from '../src/store.js';
 import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
 import { publisherConfig } from './t20-harness.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F10b-2a 감독 출력 효과의 장부: 이관 034(두 표, 트리거·CHECK, 평문 칸 0), 받기(기록 뒤 답, 재전달·충돌, 바로 거절과 축소 밖 셋, 접수 확정 모름은 열어 둠),
 // job_lookup 대조, 링크 배선(받기 줄 안 기록, DB에 남은 실행 세대로 검증), 꺼짐 무변화와 켜짐 대조군, 정적 간선.
@@ -771,7 +772,7 @@ async function withRealPg(run: (pool: () => import('pg').Pool) => Promise<void>)
     await run(() => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; });
   } finally {
     await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 }

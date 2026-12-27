@@ -15,6 +15,7 @@ import { runMigrations } from '../src/migrate-main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
 import { Store } from '../src/store.js';
 import { thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL(18) 시험. HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. 실행 방법은 VERIFICATION T20 절과 같다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
@@ -30,12 +31,7 @@ async function database() {
   const pool = (max = 1) => { const p = new pg.Pool(databasePoolConfig(url, { max })); pools.push(p); return p; };
   return { name, pool, close: async () => {
     for (const p of pools) await p.end().catch(() => {});
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

@@ -7,6 +7,7 @@ import type { Database } from '../src/database.js';
 import { Store } from '../src/store.js';
 import type { Scope } from '../src/contracts.js';
 import { event, fixture, service, template, thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // S1 실제 PostgreSQL 다중 연결 시험. 게시 서버 둘(구·신 RollingUpdate)이 동시에 read·모델 claim을 해도
 // 같은 job을 두 번 잡지 않고, read 동시 1개·모델 동시 1개를 지키며, 제어 명령과 교착하지 않는다.
@@ -42,12 +43,7 @@ async function setup() {
   const f = await fixture(a);
   return { a, b, f, close: async () => {
     await Promise.all(pools.map(pool => pool.end()));
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

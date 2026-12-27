@@ -19,6 +19,7 @@ import type { FaultMode } from './change-github-fake.js';
 import { localDatabase } from './helpers.js';
 import { BASE_FILES, BRANCH_MADE, BRANCH_READ, CHANGES, PULL_MADE, THREAD, WORKFLOW, WORKFLOW_PATH, branches, bundleOf, interrupt, nextMessageId, opened, pullLink, setup, sha256 } from './front-publication-harness.js';
 import type { Change, Edits, Ids, Setup } from './front-publication-harness.js';
+import { dropDatabase } from './drop-database.js';
 
 // 올리브의 변경 후보 게시: 묶음 읽기(올리브의 표본과 대조), 하나라도 다르면 쓰기 0번, 끊긴 자리마다 이어 가기, 스레드 안내, 스위치.
 
@@ -693,7 +694,7 @@ test('실제 PostgreSQL: PR 요청의 허가가 입력을 잠근 동안 온 취�
     assert.deepEqual([(await s.row(x.job.job_id)).outcome, s.github.pulls.length], ['posted', 1]);
   } finally {
     await pool?.end().catch(() => {});
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

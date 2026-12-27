@@ -31,6 +31,7 @@ import { receivedMark } from '../src/front-reactions.js';
 import { fixture, localDatabase, thread } from './helpers.js';
 import { Trace, boot as bootLive } from './t20-harness.js';
 import { publisherConfig } from './t20-harness.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F10a 현관 말 → 감독 접수: 이관 033의 제약, B-F05 바이트·digest, 말 입구의 입력·취소 갈래와 조건, 링크의 싣기·조회·확정(수신 루프 밖),
 // 실행 세대 영속, 꺼짐(env 없음·명시적 off)과 켜짐 대조군.
@@ -832,7 +833,7 @@ test('실제 PostgreSQL: 033 이관, 두 연결이 같은 메시지를 동시에
     await assert.rejects(a.query('UPDATE front_execution_generation SET generation = 2'), /front_execution_generation_raise_only/);
   } finally {
     await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });
