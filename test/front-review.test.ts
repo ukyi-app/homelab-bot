@@ -310,7 +310,7 @@ test('접수대의 원문: 관리자가 새로 쓴 말만 주고 인용과 기�
   const bytes = frontRawBytes({ request: '리뷰해 줘', quoted: [LINK], record: [LINK] });
   const record = { digest: sha256(bytes), receivedAt: NOW, expiresAt: NOW + INPUT_RETENTION_MS };
   let read: () => { bytes: Buffer; digest: string; receivedAt: number; expiresAt: number } | null = () => ({ bytes: Buffer.from(bytes), ...record });
-  const raw: FrontRawPort = { put: async () => { throw new Error('unused'); }, forget: async () => true, read: async () => read(), metrics: () => '', close: async () => {}, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }) };
+  const raw: FrontRawPort = { put: async () => { throw new Error('unused'); }, forget: async () => true, read: async () => read(), held: async () => false, metrics: () => '', close: async () => {}, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }) };
   const desk = new FrontOliveDesk(s.db, raw, s.now, s.log, { setInterval: () => 1, clearInterval: () => {} });
   const input = { sourceRef: 'front-raw/x', sourceDigest: record.digest, expiresAt: record.expiresAt };
   assert.deepEqual(await desk.request(input), { state: 'unready' });

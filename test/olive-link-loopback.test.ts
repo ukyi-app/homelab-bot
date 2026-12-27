@@ -686,6 +686,31 @@ test('입력(F10a): agreed마다 실행 세대를 묻고 033에 적으며, 입�
   assert.equal(h.logs.filter(l => l.event === 'olive_link_rejected').length, 0);
 });
 
+test('입력(F10a): 접수의 질의가 던져 다시 읽으라고 하면 바로 한 번, 다음 박자에 한 번 더 읽어 그 사이 확정된 입력을 싣는다', async () => {
+  const local = await localDatabase();
+  running.push(async () => { await local.pg.close(); });
+  let tick = () => {};
+  const timers: LinkTimers = {
+    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    setInterval: (fn, ms) => { if (ms === PERIODS.tickMs) tick = fn; return 0; }, clearInterval: () => {},
+  };
+  let reads = 0;
+  const h = await harness({ db: { query: (sql, params) => { if (sql.includes('FROM front_input_jobs WHERE state')) reads++; return local.db.query(sql, params); } }, store: new Store(local.db), timers });
+  const side = await agreedSide(h);
+  await waitFor(() => side.actions().includes('execution_generation_lookup'));
+  const lookup = side.frames[side.actions().indexOf('execution_generation_lookup')]!;
+  side.send('execution_generation_reply', { in_reply_to: (lookup.header as { request_id: string }).request_id, generation: 1 });
+  await waitFor(() => reads === 1);
+  h.link.kickInputs(true);
+  await waitFor(() => reads === 2);
+  await settle(50);
+  await insertInput(local.db, { messageId: '7302', scope: { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null }, actorId: 'fixture-owner', sourceRef: 'front-raw/00000000-0000-4000-8000-00000000f10b',
+    sourceDigest: 'e'.repeat(64), receivedAt: h.now(), stopGeneration: 0 }, h.now());
+  assert.equal(side.actions().includes('input_submit'), false);
+  tick();
+  await waitFor(() => side.actions().includes('input_submit'));
+});
+
 const BASE: RepositoryBase = { state: 'pinned', repository_id: 4242, commit: '1a'.repeat(20), tree: '2b'.repeat(20) };
 const LOOKUP = { repository: 'example-org/example-app' };
 const answersOf = (side: SupervisorSide) => side.frames.map((frame, i) => ({ frame, i })).filter(({ frame }) => (frame.header as { action: string }).action === 'base_reply');

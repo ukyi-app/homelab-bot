@@ -557,7 +557,7 @@ async function entry(on: boolean) {
   const inner = ledgerAt(dir, local.db);
   class Closing extends ProbeLedger { override close() { trace.push('ledger_close'); return super.close(); } }
   const raw = { held: undefined as Promise<void> | undefined };
-  const store: FrontRawPort = { put: async () => { throw new Error('unused'); }, read: async () => null, metrics: () => '',
+  const store: FrontRawPort = { put: async () => { throw new Error('unused'); }, read: async () => null, held: async () => false, metrics: () => '',
     forget: async ref => { trace.push('raw_forget', { ref }); await raw.held; trace.push('raw_forgotten'); return true; },
     close: async () => { trace.push('raw_close'); }, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }) };
   const asked = async () => {

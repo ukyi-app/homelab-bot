@@ -526,7 +526,7 @@ test('복원: 켠 봇은 원장을 다시 적용할 때까지 앞말을 붙이�
   const message = (input: InputJob, content: string) => [input.messageId, { authorId: OWNER, person: true, own: false, content }] as const;
   const history = (over: Partial<HistoryPorts> = {}) => new FrontHistory({ db: bed.db, gate: { current: async () => ({ services: [] }) as never }, reader: { pickMessages: async (_channel, _before, wanted) => ({ count: 1, oldest: '1',
     messages: new Map([message(forgotten, '비밀 이야기'), message(kept, '남은 이야기'), message(fresh, '새 이야기')].filter(([id]) => wanted.has(id))) }) },
-    raw: () => bed.desk.source(), agreedSince: () => null, limits: { discordPauseUntil: async () => 0, recordRateLimit: async () => {} }, replies: false, now: () => bed.clock.t, log: () => {}, ...over });
+    raw: () => bed.desk.source(), agreedSince: () => null, kinds: { of: () => undefined }, limits: { discordPauseUntil: async () => 0, recordRateLimit: async () => {} }, replies: false, now: () => bed.clock.t, log: () => {}, ...over });
   const attached = async (over: Partial<HistoryPorts> = {}) => ((await history(over).source({ id: '9999999', actor: OWNER, scope: chat }).read(new AbortController().signal)) as { text: string }).text;
   const fetched = (input: InputJob) => fetchPiece(bed, input);
   const seen = async () => [await attached(), await fetched(forgotten), await fetched(kept), await fetched(fresh)];

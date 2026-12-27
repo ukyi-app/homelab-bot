@@ -58,7 +58,7 @@ async function parts(db: Database, options: { diagnose?: boolean; start?: number
   const raw: FrontRawPort = {
     put: async (bytes, receivedAt) => { puts.push(Buffer.from(bytes).toString('utf8'));
       return { ref: `front-raw/${randomUUID()}`, digest: createHash('sha256').update(bytes).digest('hex'), expiresAt: receivedAt + 168 * 3_600_000 }; },
-    forget: async () => true, read: async () => null, metrics: () => '', close: async () => {},
+    forget: async () => true, read: async () => null, held: async () => false, metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };
   // 봇 프로세스 하나. 다시 부르면 같은 DB와 Discord에 새로 뜬 봇이다.

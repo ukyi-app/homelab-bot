@@ -627,9 +627,10 @@ export class OliveLink {
     };
   }
   // 새 입력·취소 행이 생겼다. 지금 연결이 agreed면 따라잡기를 깨운다(기다리지 않는다). 아니면 다음 인사 뒤에 실린다.
-  kickInputs(): void {
+  // again이면 다음 박자에도 한 번 더 깨운다.
+  kickInputs(again = false): void {
     const conn = this.#conn;
-    if (conn && !conn.closed && conn.handshake === 'agreed') conn.inputs.kick();
+    if (conn && !conn.closed && conn.handshake === 'agreed') conn.inputs.kick(again);
   }
 
   // 감독에게 물은 실행 세대를 아는 값과 합쳐 이 연결의 권위 값으로 둔다. 연결이 그 사이 닫혔으면 적기만 하고 버린다.

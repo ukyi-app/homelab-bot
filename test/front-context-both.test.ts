@@ -15,6 +15,7 @@ import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import type { FrontRawBytesVersion } from '../src/front-raw-bytes.js';
+import { ReplyKinds } from '../src/front-reactions.js';
 import { replyDeliveryKey, replyMarker } from '../src/front-reply-sender.js';
 import { fixture, localDatabase, wireBody } from './helpers.js';
 
@@ -91,6 +92,7 @@ async function open(start: string, on: { alert?: boolean; history?: boolean } = 
       return { ref, digest: createHash('sha256').update(bytes).digest('hex'), expiresAt: receivedAt + 168 * HOUR };
     },
     read: async ref => { const bytes = raw.get(ref); return bytes ? { bytes, digest: '', receivedAt: 0, expiresAt: 0 } : null; },
+    held: async ref => raw.has(ref),
     forget: async ref => raw.delete(ref), metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };
@@ -102,7 +104,7 @@ async function open(start: string, on: { alert?: boolean; history?: boolean } = 
   // 시험이 경보 읽기의 실패를 끼울 때만 바꾼다.
   const port: { alert: (scope: Scope) => Promise<string | undefined> } = { alert: scope => alertContext(db, f.store.scopeId(scope)) };
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk, on.alert === false ? undefined : scope => port.alert(scope),
-    on.history === false ? undefined : new FrontHistory({ db, gate: f.gate, reader: protocol, raw: () => desk.source(), agreedSince: () => 1, limits: f.store, replies: true, now: f.now, log }));
+    on.history === false ? undefined : new FrontHistory({ db, gate: f.gate, reader: protocol, raw: () => desk.source(), agreedSince: () => 1, kinds: new ReplyKinds(), limits: f.store, replies: true, now: f.now, log }));
   await alert('firing');
   const thread = discord.threads[0]!;
   // 관리자가 올리브를 부르지 않고 쓰고, 감독이 큐에 넣었다고 확정한다. channel이 스레드가 아니면 멘션으로 부른다.

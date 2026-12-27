@@ -93,6 +93,8 @@ export class InputFollower {
   readonly #unreadable = new Set<string>();
   readonly #inputs: Lane;
   readonly #forgets: Lane;
+  // 접수의 질의가 던졌다. 그 행이 늦게 커밋될 수 있어 다음 박자에 한 번만 더 읽는다. 이미 돌던 바퀴가 지우지 않게 줄의 pending과 따로 둔다.
+  #recheck = false;
 
   constructor(private readonly deps: InputFollowerDeps, private readonly channel: InputChannel) {
     const closed = () => channel.closed();
@@ -102,14 +104,18 @@ export class InputFollower {
     this.#inputs = new Lane(closed, () => this.#driveInputs().finally(() => this.#forgets.kick()), failed);
   }
 
-  // 기다리지 않는다. 이미 돌고 있으면 한 번 더 돌라고만 적는다.
-  kick(): void { this.#inputs.kick(); }
+  // 기다리지 않는다. 이미 돌고 있으면 한 번 더 돌라고만 적는다. again이면 다음 박자에도 한 번 더 돈다.
+  kick(again = false): void {
+    if (this.channel.closed()) return;
+    if (again) this.#recheck = true;
+    this.#inputs.kick();
+  }
 
-  // 박자의 깨움. 남은 일이 있는 줄만 깨운다. 새 행은 접수대가 kick으로 알리고(kickInputs), 인사 뒤에는 새 따라잡기가 처음부터 돈다.
+  // 박자의 깨움. 남은 일이 있거나 다시 읽기로 한 줄만 깨운다. 새 행은 접수대가 kick으로 알리고(kickInputs), 인사 뒤에는 새 따라잡기가 처음부터 돈다.
   // 함정: 할 일 없이 박자마다 표를 읽으면 같은 DB를 쓰는 정지 따라잡기·받기 줄의 원장 읽기가 그만큼 밀려, 느린 환경에서 job_lookup 답이 시한을 넘겨
   // 연결이 닫힌다.
   poll(): void {
-    if (this.#inputs.pending) this.#inputs.kick();
+    if (this.#inputs.pending || this.#recheck) { this.#recheck = false; this.#inputs.kick(); }
     else if (this.#forgets.pending) this.#forgets.kick();
   }
 
