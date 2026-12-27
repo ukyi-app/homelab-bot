@@ -5,21 +5,18 @@ import type { PGlite } from '@electric-sql/pglite';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
-import { DiscordProtocol } from '../src/discord-protocol.js';
-import type { DiscordApi } from '../src/discord-protocol.js';
+import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { inputByMessage, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { FOLLOW_UP_MS, FrontReactions, replyKind } from '../src/front-reactions.js';
+import { FOLLOW_UP_MS, FrontReactions, PASSED_OVER_LOOK_MS, replyKind } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
 import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { digestOf } from '../src/olive-control-canonical.js';
-import { openOutbound } from '../src/outbound.js';
-import type { OutboundBytes } from '../src/outbound.js';
 import { ReactionSync } from '../src/reactions.js';
 import { fixture, localDatabase } from './helpers.js';
 
@@ -35,16 +32,28 @@ afterEach(async () => { for (const d of opened.splice(0)) await d.pg.close(); })
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 let ids = 7000;
 
-// Discord로 나간 요청의 기록. 반응은 "PUT 👀 <글>", 글은 "POST <첫 줄> -> <답장한 글>"이다.
-class FakeApi implements DiscordApi {
+// Discord에 닿은 요청의 기록. 반응은 "PUT 👀 <글>", 글은 "POST <첫 줄> -> <답장한 글>"이다.
+// 봇의 전송(discordHttpApi)은 실물이고 그 아래 HTTP만 대역이다: 401을 받은 전송이 그 뒤의 요청을 스스로 거절하는 것까지 실제와 같다.
+class FakeDiscord {
   readonly calls: string[] = [];
   readonly posted: { id: string; channel_id: string; author: { id: string; bot: true }; content: string }[] = [];
-  // 요청이 닿기 전에 부른다. 던지면 그 요청의 실패다.
+  // 요청이 닿으면 부른다. 던진 오류에 맞는 HTTP 응답을 돌려주고, 맞는 응답이 없는 오류는 연결 실패다.
   before: (call: string) => void | Promise<void> = () => {};
   // 글은 만들어졌는데 응답만 잃는다.
   loseResponse = false;
   #ids = 900_000_000_000_000_000n;
-  async request(method: string, path: string, body?: unknown): Promise<unknown> {
+  transport = (now: () => number) => discordHttpApi('fixture-token', async (url, init) => {
+    try {
+      const body = await this.#receive(init!.method!, String(url).slice('https://discord.com/api/v10'.length), init!.body as string | undefined);
+      return body === undefined ? new Response(null, { status: 204 }) : Response.json(body);
+    } catch (error) {
+      if (error instanceof DiscordUnauthorized) return new Response(null, { status: 401 });
+      if (error instanceof DiscordRejected) return new Response(null, { status: error.status });
+      if (error instanceof RateLimited) return Response.json({ retry_after: error.retryAfterMs / 1000, global: error.global }, { status: 429 });
+      throw error;
+    }
+  }, now);
+  async #receive(method: string, path: string, body: string | undefined): Promise<unknown> {
     const parts = path.split('?')[0]!.split('/').map(decodeURIComponent);
     if (method === 'GET') return this.posted.toReversed();
     if (parts[5] === 'reactions') {
@@ -55,7 +64,7 @@ class FakeApi implements DiscordApi {
       return undefined;
     }
     assert.equal(method, 'POST');
-    const sent = JSON.parse(openOutbound(body as OutboundBytes, 'POST', path)!) as { content: string; message_reference?: { message_id: string } };
+    const sent = JSON.parse(body!) as { content: string; message_reference?: { message_id: string } };
     const call = `POST ${sent.content.split('\n')[0]!.slice(0, 40)} -> ${sent.message_reference?.message_id ?? '-'}`;
     this.calls.push(call);
     await this.before(call);
@@ -82,8 +91,9 @@ async function setup() {
   desk.attach({ agreed: () => true, kickInputs: () => { kicks.push(f.now()); } });
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
-  const api = new FakeApi();
-  const protocol = new DiscordProtocol(api, BOT, f.now);
+  const api = new FakeDiscord();
+  const connect = () => new DiscordProtocol(api.transport(f.now), BOT, f.now);
+  const protocol = connect();
   const contents = new Map<string, Buffer>();
   const channel: ReplyChannel = { id: 1, open: () => true, execution: () => ({ known: false }), fetch: async (digest, offset) => ({ answered: true, reply: {
     in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: contents.get(digest)!.length, chunk_b64url: contents.get(digest)!.toString('base64url') } } }) };
@@ -91,8 +101,11 @@ async function setup() {
   const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log });
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
-  // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 메모리에는 셈만 있다.
-  const boot = (over: Database = db) => new FrontReactions({ db: over, store: f.store, discord: () => protocol, now: f.now, log });
+  // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
+  const boot = (over: Database = db) => {
+    const own = connect();
+    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log });
+  };
   const reactions = boot();
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
     ({ id: String(ids++), actor: OWNER, scope: CHAT, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
@@ -251,7 +264,7 @@ test('결과를 모르는 실패는 세 번까지 다시 하고 글로 한 번 �
   assert.deepEqual(h.api.take(), [post(MEMO, id), `DELETE 👀 ${id}`, `PUT ✅ ${id}`]);
 });
 
-test('429는 기다렸다 다시 달고 답 게시를 막지 않는다. 30초를 넘기면 글로 대신한다. 전체 제한과 401은 글 없이 기다린다', async () => {
+test('429는 기다렸다 다시 달고 답 게시를 막지 않는다. 30초를 넘기면 글로 대신한다. 전체 제한은 글 없이 기다린다', async () => {
   const h = await setup();
   const failing = (error: () => Error) => { let once = true; h.api.before = call => { if (once && call.startsWith('PUT')) { once = false; throw error(); } }; };
   const short = await h.ask();
@@ -269,18 +282,196 @@ test('429는 기다렸다 다시 달고 답 게시를 막지 않는다. 30초를
   await h.react();
   await h.publish();
   assert.deepEqual(h.api.take(), [`PUT 👀 ${long}`, post(FRONT_TEXT.accepted, long)]);
-  for (const [error, wait] of [[() => new RateLimited(60_000, true), 60_000], [() => new DiscordUnauthorized(), 60_000]] as const) {
-    const id = await h.ask();
-    failing(error);
-    await h.react();
-    h.f.advance(wait - 1);
-    await h.react();
-    assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`]);
-    h.f.advance(1);
+  const all = await h.ask();
+  failing(() => new RateLimited(60_000, true));
+  await h.react();
+  h.f.advance(59_999);
+  await h.react();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${all}`]);
+  h.f.advance(1);
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${all}`]);
+});
+
+test('반응이 401을 받으면 접수를 글로 알리고 답도 그대로 나간다. ✅는 다시 뜬 뒤에 단다', async () => {
+  const h = await setup();
+  h.api.before = call => { if (/^(PUT|DELETE)/.test(call)) throw new DiscordUnauthorized(); };
+  const first = await h.ask();
+  await h.react();
+  const second = await h.ask('하나 더 봐 줘');
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${first}`, post(FRONT_TEXT.accepted, first), post(FRONT_TEXT.accepted, second)], '멈춘 전송은 둘째 요청을 보내지 않는다');
+  assert.match(h.reactions.metrics(), /homelab_bot_front_ack_fallback_total\{reason="unauthorized"\} 2\n/);
+  await h.reply(first, MEMO);
+  await h.reply(second, MEMO);
+  for (let i = 0; i < 3; i++) { await h.react(); await h.publish(); h.f.advance(60_000); }
+  assert.deepEqual(h.api.take(), [post(MEMO, first), post(MEMO, second)]);
+  h.api.before = () => {};
+  await h.react(h.boot());
+  assert.deepEqual(h.api.take(), [`PUT ✅ ${first}`, `PUT ✅ ${second}`]);
+  assert.deepEqual(await h.rows(), []);
+});
+
+test('접수를 알리지 못한 채 끝나면 접수 글을 한 번 낸다. 답이나 안내가 이미 보였거나 관리자가 거뒀으면 내지 않는다', async () => {
+  const failed = '지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.';
+  const told = (id: string) => [post(FRONT_TEXT.accepted, id)];
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const refuse = async (h: Harness, id: string) => settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, id))!.jobId, 'refused', h.f.now());
+  // queued: 감독이 먼저 큐에 넣었는가. 반응 루프는 끝난 뒤에야 처음 돈다.
+  const cases: [string, boolean, (h: Harness, id: string) => Promise<unknown>, (id: string) => string[]][] = [
+    ['감독이 바로 거절', false, refuse, told],
+    ['만료', true, async h => { h.f.advance(168 * 3_600_000); }, told],
+    ['막힌 답의 안내', true, (h, id) => h.reply(id, '담당자는 someone@example.com 이에요'), id => [post(REPLY_NOTICE_TEXT.secret, id)]],
+    ['올리브의 실패 안내', true, (h, id) => h.reply(id, failed), id => [post(failed, id)]],
+    ['앞쪽만 나간 답', true, async (h, id) => {
+      let posts = 0;
+      h.api.before = call => { if (call.startsWith('POST') && ++posts === 2) throw new DiscordRejected(403); };
+      await h.reply(id, `${'가'.repeat(1700)}\n\n${'나'.repeat(1700)}`);
+    }, id => [post('가'.repeat(40), id), post('나'.repeat(40), '-'), post(REPLY_NOTICE_TEXT.partial, id)]],
+    ['취소', true, async h => { await h.front.receive(h.say('취소')); }, () => []],
+    ['권한 철회', true, h => h.db.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, h.f.now()]), () => []],
+  ];
+  for (const [name, queued, end, expected] of cases) {
+    const h = await setup();
+    const message = h.say('배포 하나 봐 줘');
+    await h.front.receive(message);
+    if (queued) await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, message.id))!.jobId, 'queued', h.f.now());
+    await end(h, message.id);
     await h.react();
     await h.publish();
-    assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`]);
+    await h.react(h.boot());
+    await h.publish();
+    assert.deepEqual(h.api.take().filter(call => !call.includes(FRONT_TEXT.cancelled)), expected(message.id), name);
+    assert.deepEqual(await h.rows(), [], name);
+    await opened.pop()!.pg.close();
   }
+  // 첫 요청의 결과를 모르는 사이 끝났다. 붙었을 수 있는 👀도 지운다.
+  const h = await setup();
+  const id = await h.ask();
+  h.api.before = call => { if (call.startsWith('PUT')) throw new Error('fixture_reset'); };
+  await h.react();
+  h.api.before = () => {};
+  h.f.advance(168 * 3_600_000);
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`, `DELETE 👀 ${id}`, post(FRONT_TEXT.accepted, id)]);
+});
+
+test('👀가 미뤄진 사이 실패 안내가 나갔으면 접수 글을 뒤늦게 붙이지 않는다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  h.api.before = call => { if (call.startsWith('PUT')) throw new RateLimited(5_000, false, 'fixture'); };
+  await h.react();
+  await h.reply(id, '담당자는 someone@example.com 이에요');
+  h.f.advance(5_000);
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`, post(REPLY_NOTICE_TEXT.secret, id)]);
+  assert.deepEqual(await h.rows(), []);
+});
+
+test('행을 읽고 답의 상태를 읽는 사이에 나간 실패 안내와 시작 글을 답으로 보지 않는다', async () => {
+  for (const [text, after] of [['지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.', (id: string) => [`DELETE 👀 ${id}`]], [START, () => []]] as const) {
+    const h = await setup();
+    const id = await h.ask();
+    await h.react();
+    let once = true;
+    const between: Database = { transaction: h.db.transaction, query: async (sql, params) => {
+      const rows = await h.db.query(sql, params);
+      if (once && sql.startsWith('SELECT key, value')) { once = false; await h.reply(id, text); }
+      return rows as never;
+    } };
+    h.api.take();
+    await h.react(h.boot(between));
+    await h.react();
+    assert.deepEqual(h.api.take(), [post(text, id), ...after(id)]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('정리가 끝난 말이 다시 와도 반응 행을 만들지 않는다', async () => {
+  const h = await setup();
+  const message = h.say('배포 하나 봐 줘');
+  await h.front.receive(message);
+  await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, message.id))!.jobId, 'queued', h.f.now());
+  await h.react();
+  await h.reply(message.id, '지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.');
+  await h.react();
+  h.api.take();
+  assert.equal((await h.front.receive(message)).outcome, 'submitted');
+  assert.deepEqual(await h.rows(), []);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+});
+
+test('취소가 먼저 적혔으면 그 뒤에 게시가 확정된 답에도, 다시 하는 ✅에도 ✅를 달지 않는다', async () => {
+  const h = await setup();
+  const flying = await h.ask();
+  await h.react();
+  h.api.take();
+  h.api.before = async call => { if (call.startsWith(`POST ${MEMO}`)) await h.front.receive(h.say('취소')); };
+  await h.reply(flying, MEMO);
+  h.api.before = () => {};
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, flying), `DELETE 👀 ${flying}`]);
+  // 취소는 가장 늦게 받은 부탁을 거둔다. 받은 때가 같으면 차례가 정해지지 않는다.
+  h.f.advance(1);
+  const retried = await h.ask();
+  await h.react();
+  await h.reply(retried, MEMO);
+  h.api.before = call => { if (call.startsWith('PUT ✅')) throw new Error('fixture_reset'); };
+  await h.react();
+  h.api.before = () => {};
+  await h.front.receive(h.say('취소'));
+  h.api.take();
+  h.f.advance(5_000);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  assert.deepEqual(await h.rows(), []);
+});
+
+test('시작 글이 나간 부탁은 뒤의 부탁에 답이 와도 기다리고, 시작 글의 게시가 거절되면 바로 👀를 지운다', async () => {
+  const h = await setup();
+  const slow = await h.ask();
+  await h.react();
+  await h.reply(slow, START);
+  h.f.advance(1_000);
+  const next = await h.ask('아 그리고 이것도');
+  await h.react();
+  h.f.advance(1_000);
+  await h.reply(next, '둘째 답이에요.');
+  await h.react();
+  h.api.take();
+  h.f.advance(PASSED_OVER_AFTER_MS + PASSED_OVER_LOOK_MS);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  await h.reply(slow, MEMO);
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, slow), `DELETE 👀 ${slow}`, `PUT ✅ ${slow}`]);
+  const blocked = await h.ask();
+  await h.react();
+  await h.reply(blocked, '조사를 시작했어요. 담당자는 someone@example.com 이에요');
+  await h.react();
+  await h.publish();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${blocked}`, `DELETE 👀 ${blocked}`, post(REPLY_NOTICE_TEXT.secret, blocked)]);
+});
+
+test('기다리는 말이 있는 바퀴에 답의 누적 이력을 훑는 조회는 간격마다 한 번이고, 답이 온 말만 남으면 없다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  await h.react();
+  let scans = 0;
+  const counted = h.boot({ transaction: h.db.transaction, query: (sql, params) => { if (/max\(i\.created_at\)/.test(sql)) scans++; return h.db.query(sql, params); } });
+  for (let i = 0; i < 20; i++) { await counted.step(); h.f.advance(500); }
+  assert.equal(scans, 1);
+  await counted.step();
+  assert.equal(scans, 2);
+  await h.reply(id, START);
+  h.f.advance(PASSED_OVER_LOOK_MS);
+  await counted.step();
+  assert.equal(scans, 2);
 });
 
 test('끝의 정리가 실패하면 남은 것부터 다시 한다', async () => {
@@ -365,7 +556,7 @@ test('두 부탁에 답이 뒤의 것 하나만 오면 뒤의 것에 ✅, 앞의
   h.f.advance(PASSED_OVER_AFTER_MS - 1);
   await h.react();
   assert.deepEqual(h.api.take(), []);
-  h.f.advance(1);
+  h.f.advance(PASSED_OVER_LOOK_MS);
   await h.react();
   assert.deepEqual(h.api.take(), [`DELETE 👀 ${first}`]);
 });
@@ -398,9 +589,9 @@ test('행에는 ID와 상태만 있고, 앞 이미지의 반응 동기화는 이
   const rows = await h.rows();
   assert.deepEqual(rows.map(row => row.key), [`front-reaction:${id}`]);
   const { kinds, ...rest } = rows[0]!.value;
-  assert.deepEqual(rest, { channel: CHAT.channel, since: h.f.now(), next: 0, attempt: 0, eyes: 'on' });
+  assert.deepEqual(rest, { channel: CHAT.channel, since: h.f.now(), next: 0, attempt: 0, eyes: 'on', seen: true });
   assert.deepEqual(Object.values(kinds as object), ['start']);
-  const old = new ReactionSync(h.f.store, new DiscordProtocol(h.api, BOT, h.f.now));
+  const old = new ReactionSync(h.f.store, new DiscordProtocol(h.api.transport(h.f.now), BOT, h.f.now));
   assert.equal(await old.sync(), false);
   assert.deepEqual(h.api.take(), []);
   assert.deepEqual(await h.rows(), rows);

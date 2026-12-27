@@ -376,9 +376,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
 
   // Discord 쪽은 첫 READY에서 봇 사용자 ID를 받은 뒤 만든다. 그 전에는 수신·게시를 하지 않는다(경보·webhook 수신은 계속).
   const api = deps.discord ?? discordHttpApi(config.discordToken, send, now);
+  // 현관 반응만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로, 함께 쓰면 반응의 401 하나가 답 발송과 수신을 멈춘다.
+  const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now);
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
+  let reactionProtocol: DiscordProtocol | undefined;
   let runtimeStarted = false;
   // 수신 허용 목록. 리뷰가 열리면 같은 Set에 더한다(DiscordIngress는 이 참조를 본다).
   const acceptedCommands = new Set<string>([...FOUNDATION_COMMANDS, ...(t20 ? MEMORY_COMMANDS : []), ...(external ? EXTERNAL_TASK_COMMANDS : []), ...(config.changePr ? CHANGE_COMMANDS : [])]);
@@ -637,6 +640,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     onReady: async ready => {
       if (!discord) {
         protocol = new DiscordProtocol(api, ready.userId, now);
+        reactionProtocol = new DiscordProtocol(reactionApi, ready.userId, now);
         // 기억 명령은 원장이 켜졌을 때만 받는다. 장벽 전·기억이 닫힌 동안은 MemoryNotReady로, 종료 중이면 바로 "쓸 수 없음"으로 답한다.
         const memoryCommands = t20 && new MemoryCommands(t20.memory, () => t20.ledger.status().state, () => stop.signal.aborted, now, config.colleagueEnabled === true);
         const plainTaskCommands = taskBridge && new TaskCommands(store, gate, taskBridge, () => taskIntake, track, log);
@@ -763,7 +767,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
-    const reactions = new FrontReactions({ db: deps.db, store, discord: () => protocol, now, log });
+    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;

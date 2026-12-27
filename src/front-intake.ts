@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, expectReaction } from './front-reactions.js';
+import { ACCEPTED_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -169,11 +169,8 @@ export class FrontIntake {
       ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
         stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0,
         ...(context.length ? { context } : {}) }) === 'accepted' : false;
-    // 접수는 글 대신 반응으로 알린다. 여기서는 적기만 하고 Discord를 기다리지 않는다(front-reactions.ts).
-    if (submitted) {
-      await expectReaction(this.store.db, { id: input.id, channel: input.scope.channel }, this.store.now());
-      return { outcome: 'submitted', request, quoted };
-    }
+    // 접수는 글 대신 반응으로 알린다. 반응할 말은 접수대가 입력과 함께 적었고, 여기서는 Discord를 기다리지 않는다(front-reactions.ts).
+    if (submitted) return { outcome: 'submitted', request, quoted };
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
