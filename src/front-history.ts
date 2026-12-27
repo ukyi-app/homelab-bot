@@ -66,7 +66,8 @@ export interface HistoryPorts {
 }
 type Request = Pick<EventInput, 'id' | 'actor' | 'scope' | 'botUser'>;
 interface Said { jobId: string; messageId: string; createdAt: number }
-interface ReplyPage { messageId: string | null; state: string; marker: string }
+// bare: 보낸 봇이 보일 글의 digest(migrations/040)를 적었다. 그런 쪽은 꼬리의 ref 줄이 없어도 우리가 보낸 모양이다.
+interface ReplyPage { messageId: string | null; state: string; marker: string; bare: boolean }
 interface Reply { outcome: string | null; pages: ReplyPage[] }
 interface AnswerLine { text: string; attached: boolean; secret: boolean }
 interface Pair { lines: string[]; origin: ContextOrigin | null; createdAt: number }
@@ -236,8 +237,8 @@ export class FrontHistory {
   // 말마다 감독이 낸 답 글과 그 Discord 쪽.
   async #replies(said: readonly Said[]): Promise<Map<string, Reply[]>> {
     const rows = (await this.ports.db.query<{ job_id: string; input_job_id: string; outcome: string | null; state: string | null; external_id: string | null;
-      delivery_key: string | null }>(
-      'SELECT o.job_id, o.input_job_id, o.outcome, p.state, p.external_id, p.delivery_key'
+      delivery_key: string | null; bare: boolean }>(
+      'SELECT o.job_id, o.input_job_id, o.outcome, p.state, p.external_id, p.delivery_key, p.shown_digest IS NOT NULL AS bare'
       + ' FROM front_output_jobs o LEFT JOIN front_reply_pages p ON p.job_id = o.job_id'
       + " WHERE o.action = 'reply_candidate' AND o.purpose = 'answer' AND o.input_job_id = ANY($1::text[])"
       + ' ORDER BY o.received_at, o.job_id, p.page_index', [said.map(row => row.jobId)])).rows;
@@ -250,7 +251,7 @@ export class FrontHistory {
         byInput.set(row.input_job_id, [...byInput.get(row.input_job_id) ?? [], reply]);
       }
       if (row.delivery_key !== null && row.state !== null) {
-        reply.pages.push({ messageId: row.state === 'sent' ? row.external_id : null, state: row.state, marker: markerOf(row.delivery_key) });
+        reply.pages.push({ messageId: row.state === 'sent' ? row.external_id : null, state: row.state, marker: markerOf(row.delivery_key), bare: row.bare });
       }
     }
     return byInput;
@@ -274,7 +275,8 @@ export class FrontHistory {
     const parts = sent.map(one => {
       const message = one.messageId === null ? undefined : page.messages.get(one.messageId);
       const tail = `\n-# ref:${one.marker}`;
-      return message?.own && message.content.endsWith(tail) ? message.content.slice(0, -tail.length) : undefined;
+      if (!message?.own) return undefined;
+      return message.content.endsWith(tail) ? message.content.slice(0, -tail.length) : one.bare ? message.content : undefined;
     });
     // 나간 쪽이 지워졌거나 우리가 보낸 모양이 아니면 나머지만 옮기지 않는다.
     if (!parts.every(part => part !== undefined)) return plain(HISTORY_TEXT.unconfirmed);
