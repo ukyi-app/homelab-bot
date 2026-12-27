@@ -91,7 +91,7 @@ async function open(mode: { replies: boolean } | null | undefined = { replies: f
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   // 접수대가 보는 DB. 시험이 질의 실패를 끼울 때만 바꾼다.
   const port = { query: ((sql: string, params?: unknown[]) => db.query(sql, params)) as Database['query'] };
-  const desk = new FrontOliveDesk({ query: (sql, params) => port.query(sql, params) }, store, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
+  const desk = new FrontOliveDesk({ query: (sql, params) => port.query(sql, params), transaction: db.transaction }, store, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
   desk.attach({ agreed: () => true, kickInputs: () => {} });
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));

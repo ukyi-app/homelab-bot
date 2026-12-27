@@ -589,6 +589,30 @@ test('반응 행을 읽은 뒤 거절이 접수 글을 거뒀으면 옛 표시�
   assert.deepEqual([h.api.take(), await h.rows()], [[`PUT 👀 ${id}`, post(FRONT_TEXT.accepted, id)], []]);
 });
 
+test('취소가 대상을 고르는 사이 감독이 거절해도 취소의 접수와 거절 안내가 함께 남지 않는다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  let refusing: Promise<void> | undefined;
+  // 거절은 취소가 대상을 읽은 바로 뒤에 온다. 취소의 트랜잭션 안이면 그 트랜잭션이 끝날 때까지 기다린다.
+  const hooked = (run: Database['query'], inside: boolean): Database['query'] => async (sql, params) => {
+    const rows = await run(sql, params);
+    if (!refusing && sql.includes('ORDER BY created_at DESC')) { refusing = h.link(); if (!inside) await refusing; }
+    return rows as never;
+  };
+  const db: Database = { query: hooked(h.db.query, false), transaction: fn => h.db.transaction(tx => fn({ query: hooked(tx.query, true), transaction: tx.transaction })) };
+  const desk = new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  assert.equal(await desk.cancel({ messageId: '6997', channelId: CHAT.channel, actorId: OWNER }), 'recorded');
+  await refusing;
+  assert.notEqual(await h.outcome(id), null);
+  assert.deepEqual(await h.outbox(), []);
+  // 거절이 먼저 끝났으면 취소할 것이 없다.
+  h.f.advance(1);
+  await h.open('하나 더 봐 줘');
+  await h.link();
+  assert.equal(await desk.cancel({ messageId: '6996', channelId: CHAT.channel, actorId: OWNER }), 'none');
+  assert.deepEqual(await h.outbox(), [REFUSED_TEXT]);
+});
+
 test('👀가 미뤄진 사이 실패 안내가 나갔으면 접수 글을 뒤늦게 붙이지 않는다', async () => {
   const h = await setup();
   const id = await h.ask();

@@ -337,7 +337,7 @@ test('행 넣기 예외: 커밋된 뒤의 예외면 원문을 남기고, 행이 
       }
       if (mode === 'reread' && thrown) throw new Error('connection_lost');
       return real.query(sql, params);
-    }) as Database['query'] };
+    }) as Database['query'], transaction: real.transaction };
     const store = fakeStore();
     const desk = new FrontOliveDesk(faulty, store.port, () => 1_800_000_000_000, () => {}, manualTimers().timers);
     desk.attach({ agreed: () => true, kickInputs: () => {} });

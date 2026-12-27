@@ -56,7 +56,7 @@ export class FrontOliveDesk {
 
   // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
   // inputVersion은 새로 저장하는 원문의 판이다. 이미 저장한 원문은 이 값과 상관없이 저장한 바이트 그대로 나간다.
-  constructor(private readonly db: Pick<Database, 'query'>, private readonly store: FrontRawPort | null, private readonly now: () => number,
+  constructor(private readonly db: Pick<Database, 'query' | 'transaction'>, private readonly store: FrontRawPort | null, private readonly now: () => number,
     private readonly log: Log, private readonly timers: DeskTimers, private readonly inputVersion: FrontRawBytesVersion = 1) {}
 
   // 링크와 접수대는 서로를 가리킨다. 링크를 만든 뒤 한 번 잇는다.
@@ -155,16 +155,16 @@ export class FrontOliveDesk {
     const existing = await cancelByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_cancels_malformed');
     if (existing) return 'recorded';
-    const target = await cancelTarget(this.db, { channelId: message.channelId, actorId: message.actorId }, this.now());
-    if (target === null) throw new Error('front_input_jobs_malformed');
-    if (target.kind === 'none') return 'none';
-    if (target.kind === 'cancelled') return 'already';
-    const inserted = await insertCancel(this.db, { inputJobId: target.input.jobId, messageId: message.messageId }, this.now());
-    if (!inserted) {
+    const result = await this.db.transaction(async (tx): Promise<CancelResult | 'inserted'> => {
+      const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now());
+      if (target === null) throw new Error('front_input_jobs_malformed');
+      if (target.kind === 'none') return 'none';
+      if (target.kind === 'cancelled') return 'already';
+      if (await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, this.now())) return 'inserted';
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었다.
-      const mine = await cancelByMessage(this.db, message.messageId);
-      return mine ? 'recorded' : 'already';
-    }
+      return await cancelByMessage(tx, message.messageId) ? 'recorded' : 'already';
+    });
+    if (result !== 'inserted') return result;
     this.#counts.cancels++;
     this.#link?.kickInputs();
     return 'recorded';
