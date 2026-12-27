@@ -1046,6 +1046,9 @@ test('실제 PostgreSQL: 다시 울린 경보가 커밋되는 사이의 물음�
   const name = `stale_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   const pools: InstanceType<typeof pg.Pool>[] = [];
   const pool = () => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return new Postgres(p); };
+  // 세워 둔 트랜잭션을 놓는 함수. 단언이 실패해도 놓아야 풀이 닫혀 파일 프로세스가 끝난다.
+  const releases: (() => void)[] = [];
+  const gate = () => { let release!: () => void; const until = new Promise<void>(resolve => { release = resolve; }); releases.push(release); return { until, release }; };
   try {
     await admin.query(`CREATE DATABASE ${name}`);
     const h = await parts(pool());
@@ -1072,24 +1075,25 @@ test('실제 PostgreSQL: 다시 울린 경보가 커밋되는 사이의 물음�
       return done;
     };
     const { ask } = supervisor(h, { db: pool() });
-    let commit!: () => void;
-    const refired = holding(new Promise<void>(resolve => { commit = resolve; }), {});
+    const commit = gate();
+    const refired = holding(commit.until, {});
     await new Promise(resolve => setTimeout(resolve, 200));
     const asked = ask(id);
     await new Promise(resolve => setTimeout(resolve, 300));
-    commit();
+    commit.release();
     await refired;
     assert.deepEqual([await asked, await cancels(h), failures(h)], ['chunk', [], []]);
-    let free!: () => void;
-    const resolved = holding(new Promise<void>(resolve => { free = resolve; }), { status: 'resolved' });
+    const free = gate();
+    const resolved = holding(free.until, { status: 'resolved' });
     await new Promise(resolve => setTimeout(resolve, 200));
     assert.deepEqual([await ask(id), await cancels(h), failures(h).length], ['chunk', [], 1]);
-    free();
+    free.release();
     await resolved;
     const second = supervisor(h, { db: pool() });
     assert.deepEqual(await Promise.all([ask(id), second.ask(id)]), ['unavailable', 'unavailable']);
     assert.deepEqual([(await cancels(h)).length, await verdicts(h), drops(h).length], [1, [['dropped', 'resolved']], 1]);
   } finally {
+    for (const release of releases) release();
     await Promise.all(pools.map(p => p.end().catch(() => {})));
     await dropDatabase(admin, name);
     await admin.end();
