@@ -1431,6 +1431,40 @@ test('반응이 멈춰 있어도 취소는 바로 적혀 감독으로 가고, �
   assert.equal(h.api.take().filter(call => call.startsWith('PUT ✅')).length, 1);
 });
 
+test('같은 취소 말의 두 처리가 겹쳐도 글을 더하지 않는다', async () => {
+  const h = await setup();
+  await h.ask();
+  const desk = (db: Database) => new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  const message = { messageId: '6984', channelId: CHAT.channel, actorId: OWNER };
+  assert.equal(await desk(h.db).cancel(message), 'marked');
+  // 앞 처리가 적기 전에 먼저 찾아봤다.
+  const early: Database = { transaction: h.db.transaction, query: async (sql, params) => sql.includes('FROM front_input_cancels') ? { rows: [] } : h.db.query(sql, params) as never };
+  assert.equal(await desk(early).cancel(message), 'marked');
+  assert.equal(await desk(h.db).cancel({ ...message, messageId: '6983' }), 'already');
+});
+
+test('채널 한정 429가 두 취소에 번갈아 이어져도 다른 말의 접수와 취소를 밀어내지 않는다', async () => {
+  const h = await setup();
+  // 요청 하나가 쉬는 시간보다 오래 걸려, 하나를 마치면 다른 하나가 늘 다시 할 때가 돼 있다.
+  h.api.before = call => { if (call.startsWith('PUT 🚫')) { h.f.advance(1_100); throw new RateLimited(1_000, false, 'fixture'); } };
+  const stuck: [string, string][] = [];
+  for (let i = 0; i < 2; i++) {
+    const id = await h.ask();
+    stuck.push([id, await h.cancel()]);
+    await h.react();
+  }
+  const id = await h.ask();
+  await h.react();
+  assert.equal(h.api.marks(id), '👀');
+  const cancel = await h.cancel();
+  await h.react();
+  assert.equal(h.api.marks(cancel), '✅');
+  h.api.before = () => {};
+  h.f.advance(1_000);
+  await h.react();
+  for (const pair of [...stuck, [id, cancel] as const]) assert.deepEqual(await h.screen(...pair), CANCELLED);
+});
+
 test('답과 취소가 겹치면 먼저 확정된 쪽대로 알린다', async () => {
   const h = await setup();
   // 취소가 먼저다. 보내던 답은 그 뒤에 확정돼도 부탁에 ✅를 달지 않는다.

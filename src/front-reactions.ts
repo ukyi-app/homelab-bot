@@ -231,14 +231,19 @@ export class FrontReactions {
     const rest = this.ports.discord();
     if (!rest) return false;
     const now = this.ports.now();
-    const due = (await this.ports.db.query<{ key: string; value: Row | CancelRow }>(`SELECT key, value FROM controls WHERE (key LIKE '${KEY}%' OR key LIKE '${CANCEL_KEY}%') AND ${DUE} ORDER BY key`, [now])).rows;
+    const due = (await this.ports.db.query<{ key: string; value: Row | CancelRow }>(`SELECT key, value FROM controls WHERE (key LIKE '${KEY}%' OR key LIKE '${CANCEL_KEY}%') AND ${DUE} ORDER BY (value->>'next')::bigint, key`, [now])).rows;
     if (!due.length || await this.ports.store.discordPauseUntil() > now) return false;
-    for (const { key, value } of due) if (key.startsWith(CANCEL_KEY) && await this.#cancelled(rest, key, value as CancelRow)) return true;
-    const rows = due.filter(({ key }) => key.startsWith(KEY)).map(({ key, value }) => ({ key, message: key.slice(KEY.length), row: value as Row }));
-    if (!rows.length) return false;
-    const facts = await readFacts(this.ports.db, rows.map(({ message }) => message));
+    const waiting = due.flatMap(({ key }) => key.startsWith(KEY) ? [key.slice(KEY.length)] : []);
+    const facts = waiting.length ? await readFacts(this.ports.db, waiting) : new Map<string, never>();
     await this.#lookPassedOver([...facts].flatMap(([message, { replies }]) => replies.length ? [] : [message]), now);
-    for (const { key, message, row } of rows) {
+    // 할 때가 먼저 된 말부터 본다. 키 순서로 보면 429를 되풀이해 받는 말 몇이 뒤의 접수와 취소를 계속 밀어낸다.
+    for (const { key, value } of due) {
+      if (key.startsWith(CANCEL_KEY)) {
+        if (await this.#cancelled(rest, key, value as CancelRow)) return true;
+        continue;
+      }
+      const message = key.slice(KEY.length);
+      const row = value as Row;
       const goal = goalOf(facts.get(message), row, this.#passedOver.has(message), now);
       if (goal === 'waiting' && (row.eyes === 'on' || row.told)) continue;
       if (goal === 'quiet' && row.eyes === 'none' && row.told) continue;

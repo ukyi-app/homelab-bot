@@ -197,7 +197,8 @@ export class FrontOliveDesk {
       const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now());
       if (target === null) throw new Error('front_input_jobs_malformed');
       if (target.kind === 'none') return { result: 'none' };
-      if (target.kind === 'cancelled') return { result: 'already' };
+      // 앞에서 찾지 못한 이 말의 취소가 입력 행을 기다리는 사이 적혔을 수 있다.
+      if (target.kind === 'cancelled') return { result: target.cancel.messageId === message.messageId ? 'marked' : 'already' };
       const now = this.now();
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
       if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : 'already' };
