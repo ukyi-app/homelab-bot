@@ -25,6 +25,13 @@ export interface Database {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
   transaction<T>(fn: (tx: Database) => Promise<T>, deadline?: TransactionDeadline): Promise<T>;
 }
+// transaction()의 짧은 잠금·문장 시한을 그 트랜잭션에서만 연결의 기본값으로 되돌린다. 기본값은 풀 설정(config.ts의 databasePoolConfig)과 서버가 정하고
+// 트랜잭션 밖의 query도 그 값으로 돈다. 실패하면 다시 할 쪽이 없어 잠금을 오래 기다려서라도 적어야 하는 쓰기만 첫 문장으로 부른다.
+// 함정: deadline을 준 트랜잭션은 문장마다 문장 시한을 다시 걸어 이 값이 남지 않는다.
+export async function useConnectionTimeouts(tx: Pick<Database, 'query'>): Promise<void> {
+  await tx.query('SET LOCAL statement_timeout TO DEFAULT');
+  await tx.query('SET LOCAL lock_timeout TO DEFAULT');
+}
 export class Postgres implements Database {
   constructor(private readonly pool: pg.Pool) {}
   async query<T>(sql: string, params: unknown[] = []): Promise<QueryResult<T>> {

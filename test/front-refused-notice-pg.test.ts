@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { DiscordRejected } from '../src/contracts.js';
+import { databasePoolConfig } from '../src/config.js';
 import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
-import { inputByMessage, insertInput, raiseSent } from '../src/front-input-jobs.js';
+import { inputByMessage, insertCancel, insertInput, raiseSent } from '../src/front-input-jobs.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import { FrontReactions, receivedMark } from '../src/front-reactions.js';
 import { REFUSED_TEXT, settleUnqueued } from '../src/front-refused-notice.js';
@@ -22,7 +23,7 @@ async function setup() {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
   const name = `refused_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await admin.query(`CREATE DATABASE ${name}`);
-  const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 6 });
+  const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 6, statement_timeout: databasePoolConfig('postgres://unused').statement_timeout });
   const db = new Postgres(pool);
   await migrate(db);
   const f = await fixture(db);
@@ -34,8 +35,8 @@ async function setup() {
       mark: receivedMark({ id: messageId, channel: thread.channel }, f.now()) }, f.now());
     return (await inputByMessage(db, messageId))!;
   };
-  // first의 트랜잭션은 할 일을 마친 뒤 다른 연결이 잠금을 기다릴 때까지 커밋하지 않는다. second는 그동안 시작한다.
-  const overlap = async <A, B>(first: (held: Database) => Promise<A>, second: () => Promise<B>): Promise<[A, B]> => {
+  // first의 트랜잭션은 할 일을 마친 뒤 다른 연결이 잠금을 기다릴 때까지, 그리고 holdMs만큼 더 커밋하지 않는다. second는 그동안 시작한다.
+  const overlap = async <A, B>(first: (held: Database) => Promise<A>, second: () => Promise<B>, holdMs = 0): Promise<[A, B]> => {
     let entered!: () => void;
     const holding = new Promise<void>(resolve => { entered = resolve; });
     const waited = async () => {
@@ -46,7 +47,7 @@ async function setup() {
       throw new Error('nobody_waited');
     };
     const held: Database = { query: (sql, params) => db.query(sql, params), transaction: fn => db.transaction(async tx => {
-      try { return await fn(tx); } finally { entered(); await waited(); }
+      try { return await fn(tx); } finally { entered(); await waited(); await sleep(holdMs); }
     }) };
     const one = first(held);
     await holding;
@@ -77,6 +78,32 @@ test('취소와 거절이 겹치면 먼저 잠근 쪽만 남는다', { skip }, a
     assert.deepEqual(await h.overlap(held => h.settle(refused, 'refused', held), () => h.cancel()), ['settled', 'none']);
     assert.deepEqual([await h.outcome(refused.messageId), await h.outbox()], ['refused', [REFUSED_TEXT]]);
     assert.equal((await h.db.query('SELECT 1 FROM front_input_cancels')).rows.length, 1);
+  } finally { await h.close(); }
+});
+
+test('다른 연결이 입력 행을 1.2초 쥐어도 취소는 기다렸다가 적힌다', { skip }, async () => {
+  const h = await setup();
+  try {
+    const input = await h.open();
+    const lock = (held: Database) => held.transaction(async tx => (await tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [input.jobId])).rows.length);
+    assert.deepEqual(await h.overlap(lock, () => h.cancel(), 1200), [1, 'recorded']);
+    assert.deepEqual((await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows, [{ input_job_id: input.jobId }]);
+  } finally { await h.close(); }
+});
+
+test('취소가 입력을 잠근 사이 입력을 잠그지 않는 봇이 같은 취소를 넣어도 서로 기다리지 않는다', { skip }, async () => {
+  const h = await setup();
+  try {
+    const input = await h.open();
+    let other: boolean | undefined;
+    const db: Database = { query: (sql, params) => h.db.query(sql, params), transaction: fn => h.db.transaction(tx => fn({ transaction: tx.transaction, query: async (sql, params) => {
+      const result = await tx.query(sql, params);
+      if (other === undefined && sql.includes('ORDER BY created_at DESC')) other = await insertCancel(h.db, { inputJobId: input.jobId, messageId: '1' }, h.f.now());
+      return result as never;
+    } })) };
+    assert.equal(await h.cancel(db), 'already');
+    assert.equal(other, true);
+    assert.deepEqual((await h.db.query('SELECT message_id FROM front_input_cancels')).rows, [{ message_id: '1' }]);
   } finally { await h.close(); }
 });
 

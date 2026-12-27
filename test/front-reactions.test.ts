@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { PGlite } from '@electric-sql/pglite';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
+import type pg from 'pg';
+import { Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
@@ -611,6 +613,26 @@ test('취소가 대상을 고르는 사이 감독이 거절해도 취소의 접�
   await h.link();
   assert.equal(await desk.cancel({ messageId: '6996', channelId: CHAT.channel, actorId: OWNER }), 'none');
   assert.deepEqual(await h.outbox(), [REFUSED_TEXT]);
+});
+
+test('취소의 트랜잭션만 트랜잭션 밖 질의와 같은 시한으로 입력 행을 기다린다', async () => {
+  const h = await setup();
+  await h.open();
+  const { pg: lite } = opened.at(-1)!;
+  const query = (sql: string, params?: unknown[]) => lite.query(sql, params);
+  // 시한을 거는 쪽(Postgres)은 실물이고 연결만 PGlite다.
+  const real = new Postgres({ query, connect: async () => ({ query, on: () => {}, removeListener: () => {}, release: () => {} }) } as unknown as pg.Pool);
+  const limits = async (db: Pick<Database, 'query'>) =>
+    (await db.query("SELECT current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock")).rows[0];
+  let waiting: unknown;
+  const db: Database = { query: (sql, params) => real.query(sql, params), transaction: fn => real.transaction(tx => fn({ transaction: tx.transaction, query: async (sql, params) => {
+    if (sql.includes('ORDER BY created_at DESC')) waiting = await limits(tx);
+    return tx.query(sql, params) as never;
+  } })) };
+  const desk = new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  assert.equal(await desk.cancel({ messageId: '6995', channelId: CHAT.channel, actorId: OWNER }), 'recorded');
+  assert.deepEqual(waiting, await limits(real));
+  assert.deepEqual(await real.transaction(limits), { statement: '1500ms', lock: '1s' });
 });
 
 test('👀가 미뤄진 사이 실패 안내가 나갔으면 접수 글을 뒤늦게 붙이지 않는다', async () => {

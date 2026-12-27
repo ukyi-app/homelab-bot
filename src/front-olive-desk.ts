@@ -13,6 +13,7 @@ import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
 import type { FrontRawBytesVersion } from './front-raw-bytes.js';
 import type { Scope } from './contracts.js';
+import { useConnectionTimeouts } from './database.js';
 import type { Database } from './database.js';
 import type { Log } from './log.js';
 
@@ -156,6 +157,8 @@ export class FrontOliveDesk {
     if (existing === null) throw new Error('front_input_cancels_malformed');
     if (existing) return 'recorded';
     const result = await this.db.transaction(async (tx): Promise<CancelResult | 'inserted'> => {
+      // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
+      await useConnectionTimeouts(tx);
       const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now());
       if (target === null) throw new Error('front_input_jobs_malformed');
       if (target.kind === 'none') return 'none';
