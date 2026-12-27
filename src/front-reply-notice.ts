@@ -2,7 +2,7 @@
 // 거절과 안내 행이 함께 커밋되거나 함께 되돌려진다. 보내기는 게시자(DiscordPublisher)가 다른 현관 글과 같은 길로 한다.
 // 막힌 글·걸린 값·사유 코드는 싣지 않는다. 여기 있는 고정 글만 나간다.
 import type { Database } from './database.js';
-import { inputById, inputScope, inputWithdrawn } from './front-input-jobs.js';
+import { holdInput, inputScope } from './front-input-jobs.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import { STOP_GATED_KEY } from './store.js';
 import type { Store } from './store.js';
@@ -54,10 +54,9 @@ export async function noticeRefusal(tx: Database, store: NoticeStore, job: { job
   const notice = REPLY_NOTICES[code];
   if (notice === null) return;
   // 같은 입력의 두 답이 동시에 거절되면 서로를 아직 열린 답으로 보고 둘 다 넘길 수 있다. 입력 행을 잠가 차례를 세운다.
-  await tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [job.inputJobId]);
-  const input = await inputById(tx, job.inputJobId);
+  const { input, withdrawn } = await holdInput(tx, job.inputJobId);
   // 읽지 못한 행에 던지면 거절까지 되돌려져 같은 답을 끝없이 다시 다룬다. 보낼 곳을 모르는 것으로 본다.
-  if (!input || input.outcome === 'refused' || input.outcome === 'lapsed' || await inputWithdrawn(tx, input.jobId)) return;
+  if (!input || input.outcome === 'refused' || input.outcome === 'lapsed' || withdrawn) return;
   // 원장을 읽지 못했으면 넣어 두고 발송 시작 기준점의 판정에 맡긴다.
   const ledger = await readStopLedger(tx);
   if (ledger.state !== 'unreadable' && !intakeOpen(ledger)) return;

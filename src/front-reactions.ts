@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from './contracts.js';
 import type { Database } from './database.js';
 import type { DiscordRest } from './discord.js';
-import { inputByMessage, inputScope, PASSED_OVER_AFTER_MS, withdrawnSql } from './front-input-jobs.js';
+import { inputByMessage, inputScope, lockInput, PASSED_OVER_AFTER_MS, withdrawnSql } from './front-input-jobs.js';
 import type { ControlRow, InputJob } from './front-input-jobs.js';
 import { REPLY_NOTICE_TEXT } from './front-reply-notice.js';
 import { errorInfo } from './log.js';
@@ -265,10 +265,11 @@ export class FrontReactions {
     // 지울 👀도 달 ✅도 없으면 행을 남길 까닭이 없다.
     const done = eyes === 'none' && !ANSWER_MARK_POSSIBLE.has(reason);
     const told = await this.ports.db.transaction(async tx => {
-      // 감독의 거절이 같은 때 적히면 거절 안내와 접수 글이 서로를 보지 못하고 둘 다 나간다. 입력 행을 잠가 차례를 세운다.
-      await tx.query('SELECT 1 FROM front_input_jobs WHERE message_id = $1 FOR UPDATE', [held.message]);
       const input = await inputByMessage(tx, held.message);
       if (!input) throw new Error('front_input_jobs_malformed');
+      // 감독의 거절이 같은 때 적히면 거절 안내와 접수 글이 서로를 보지 못하고 둘 다 나간다. 입력 행을 잠가 차례를 세운다.
+      // 잠그기 전에 읽은 input에서는 바뀌지 않는 칸만 쓴다.
+      await lockInput(tx, input.jobId);
       const now = this.ports.now();
       const due = await ackDue(tx, input, now);
       if (due === 'later') {

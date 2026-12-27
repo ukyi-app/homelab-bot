@@ -108,9 +108,10 @@ function all<T>(rows: Record<string, unknown>[], of: (row: Record<string, unknow
   return out.every((row): row is T => row !== undefined) ? out : null;
 }
 
-const INPUT_SELECT = 'SELECT job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source, source_ref, source_digest, received_at::text AS received_at,'
+const INPUT_COLUMNS = 'job_id, message_id, guild_id, channel_id, parent_id, scope_kind, actor_id, source, source_ref, source_digest, received_at::text AS received_at,'
   + ' expires_at::text AS expires_at, stop_generation::text AS stop_generation, request_digest, state, outcome,'
-  + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at FROM front_input_jobs';
+  + ' last_expires_at::text AS last_expires_at, created_at::text AS created_at';
+const INPUT_SELECT = `SELECT ${INPUT_COLUMNS} FROM front_input_jobs`;
 const CANCEL_SELECT = 'SELECT job_id, input_job_id, message_id, request_digest, state, outcome, last_expires_at::text AS last_expires_at,'
   + ' created_at::text AS created_at FROM front_input_cancels';
 
@@ -164,10 +165,26 @@ export async function openCancels(db: Db): Promise<CancelJob[] | null> {
 }
 // 관리자가 거둔 입력인가: 취소했거나(033) 잊었다(041). 행이 열렸든 확정됐든 같다. 이 입력에서 나온 것은 어디로도 내지 않는다.
 // 거둠을 보는 SQL은 모두 이 식을 쓴다. 한 표만 보는 자리가 생기면 잊은 말이 그리로 나간다. id는 입력 job_id의 SQL 식이다(값은 넣지 않는다).
+// 확인 카드의 발송 시작(store.ts의 dispatchDelivery)만 forgottenSql을 쓴다: 취소한 부탁의 카드는 떠도 누르면 거둔 것으로 닫힌다.
+export const forgottenSql = (id: string): string => `EXISTS (SELECT 1 FROM front_input_forgets w WHERE w.input_job_id = ${id})`;
 export const withdrawnSql = (id: string): string =>
-  `(EXISTS (SELECT 1 FROM front_input_cancels w WHERE w.input_job_id = ${id}) OR EXISTS (SELECT 1 FROM front_input_forgets w WHERE w.input_job_id = ${id}))`;
+  `(EXISTS (SELECT 1 FROM front_input_cancels w WHERE w.input_job_id = ${id}) OR ${forgottenSql(id)})`;
 export async function inputWithdrawn(db: Db, inputJobId: string): Promise<boolean> {
   return (await db.query(`SELECT 1 WHERE ${withdrawnSql('$1')}`, [inputJobId])).rows.length > 0;
+}
+// 입력에서 나온 것을 내보내는 트랜잭션이 거둠을 읽기 전에 거는 잠금. 잊기와 취소의 외래 키 확인(KEY SHARE)과 부딪혀 거두기는 이 트랜잭션의 앞이나 뒤 한쪽에만 선다.
+// FOR NO KEY UPDATE로 낮추면 외래 키 확인과 부딪히지 않아 거둠을 읽은 뒤 커밋하기 전에 잊기가 끼어든다.
+// 함정: 거둠은 이 문장 다음의 문장으로 읽는다. 한 문장으로 합치면 잠금을 기다리기 전의 모습을 읽는다.
+// 함정: 출력 행(front_output_jobs, front_reviews)을 함께 잠그면 그 뒤에, 카드·controls·발송함의 행은 이 뒤에 잠근다. 차례가 엇갈리면 서로를 기다린다.
+// 함정: 네트워크를 기다리는 동안 쥐지 않는다. 보내기 시작을 적고 커밋한 뒤에 보내거나, 기다림 없는 전송을 마치고 커밋한다.
+export async function lockInput(tx: Db, jobId: string): Promise<void> {
+  await tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [jobId]);
+}
+// 잠그고, 잠근 뒤의 행과 거둠을 읽는다. input은 inputById와 같다.
+export async function holdInput(tx: Db, jobId: string): Promise<{ input: InputJob | null | undefined; withdrawn: boolean }> {
+  await lockInput(tx, jobId);
+  const rows = (await tx.query<Record<string, unknown>>(`SELECT ${INPUT_COLUMNS}, ${withdrawnSql('i.job_id')} AS withdrawn FROM front_input_jobs i WHERE job_id = $1`, [jobId])).rows;
+  return { input: rows.length ? all(rows, inputOf)?.[0] ?? null : undefined, withdrawn: rows[0]?.withdrawn === true };
 }
 export async function inputById(db: Db, jobId: string): Promise<InputJob | null | undefined> {
   const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE job_id = $1`, [jobId])).rows;

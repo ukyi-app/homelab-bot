@@ -13,7 +13,7 @@ import { CommitWithdrawn } from './database.js';
 import type { Database } from './database.js';
 import { CandidateReader, LOST, candidateActor, candidateInput } from './front-candidate.js';
 import type { CandidateHalt } from './front-candidate.js';
-import { inputById, inputScope, inputWithdrawn } from './front-input-jobs.js';
+import { holdInput, inputScope } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
 import type { ReplyChannel } from './front-reply-sender.js';
@@ -357,8 +357,8 @@ export class FrontReviewer {
   // 결과를 적은 트랜잭션 안에서 부탁한 글에 답장으로 한 줄을 넣는다. 답 글과 같은 규칙이다: 거둔 부탁과 멈춘 동안에는 내지 않고, 요약은 부탁이 만료된 뒤에도
   // 내지 않는다. 게시자가 키의 머리(store.ts의 REVIEW_SAY_KEY)를 보고 보내기 직전에 정지와 취소와 만료를 다시 본다.
   async #say(tx: Database, job: OpenReview, content: string, key: string, summary = false): Promise<void> {
-    const input = await inputById(tx, job.inputJobId);
-    if (!input || input.outcome === 'refused' || input.outcome === 'lapsed' || await inputWithdrawn(tx, input.jobId) || (summary && this.ports.now() >= input.expiresAt)) return;
+    const { input, withdrawn } = await holdInput(tx, job.inputJobId);
+    if (!input || input.outcome === 'refused' || input.outcome === 'lapsed' || withdrawn || (summary && this.ports.now() >= input.expiresAt)) return;
     const ledger = await readStopLedger(tx);
     if (ledger.state !== 'unreadable' && !intakeOpen(ledger)) return;
     await this.ports.store.enqueue({ key, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
