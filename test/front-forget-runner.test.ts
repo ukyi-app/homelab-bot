@@ -185,6 +185,23 @@ test('지운 뒤 행에 적기 전에 봇이 죽어도 새로 뜬 봇이 이어�
   assert.deepEqual([bed.finished.sort(), (await rawEntries(bed)).length], [requests.sort(), 2]);
 });
 
+test('기한이 지나 정리가 원문을 이미 지운 말도 원장에 적힌 뒤에만 끝을 알린다. 원장에는 참조와 시각만 남는다', async () => {
+  const bed = await setup();
+  const input = await bed.say();
+  bed.clock.t += FRONT_RAW_RETENTION_MS;
+  await bed.store.purgeExpired();
+  assert.equal(bed.held(input), 0);
+  const request = await bed.forget(input);
+  await bed.answer();
+  bed.faults.write = 'ENOSPC';
+  await bed.runner().tick();
+  assert.deepEqual([await bed.row(input), bed.finished], [{ removed: true, recorded: false, state: 'confirmed' }, []]);
+  bed.faults.write = undefined;
+  for (let i = 0; i < 2; i++) await bed.runner().tick();
+  assert.deepEqual([bed.finished, await rawEntries(bed)], [[request], [entryOf(input, bed.clock.t)]]);
+  assert.doesNotMatch(JSON.stringify(bed.logs), new RegExp(`front-raw/|${request}|${input.messageId}`));
+});
+
 test('보관소가 없는 배치에서는 원장만 적고 행을 열어 둔다', async () => {
   const bed = await setup();
   const input = await bed.say();
@@ -694,8 +711,39 @@ for (const [engine, on] of [['PGlite', onPglite], ['실제 PostgreSQL', onPostgr
       await bed.runner().reapply();
       await connect(bed);
       await bed.runner().tick();
-      assert.deepEqual(await causesOf(db, [expired, ofExpired, ofMarked, chosen, kept, plain, late]), [null, 'copy', 'copy', 'asked', null, null, 'copy']);
+      assert.deepEqual(await causesOf(db, [expired, ofExpired, ofMarked, chosen, kept, plain, late]), ['asked', 'copy', 'copy', 'asked', null, null, 'copy']);
       assert.deepEqual([await fate(bed, plain), await fate(bed, late)], [['queued', 2, false], ['lapsed', 0, true]]);
+    });
+  });
+}
+
+for (const [engine, on] of [['PGlite', onPglite], ['실제 PostgreSQL', onPostgres]] as const) {
+  test(`DB 복원(${engine}): 만료된 말과 만료 전 말의 행이 함께 돌아오고 거듭 떠도 한 벌이다. 파일을 다시 지우는 것은 만료 전 말뿐이고 끝은 알리지 않는다`, { skip: engine === 'PGlite' ? false : skip }, async () => {
+    await on(async db => {
+      const bed = await setup({ db });
+      const almost = NOW - FRONT_RAW_RETENTION_MS + 1_000;
+      const old = await bed.say([], almost);
+      const ofOld = await bed.say([old], almost);
+      const [live, kept] = [await bed.say(), await bed.say([], almost)];
+      bed.clock.t += 2_000;
+      // 잊은 뒤 DB를 그 전으로 되돌렸다. 입력 행이 없는 참조와 옛 기억의 항목도 원장에 있다.
+      const memory: DeletionEntry = { memoryId: randomUUID(), createdAt: NOW, deletedAt: NOW };
+      for (const entry of [memory, entryOf(old), entryOf(ofOld), entryOf(live), { ...entryOf(old), memoryId: `front-raw/${randomUUID()}` }]) await bed.ledger.append(entry);
+      const before = await bed.ledger.entries();
+      const tried: string[] = [];
+      let kicks = 0;
+      const boot = () => bed.runner({ kick: () => { kicks++; }, raw: () => ({ forget: async ref => { tried.push(ref); return bed.store.forget(ref); } }) });
+      const first = boot();
+      assert.deepEqual([await first.reapply(), first.ready(), tried, kicks], [{ applied: 1, left: 0 }, true, [live.sourceRef], 1]);
+      assert.deepEqual(await causesOf(db, [old, ofOld, live, kept]), ['asked', 'copy', 'asked', null]);
+      const rows = await marks(db);
+      bed.clock.t += 60_000;
+      await boot().reapply();
+      assert.deepEqual([await marks(db), kicks], [rows, 1]);
+      await connect(bed);
+      assert.deepEqual(await first.tick(), { done: 3, left: 0 });
+      for (const input of [old, ofOld, live]) assert.deepEqual(await bed.row(input), { removed: true, recorded: true, state: 'confirmed' });
+      assert.deepEqual([bed.finished, await bed.ledger.entries()], [[], before]);
     });
   });
 }

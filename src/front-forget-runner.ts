@@ -68,7 +68,7 @@ export class FrontForgetRunner {
     return this.#running ??= this.#serial(() => this.#round()).finally(() => { this.#running = null; });
   }
 
-  // 원장에 적힌 원문을 다시 지우고, 되돌린 DB에 없는 잊기 행을 되살린다. 받은 지 7일이 지난 것은 보관소의 정리가 지우므로 보지 않는다. 옛 기억의 항목은 참조의 꼴이 아니라 고르지 않는다.
+  // 원장에 적힌 원문을 다시 지우고, 되돌린 DB에 없는 잊기 행을 되살린다. 받은 지 7일이 지난 원문은 보관소의 정리가 지우므로 행만 되살린다. 옛 기억의 항목은 참조의 꼴이 아니라 고르지 않는다.
   // 원장을 읽지 못하거나 행을 되살리지 못하면 던진다. 그때는 박자가 원장을 읽을 때까지 다시 하고, 그동안 끝을 알리지 않는다.
   reapply(): Promise<ForgetReapply> {
     return this.#serial(async () => {
@@ -94,7 +94,7 @@ export class FrontForgetRunner {
     const logged = (await this.ports.ledger.entries()).filter(entry => FRONT_RAW_REF.test(entry.memoryId));
     for (const entry of logged) if (frontRawExpiresAt(entry.createdAt) > now) this.#unapplied.add(entry.memoryId);
     // 지우기보다 먼저 적는다. 지우지 못하는 파일이 있어도 그 말은 여기서부터 나가지 않는다.
-    if (this.#unapplied.size && await restoreForgets(this.ports.db, [...this.#unapplied], logged.map(entry => entry.memoryId), now)) this.ports.kick();
+    if (logged.length && await restoreForgets(this.ports.db, logged.map(entry => entry.memoryId), now)) this.ports.kick();
     this.#loaded = true;
   }
 

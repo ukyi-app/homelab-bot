@@ -137,20 +137,22 @@ test('찾기: 관리자가 쓴 말만 찾고, 올리브의 답과 봇의 글과 
   }
 });
 
-test('적기: 새로 적을 산 말이 있을 때만 적고, 없으면 이미 잊은 것과 기한이 지난 것을 가른다. 산 사본이 있으면 만료된 말도 함께 적는다', async () => {
+test('적기: 고른 말과 그 사본이 든 말은 만료됐어도 적고, 새로 적을 말이 없을 때만 이미 잊은 것이다', async () => {
   const db = await open();
   const told = async (input: InputJob, now: number) => { const seen: unknown[] = []; const result = await recordForget(db, { inputJobId: input.jobId, requestMessageId: nextId() }, now, async (_tx, written) => { seen.push(written); }); return [result, ...seen]; };
   const input = await say(db);
   const later = await say(db, { at: NOW + 10, copies: [[input, false]] });
   const alone = await say(db);
-  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 0, already: 0 }, { kind: 'expired', copies: 0 }]);
-  assert.deepEqual(await rows(db), []);
-  assert.deepEqual(await told(alone, alone.expiresAt - 1), [{ recorded: 1, already: 0 }, { kind: 'recorded', copies: 0 }]);
-  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
+  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 1, already: 0 }, { kind: 'recorded', copies: 0 }]);
+  assert.deepEqual(await causes(db), { [alone.jobId]: 'asked' });
+  assert.deepEqual(await told(alone, alone.expiresAt + 1), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
   assert.deepEqual(await told(input, input.expiresAt), [{ recorded: 2, already: 0 }, { kind: 'recorded', copies: 1 }]);
-  // 산 말이 없어도 사본으로 적힌 말은 고른 말로 올린다. 늦은 사본이 이것을 본다.
+  // 새로 적을 것이 없어도 사본으로 적힌 말은 고른 말로 올린다. 늦은 사본이 이것을 본다.
   assert.deepEqual(await told(later, later.expiresAt), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
   assert.equal((await forgetOf(db, later))!.cause, 'asked');
+  // 이미 잊은 말에 뒤늦게 이어진 사본은 그것까지 만료됐어도 적는다.
+  const late = await say(db, { at: NOW + 20, copies: [[input, false]] });
+  assert.deepEqual(await told(input, late.expiresAt), [{ recorded: 1, already: 2 }, { kind: 'recorded', copies: 1 }]);
 });
 
 test('적기: 고른 말을 붙인 입력은 모두, 그 다음부터는 답까지 붙인 입력만 따라가 한 번에 적고, 두 번 해도 한 벌이다', async () => {
