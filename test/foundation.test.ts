@@ -417,6 +417,32 @@ test('OPS-02 지표 질의 하나가 실패하면 503으로 끝나고, 같은 �
     servers.app.close(); servers.app.closeAllConnections(); await once(servers.app, 'close');
   }
 });
+test('OPS-02 지표 수집 실패는 시작과 회복만 로그에 남고, 오류의 글은 싣지 않는다', async () => {
+  const health = new Health(f.store, async () => {});
+  const outcomes = [false, false, true, false];
+  health.watchOliveLink(async () => {
+    if (outcomes.shift()) return '';
+    throw Object.assign(new Error('canceling statement: SELECT MARKER-query'), { code: '57014', detail: 'MARKER-value' });
+  });
+  const logs: [string, Record<string, unknown> | undefined][] = [];
+  const servers = receivers(health, new AlertIngress(f.store, f.gate), {}, (name, detail) => { logs.push([name, detail]); });
+  servers.app.listen(0, '127.0.0.1'); await once(servers.app, 'listening');
+  try {
+    const endpoint = `http://127.0.0.1:${(servers.app.address() as AddressInfo).port}/metrics`;
+    const statuses: number[] = [];
+    while (outcomes.length) {
+      const response = await fetch(endpoint, { signal: AbortSignal.timeout(5000) });
+      await response.text(); statuses.push(response.status);
+    }
+    assert.deepEqual(statuses, [503, 503, 200, 503]);
+    assert.deepEqual(logs, [
+      ['metrics_failed', { error: 'Error', code: '57014' }],
+      ['metrics_recovered', { failures: 2 }],
+      ['metrics_failed', { error: 'Error', code: '57014' }],
+    ]);
+    assert.doesNotMatch(JSON.stringify(logs), /MARKER/);
+  } finally { servers.app.close(); servers.app.closeAllConnections(); await once(servers.app, 'close'); }
+});
 test('R07 동일 경보 폭주는 사건 하나·모델 0회', async () => {
   const alerts = new AlertIngress(f.store, f.gate);
   const input = { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'fixture-fingerprint', labels: { service: service.id, severity: 'critical' } }] };
