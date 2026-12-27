@@ -146,11 +146,12 @@ export class SentLookup {
   // 확정하는 트랜잭션 안의 재확인. 찾은 뒤 그 글이 다른 행의 것으로 적혔거나 같은 글의 다른 행이 아직 ID를 모르면 확정하지 않는다.
   // 찾은 뒤 온 이벤트가 다른 글을 짚어도 확정하지 않는다.
   async claimable(tx: Pick<Database, 'query'>, post: Post, found: Found): Promise<boolean> {
-    if ((await this.#recorded(tx, post.ref, [found.id])).size) return false;
     if (found.by === 'author') {
       const target = await this.#target(tx, post.ref);
       if (target.digest === null || await this.#rivals(tx, post.ref, target)) return false;
     }
+    // 쌍둥이보다 나중에 본다: 쌍둥이는 ID를 적는 순간 쌍둥이 조회에서 빠지므로, 먼저 보면 두 조회 사이에 커밋된 ID를 둘 다 놓친다.
+    if ((await this.#recorded(tx, post.ref, [found.id])).size) return false;
     // 이벤트는 위 조회를 기다리는 사이에도 온다. 그래서 nonce 기록은 마지막에 읽는다.
     const seen = this.#entries.get(post.nonce)?.seen;
     if (seen === undefined) return found.by === 'author';

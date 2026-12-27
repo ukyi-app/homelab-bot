@@ -475,6 +475,45 @@ test(`확정 직전에 상태가 바뀌면 확정하지 않는다(${where}): 찾
     assert.ok(other.id !== found.id);
   }
 });
+
+test(`확정 직전에 쌍둥이가 찾은 글을 자기 글로 확정하면(${where}) 재확인의 어느 조회 앞뒤에서 커밋되든 두 행이 같은 글을 갖지 않는다`, { skip: off }, async () => {
+  // after번째 조회가 끝난 뒤 커밋한다. 0은 모든 조회의 앞이다.
+  for (const after of [0, 1, 2]) {
+    const h = await setup({ db: await open?.() });
+    h.discord.bare = true;
+    h.discord.events = 'never';
+    await h.say('b', '같은 알림');
+    await h.publish();
+    h.discord.posts.pop();
+    await h.db.query("UPDATE outbox SET external_id = '1' WHERE idempotency_key = 'b'");
+    h.discord.fate = 'lost';
+    await h.say('a', '같은 알림');
+    await h.publish();
+    const found = h.discord.posts.at(-1)!;
+    const claimable = h.lookup.claimable.bind(h.lookup);
+    let committed = false;
+    h.lookup.claimable = async (tx, ...rest) => {
+      const other = open ? h.db : tx;
+      await other.query("UPDATE outbox SET external_id = NULL, state = 'sending' WHERE idempotency_key = 'b'");
+      let asked = 0;
+      const settle = async () => {
+        if (asked++ !== after) return;
+        await other.query("UPDATE outbox SET external_id = $1, state = 'sent' WHERE idempotency_key = 'b'", [found.id]);
+        committed = true;
+      };
+      await settle();
+      return claimable({ query: async <T>(sql: string, p?: unknown[]) => {
+        const result = await tx.query<T>(sql, p);
+        await settle();
+        return result;
+      } }, ...rest);
+    };
+    await h.later();
+    assert.equal(committed, true);
+    assert.deepEqual((await h.outbox()).map(row => [row.key, row.state, row.external_id]).sort(), [['a', 'unknown', null], ['b', 'sent', found.id]], String(after));
+    assert.deepEqual(h.seen('sent_lookup_filled'), []);
+  }
+});
 }
 
 test('확정 직전에 nonce 기록이 바뀌면 확정하지 않는다: 찾은 뒤 같은 nonce의 다른 글이 왔다', async () => {
