@@ -210,7 +210,6 @@ export class FrontReplySender {
     if (input === null) return defer('gate_unreadable');
     if (input === undefined) return refuse('unknown_input');
     if (input.state === 'confirmed' && input.outcome !== 'queued') return refuse('input_refused');
-    // 033에는 잊음 표시가 없다. 원문을 잊는 자리는 감독이 refused·lapsed로 확정한 입력뿐이라(olive-link-input.ts) 위 거절과 아래 만료가 덮는다.
     if (await inputWithdrawn(db, input.jobId)) return refuse('input_withdrawn');
     if (input.state === 'open') return defer('acceptance_unknown');
     const ledger = await readStopLedger(db);

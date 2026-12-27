@@ -18,6 +18,7 @@ export const ALERT_INPUT_SEND_MS = 5 * 60_000;
 export type InputSource = typeof INPUT_SOURCES[number];
 export type InputOutcome = 'queued' | 'refused' | 'lapsed';
 export type CancelOutcome = 'cancelled' | 'not_found';
+export type ForgetOutcome = 'recorded' | 'not_queued';
 
 export interface InputJob {
   jobId: string;
@@ -161,9 +162,12 @@ export async function openInputs(db: Db): Promise<InputJob[] | null> {
 export async function openCancels(db: Db): Promise<CancelJob[] | null> {
   return all((await db.query<Record<string, unknown>>(`${CANCEL_SELECT} WHERE state = 'open' ORDER BY created_at, job_id`)).rows, cancelOf);
 }
-// 그 입력에 취소가 적혔는가(열렸든 확정됐든).
+// 관리자가 거둔 입력인가: 취소했거나(033) 잊었다(041). 행이 열렸든 확정됐든 같다. 이 입력에서 나온 것은 어디로도 내지 않는다.
+// 거둠을 보는 SQL은 모두 이 식을 쓴다. 한 표만 보는 자리가 생기면 잊은 말이 그리로 나간다. id는 입력 job_id의 SQL 식이다(값은 넣지 않는다).
+export const withdrawnSql = (id: string): string =>
+  `(EXISTS (SELECT 1 FROM front_input_cancels w WHERE w.input_job_id = ${id}) OR EXISTS (SELECT 1 FROM front_input_forgets w WHERE w.input_job_id = ${id}))`;
 export async function inputWithdrawn(db: Db, inputJobId: string): Promise<boolean> {
-  return (await db.query('SELECT 1 FROM front_input_cancels WHERE input_job_id = $1', [inputJobId])).rows.length > 0;
+  return (await db.query(`SELECT 1 WHERE ${withdrawnSql('$1')}`, [inputJobId])).rows.length > 0;
 }
 export async function inputById(db: Db, jobId: string): Promise<InputJob | null | undefined> {
   const rows = (await db.query<Record<string, unknown>>(`${INPUT_SELECT} WHERE job_id = $1`, [jobId])).rows;
@@ -175,7 +179,7 @@ export async function inputById(db: Db, jobId: string): Promise<InputJob | null 
 // 뒤의 답보다 늦게 오는 구간을 덮는다: 다시 내기는 64초 이하로 쉬며 묻기와 싣기를 하고 한 번에 25초까지 기다려, 연결이 살아 있으면 3분 안에 닿는다.
 export const PASSED_OVER_AFTER_MS = 10 * 60_000;
 // 한 사람의 입력 가운데 현관이 아직 답을 끝내지 못한 것의 수. 글·참조·대화 ID는 고르지 않는다.
-// 끝난 것: 취소가 적힘, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
+// 끝난 것: 취소가 적힘, 잊음, 감독이 거절함(refused)·보내지 못하고 끝남(lapsed), 만료됨(그 뒤에는 답 글을 보내지 않는다), 답 글이 확정됨(나갔거나 거절됨).
 // 감독은 답 없이 넘어간 입력을 알려 오지 않는다. 그래서 뒤의 입력에 온 답으로 안다: 감독은 받은 차례대로 하나씩 세션에 넣고, 답은 지금 처리하는
 // 입력의 것만 받는다. 사람·대화·출처가 달라도 줄은 하나다. 뒤의 입력에 답이 왔으면 대화는 앞 입력에 답하지 않고 넘어갔다.
 // 함정: 알 수 있는 것은 거기까지다. 앞 입력이 맡긴 작업(진단, 코드 고치기)은 대화와 따로 돌아 아직 끝나지 않았을 수 있다.
@@ -201,7 +205,7 @@ export async function waitingInputs(db: Db, who: { actorId: string; channelId: s
     + " (i.source = 'admin' AND a.input_job_id IS NULL AND i.settled_at < (SELECT at FROM answered)) IS TRUE AS passed_over"
     + ' FROM front_input_jobs i LEFT JOIN answers a ON a.input_job_id = i.job_id'
     + " WHERE i.actor_id = $1 AND i.expires_at > $3 AND (i.state = 'open' OR i.outcome = 'queued') AND a.open IS NOT FALSE"
-    + ' AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id))'
+    + ` AND NOT ${withdrawnSql('i.job_id')})`
     + " SELECT (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS requests, (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over AND channel_id <> $2))::text AS elsewhere,"
     + " (count(*) FILTER (WHERE source = 'admin' AND state = 'open' AND NOT arrived))::text AS unconfirmed,"
     + " (count(*) FILTER (WHERE source = 'admin' AND arrived))::text AS arrived, (min(created_at) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS oldest,"
@@ -258,7 +262,7 @@ export async function insertCancel(db: Db, spec: { inputJobId: string; messageId
   return rows.length === 1;
 }
 
-export type InputTable = 'front_input_jobs' | 'front_input_cancels';
+export type InputTable = 'front_input_jobs' | 'front_input_cancels' | 'front_input_forgets';
 // 봉투를 싣기 전에 그 봉투의 시한을 적는다(낮추지 않는다). 적지 못하면 싣지 않는다: 시한을 모르는 봉투가 나가면 lapsed 판정이 이르다.
 export async function raiseSent(db: Db, table: InputTable, jobId: string, expiresAt: number): Promise<boolean> {
   const rows = (await db.query(`UPDATE ${table} SET last_expires_at = GREATEST(COALESCE(last_expires_at, 0), $2) WHERE job_id = $1 AND state = 'open' RETURNING job_id`,
@@ -266,7 +270,7 @@ export async function raiseSent(db: Db, table: InputTable, jobId: string, expire
   return rows.length === 1;
 }
 // 확정은 한 번뿐이다. 이미 확정된 행이면 false(앞선 확정이 이긴다).
-export async function settleJob(db: Db, table: InputTable, jobId: string, outcome: InputOutcome | CancelOutcome, now: number): Promise<boolean> {
+export async function settleJob(db: Db, table: InputTable, jobId: string, outcome: InputOutcome | CancelOutcome | ForgetOutcome, now: number): Promise<boolean> {
   const rows = (await db.query(`UPDATE ${table} SET state = 'confirmed', outcome = $2, settled_at = $3 WHERE job_id = $1 AND state = 'open' RETURNING job_id`,
     [jobId, outcome, now])).rows;
   return rows.length === 1;

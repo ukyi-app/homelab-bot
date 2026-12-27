@@ -997,7 +997,7 @@ async function before040() {
   opened.push(pg);
   const db: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
     transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
-  for (const name of (await readdir('migrations')).filter(n => n.endsWith('.sql') && migrationVersion(n) < 40).sort()) await pg.exec(await readFile('migrations/' + name, 'utf8'));
+  for (const name of (await readdir('migrations')).filter(n => n.endsWith('.sql') && migrationVersion(n) !== 40).sort()) await pg.exec(await readFile('migrations/' + name, 'utf8'));
   return { pg, db };
 }
 

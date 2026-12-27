@@ -6,6 +6,7 @@ import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { DiscordProtocol } from '../src/discord-protocol.js';
 import { FrontIntake } from '../src/front-intake.js';
+import { recordForget } from '../src/front-forgets.js';
 import { PASSED_OVER_AFTER_MS, INPUT_RETENTION_MS, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskIntake, FrontRawPort } from '../src/front-olive-desk.js';
@@ -162,6 +163,7 @@ test('기록의 상태마다의 글: 확인 전, 맡김, 답 도착, 끝남', as
     ['감독이 거절', h => h.input({ outcome: 'refused' }), NONE],
     ['보내지 못하고 끝남', h => h.input({ outcome: 'lapsed' }), NONE],
     ['취소를 적음', async h => insertCancel(h.db, { inputJobId: await h.input({ outcome: 'queued' }), messageId: String(ids++) }, h.f.now()), NONE],
+    ['잊음', async h => recordForget(h.db, { inputJobId: await h.input({ outcome: 'queued' }), requestMessageId: String(ids++) }, h.f.now()), NONE],
     ['만료 직전', async h => { await h.input({ outcome: 'queued' }); h.f.advance(INPUT_RETENTION_MS - 1); }, ONE],
     ['만료', async h => { await h.input({ outcome: 'queued' }); h.f.advance(INPUT_RETENTION_MS); }, NONE],
     ['경보 진단만', h => h.input({ outcome: 'queued', source: 'alert' }), `${NONE} ${ALERT}`],

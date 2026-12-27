@@ -9,6 +9,7 @@ import type { Database } from './database.js';
 import { DISCORD_PAGE_MAX } from './discord-protocol.js';
 import type { DiscordProtocol, PickedPage } from './discord-protocol.js';
 import type { ContextOrigin, ContextSource, ContextText } from './front-context.js';
+import { withdrawnSql } from './front-input-jobs.js';
 import { splitQuotes, withoutMention } from './front-intake.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
@@ -137,7 +138,7 @@ export class FrontHistory {
   async #continues(request: Request): Promise<boolean> {
     const last = (await this.ports.db.query<{ channel_id: string; actor_id: string; source: string; outcome: string | null; created_at: string; withdrawn: boolean }>(
       'SELECT channel_id, actor_id, source, outcome, created_at::text AS created_at,'
-      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn'
+      + ` ${withdrawnSql('i.job_id')} AS withdrawn`
       + ' FROM front_input_jobs i WHERE message_id <> $1 ORDER BY created_at DESC, job_id DESC LIMIT 1', [request.id])).rows[0];
     if (!last || last.channel_id !== request.scope.channel || last.actor_id !== request.actor || last.source !== 'admin' || last.outcome !== 'queued' || last.withdrawn) return false;
     const now = this.ports.now();
@@ -205,14 +206,14 @@ export class FrontHistory {
       ...pairs.flatMap(pair => pair.lines)].join('\n');
   }
 
-  // 붙일 수 있는 앞말, 최근 것부터. 관리자가 쓰고 감독이 받은 말만이고(자동 진단의 입력도 actor_id는 관리자다) 취소한 말은 뺀다. dropped는 더 오래된 말이 있어 뺐다는 뜻이다.
+  // 붙일 수 있는 앞말, 최근 것부터. 관리자가 쓰고 감독이 받은 말만이고(자동 진단의 입력도 actor_id는 관리자다) 취소했거나 잊은 말은 뺀다. dropped는 더 오래된 말이 있어 뺐다는 뜻이다.
   // 나이는 created_at(실제로 받은 때)으로 잰다. received_at은 붙인 앞말에 맞춰 당겨졌을 수 있다.
   async #said(request: Request, signal: AbortSignal): Promise<{ said: Said[]; dropped: boolean }> {
     if (!isId(request.id)) throw new HistoryUnread({ reason: 'message_id' });
     const rows = (await this.ports.db.query<{ job_id: string; message_id: string; source_ref: string; created_at: string; expires_at: string }>(
       'SELECT job_id, message_id, source_ref, created_at::text AS created_at, expires_at::text AS expires_at FROM front_input_jobs i'
       + " WHERE channel_id = $1 AND actor_id = $2 AND source = 'admin' AND message_id <> $3 AND outcome = 'queued'"
-      + ' AND NOT EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id)'
+      + ` AND NOT ${withdrawnSql('i.job_id')}`
       + ' ORDER BY created_at DESC, job_id DESC LIMIT $4', [request.scope.channel, request.actor, request.id, HISTORY_LIMITS.scanRows])).rows;
     const said: Said[] = [];
     let dropped = rows.length === HISTORY_LIMITS.scanRows;

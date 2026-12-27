@@ -20,6 +20,7 @@ import type { ReplyChannel } from '../src/front-reply-sender.js';
 import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { digestOf } from '../src/olive-control-canonical.js';
 import { ReactionSync } from '../src/reactions.js';
+import { recordForget } from '../src/front-forgets.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
 import { REFUSED_NOTICE_ATTEMPTS, REFUSED_NOTICE_WITHIN_MS, REFUSED_TEXT } from '../src/front-refused-notice.js';
@@ -358,6 +359,7 @@ test('접수를 알리지 못한 채 끝나면 접수 글을 한 번 낸다. 답
       await h.reply(id, `${'가'.repeat(1700)}\n\n${'나'.repeat(1700)}`);
     }, id => [post('가'.repeat(40), id), post('나'.repeat(40), '-'), post(REPLY_NOTICE_TEXT.partial, id)]],
     ['취소', true, async h => { await h.front.receive(h.say('취소')); }, () => []],
+    ['잊음', true, async (h, id) => recordForget(h.db, { inputJobId: (await inputByMessage(h.db, id))!.jobId, requestMessageId: '1' }, h.f.now()), () => []],
     ['권한 철회', true, h => h.db.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, h.f.now()]), () => []],
   ];
   for (const [name, queued, end, expected] of cases) {
@@ -422,6 +424,7 @@ test('취소했거나 거둔 사람의 부탁, 경보가 맡긴 진단, 받은 �
   type Harness = Awaited<ReturnType<typeof setup>>;
   const cases: [string, (h: Harness) => Promise<unknown>, string, boolean][] = [
     ['취소', async h => { await h.front.receive(h.say('취소')); await h.link(); }, 'lapsed', false],
+    ['잊음', async h => { await recordForget(h.db, { inputJobId: (await h.db.query<{ job_id: string }>('SELECT job_id FROM front_input_jobs')).rows[0]!.job_id, requestMessageId: '1' }, h.f.now()); await h.link(); }, 'lapsed', false],
     ['거둔 사람', async h => { await h.db.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, h.f.now()]); await h.link(); }, 'refused', false],
     ['시한 직전의 거절', async h => { h.f.advance(REFUSED_NOTICE_WITHIN_MS - 1); await h.link(); }, 'refused', true],
     ['늦은 거절', async h => { h.f.advance(REFUSED_NOTICE_WITHIN_MS); await h.link(); }, 'refused', false],

@@ -7,6 +7,7 @@ import type { Clock, EventInput, Job, RateLimitInfo, Scope, State } from './cont
 import { remaining } from './database.js';
 import type { Database, TransactionDeadline } from './database.js';
 import { BUTTON_PAGE_SIZE, messagePages } from './format.js';
+import { withdrawnSql } from './front-input-jobs.js';
 import type { OutboundTarget } from './outbound.js';
 import { awayKey, syncAway } from './away.js';
 import { moveReactions, settleReactions, sleepReactions } from './reactions.js';
@@ -726,14 +727,14 @@ export class Store {
   // 조건은 DiscordPublisher.authorized()의 대화 검사와 같다. 대화 id는 Store.scopeId와 같은 식이다.
   // 철회·대화 거부는 같은 문장에서 blocked로 닫는다(우리 lease일 때만). gap은 일시 상태라 sending 그대로 두고 호출자가 미룬다.
   // STOP_GATED_KEY 글은 정지 원장의 마지막 행도 본다. 조건은 intakeOpen(stop-ledger.ts)과 같아야 한다(시험이 단계마다 견준다).
-  // REVIEW_SAY_KEY 글은 부탁의 취소를, REVIEW_POSTED_KEY 글은 만료까지 본다. 못 단 까닭은 만료 뒤에도 말해야 하므로 만료를 보지 않는다.
+  // REVIEW_SAY_KEY 글은 부탁을 거뒀는지(취소와 잊기)를, REVIEW_POSTED_KEY 글은 만료까지 본다. 못 단 까닭은 만료 뒤에도 말해야 하므로 만료를 보지 않는다.
   // 행이 없으면 lease를 잃었다(다른 상태로 옮겨졌거나 만료). 예약 끄기는 state를 바꿔 여기서 lost가 된다.
   async dispatchDelivery(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<DispatchOutcome> {
     const result = (await this.db.query<{ reason: 'ok' | 'revoked' | 'stopped' | 'withdrawn' | 'conversation' | 'gap' }>(`WITH gate AS (
       SELECT o.id, CASE
         WHEN EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id=o.owner_id) THEN 'revoked'
         WHEN starts_with(o.idempotency_key,$4) AND (SELECT l.phase FROM front_stop_ledger l ORDER BY l.seq DESC LIMIT 1)<>'released' THEN 'stopped'
-        WHEN starts_with(o.idempotency_key,$5) AND EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id=split_part(o.idempotency_key,':',3)) THEN 'withdrawn'
+        WHEN starts_with(o.idempotency_key,$5) AND ${withdrawnSql("split_part(o.idempotency_key,':',3)")} THEN 'withdrawn'
         WHEN starts_with(o.idempotency_key,$6) AND NOT EXISTS (SELECT 1 FROM front_input_jobs i WHERE i.job_id=split_part(o.idempotency_key,':',3) AND i.expires_at>$3) THEN 'withdrawn'
         WHEN o.scope->>'kind'='channel' THEN 'ok'
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.owner_id<>o.owner_id) THEN 'conversation'

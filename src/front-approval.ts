@@ -9,7 +9,7 @@ import { DiscordRejected } from './contracts.js';
 import type { EventInput } from './contracts.js';
 import type { Database } from './database.js';
 import { CARD_ANSWERS, renderApprovalCard, whichCard } from './front-approval-text.js';
-import { inputById, inputScope, inputWithdrawn } from './front-input-jobs.js';
+import { inputById, inputScope, inputWithdrawn, withdrawnSql } from './front-input-jobs.js';
 import type { Log } from './log.js';
 import { digestOf } from './olive-control-canonical.js';
 import type { Policy } from './policy.js';
@@ -74,7 +74,7 @@ export type ApprovalCard = z.infer<typeof CardRow>;
 // UPDATE의 조건에 넣는다. 그래서 그 UPDATE보다 먼저 커밋된 정지와 취소는 빠지지 않는다. $1은 지금 시각이다.
 // 정지 조건은 intakeOpen(stop-ledger.ts)에 "카드를 띄운 세대와 같다"를 더한 것이다(시험이 단계마다 견준다). 정지를 건너온 카드는 풀린 뒤에도 쓰지 않는다.
 // ledger가 false면(원장을 읽지 못함) 원장을 묻지 않고 unverified로 둔다: 거절은 그때도 받아야 한다.
-const blockOf = (ledger: boolean): string => `CASE WHEN EXISTS (SELECT 1 FROM front_input_cancels w WHERE w.input_job_id = c.input_job_id) THEN 'withdrawn'`
+const blockOf = (ledger: boolean): string => `CASE WHEN ${withdrawnSql('c.input_job_id')} THEN 'withdrawn'`
   + " WHEN i.outcome IN ('refused','lapsed') OR i.expires_at <= $1::bigint THEN 'input_ended'"
   + " WHEN c.subject_now <> c.subject THEN 'changed'"
   + ` WHEN c.state = 'approved' AND c.approved_at + ${APPROVAL.spendMs} <= $1::bigint THEN 'lapsed'`

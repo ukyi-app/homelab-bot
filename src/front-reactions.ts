@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from './contracts.js';
 import type { Database } from './database.js';
 import type { DiscordRest } from './discord.js';
-import { inputByMessage, inputScope, PASSED_OVER_AFTER_MS } from './front-input-jobs.js';
+import { inputByMessage, inputScope, PASSED_OVER_AFTER_MS, withdrawnSql } from './front-input-jobs.js';
 import type { ControlRow, InputJob } from './front-input-jobs.js';
 import { REPLY_NOTICE_TEXT } from './front-reply-notice.js';
 import { errorInfo } from './log.js';
@@ -115,7 +115,7 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
 // 없으면 보였는지 알 수 없어 접수 글을 낸다. 안내가 실제로는 나갔거나 뒤늦게 나가 둘 다 보일 수 있지만, 아무것도 남지 않는 것보다 낫다.
 async function ackDue(tx: Pick<Database, 'query'>, input: InputJob, now: number): Promise<'yes' | 'no' | 'later'> {
   const { closed, state, posted, created_at: created } = (await tx.query<{ closed: boolean; state: string | null; posted: boolean; created_at: string | null }>(
-    'SELECT (EXISTS (SELECT 1 FROM front_input_cancels WHERE input_job_id = $1) OR EXISTS (SELECT 1 FROM denied_actors WHERE actor_id = $3)'
+    `SELECT (${withdrawnSql('$1')} OR EXISTS (SELECT 1 FROM denied_actors WHERE actor_id = $3)`
     + " OR EXISTS (SELECT 1 FROM front_output_jobs o JOIN front_reply_pages p ON p.job_id = o.job_id WHERE o.input_job_id = $1 AND p.state = 'sent')) AS closed,"
     + ' n.state, n.external_id IS NOT NULL AS posted, n.created_at::text AS created_at FROM (SELECT 1) one LEFT JOIN outbox n ON n.idempotency_key = $2',
     [input.jobId, STOP_GATED_KEY + input.messageId, input.actorId])).rows[0]!;
@@ -191,7 +191,7 @@ export class FrontReactions {
     const rows = (await this.ports.db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean;
       reply: string | null; state: string; outcome: string | null; settled_at: string | null }>(
       "SELECT i.message_id, i.expires_at::text AS expires_at, (i.outcome IS NOT NULL AND i.outcome <> 'queued') AS ended,"
-      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn,'
+      + ` ${withdrawnSql('i.job_id')} AS withdrawn,`
       + ' EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id = i.actor_id) AS revoked,'
       + ' o.job_id AS reply, o.state, o.outcome, o.settled_at::text AS settled_at FROM front_input_jobs i'
       + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate' AND o.purpose = 'answer'"
