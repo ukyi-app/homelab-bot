@@ -329,13 +329,23 @@ export const DISK_SOON_DAYS = 14;
 const DISK_TREND_DAYS = 7;
 // 증가가 멈춘 것을 알아보는 창. 일곱 날의 평균만 보면 멈춘 뒤에도 며칠 동안 옛 속도로 말한다.
 const DISK_RECENT_DAYS = 2;
+// 한 디스크를 가리키는 라벨. 같은 자리에 다른 기기를 달면 앞 기기의 이력과 섞지 않는다. 수집기가 다시 뜨면 바뀌는 라벨은 넣지 않는다.
+const DISK_KEY = ['instance', 'mountpoint', 'device', 'fstype'] as const;
+const BY_DISK = `by (${DISK_KEY.join(',')})`;
+// 추세의 창 동안 가장 컸던 크기를 가장 작았던 크기로 나눈 값의 상한. 넘으면 증설이나 축소로 보고 여유의 비율을 견주지 않는다.
+// 예약 블록은 크기가 아니라 여유에서 빠져 여기에 걸리지 않는다. 0.5%까지의 변화는 최근 이틀의 속도를 하루 0.25%p 안에서만 바꾼다.
+const DISK_RESIZED = 1.005;
 // 점 하나는 6시간 동안 가장 컸던 여유다. 그 안에 치워지는 임시 파일은 증가로 세지 않는다. 점은 모두 하루의 같은 시각이라
 // 날마다 되풀이되는 출렁임도 서로 지워진다. label_set은 MetricsQL이다. 지난 여유도 지금의 크기로 나눈다.
-const diskPoint = (day: number) => `label_set(max(max_over_time(node_filesystem_avail_bytes${DISK_FILTER}[6h]${day ? ` offset ${day}d` : ''})) by (instance,mountpoint)`
-  + ` / max(node_filesystem_size_bytes${DISK_FILTER}) by (instance,mountpoint), "day", "${day}")`;
+const diskPoint = (day: number) => `label_set(max(max_over_time(node_filesystem_avail_bytes${DISK_FILTER}[6h]${day ? ` offset ${day}d` : ''})) ${BY_DISK}`
+  + ` / max(node_filesystem_size_bytes${DISK_FILTER}) ${BY_DISK}, "day", "${day}")`;
+const diskSize = (edge: 'max' | 'min') => `${edge}(${edge}_over_time(node_filesystem_size_bytes${DISK_FILTER}[${DISK_TREND_DAYS}d6h])) ${BY_DISK}`;
 export const DISK_QUERIES = Object.freeze({
-  free: `node_filesystem_avail_bytes${DISK_FILTER} / node_filesystem_size_bytes${DISK_FILTER} and node_filesystem_readonly${DISK_FILTER} == 0`,
+  // 쓸 수 있는데 여유나 크기가 없는 디스크는 -1로 온다. node-exporter는 statfs에 실패한 마운트의 readonly만 내보낸다.
+  free: `(node_filesystem_avail_bytes${DISK_FILTER} / node_filesystem_size_bytes${DISK_FILTER} or node_filesystem_readonly${DISK_FILTER} - 1)`
+    + ` and node_filesystem_readonly${DISK_FILTER} == 0`,
   history: Array.from({ length: DISK_TREND_DAYS + 1 }, (_, day) => diskPoint(day)).join(' or '),
+  resized: `${diskSize('max')} / ${diskSize('min')}`,
 });
 // 마운트 자리를 사람이 아는 말로 바꾼다. 모르는 자리는 경로를 싣지 않고 묶어서 부른다.
 const DISK_NAMES: Readonly<Record<string, string>> = Object.freeze({ '/': '루트 디스크', '/boot': '부팅 디스크', '/mnt/bulk': '두 번째 디스크' });
@@ -358,11 +368,14 @@ export function diskForecast(free: number, history: readonly (number | undefined
   // 날마다 줄어든 여유. 앞이 최근이다. 가장 큰 날과 가장 작은 날을 빼 한 번의 큰 쓰기나 청소가 추세를 정하지 않게 한다.
   const daily = points.slice(1).map((value, day) => value - points[day]!);
   const week = mean(daily.toSorted((a, b) => a - b).slice(1, -1));
-  const pace = Math.min(week, mean(daily.slice(0, DISK_RECENT_DAYS)));
-  if (pace <= 0) return { state: 'far' };
-  const days = (free - DISK_ALERT_FREE) / pace;
+  const daysAt = (pace: number) => pace > 0 ? (free - DISK_ALERT_FREE) / pace : Infinity;
   // 비율의 뺄셈에서 생기는 부동소수점 오차로 꼭 14일이 밀려나지 않게 한다.
-  return days <= DISK_SOON_DAYS + 1e-9 ? { state: 'soon', days } : { state: 'far' };
+  const soon = (days: number) => days <= DISK_SOON_DAYS + 1e-9;
+  const days = daysAt(Math.min(week, mean(daily.slice(0, DISK_RECENT_DAYS))));
+  if (!soon(days)) return { state: 'far' };
+  // 이은 날은 한 번의 큰 쓰기를 이틀의 증가로 나눠 놓는다. 이은 두 구간을 뺀 날들만으로도 닿을 때만 며칠 뒤인지 말한다.
+  if (gap >= 0 && !soon(daysAt(mean(daily.filter((_, day) => day !== gap && day !== gap - 1))))) return { state: 'unknown' };
+  return { state: 'soon', days };
 }
 function diskSentence(name: string, free: number, days: number): string {
   // 90%로 올려 적으면 아직 닿지 않은 기준에 닿은 것처럼 읽힌다.
@@ -378,25 +391,27 @@ export function diskSource(metrics: ObservationMetrics, now: Clock): Observation
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
     const read = (query: string) => metrics.series({ datasource: metrics.datasource, query, from: observedAt - 300_000, to: observedAt, signal });
-    const [current, past] = await Promise.all([read(DISK_QUERIES.free), read(DISK_QUERIES.history)]);
+    const [current, past, sizes] = await Promise.all([read(DISK_QUERIES.free), read(DISK_QUERIES.history), read(DISK_QUERIES.resized)]);
     // 저장해 둔 옛 응답은 그때의 값이다. 가장 오래된 값의 시각을 관측 시각으로 낸다.
-    const valueAt = Math.min(observedAt, ...[...current, ...past].map(series => series.at));
-    const place = ({ labels: { instance, mountpoint } }: Series) => {
-      if (!instance || !mountpoint) throw new Error('unexpected_metric');
-      return { mountpoint, key: JSON.stringify([instance, mountpoint]) };
+    const valueAt = Math.min(observedAt, ...[...current, ...past, ...sizes].map(series => series.at));
+    const keyOf = ({ labels }: Series) => {
+      if (!DISK_KEY.every(label => labels[label])) throw new Error('unexpected_metric');
+      return JSON.stringify(DISK_KEY.map(label => labels[label]));
     };
     const history = new Map<string, (number | undefined)[]>();
     for (const series of past) {
-      const { key } = place(series), days = history.get(key) ?? [], day = Number(series.labels.day);
+      const key = keyOf(series), days = history.get(key) ?? [], day = Number(series.labels.day);
       if (!series.labels.day || !Number.isInteger(day) || day < 0 || day > DISK_TREND_DAYS || days[day] !== undefined) throw new Error('unexpected_metric');
       days[day] = series.value;
       history.set(key, days);
     }
     if (!current.length) return verdict(valueAt, [], ['디스크 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.']);
     const problems = new Map<string, { days: number; text: string }>(), unknown = new Set<string>();
-    for (const series of current) {
-      const { mountpoint, key } = place(series), name = diskName(mountpoint);
-      const forecast = diskForecast(series.value, history.get(key) ?? []);
+    const sameSize = new Set(sizes.filter(series => series.value <= DISK_RESIZED).map(keyOf)), keys = current.map(keyOf);
+    for (const [index, series] of current.entries()) {
+      // 크기가 바뀌었거나 같은 디스크로 온 값이 여럿이면 견줄 이력이 없는 것으로 본다. 이미 기준 아래인 것은 그래도 말한다.
+      const key = keys[index]!, comparable = sameSize.has(key) && keys.indexOf(key) === keys.lastIndexOf(key);
+      const forecast = diskForecast(series.value, comparable ? history.get(key) ?? [] : []), name = diskName(series.labels.mountpoint!);
       if (forecast.state === 'unknown') unknown.add(name);
       if (forecast.state !== 'full' && forecast.state !== 'soon') continue;
       const found = forecast.state === 'soon' ? { days: forecast.days, text: diskSentence(name, series.value, forecast.days) }

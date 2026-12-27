@@ -640,6 +640,9 @@ test('디스크 예측: 14일 정각까지만 말하고, 줄지 않거나 멀면
     ['가운데 하루 끊김', 0.2, without(trend, 3), 'soon', 10],
     ['이틀 끊김', 0.2, without(trend, 3, 5), 'unknown'],
     ['이어서 이틀 끊김', 0.2, without(trend, 3, 4), 'unknown'],
+    // 하루가 끊겨 한 번의 쓰기가 이틀로 나뉘면 이은 두 날 말고는 증가의 근거가 없다. 나머지 날의 작은 출렁임은 근거가 아니다.
+    ['끊긴 날에 한 번의 쓰기', 0.2, [0.2, undefined, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4], 'unknown'],
+    ['끊긴 날에 한 번의 쓰기, 나머지는 작게 출렁임', 0.2, [0.2, undefined, 0.4, 0.401, 0.401, 0.402, 0.402, 0.403], 'unknown'],
     ['하루만 0', 0.2, swap(trend, 4, 0), 'soon', 10],
     ['음수', 0.2, swap(trend, 4, -0.1), 'unknown'],
     ['NaN', 0.2, swap(trend, 4, NaN), 'unknown'],
@@ -686,27 +689,46 @@ test('디스크 예측: 하루 안의 출렁임과 한 번의 큰 쓰기는 알�
 });
 
 // 가짜 Grafana의 디스크 답. 장비와 기기 이름은 글에 나오면 안 되는 표식이다.
-type Disk = { mountpoint: string; free: number; history: (number | undefined)[] };
+// free가 없으면 쓸 수 있는데 여유를 못 읽은 디스크다. resized는 창 동안의 가장 큰 크기를 가장 작은 크기로 나눈 값이다.
+type Disk = { mountpoint: string; free: number | undefined; history: (number | undefined)[]; device?: string; fstype?: string; resized?: number };
 const LEAK = 'fixture-host';
-const diskSeries = (disks: Disk[], at: number) => ({
-  free: disks.map(({ mountpoint, free }): Series => ({ labels: { instance: LEAK, device: `/dev/mapper/${LEAK}-lv`, fstype: 'ext4', mountpoint }, value: free, at })),
-  history: disks.flatMap(({ mountpoint, history }) => history.flatMap((value, day): Series[] =>
-    value === undefined ? [] : [{ labels: { instance: LEAK, mountpoint, day: String(day) }, value, at }])),
-});
-const readDisks = (answer: { free: Series[]; history: Series[] }) => diskSource({ datasource: 'victoriametrics', series: async ({ query }) =>
-  query === DISK_QUERIES.free ? answer.free : query === DISK_QUERIES.history ? answer.history : assert.fail(query) }, now).read();
+const diskSeries = (disks: Disk[], at: number) => {
+  const labelsOf = ({ mountpoint, device = 'lv', fstype = 'ext4' }: Disk) => ({ instance: LEAK, device: `/dev/mapper/${LEAK}-${device}`, fstype, mountpoint });
+  return {
+    free: disks.map((disk): Series => ({ labels: labelsOf(disk), value: disk.free ?? -1, at })),
+    history: disks.flatMap(disk => disk.history.flatMap((value, day): Series[] =>
+      value === undefined ? [] : [{ labels: { ...labelsOf(disk), day: String(day) }, value, at }])),
+    resized: disks.map((disk): Series => ({ labels: labelsOf(disk), value: disk.resized ?? 1, at })),
+  };
+};
+// 저장소처럼 질의의 by에 적힌 라벨로 묶어 가장 큰 값을 낸다. -1은 질의가 빠진 여유를 채울 때만 온다.
+const answerDisks = (answer: ReturnType<typeof diskSeries>, query: string): Series[] => {
+  if (query === DISK_QUERIES.free) return answer.free.filter(series => series.value >= 0 || query.includes(' or node_filesystem_readonly'));
+  const raw = query === DISK_QUERIES.history ? answer.history : query === DISK_QUERIES.resized ? answer.resized : assert.fail(query);
+  const by = [.../by \(([^)]*)\)/.exec(query)![1]!.split(','), 'day'], groups = new Map<string, Series>();
+  for (const { labels, value, at } of raw) {
+    const kept = Object.fromEntries(Object.entries(labels).filter(([label]) => by.includes(label)).sort()), key = JSON.stringify(kept);
+    groups.set(key, { labels: kept, value: Math.max(value, groups.get(key)?.value ?? -Infinity), at });
+  }
+  return [...groups.values()];
+};
+const readDisks = (answer: ReturnType<typeof diskSeries>) =>
+  diskSource({ datasource: 'victoriametrics', series: async ({ query }) => answerDisks(answer, query) }, now).read();
 const root = (free: number, perDay: number): Disk => ({ mountpoint: '/', free, history: steady(free, perDay) });
 const second = (free: number, perDay: number): Disk => ({ mountpoint: '/mnt/bulk', free, history: steady(free, perDay) });
 
 test('디스크: 경보 규칙과 같은 파일 시스템을 읽고, 디스크마다 급한 것부터 사람이 아는 이름으로 말함', async () => {
-  // homelab의 NodeFilesystemAlmostFull에서 기준(< 0.10)만 뺀 식이다.
-  assert.equal(DISK_QUERIES.free, 'node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"} / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}'
-    + ' and node_filesystem_readonly{fstype=~"ext4|xfs|btrfs"} == 0');
+  // homelab의 NodeFilesystemAlmostFull에서 기준(< 0.10)을 빼고, 쓸 수 있는데 여유가 없는 디스크를 -1로 더한 식이다.
+  assert.equal(DISK_QUERIES.free, '(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"} / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}'
+    + ' or node_filesystem_readonly{fstype=~"ext4|xfs|btrfs"} - 1) and node_filesystem_readonly{fstype=~"ext4|xfs|btrfs"} == 0');
   const points = DISK_QUERIES.history.split(' or ');
   assert.equal(points.length, 8);
-  assert.equal(points[0], 'label_set(max(max_over_time(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"}[6h])) by (instance,mountpoint)'
-    + ' / max(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}) by (instance,mountpoint), "day", "0")');
+  assert.equal(points[0], 'label_set(max(max_over_time(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"}[6h])) by (instance,mountpoint,device,fstype)'
+    + ' / max(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}) by (instance,mountpoint,device,fstype), "day", "0")');
   assert.ok(points[7]!.includes('[6h] offset 7d)') && points[7]!.endsWith('"day", "7")'), points[7]);
+  // 가장 오래된 점이 보는 6시간까지 크기를 본다.
+  assert.equal(DISK_QUERIES.resized, 'max(max_over_time(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}[7d6h])) by (instance,mountpoint,device,fstype)'
+    + ' / min(min_over_time(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}[7d6h])) by (instance,mountpoint,device,fstype)');
 
   const cases: [Disk[], Observation['status'], string, true?][] = [
     [[root(0.6, 0), second(0.99, 0)], 'ok', ''],
@@ -728,12 +750,47 @@ test('디스크: 경보 규칙과 같은 파일 시스템을 읽고, 디스크�
   }
 });
 
+test('디스크: 다른 기기의 이력, 바뀐 크기, 빠진 여유로는 정상도 며칠 뒤도 말하지 않음', async () => {
+  const filling = [0.2, 0.21, 0.22, 0.23, 0.24, 0.25, 0.26, 0.27];
+  const at = (mountpoint: string, free: number | undefined, history: (number | undefined)[], extra: Partial<Disk> = {}): Disk => ({ mountpoint, free, history, ...extra });
+  const tenDays = '루트 디스크가 80% 찼고, 이 속도면 10일쯤 뒤에 여유가 10% 아래로 내려가요.';
+  const unsure = (name: string) => `${name}가 언제 찰지는 자료가 모자라 확인하지 못했어요.`;
+  const grown = [0.2, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17];
+  const cases: [string, Disk[], Observation['status'], string, true?][] = [
+    ['같은 자리의 다른 기기는 따로 셈', [at('/', 0.2, filling), at('/', 0.6, steady(0.6, 0), { device: 'other' })], 'problem', tenDays],
+    ['같은 기기라도 파일 시스템이 다르면 따로 셈', [at('/', 0.2, filling), at('/', 0.6, steady(0.6, 0), { fstype: 'xfs' })], 'problem', tenDays],
+    ['오늘 단 기기에 앞 기기의 이력을 잇지 않음', [at('/', 0.2, [0.2])], 'unsure', unsure('루트 디스크')],
+    ['같은 디스크로 온 값이 여럿', [at('/', 0.6, steady(0.6, 0)), at('/', 0.5, [])], 'unsure', unsure('루트 디스크')],
+    ['증설', [at('/', 0.2, grown, { resized: 100 / 90 })], 'unsure', unsure('루트 디스크')],
+    ['증설했어도 이미 10% 아래', [at('/', 0.08, grown, { resized: 100 / 90 })], 'problem', '루트 디스크의 여유가 10% 아래예요.'],
+    ['크기의 작은 흔들림', [at('/', 0.2, filling, { resized: 1.004 })], 'problem', tenDays],
+    ['작은 증설', [at('/', 0.2, filling, { resized: 1.01 })], 'unsure', unsure('루트 디스크')],
+    ['부팅 디스크의 지금 여유만 빠짐', [at('/', 0.6, steady(0.6, 0)), at('/boot', undefined, filling)], 'unsure', unsure('부팅 디스크')],
+    // 운영에서 읽은 값의 모양: 루트는 오늘 크게 썼고 나머지는 그대로다.
+    ['운영의 값', [at('/', 0.293, [0.335, 0.404, 0.424, 0.456, 0.46, 0.462, 0.464, 0.466]), at('/boot', 0.845, steady(0.845, 0)),
+      at('/mnt/bulk', 1, steady(1, 0)), at('/srv/other', 0.991, steady(0.991, 0))], 'ok', ''],
+  ];
+  for (const [name, disks, status, summary, alsoUnsure] of cases) {
+    assert.deepEqual(await readDisks(diskSeries(disks, NOW)), { observedAt: NOW, status, summary, ...(alsoUnsure ? { alsoUnsure } : {}) }, name);
+  }
+  // 크기의 기록이 없으면 바뀌지 않았다고 보지 않는다.
+  assert.equal((await readDisks({ ...diskSeries([at('/', 0.2, filling)], NOW), resized: [] })).status, 'unsure');
+});
+
 test('디스크: 라벨이 빠지거나 겹친 응답과 오류는 읽지 못한 것이고, 옛 응답은 그때의 관측임', async () => {
   const good = diskSeries([root(0.6, 0)], NOW);
+  const whole = good.free[0]!.labels;
   const bare = (labels: Record<string, string>): Series => ({ labels, value: 0.6, at: NOW });
-  for (const answer of [{ ...good, free: [bare({ instance: LEAK })] }, { ...good, history: [...good.history, good.history[0]!] },
-    { ...good, history: [bare({ instance: LEAK, mountpoint: '/' })] }, { ...good, history: [bare({ instance: LEAK, mountpoint: '/', day: '8' })] }]) {
-    await assert.rejects(readDisks(answer), /unexpected_metric/);
+  // 묶음을 거치지 않고 그대로 온 응답이다.
+  const direct = (answer: typeof good) => diskSource({ datasource: 'victoriametrics', series: async ({ query }) =>
+    query === DISK_QUERIES.free ? answer.free : query === DISK_QUERIES.history ? answer.history : answer.resized }, now).read();
+  assert.equal((await direct(good)).status, 'ok');
+  for (const label of ['instance', 'mountpoint', 'device', 'fstype']) {
+    await assert.rejects(direct({ ...good, free: [bare({ ...whole, [label]: '' })] }), /unexpected_metric/, label);
+  }
+  for (const answer of [{ ...good, history: [...good.history, good.history[0]!] }, { ...good, history: [bare(whole)] },
+    { ...good, history: [bare({ ...whole, day: '8' })] }]) {
+    await assert.rejects(direct(answer), /unexpected_metric/);
   }
   await assert.rejects(diskSource({ datasource: 'victoriametrics', series: async () => { throw new Error('grafana_query_failed'); } }, now).read(), /grafana_query_failed/);
   assert.equal((await readDisks({ ...good, free: diskSeries([root(0.6, 0)], NOW - 2 * HOUR).free })).observedAt, NOW - 2 * HOUR);
@@ -836,8 +893,7 @@ test('[T24] 글: 원본이 모두 정상인 날은 보내지 않고, 되살리�
   let certs = healthyCerts();
   let disks = [root(0.6, 0.001), second(0.99, 0)];
   const { day } = await daily(now => briefingSources({ metrics: { datasource: 'victoriametrics', series: async request => {
-    const answer = diskSeries(disks, request.to);
-    return request.query === DISK_QUERIES.free ? answer.free : request.query === DISK_QUERIES.history ? answer.history : grafanaFake(certs).series(request);
+    return Object.values(DISK_QUERIES).includes(request.query) ? answerDisks(diskSeries(disks, request.to), request.query) : grafanaFake(certs).series(request);
   } }, kubernetes: { get: async (path: string) => {
     if (path === CLUSTER_PATH) return annotated(annotations);
     if (path === BACKUPS_PATH) return { items: [backup('b1', 'completed', now() - 10 * HOUR - 3000, now() - 10 * HOUR)] };
