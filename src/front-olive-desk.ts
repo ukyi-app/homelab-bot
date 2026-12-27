@@ -195,6 +195,11 @@ export class FrontOliveDesk {
     catch (error) { this.#alert('forget', error); return false; }
   }
 
+  // 잊은 말의 원문을 지우는 쪽(front-forget-runner.ts)이 쓸 보관소. 지우지 못하면 던지고, 파일이 원래 없던 것은 false다(forget은 둘을 가르지 않는다).
+  // 준비 판정(#ready)을 보지 않는다: 사본 디스크가 빠져 준비되지 않은 동안에도 주 폴더의 원문은 지워야 하고, 폴더의 확인은 보관소가 지울 때마다 한다.
+  // 보관소 설정이 없는 배치면 null이다.
+  eraser(): Pick<FrontRawPort, 'forget'> | null { return this.store; }
+
   metrics(): string {
     return `homelab_bot_front_input_ready ${Number(this.#ready)}\n`
       + `homelab_bot_front_input_total{result="accepted"} ${this.#counts.accepted}\n`
