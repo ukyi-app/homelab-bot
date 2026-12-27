@@ -1,4 +1,5 @@
 // 현관 링크의 입력 묶음 따라잡기(연결 하나에 하나). 입력 표(033)의 열린 행을 만든 차례대로 하나씩 감독에 싣고, 결과는 감독의 job_status로만 적는다.
+// 잊기(041)는 다른 줄에서 싣는다. 잊기의 답을 기다리는 동안에도 새 입력과 취소는 나간다.
 // 함정: 감독의 답(job_status)은 연결의 받기 줄 하나로 온다. 이 모듈의 기다림은 모두 받기 줄 밖(인사 답 뒤·박자의 kick)에서 돈다.
 // 받기 줄 안에서 기다리면 그 답 자체가 줄 뒤에 막힌다.
 // 정지 따라잡기(olive-link-stop.ts)와 달리 원장 표 잠금을 쥐지 않는다: 입력은 감독에 주는 권위 답이 아니고, 감독이 받는 순간 자기 접수·정지 세대로
@@ -45,9 +46,9 @@ export interface InputFollowerDeps {
 
 // 작업 표마다 싣는 동작.
 const ACTIONS = { front_input_jobs: 'input_submit', front_input_cancels: 'input_cancel', front_input_forgets: 'source_forgotten' } as const satisfies Record<InputTable, string>;
-type Item = { kind: 'input'; job: InputJob } | { kind: 'cancel'; job: CancelJob } | { kind: 'forget'; job: ForgetJob };
-// 같은 때 만든 행의 차례. 취소와 잊기는 그 입력 뒤다.
-const RANK = { input: 0, cancel: 1, forget: 2 } as const;
+type Item = { kind: 'input'; job: InputJob } | { kind: 'cancel'; job: CancelJob };
+// 같은 때 만든 행의 차례. 취소는 그 입력 뒤다.
+const RANK = { input: 0, cancel: 1 } as const;
 
 type Reply = Record<string, unknown> | null | 'lost';
 const refOf = (jobId: string, action: string, requestDigest: string): Job => ({ job_id: jobId, action, request_digest: requestDigest });
@@ -57,55 +58,95 @@ function openGeneration(ledger: StopLedgerState): number | null {
   return ledger.state === 'recorded' ? ledger.generation : ledger.state === 'absent' ? 0 : null;
 }
 
-export class InputFollower {
+// 한 번에 하나만 도는 일. 도는 중에 깨우면 끝난 뒤 한 번 더 돈다.
+class Lane {
   #running: Promise<void> | null = null;
   #again = false;
+  // 지난 바퀴가 열린 행을 남겼거나 표를 읽지 못했는가. 박자는 이때만 다시 돌린다(InputFollower.poll).
+  pending = true;
+
+  constructor(private readonly closed: () => boolean, private readonly turn: () => Promise<void>, private readonly failed: (error: unknown) => void) {}
+
+  kick(): void {
+    if (this.closed()) return;
+    if (this.#running) { this.#again = true; return; }
+    this.#running = (async () => {
+      do {
+        this.#again = false;
+        try { await this.turn(); }
+        catch (error) { this.pending = true; this.failed(error); }
+      } while (this.#again && !this.closed());
+    })().finally(() => { this.#running = null; });
+  }
+
+  settled(): Promise<void> { return this.#running ?? Promise.resolve(); }
+}
+
+export class InputFollower {
   // 이 연결에서 다음에 물어도 되는 시각과 지금 간격(작업마다). 감독의 거절(답 없음)·pending에 바쁜 고리를 막는다.
   readonly #wait = new Map<string, { at: number; gap: number }>();
   // 이 연결에서 이미 실은 작업. 실은 뒤에는 같은 본문을 다시 싣지 않고 job_lookup으로 묻는다(재연결하면 새 따라잡기라 다시 싣는다).
   readonly #sent = new Set<string>();
   // 이 연결에서 끝과 안내를 함께 적는 데 실패한 횟수(작업마다).
   readonly #unnoticed = new Map<string, number>();
-  // 지난 바퀴가 열린 행을 남겼거나 표를 읽지 못했는가. 박자는 이때만 다시 돌린다(poll). 새 행은 접수대가 kick으로 알리고(kickInputs),
-  // 인사 뒤에는 새 따라잡기가 처음부터 돈다. 함정: 할 일 없이 박자마다 표를 읽으면 같은 DB를 쓰는 정지 따라잡기·받기 줄의 원장 읽기가
-  // 그만큼 밀려, 느린 환경에서 job_lookup 답이 시한을 넘겨 연결이 닫힌다.
-  #pending = true;
+  // 이 연결에서 읽지 못한다고 이미 알린 잊기.
+  readonly #unreadable = new Set<string>();
+  readonly #inputs: Lane;
+  readonly #forgets: Lane;
 
-  constructor(private readonly deps: InputFollowerDeps, private readonly channel: InputChannel) {}
-
-  // 기다리지 않는다. 이미 돌고 있으면 한 번 더 돌라고만 적는다.
-  kick(): void {
-    if (this.channel.closed()) return;
-    if (this.#running) { this.#again = true; return; }
-    this.#running = (async () => {
-      do {
-        this.#again = false;
-        try { await this.#drive(); }
-        catch (error) { this.#pending = true; this.deps.log('olive_link_input_failed', { error: error instanceof Error ? error.name : 'unknown' }); }
-      } while (this.#again && !this.channel.closed());
-    })().finally(() => { this.#running = null; });
+  constructor(private readonly deps: InputFollowerDeps, private readonly channel: InputChannel) {
+    const closed = () => channel.closed();
+    const failed = (error: unknown) => deps.log('olive_link_input_failed', { error: error instanceof Error ? error.name : 'unknown' });
+    this.#forgets = new Lane(closed, () => this.#driveForgets(), failed);
+    // 잊기는 그 입력의 끝이 정해진 뒤에 실으므로 입력 줄의 한 바퀴 뒤에 깨운다. 기다리지는 않는다.
+    this.#inputs = new Lane(closed, () => this.#driveInputs().finally(() => this.#forgets.kick()), failed);
   }
 
-  // 박자의 깨움. 남은 일이 있을 때만 kick한다.
-  poll(): void { if (this.#pending) this.kick(); }
+  // 기다리지 않는다. 이미 돌고 있으면 한 번 더 돌라고만 적는다.
+  kick(): void { this.#inputs.kick(); }
 
-  settled(): Promise<void> { return this.#running ?? Promise.resolve(); }
+  // 박자의 깨움. 남은 일이 있는 줄만 깨운다. 새 행은 접수대가 kick으로 알리고(kickInputs), 인사 뒤에는 새 따라잡기가 처음부터 돈다.
+  // 함정: 할 일 없이 박자마다 표를 읽으면 같은 DB를 쓰는 정지 따라잡기·받기 줄의 원장 읽기가 그만큼 밀려, 느린 환경에서 job_lookup 답이 시한을 넘겨
+  // 연결이 닫힌다.
+  poll(): void {
+    if (this.#inputs.pending) this.#inputs.kick();
+    else if (this.#forgets.pending) this.#forgets.kick();
+  }
 
-  // 열린 행을 만든 차례대로 하나씩 본다. 감독의 답을 기다리는 동안 다른 행은 싣지 않는다(정지 따라잡기와 같은 한 번에 하나).
-  async #drive(): Promise<void> {
+  async settled(): Promise<void> {
+    await this.#inputs.settled();
+    await this.#forgets.settled();
+  }
+
+  // 열린 입력과 취소를 만든 차례대로 하나씩 본다. 감독의 답을 기다리는 동안 다른 입력과 취소는 싣지 않는다(정지 따라잡기와 같은 한 번에 하나).
+  async #driveInputs(): Promise<void> {
     if (!this.channel.agreed()) return;
-    const [inputs, cancels, forgets] = await Promise.all([openInputs(this.deps.db), openCancels(this.deps.db), openForgets(this.deps.db)]);
-    if (!inputs || !cancels || !forgets) { this.#pending = true; this.deps.log('olive_link_input_unreadable'); return; }
-    this.#pending = inputs.length + cancels.length + forgets.length > 0;
-    const items: Item[] = [...inputs.map(job => ({ kind: 'input' as const, job })), ...cancels.map(job => ({ kind: 'cancel' as const, job })),
-      ...forgets.map(job => ({ kind: 'forget' as const, job }))];
+    const [inputs, cancels] = await Promise.all([openInputs(this.deps.db), openCancels(this.deps.db)]);
+    if (!inputs || !cancels) { this.#inputs.pending = true; this.deps.log('olive_link_input_unreadable'); return; }
+    this.#inputs.pending = inputs.length + cancels.length > 0;
+    const items: Item[] = [...inputs.map(job => ({ kind: 'input' as const, job })), ...cancels.map(job => ({ kind: 'cancel' as const, job }))];
     items.sort((a, b) => a.job.createdAt - b.job.createdAt || RANK[a.kind] - RANK[b.kind]);
+    await this.#each(items, item => item.job.jobId, item => item.kind === 'input' ? this.#input(item.job) : this.#cancel(item.job));
+  }
+
+  // 열린 잊기를 만든 차례대로 하나씩 본다.
+  async #driveForgets(): Promise<void> {
+    if (!this.channel.agreed()) return;
+    const forgets = await openForgets(this.deps.db, jobId => {
+      if (this.#unreadable.has(jobId)) return;
+      this.#unreadable.add(jobId);
+      this.deps.log('olive_link_forget_unreadable', { job: jobId });
+    });
+    this.#forgets.pending = forgets.length > 0;
+    await this.#each(forgets, job => job.jobId, job => this.#forget(job));
+  }
+
+  async #each<T>(items: readonly T[], idOf: (item: T) => string, step: (item: T) => Promise<'settled' | 'waiting' | 'lost'>): Promise<void> {
     for (const item of items) {
       if (this.channel.closed() || !this.channel.agreed()) return;
-      const wait = this.#wait.get(item.job.jobId);
+      const wait = this.#wait.get(idOf(item));
       if (wait && this.deps.now() < wait.at) continue;
-      const done = item.kind === 'input' ? await this.#input(item.job) : item.kind === 'cancel' ? await this.#cancel(item.job) : await this.#forget(item.job);
-      if (done === 'lost') return;
+      if (await step(item) === 'lost') return;
     }
   }
 

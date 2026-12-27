@@ -262,10 +262,11 @@ test('무응답: 접수 확정 모름(open)·입력 표·정책·원장을 못 �
     ['front_stop_ledger', chat, 'ledger_unreadable'], ['conversations', thread, 'policy_unreadable']] as const) {
     const s = await setup();
     const target = await s.input(VECTOR_BYTES, { scope });
-    const failing = { query: (async (sql: string, params?: unknown[]) => {
+    const failOver = (db: Database): Database => ({ query: (async (sql: string, params?: unknown[]) => {
       if (sql.includes(table)) throw new Error('statement timeout');
-      return s.d.db.query(sql, params);
-    }) as Database['query'] };
+      return db.query(sql, params);
+    }) as Database['query'], transaction: (fn, deadline) => db.transaction(tx => fn(failOver(tx)), deadline) });
+    const failing = failOver(s.d.db);
     const responder = new FrontSourceResponder({ db: failing, gate: s.f.gate, conversation: async scope => {
       await failing.query('SELECT * FROM conversations WHERE id=$1', [scope.channel]);
       return undefined;

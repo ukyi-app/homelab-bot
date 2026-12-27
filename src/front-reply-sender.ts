@@ -10,7 +10,7 @@ import { Denied, DiscordRejected, PolicyUnavailable, RateLimited } from './contr
 import type { Database } from './database.js';
 import type { DiscordMessageBody, DiscordRest } from './discord.js';
 import { messagePages } from './format.js';
-import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
+import { holdInput, inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { noteReplyKind, replyKind } from './front-reactions.js';
 import { MAX_REPLY_PAGES } from './front-replies.js';
@@ -435,11 +435,11 @@ export class FrontReplySender {
       const execution = await this.#execution(channel, tx);
       if (execution === null) throw new Error('execution_generation_unknown');
       if (execution !== job.executionGeneration) return 'generation_mismatch';
-      const input = await inputById(tx, job.inputJobId);
+      const { input, withdrawn } = await holdInput(tx, job.inputJobId);
       if (input === null) throw new Error('input_row_malformed');
       if (input === undefined) return 'unknown_input';
       if (input.outcome !== 'queued') return 'input_refused';
-      if (await inputWithdrawn(tx, input.jobId)) return 'input_withdrawn';
+      if (withdrawn) return 'input_withdrawn';
       if (this.ports.now() >= job.deadlineAt) return 'input_expired';
       // 게시자의 발송 시작 기준점(store.dispatchDelivery)이 현관 outbox 글(conversation_id NULL)에 내리는 판정과 같다: 철회된 사람, 다른 사람이
       // 맡은 대화. 현관 글은 conversation_id가 없어 dispatchDelivery의 구독(active)·gap 갈래에 닿지 않으므로 여기서도 보지 않는다.
