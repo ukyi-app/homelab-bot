@@ -1,6 +1,6 @@
 // 감독의 입력 원문 조회(source_fetch)에 답하는 현관 처리기. 링크(olive-link.ts)가 받기 줄 밖에서 부르고, 링크가 꺼졌으면 만들지 않는다.
 // 계약의 확인 순서를 따른다: 이 현관이 낸 입력 행(033) 한 건 → 감독 접수 확정 → 취소 → 권한·대화 소유자 → 정지 → 만료 → (경보 진단이면) 아직 진단할
-// 때인가 → 보관소 읽기 → 조각 → (경보 진단이면) 원문을 내준다는 표시 → 읽은 뒤 다시 확인 → 보내기.
+// 때인가 → 보관소 읽기 → 조각 → (경보 진단이고 이미 표시된 것이 아니면) 원문을 내준다는 표시 → 읽은 뒤 다시 확인 → 보내기.
 // 답은 조각 아니면 같은 { state: 'unavailable' } 하나다. 미발행·접수 거절·취소·다른 대화·다른 참조·삭제·잊음·만료·정지를 선로에서 가르지 않는다
 // (가르면 다른 대화의 입력이 있었는지가 샌다). 근거(입력 행·정책·원장·보관소)를 읽지 못했거나 손상이 의심되면 답하지 않는다(감독에는 모름).
 // 원문 바이트·base64는 기록·지표·예외에 싣지 않는다. 기록에는 고정 사유 코드만 남긴다.
@@ -109,7 +109,8 @@ export class FrontSourceResponder {
     const before = await this.#standing(job, job.expiresAt);
     if (before) return before;
     const alerts = job.source === 'alert' ? this.ports.alerts : undefined;
-    if (await alerts?.dropStale(job)) return this.#withdrawn(job);
+    const waited = await alerts?.dropStale(job);
+    if (waited === 'dropped') return this.#withdrawn(job);
     const raw = this.ports.raw();
     if (!raw) return unanswered('not_ready');
     let record: SourceRecord | null;
@@ -128,7 +129,10 @@ export class FrontSourceResponder {
     const chunk = record.bytes.subarray(fetch.offset, Math.min(fetch.offset + SOURCE_CHUNK_MAX_BYTES, total));
     const expiresAt = Math.min(job.expiresAt, record.expiresAt);
     // 아래 확인보다 먼저 적는다: 적는 사이 커밋된 취소를 그 확인이 읽는다.
-    try { await alerts?.markGiven(job); } catch { return unanswered('input_unreadable'); }
+    // 이미 적힌 표시는 다시 쓰지 않는다: 바꿀 행이 없는 그 질의만 실패해도 답이 끊겨, 감독이 기다리는 동안 뒤의 말까지 늦어진다.
+    if (waited !== 'alreadyGiven') {
+      try { await alerts?.markGiven(job); } catch { return unanswered('input_unreadable'); }
+    }
     // 읽은 뒤에 다시 본다: 읽는 사이 취소·자격 상실·정지·만료가 확정됐으면 이 조각은 내지 않는다.
     const after = await this.#standing(job, expiresAt);
     if (after) return after;

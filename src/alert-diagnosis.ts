@@ -209,7 +209,8 @@ export interface WaitedAlertPorts {
 }
 // 응답기(front-source-responder.ts)가 경보 입력의 원문을 물은 때 부르는 면.
 export interface WaitedAlerts {
-  dropStale(job: AlertInput): Promise<boolean>;
+  // alreadyGiven은 판정이 진단 행에서 표시를 읽고 커밋까지 했을 때만이다. 그 밖에 원문을 줄 때는 모두 diagnose라 표시를 적어야 한다.
+  dropStale(job: AlertInput): Promise<'dropped' | 'alreadyGiven' | 'diagnose'>;
   markGiven(job: AlertInput): Promise<void>;
   kick(): void;
 }
@@ -223,20 +224,20 @@ export function waitedAlerts({ db, now, log, kick }: WaitedAlertPorts): WaitedAl
   const elapsed = () => performance.now();
   return {
     kick,
-    // 버렸으면 true. 던지지 않는다: 읽지 못하거나 시한을 넘기거나 커밋 결과를 모르면 false이고, 정말 버렸는지는 markGiven 뒤의 확인이 가른다.
+    // 던지지 않는다: 읽지 못하거나 시한을 넘기거나 커밋 결과를 모르면 diagnose이고, 정말 버렸는지는 markGiven 뒤의 확인이 가른다.
     async dropStale(job) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const judged = db.transaction(tx => judgeStale(tx, now, job), { expiresAt: elapsed() + STALE_CHECK_MS, now: elapsed, discard: true }).then(verdict => {
           if (typeof verdict === 'object') log('alert_diagnosis_sent', { result: 'dropped', ...verdict });
-          return verdict !== 'diagnose';
+          return typeof verdict === 'object' || verdict === 'withdrawn' ? 'dropped' : verdict;
         });
         // 풀의 연결을 기다리는 동안에는 트랜잭션의 기한이 걸리지 않아 여기서도 센다.
         const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DeadlineExceeded()), STALE_CHECK_MS); });
         return await Promise.race([judged, late]);
       } catch (error) {
         log('alert_diagnosis_check_failed', { error: error instanceof DeadlineExceeded ? 'timeout' : error instanceof Error ? error.name : 'unknown' });
-        return false;
+        return 'diagnose';
       } finally { clearTimeout(timer); }
     },
     // 원문을 보내기 전에 부른다. 적지 못하면 던지고, 그때 원문을 주면 뒤의 판정이 시작한 진단을 끊을 수 있다.
@@ -249,12 +250,13 @@ export function waitedAlerts({ db, now, log, kick }: WaitedAlertPorts): WaitedAl
 }
 
 // 경보 수신과 같은 잠금을 먼저 잡는다: 안 그러면 막 다시 울린 경보가 이 진단 때문에 "얼마 전에 진단했다"로 걸러진 직후 이 진단이 버려질 수 있다.
-async function judgeStale(tx: Tx, now: () => number, job: AlertInput): Promise<'diagnose' | 'withdrawn' | { reason: 'too_old' | 'resolved'; waitedMs: number }> {
+async function judgeStale(tx: Tx, now: () => number, job: AlertInput): Promise<'diagnose' | 'alreadyGiven' | 'withdrawn' | { reason: 'too_old' | 'resolved'; waitedMs: number }> {
   await lockAlertAdmission(tx);
   const row = (await tx.query<{ korea_day: number; seq: number; started_at: string; state: string; sending: boolean }>('SELECT korea_day, seq, started_at::text AS started_at, state, sending'
     + ' FROM alert_diagnoses WHERE message_id = $1 FOR UPDATE', [job.messageId])).rows[0];
+  if (!row || row.state === 'dropped') return 'diagnose';
   // submitted인데 sending이 아니면 원문을 이미 내줬다(markGiven). 이 잠금을 커밋까지 쥐므로 그사이 표시가 끼지 못한다.
-  if (!row || row.state === 'dropped' || (row.state === 'submitted' && !row.sending)) return 'diagnose';
+  if (row.state === 'submitted' && !row.sending) return 'alreadyGiven';
   const at = now();
   const waitedMs = at - whole(row.started_at);
   const reason = waitedMs >= ALERT_DIAGNOSIS.waitWithinMs ? 'too_old' : await stillFiring(tx, row) ? null : 'resolved';

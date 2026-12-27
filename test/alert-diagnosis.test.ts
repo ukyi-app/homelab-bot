@@ -804,7 +804,7 @@ function supervisor(h: Awaited<ReturnType<typeof parts>>, options: { db?: Databa
     return pieces[0] ?? null;
   };
   // 원문을 내주지 않고 판정만 한다. 버렸으면 true다.
-  const judge = async (messageId: string) => alerts.dropStale((await inputByMessage(h.db, messageId))!);
+  const judge = async (messageId: string) => await alerts.dropStale((await inputByMessage(h.db, messageId))!) === 'dropped';
   return { ask, judge, kicks };
 }
 // 시험이 놓을 때까지 기다리는 자리.
@@ -979,7 +979,7 @@ test('기다린 진단: 판정의 질의가 던지거나 시한을 넘기면 원
   const { ask, kicks } = supervisor(h, { db: slow });
   assert.equal(await ask(id), 'chunk');
   held.release();
-  assert.equal(await ended, 'diagnose');
+  assert.equal(await ended, 'alreadyGiven');
   assert.deepEqual([await cancels(h), await verdicts(h), kicks, drops(h)], [[], [['submitted', null]], [], []]);
   assert.equal(failures(h).length, 2);
   assert.equal(failures(h)[1]!.error, 'timeout');
@@ -994,6 +994,19 @@ test('기다린 진단: 원문을 내준다는 표시를 적지 못하면 답하
   assert.equal(await supervisor(h, { db: failing }).ask(id), null);
   await h.alert('AdGuardDown', { status: 'resolved' });
   assert.deepEqual([await supervisor(h).ask(id), await verdicts(h)], ['unavailable', [['dropped', 'resolved']]]);
+});
+
+test('기다린 진단: 이미 내준 진단을 다시 물으면 표시를 다시 쓰지 않아 그 질의가 실패할 때도 원문을 주고, 판정이 실패해 표시를 확인하지 못했으면 쓴다', async () => {
+  const h = await setup();
+  await h.alert('AdGuardDown');
+  const id = await automaticId(h);
+  assert.equal(await supervisor(h).ask(id), 'chunk');
+  let marks = 0;
+  const failing: Database = { transaction: (fn, deadline) => h.db.transaction(fn, deadline),
+    query: async (sql, params) => { if (sql.startsWith('UPDATE alert_diagnoses')) { marks++; throw new Error('statement timeout'); } return h.db.query(sql, params); } };
+  assert.deepEqual([await supervisor(h, { db: failing }).ask(id), marks], ['chunk', 0]);
+  const unjudged: Database = { ...failing, transaction: async () => { throw new Error('Connection terminated'); } };
+  assert.deepEqual([await supervisor(h, { db: unjudged }).ask(id), marks], [null, 1]);
 });
 
 test('기다린 진단: 판정의 커밋 결과를 잃어도 취소가 적혔으면 원문을 주지 않고 링크를 깨우며, 취소를 쓰지 않은 판정이면 원문을 준다', async () => {
