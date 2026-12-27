@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT } from './front-reactions.js';
+import { ACCEPTED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -26,8 +26,8 @@ export const FRONT_TEXT = Object.freeze({
   stopped: '올리브가 정지 중이라 지금은 부탁을 받을 수 없어요.',
   // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다. 보통은 👀로 알리고 이 글은 대신할 때만 나간다.
   accepted: ACCEPTED_TEXT,
-  // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻).
-  cancelled: '마지막 부탁의 취소를 적었어요.',
+  // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
+  cancelled: CANCELLED_TEXT,
   nothingToCancel: '취소할 부탁이 없어요.',
 });
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
@@ -106,7 +106,7 @@ export type FrontOutcome =
   | { outcome: 'lookup'; view: LookupView; request: string; quoted: string[] }
   | { outcome: 'unavailable'; request: string; quoted: string[] }
   | { outcome: 'submitted'; request: string; quoted: string[] }
-  | { outcome: 'cancel'; result: 'recorded' | 'already' | 'none'; request: string; quoted: string[] }
+  | { outcome: 'cancel'; result: Awaited<ReturnType<FrontOliveDesk['cancel']>>; request: string; quoted: string[] }
   // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
   | { outcome: 'card'; result: string }
   // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
@@ -151,7 +151,7 @@ export class FrontIntake {
     const cancel = !action && this.olive && cancelRequest(request)
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
     if (cancel) {
-      await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
+      if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
         payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
