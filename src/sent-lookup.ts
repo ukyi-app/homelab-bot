@@ -115,11 +115,11 @@ export class SentLookup {
   connected(): void { this.#session++; }
 
   // 전송 바로 앞에서 부른다. 이벤트는 POST 응답보다 먼저 올 수 있다.
-  // 다시 보내는 글은 앞 시도의 기록이 있다. 앞자리에 두면 응답을 기다리는 사이 상한에 밀려 이미 받은 이벤트를 잃는다.
+  // 기록의 나이도 지금부터 다시 센다: 첫 시도의 나이로 버리면 다시 보낸 글이 응답을 기다리는 사이 이미 받은 이벤트를 잃는다.
   begin(nonce: string): void {
     const entry = this.#entry(nonce);
     entry.session = this.#session;
-    this.#toBack(nonce, entry);
+    entry.at = this.ports.now();
   }
 
   // 자기 글의 이벤트. Gateway 이벤트 차례 안에서 부르므로 메모리만 쓴다: DB를 기다리면 뒤 이벤트가 밀린다.
@@ -138,7 +138,9 @@ export class SentLookup {
     const entry = this.#entry(post.nonce);
     entry.at = now;
     entry.watch = { post, id, by, due, until: due };
-    this.#toBack(post.nonce, entry);
+    // 빈 기록이 없으면 Map의 앞에서부터 버리므로 맨 뒤로 옮긴다.
+    this.#entries.delete(post.nonce);
+    this.#entries.set(post.nonce, entry);
   }
 
   // ref로 못 찾은 결과 모름 글을 찾는다. 확정은 부른 쪽이 claimable을 같은 트랜잭션에서 다시 본 뒤에 한다. 429는 그대로 던진다.
@@ -225,15 +227,16 @@ export class SentLookup {
   #entry(nonce: string): Entry {
     let entry = this.#entries.get(nonce);
     if (!entry) {
+      // 새 기록도 아직 비어 있어, 넣은 뒤에 고르면 그것이 버려질 수 있다.
+      if (this.#entries.size >= SENT_LOOKUP.entries) this.#evict();
       this.#entries.set(nonce, entry = { at: this.ports.now() });
-      if (this.#entries.size > SENT_LOOKUP.entries) this.#drop(this.#entries.entries().next().value!, 'evicted');
     }
     return entry;
   }
-  // 수가 넘치면 Map의 앞에서부터 버린다.
-  #toBack(nonce: string, entry: Entry): void {
-    this.#entries.delete(nonce);
-    this.#entries.set(nonce, entry);
+  // 이벤트를 받은 기록을 버리면 뒤에 온 둘째 글이 첫 글로 보여 어긋남을 일치로 센다. 그래서 이벤트도 ID도 없는 기록부터 버린다.
+  #evict(): void {
+    const rows = [...this.#entries];
+    this.#drop(rows.find(([, entry]) => !entry.seen && !entry.watch) ?? rows[0]!, 'evicted');
   }
   #prune(now: number): void {
     for (const row of this.#entries) if (now - row[1].at >= SENT_LOOKUP.keepMs) this.#drop(row, this.#missing(row[1]));

@@ -407,6 +407,41 @@ test('다시 보낸 두 글이 겹치고 기억이 가득 차도, 먼저 응답�
   assert.deepEqual(h.seen('sent_lookup_post').map(row => [row!.kind, row!.nonce, row!.reason]), [['outbox_plain', 'same', 'none'], ['reply_first', 'different', 'two_messages']]);
 });
 
+test('기억이 가득 차면 빈 기록부터 버린다: 다른 글을 다시 보내기 시작해도, 이벤트를 받고 ref 찾기를 기다리는 글의 어긋남을 한 번 센다', async () => {
+  const h = await setup();
+  const other = (i: number) => h.lookup.begin(i.toString(16).padStart(24, '0'));
+  const a = 'a'.repeat(24);
+  const b = { ref: { table: 'reply', jobId: 'b', index: 0 }, kind: 'reply_first', nonce: 'b'.repeat(24), channel: 'fixture-b' } as const;
+  // a는 429를 받아 다시 보내기를 기다리고, b는 응답을 잃었다.
+  h.lookup.begin(a);
+  h.lookup.begin(b.nonce);
+  for (let i = 1; i <= SENT_LOOKUP.entries - 2; i++) other(i);
+  h.lookup.seen({ id: '201', channel: b.channel, nonce: b.nonce });
+  h.lookup.begin(a);
+  other(0);
+  h.lookup.seen({ id: '202', channel: b.channel, nonce: b.nonce });
+  h.lookup.placed(b, '202', 'ref');
+  h.f.advance(SENT_LOOKUP.waitMs);
+  await h.count(2);
+  assert.deepEqual(h.seen('sent_lookup_post').map(row => [row!.kind, row!.nonce, row!.reason]), [['reply_first', 'different', 'two_messages']]);
+});
+
+test('첫 시도부터 한 시간이 되기 직전에 다시 보낸 글은 응답을 기다리는 사이 한 시간이 지나도 받은 이벤트를 잃지 않는다', async () => {
+  const h = await setup();
+  const a = { ref: { table: 'outbox', id: 'a' }, kind: 'outbox_plain', nonce: 'a'.repeat(24), channel: 'fixture-a' } as const;
+  h.lookup.begin(a.nonce);
+  h.f.advance(SENT_LOOKUP.keepMs - 1_000);
+  h.lookup.begin(a.nonce);
+  h.lookup.seen({ id: '201', channel: a.channel, nonce: a.nonce });
+  h.f.advance(1_000);
+  await h.lookup.step();
+  h.lookup.placed(a, '202', 'response');
+  h.lookup.seen({ id: '202', channel: a.channel, nonce: a.nonce });
+  h.f.advance(SENT_LOOKUP.waitMs);
+  await h.count(2);
+  assert.deepEqual(h.seen('sent_lookup_post').map(row => [row!.kind, row!.nonce, row!.reason]), [['outbox_plain', 'different', 'two_messages']]);
+});
+
 // ---- nonce가 온 글을 작성자로도 찾기
 
 test('nonce가 온 글의 작성자 찾기는 결과만 적는다: 무엇이 나와도 한 번만 찾고, 글의 상태와 보낸 수는 그대로다', async () => {
