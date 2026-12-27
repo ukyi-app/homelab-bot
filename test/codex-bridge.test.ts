@@ -1,4 +1,4 @@
-import { after, afterEach, before, beforeEach, test } from 'node:test';
+import { after, afterEach, before, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import fsPromises, { chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -793,8 +793,9 @@ test('SEC-02 소멸 확인: 환경을 못 읽은 프로세스는 다시 훑어, 
   }
 });
 // EMFILE·EPERM처럼 파일로 만들 수 없는 오류를 낸다. 가짜 /proc 아래 경로에만 답하고 나머지는 진짜 함수로 넘긴다.
-// 이름마다 읽을 때마다 다음 답을 주고, 마지막 답은 되풀이한다. 문자열은 내용, 숫자는 디렉터리 소유자, { code }는 오류다.
-type ProcAnswer = string | number | { code: string };
+// 이름마다 읽을 때마다 다음 답을 주고, 마지막 답은 되풀이한다. 문자열은 내용, 숫자는 디렉터리 소유자, { code }는 오류, 함수는 읽힌 PID마다 다른 답이다.
+type ProcReply = string | number | { code: string };
+type ProcAnswer = ProcReply | ((pid: number) => ProcReply);
 async function withProc(pid: () => number, answers: Record<string, ProcAnswer[]>, run: (proc: string) => Promise<void>): Promise<void> {
   const proc = '/fixture-proc';
   const real = { readFile: fsPromises.readFile, readdir: fsPromises.readdir, stat: fsPromises.stat };
@@ -803,21 +804,22 @@ async function withProc(pid: () => number, answers: Record<string, ProcAnswer[]>
     const original = real[name] as (...args: unknown[]) => Promise<unknown>;
     Object.assign(fsPromises, { [name]: async (...args: unknown[]) => String(args[0]).startsWith(proc) ? answer(String(args[0])) : original(...args) });
   };
-  const next = (leaf: string) => {
+  const next = (path: string, leaf = path.slice(path.lastIndexOf('/') + 1)) => {
     const list = answers[leaf] ?? [{ code: 'ENOENT' }];
     const at = reads.get(leaf) ?? 0;
     reads.set(leaf, at + 1);
-    const answer = list[Math.min(at, list.length - 1)]!;
+    const listed = list[Math.min(at, list.length - 1)]!;
+    const answer = typeof listed === 'function' ? listed(Number(path.split('/')[2])) : listed;
     if (typeof answer === 'object') throw Object.assign(new Error(answer.code), { code: answer.code });
     return answer;
   };
-  fake('readFile', path => next(path.slice(path.lastIndexOf('/') + 1)));
+  fake('readFile', path => next(path));
   fake('readdir', () => [String(pid())]);
-  fake('stat', () => ({ uid: next('dir') }));
+  fake('stat', path => ({ uid: next(path, 'dir') }));
   syncBuiltinESMExports();
   try { await run(proc); } finally { Object.assign(fsPromises, real); syncBuiltinESMExports(); }
 }
-const procStat = (pid: number) => `${pid} (x) R 1 ${pid} ${'0 '.repeat(16)}100`;
+const procStat = (pid: number, start = 100) => `${pid} (x) R 1 ${pid} ${'0 '.repeat(16)}${start}`;
 test('SEC-02 소멸 확인: 사라졌다는 오류만 없는 것으로 세고, 그 밖의 읽기 실패는 확인 불가로 남긴다', async () => {
   const pid = 4194305;
   const me = process.getuid!();
@@ -843,18 +845,38 @@ test('SEC-02 소멸 확인: 사라졌다는 오류만 없는 것으로 세고, �
     });
   }
 });
-test('SEC-02 소멸 확인: 띄운 직후 시작 시각을 못 읽었어도 살아 있는 그룹을 재사용된 번호로 보지 않는다', async () => {
+// 첫 stat만 EMFILE이던 자식이 끝나고 거둬진 뒤, /proc에 left 하나만 있을 때 멈추고 센다. 진짜 신호는 보내지 않고 적기만 한다.
+async function stopAfterUnreadStart(t: TestContext, left: (childPid: number) => { pid: number; start: number; environ: ProcAnswer }) {
   const job = randomUUID();
-  let pid = 0;
-  const stat: ProcAnswer[] = [{ code: 'EMFILE' }];
-  await withProc(() => pid, { stat, environ: [''], uptime: ['5.00 1.00'] }, async proc => {
-    const launcher = new ProcessGroupLauncher(['/bin/sh', '-c', 'echo $$'], { proc });
-    await launcher.run({ job, args: [], cwd: '/', env: {}, stdin: '', limits: { lineBytes: 100, outputBytes: 100 } },
-      new AbortController().signal, line => { pid = Number(line); });
-    assert.ok(pid > 0);
-    stat.push(procStat(pid));
-    assert.equal(await launcher.survivors(job), 1);
-  });
+  const signals: string[] = [];
+  let listed = 0;
+  let survivors: number | null = null;
+  const answers: Record<string, ProcAnswer[]> = {
+    stat: [{ code: 'EMFILE' }, pid => procStat(pid, 490)], environ: [`${TASK_MARKER}=${job}\0`],
+    status: [`Uid:\t${process.getuid!()}\n`], uptime: ['5.00 1.00'],
+  };
+  const kill = t.mock.method(process, 'kill', (pid: number, signal?: string | number) => { if (signal !== 0) signals.push(`${pid}/${signal}`); return true; });
+  try {
+    await withProc(() => listed, answers, async proc => {
+      const launcher = new ProcessGroupLauncher(['/bin/sh', '-c', 'echo $$'], { proc, graceMs: 0 });
+      await launcher.run({ job, args: [], cwd: '/', env: {}, stdin: '', limits: { lineBytes: 100, outputBytes: 100 } },
+        new AbortController().signal, line => { listed = Number(line); });
+      assert.ok(listed > 0);
+      const other = left(listed);
+      listed = other.pid;
+      Object.assign(answers, { stat: [(pid: number) => pid === other.pid ? procStat(pid, other.start) : { code: 'ENOENT' }], environ: [other.environ] });
+      await launcher.terminate(job);
+      survivors = await launcher.survivors(job);
+    });
+  } finally { kill.mock.restore(); }
+  return { signals, survivors };
+}
+test('SEC-02 소멸 확인: 첫 stat을 못 읽은 작업이 끝난 뒤 같은 번호로 생긴 남의 그룹에는 신호를 보내지 않고 세지 않는다', async t => {
+  assert.deepEqual(await stopAfterUnreadStart(t, pid => ({ pid, start: 90000, environ: `${TASK_MARKER}=unrelated\0` })), { signals: [], survivors: 0 });
+});
+test('SEC-02 소멸 확인: 첫 stat을 못 읽었어도 작업 전부터 있던 같은 UID 프로세스의 환경을 못 읽는 것으로 확인 불가가 되지 않는다', async t => {
+  const { signals, survivors } = await stopAfterUnreadStart(t, () => ({ pid: 22, start: 40, environ: { code: 'EACCES' } }));
+  assert.deepEqual({ toOlder: signals.filter(sent => /^-?22\//.test(sent)), survivors }, { toOlder: [], survivors: 0 });
 });
 // 옛 Codex 경로(ProcessGroupLauncher 기본값)의 한계만 기록한다. 비신뢰 코드가 도는 작업 레인은 이 방식을 쓰지 않고,
 // 같은 자식이 끝나는 회귀는 test/task-process-containment.test.ts의 envclear 사례다.

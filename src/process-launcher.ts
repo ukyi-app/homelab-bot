@@ -93,9 +93,7 @@ export class ProcessGroupLauncher implements ProcessLauncher {
     child.stdin.end(spec.stdin);
     if (signal.aborted) abort();
     const stat = await this.stat(child.pid);
-    // 살아 있는데 못 읽은 것이면 PENDING으로 둔다. 지금 시각을 적으면 나중에 읽힌 리더의 시작 시각과 어긋나 자기 그룹을 재사용된 번호로 본다.
-    if (typeof stat === 'object') record.since = stat.start;
-    else if (stat === 'gone') record.since = await this.uptimeTicks();
+    record.since = typeof stat === 'object' ? stat.start : await this.uptimeTicks();
     try {
       const exit = await exited;
       // 배경 자식이 stdout을 물고 있으면 end가 오지 않는다. 종료 뒤에는 잠깐만 기다린다.
