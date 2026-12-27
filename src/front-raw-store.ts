@@ -427,9 +427,14 @@ export class FrontRawStore {
   // 이미 있던 하한·믿은 시각보다 이르면 clock_regressed다. 끝 표본은 다음 연산의 후퇴 판정에 남는다. 파일이 있고 끝에 만료면
   // 그 시각을 두 하한에 남기고 null이다. 하나라도 남기지 못하면 실패를 던진다(가림은 그대로다).
   read(ref: string, at?: number): Promise<FrontRawRecord | null> {
-    return this.track(() => this.readOnce(ref, at));
+    return this.track(() => this.lookOnce(ref, at, (dir, id, real) => this.readFile(dir, id, real)));
   }
-  private async readOnce(ref: string, at?: number): Promise<FrontRawRecord | null> {
+  // 원문이 주 폴더에 남아 있고 만료 전인가. 가림·시계·하한은 read와 같게 본다. expiresAt은 그 원문을 넣을 때 돌려준 기한이다.
+  // 파일을 열지 않는다: 본문 읽기가 멎으면 같은 줄의 뒤 쓰기가 모두 기다린다. 그래서 머리나 본문이 깨졌는지는 알려 주지 않는다.
+  held(ref: string, expiresAt: number): Promise<boolean> {
+    return this.track(async () => await this.lookOnce(ref, undefined, (dir, id, real) => this.statFile(dir, id, real, expiresAt)) !== null);
+  }
+  private async lookOnce<T extends { expiresAt: number }>(ref: string, at: number | undefined, look: (dir: OpenDir, id: string, real: number) => Promise<T | null>): Promise<T | null> {
     const opened: OpenDir[] = [];
     try {
       const id = this.idOf(ref);
@@ -444,7 +449,7 @@ export class FrontRawStore {
       const limit = at ?? real;
       await this.openPair(real, opened);
       const floor = await this.raiseFloors(opened, real);
-      const found = await this.readFile(opened[0]!, id, real);
+      const found = await look(opened[0]!, id, real);
       const closed = await closeDirs(opened);
       if (closed) throw this.ioError(closed.error, 'read', closed.role);
       // 끝 시계가 이보다 이르면 되감긴 것이다: 연산 전에 믿은 시각, 이미 있던 하한, 시작 때 실제로 본 시계.
@@ -1031,6 +1036,18 @@ export class FrontRawStore {
     if (!head || !bytes || head.id !== id || bytes.length !== head.size || digestOf(bytes) !== head.sha256) throw new FrontRawError('corrupt', 'read', dir.role);
     if (head.receivedAt > real) throw new FrontRawError('clock_regressed', 'clock', dir.role);
     return { bytes, digest: head.sha256, receivedAt: head.receivedAt, expiresAt: head.expiresAt };
+  }
+  // readFile에서 파일을 여는 일만 뺀 것. 받은 때는 기한에서 거꾸로 센다.
+  private async statFile(dir: OpenDir, id: string, real: number, expiresAt: number): Promise<{ expiresAt: number } | null> {
+    let stat: BigIntStats;
+    try { stat = await this.io.lstat(join(dir.path, id)); } catch (error) {
+      if (errnoCode(error) === 'ENOENT') return null;
+      throw this.asError(error, 'read', dir.role);
+    }
+    if (this.check(stat, 'file', dir.role).dev !== dir.stat.dev) throw new FrontRawError('replaced', 'read', dir.role);
+    await this.confirm(dir, 'read');
+    if (expiresAt - FRONT_RAW_RETENTION_MS > real) throw new FrontRawError('clock_regressed', 'clock', dir.role);
+    return { expiresAt };
   }
   private async writeOne(dir: OpenDir, id: string, content: Buffer, created: Created[]): Promise<void> {
     const tempName = `.${id}.tmp`;

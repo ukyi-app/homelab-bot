@@ -18,7 +18,7 @@ import type { Database } from './database.js';
 import type { Log } from './log.js';
 
 // 보관소에서 접수대가 쓰는 면. 시험이 장애를 주입할 때만 바꾼다.
-export type FrontRawPort = Pick<FrontRawStore, 'put' | 'read' | 'forget' | 'purgeExpired' | 'metrics' | 'close'>;
+export type FrontRawPort = Pick<FrontRawStore, 'put' | 'read' | 'held' | 'forget' | 'purgeExpired' | 'metrics' | 'close'>;
 // 링크에서 접수대가 쓰는 면.
 export interface DeskLink {
   // 지금 연결이 인사를 마쳤고 정책이 같은가.
@@ -44,6 +44,9 @@ export type SubmitResult = 'accepted' | 'unavailable';
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
 export type CancelResult = 'recorded' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
+
+type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
+  source?: InputSource; context?: readonly ContextSource[] };
 
 export class FrontOliveDesk {
   // 마지막 정리가 두 폴더를 끝까지 보고 남은 일 없이 끝났는가. 아니면 입력 갈래만 닫는다(정지·조회 확인은 링크가 계속한다).
@@ -86,23 +89,26 @@ export class FrontOliveDesk {
     return this.store && this.#ready ? 'open' : 'unprepared';
   }
 
-  // 원문 조회 응답기(front-source-responder.ts)가 읽을 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
+  // 원문 조회 응답기(front-source-responder.ts)와 앞말 붙이기(front-history.ts)가 볼 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
   // 같은 보관소 인스턴스라 읽기는 쓰기·정리·잊기와 한 줄로 차례로 돈다.
-  source(): Pick<FrontRawPort, 'read'> | null { return this.store && this.#ready ? this.store : null; }
+  source(): Pick<FrontRawPort, 'read' | 'held'> | null { return this.store && this.#ready ? this.store : null; }
 
   // 받은 말 하나를 감독 입력으로 배정한다. 같은 메시지가 이미 배정됐으면 그 행을 그대로 쓴다(새 원문·새 job_id 없음).
   // 새로 배정하는 것은 링크가 인사를 마쳤고 보관소가 준비됐을 때뿐이다. 원장 열림과 권한·대화 범위는 부른 쪽(말 입구)이 먼저 본다.
   // 순서: 바이트 만들기 → 보관소 put(두 디스크와 fsync까지 끝나야 참조) → 행 넣기. 행을 넣지 못했으면 방금 만든 원문을 잊는다.
+  // 앞말이 든 행을 넣지 못했으면 앞말 없이 한 번 다시 한다(#store).
   // scope는 말 입구가 권한 검사를 마친 대화 범위 그대로다(033 행에 네 칸으로 남는다).
   // source는 관리자의 말이 아닐 때만 준다(front-input-jobs.ts).
   // context는 새 말에 붙일 자료를 읽는 쪽이다(front-context.ts). 이미 배정한 메시지와 지금 받을 수 없는 메시지에는 부르지 않는다.
-  async submit(message: Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
-    source?: InputSource; context?: readonly ContextSource[] }): Promise<SubmitResult> {
+  async submit(message: DeskSubmit): Promise<SubmitResult> {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }
     if (!this.store || this.intake() !== 'open') { this.#counts.unavailable++; return 'unavailable'; }
-    const pieces = message.context?.length ? await gatherContext(message.context, this.log) : [];
+    return this.#store(this.store, message, message.context?.length ? await gatherContext(message.context, this.log) : []);
+  }
+
+  async #store(store: FrontRawPort, message: DeskSubmit, pieces: readonly ContextPiece[]): Promise<SubmitResult> {
     let bytes: Buffer;
     let kept: readonly ContextPiece[];
     try { ({ bytes, kept } = contextBytes({ request: message.request, quoted: message.quoted }, pieces, this.log, this.inputVersion)); }
@@ -116,7 +122,7 @@ export class FrontOliveDesk {
     // 때로 적는다. 실제로 받은 때는 created_at에 남으므로 입력의 차례와 나이는 received_at이 아니라 created_at으로 본다.
     const receivedAt = Math.min(arrivedAt, ...kept.flatMap(piece => piece.receivedAt ?? []));
     let stored: FrontRawStored;
-    try { stored = await this.store.put(bytes, receivedAt); }
+    try { stored = await store.put(bytes, receivedAt); }
     catch (error) {
       this.#counts.putFailed++;
       this.#counts.unavailable++;
@@ -139,6 +145,16 @@ export class FrontOliveDesk {
       // 질의가 던져도 서버에서는 커밋됐을 수 있다(커밋 응답 전에 연결이 끊김). 다시 읽어 이 참조를 쓰는 행이 없다고 확인될 때만 잊는다.
       // 다시 읽지 못하면 잊지 않는다: 행이 가리키는 원문을 지우면 그 입력은 끝까지 원문 없이 남고, 행 없는 원문은 168시간 만료에 정리된다.
       const row = await inputByMessage(this.db, message.messageId).catch(() => null);
+      if (row === undefined && kept.some(piece => piece.from?.length)) {
+        // 앞말은 덤이라 그 출처를 적지 못해도 말은 받는다. 출처 없이는 사본을 둘 수 없으므로 옮긴 말이 든 조각을 모두 뺀다. 그래서 되풀이는 한 번뿐이다.
+        // onStored를 부르지 않아 다음 말이 앞말을 잇는다.
+        this.log('front_context_skipped', { kind: 'history', reason: 'store', error: error instanceof Error ? error.name : 'unknown' });
+        try { return await this.#store(store, message, pieces.filter(piece => !piece.from?.length)); }
+        finally {
+          // 앞 문장이 확인한 뒤 늦게 커밋될 수 있어, 둘째 넣기로 이 메시지의 행이 정해진 다음에 잊는다.
+          await this.#forgetUnused(message.messageId, stored.ref);
+        }
+      }
       if (row !== null && row?.sourceRef !== stored.ref) await this.forget(stored.ref);
       throw error;
     }
@@ -148,6 +164,12 @@ export class FrontOliveDesk {
     this.#counts.accepted++;
     this.#link?.kickInputs();
     return 'accepted';
+  }
+
+  // 이 메시지의 행이 가리키지 않는 원문을 잊는다. 행을 읽지 못하면 두고, 만료에 정리가 지운다.
+  async #forgetUnused(messageId: string, ref: string): Promise<void> {
+    const row = await inputByMessage(this.db, messageId).catch(() => null);
+    if (row !== null && row?.sourceRef !== ref) await this.forget(ref);
   }
 
   // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다

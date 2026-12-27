@@ -56,7 +56,7 @@ export interface HistoryPorts {
   gate: Pick<PolicyGate, 'current'>;
   reader: Pick<DiscordProtocol, 'pickMessages'>;
   // 준비된 원문 보관소. 원문이 남아 있는지만 본다(잊은 말은 원문이 없다). 준비되지 않았으면 null이다.
-  raw: () => { read(ref: string): Promise<object | null> } | null;
+  raw: () => { held(ref: string, expiresAt: number): Promise<boolean> } | null;
   // 지금 감독 연결이 인사를 마친 때. 연결이 없으면 null이다.
   agreedSince: () => number | null;
   // 답 글 발송기가 읽은 답의 갈래.
@@ -235,12 +235,13 @@ export class FrontHistory {
       // 늦게 되살린 이벤트면 그 뒤에 온 말이 표에 있을 수 있다. 앞말이 아니다.
       if (!isId(row.message_id) || !older(row.message_id, request.id)) continue;
       // 원문이 자기 기한보다 먼저 만료된 말(앞말을 붙여 당겨진 것)은 그 사이 잊었는지 확인할 길이 없어 붙이지 않는다.
-      if (Number(row.expires_at) <= now) { dropped = true; continue; }
+      const expiresAt = Number(row.expires_at);
+      if (expiresAt <= now) { dropped = true; continue; }
       const raw = this.ports.raw();
       if (!raw) throw new HistoryUnread({ reason: 'store_not_ready' });
       signal.throwIfAborted();
       // 잊은 말은 보관소에 원문이 없다. Discord에 글이 남아 있어도 붙이지 않는다.
-      if (!await raw.read(row.source_ref)) continue;
+      if (!await raw.held(row.source_ref, expiresAt)) continue;
       said.push({ jobId: row.job_id, messageId: row.message_id, createdAt });
     }
     return { said, dropped };

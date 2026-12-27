@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import * as tls from 'node:tls';
 import { PGlite } from '@electric-sql/pglite';
 import type { Database } from '../src/database.js';
 import { migrate } from '../src/database.js';
@@ -13,7 +15,7 @@ import type { EventInput, Scope } from '../src/contracts.js';
 import { FRONT_TEXT, FrontIntake, cancelRequest } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { DeskTimers, FrontRawPort } from '../src/front-olive-desk.js';
-import { ALERT_INPUT_SEND_MS, INPUT_RETENTION_MS, cancelBody, inputBody, inputByMessage, inputScope, insertCancel, insertInput, knownExecutionGeneration, openCancels, openInputs } from '../src/front-input-jobs.js';
+import { ALERT_INPUT_SEND_MS, INPUT_RETENTION_MS, cancelBody, inputBody, inputByMessage, inputScope, insertCancel, insertInput, knownExecutionGeneration, openCancels, openInputs, settleJob } from '../src/front-input-jobs.js';
 import { LINK_ENVELOPE_TTL_MS } from '../src/front-link-jobs.js';
 import { CLOCK_SKEW_MS } from '../src/olive-control-limits.js';
 import { PolicyGate } from '../src/policy.js';
@@ -23,6 +25,8 @@ import { ALIVE_TEXT } from '../src/plain-lookup.js';
 import { FRONT_RAW_RETENTION_MS, FRONT_RAW_SEND_MARGIN_MS } from '../src/front-raw-store.js';
 import type { FrontRawPurge } from '../src/front-raw-store.js';
 import { digestOf } from '../src/olive-control-canonical.js';
+import { freshIds, seal } from '../src/olive-control.js';
+import { encodeFrame, FrameDecoder } from '../src/olive-framing.js';
 import { INPUT_SEND_MARGIN_MS, InputFollower, syncExecutionGeneration } from '../src/olive-link-input.js';
 import type { InputChannel } from '../src/olive-link-input.js';
 import { startPublisher } from '../src/main.js';
@@ -72,6 +76,7 @@ function fakeStore() {
     },
     forget: async ref => { state.forgets.push(ref); return true; },
     read: async () => null,
+    held: async () => false,
     purgeExpired: async () => { state.purges++; if (state.purge instanceof Error) throw state.purge; return state.purge; },
     metrics: () => '',
     close: async () => { state.closed++; },
@@ -776,6 +781,68 @@ test('켜짐 진입점: 반응 요청이 401을 받아도 답 발송과 수신�
   try { await waitFor(() => posts.length === 2); } finally { await live.close(); }
   assert.deepEqual(posts.sort(), ['8201', '8202'].map(id => `${FRONT_TEXT.accepted} -> ${id}`));
   assert.equal(reactions.length, 1);
+});
+
+test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말이 접수된다', async () => {
+  const { makePki, FRONT_DOOR_NS, SUPERVISOR_DNS, SUPERVISOR_NS } = await import('./olive-link-certs.js');
+  const pki = makePki();
+  const [leaf, cert] = [pki.frontDoor(), pki.supervisor()];
+  const supervisorKeys = generateKeyPairSync('ed25519');
+  const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem,
+    '/v/sign': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    '/v/sup': supervisorKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+  // 인사에만 답하는 감독. 접수대는 인사를 마친 연결이 있을 때만 새 말을 받는다.
+  const sockets: tls.TLSSocket[] = [];
+  const supervisor = tls.createServer({ cert: cert.pem, key: cert.keyPem, ca: pki.ca.pem, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3' }, socket => {
+    sockets.push(socket);
+    const decoder = new FrameDecoder();
+    socket.on('error', () => {});
+    socket.on('data', chunk => {
+      for (const envelope of decoder.push(chunk).envelopes) {
+        const { header } = envelope.value as { header: { action: string; request_id: string } };
+        if (header.action !== 'handshake') continue;
+        const frame = encodeFrame(Buffer.from(JSON.stringify(seal({ sender: 'supervisor', recipient: 'front-door', action: 'handshake_reply', ...freshIds(), issuedAt: Date.now(),
+          body: { in_reply_to: header.request_id, policy_revision: 'policy-7' } }, supervisorKeys.privateKey))));
+        assert.ok(frame.ok);
+        socket.write(frame.frame);
+      }
+    });
+  });
+  await new Promise<void>(resolve => supervisor.listen(0, '127.0.0.1', resolve));
+  const loaded = loadPublisherConfig({ ...BASE_ENV, ...ON_ENV, ...RAW_ENV, FRONT_HISTORY: 'on', OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
+  const oliveLink = { ...loaded.oliveLink!, supervisorHost: '127.0.0.1', supervisorPort: (supervisor.address() as AddressInfo).port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS };
+  const d = await db();
+  const before = Date.now() - 2 * 3_600_000;
+  await insertInput(d.db, { messageId: '8301', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: before, stopGeneration: 0 }, before);
+  await settleJob(d.db, 'front_input_jobs', (await inputByMessage(d.db, '8301'))!.jobId, 'queued', before);
+  let histories = 0;
+  const send: typeof fetch = async (url, init) => {
+    const path = String(url).replace('https://discord.com/api/v10', '');
+    if (path.startsWith('http')) throw new Error('fixture_offline');
+    if (path.includes('/messages?')) { histories++; return new Response(null, { status: 401 }); }
+    if (init!.method === 'GET') return Response.json({ id: path.split('/').at(-1), type: 0, guild_id: 'fixture-guild' });
+    return init!.method === 'POST' ? Response.json({ id: '900000000000000009' }) : new Response(null, { status: 204 });
+  };
+  const store = fakeStore();
+  const trace = new Trace();
+  const live = await bootLive(d.db, publisherConfig({ oliveLink, frontRaw: loaded.frontRaw, frontHistory: loaded.frontHistory }), trace, { discord: undefined, send,
+    frontRaw: { open: () => ({ ...store.port, held: async () => true }) }, oliveLink: { readFile: path => files[path]! } });
+  // 봇 ID가 snowflake여야 멘션으로 부른 말로 알아본다. READY 전에 정한다.
+  live.gw.options.userId = BOT;
+  try {
+    await waitFor(async () => /homelab_bot_front_input_ready 1\n[\s\S]*homelab_bot_olive_link_agreed 1\n|homelab_bot_olive_link_agreed 1\n[\s\S]*homelab_bot_front_input_ready 1\n/
+      .test(await (await fetch(`http://127.0.0.1:${live.publisher.ports.app}/metrics`)).text()) && live.gw.identifies.length > 0, 10_000);
+    for (const [index, id] of ['8302', '8303'].entries()) {
+      live.gw.dispatch(live.gw.latest, index + 2, 'MESSAGE_CREATE', { id, type: 0, guild_id: 'fixture-guild', channel_id: chat.channel, author: { id: OWNER }, content: `<@${BOT}> 부탁 ${id}`, mentions: [{ id: BOT }] });
+      await waitFor(async () => await inputByMessage(d.db, id) !== undefined);
+    }
+  } finally {
+    await live.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => supervisor.close(() => resolve()));
+  }
+  assert.equal(histories, 1);
+  assert.deepEqual(store.state.puts.map(bytes => (JSON.parse(bytes.toString('utf8')) as { quoted: string[] }).quoted.length), [1, 1]);
 });
 
 test('꺼짐 말 입구: 접수대가 없으면 "아니"와 새 부탁 모두 지금의 고정 안내이고 outbox 행이 바이트까지 같다(시각·ID 고정)', async () => {

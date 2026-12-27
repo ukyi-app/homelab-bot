@@ -387,6 +387,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now);
   // 보낸 글을 ref 줄 없이 찾는 조회만의 전송. 나누는 까닭은 반응과 같다. 429의 멈춤은 store에 적어 함께 쓴다.
   const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
+  // 앞말 조회만의 전송. 나누는 까닭은 반응과 같다. 전체 429는 store에 적어 함께 쓴다.
+  const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
@@ -666,7 +668,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         // 답 봉인은 스위치와 무관하다. 켰다가 끈 뒤에도 남은 CHANGE 질문의 답이 events로 들어가면 대화 모델에 샌다.
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
-        const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: protocol, raw: () => desk.source(),
+        const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: new DiscordProtocol(historyApi!, ready.userId, now), raw: () => desk.source(),
           agreedSince: () => oliveLink.agreedSince(), kinds: replyKinds, limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,

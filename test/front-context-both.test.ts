@@ -92,6 +92,7 @@ async function open(start: string, on: { alert?: boolean; history?: boolean } = 
       return { ref, digest: createHash('sha256').update(bytes).digest('hex'), expiresAt: receivedAt + 168 * HOUR };
     },
     read: async ref => { const bytes = raw.get(ref); return bytes ? { bytes, digest: '', receivedAt: 0, expiresAt: 0 } : null; },
+    held: async ref => raw.has(ref),
     forget: async ref => raw.delete(ref), metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };

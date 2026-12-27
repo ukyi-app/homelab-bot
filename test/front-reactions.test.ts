@@ -90,7 +90,7 @@ async function setup() {
   const logs: { event: string; fields: unknown }[] = [];
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   const raw: FrontRawPort = { put: async (bytes, receivedAt) => ({ ref: `front-raw/${randomUUID()}`, digest: sha256(Buffer.from(bytes)), expiresAt: receivedAt + 168 * 3_600_000 }),
-    forget: async () => true, read: async () => null, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }), metrics: () => '', close: async () => {} };
+    forget: async () => true, read: async () => null, held: async () => false, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }), metrics: () => '', close: async () => {} };
   const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 0, clearInterval: () => {} });
   const kicks: number[] = [];
   desk.attach({ agreed: () => true, kickInputs: () => { kicks.push(f.now()); } });
@@ -996,7 +996,7 @@ test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, �
   const kindOf = async (message: string) => h.kinds.of((await h.db.query<{ job_id: string }>('SELECT o.job_id FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id'
     + ' WHERE i.message_id = $1', [message])).rows[0]!.job_id);
   const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
-  for (const [text, kind] of [[failed, 'failed'], ['배포는 끝났어요.', 'answer'], ['담당자는 someone@example.com 이에요', 'answer']] as const) {
+  for (const [text, kind] of [[failed, 'failed'], ['배포는 끝났어요.', 'answer'], [START, 'start'], ['담당자는 someone@example.com 이에요', 'answer']] as const) {
     const id = await h.ask();
     await h.offer(id, text);
     assert.equal(await kindOf(id), undefined, text);
@@ -1006,6 +1006,8 @@ test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, �
     // 공개 검사에 막힌 답은 나가지 않지만 읽은 답이다.
     assert.equal(posted, text.includes('@') ? 'none' : kind, text);
     h.api.before = () => {};
+    // 시작 글만 온 부탁은 뒤의 답을 기다리는 동안 반응 행이 남는다.
+    if (kind === 'start') h.f.advance(FOLLOW_UP_MS);
     await h.settleAll();
     assert.deepEqual(await h.rows(), [], text);
     assert.equal(await kindOf(id), kind, text);

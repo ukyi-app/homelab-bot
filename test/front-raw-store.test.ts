@@ -100,7 +100,7 @@ function store(dirs: Dirs, options: { io?: FrontRawIo; clock?: { now: number }; 
     sameDevice: options.device === 'default' ? undefined : sameInode, log: (event, detail) => { options.logs?.push({ event, detail }); } });
   live.set(dirs, opened);
   if (before) {
-    for (const name of ['put', 'read', 'forget', 'purgeExpired'] as const) {
+    for (const name of ['put', 'read', 'held', 'forget', 'purgeExpired'] as const) {
       const run = (opened[name] as (...args: unknown[]) => Promise<unknown>).bind(opened);
       Object.defineProperty(opened, name, { value: (...args: unknown[]) => before.then(() => run(...args)) });
     }
@@ -310,6 +310,31 @@ test('만료: 만료 정각부터 읽기가 가린다(파일이 남아 있어도
     await rejects(raw.put(BYTES, clock.now + 1), { reason: 'invalid_time' });
     await rejects(raw.put(Buffer.alloc(65_537, 0x61), clock.now), { reason: 'too_large' });
     await rejects(raw.read('front-raw/not-a-uuid'), { reason: 'invalid_ref' });
+  });
+});
+
+test('남아 있는지 보기: 원문 파일을 열지 않고, 만료·잊기·시계 후퇴·바뀐 파일은 읽기와 같이 가른다', async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const ops: string[] = [];
+    const raw = store(dirs, { clock, io: tracing(dirs, ops) });
+    const [a, b, c] = [await raw.put(BYTES, T0), await raw.put(BYTES, T0), await raw.put(BYTES, T0)];
+    ops.length = 0;
+    assert.equal(await raw.held(a.ref, a.expiresAt), true);
+    assert.ok(ops.includes('lstat:primary:file'));
+    assert.equal(ops.includes('open:primary:file'), false);
+    assert.equal(await raw.forget(a.ref), true);
+    assert.equal(await raw.held(a.ref, a.expiresAt), false);
+    await chmod(join(dirs.dir, c.ref.slice(10)), 0o644);
+    await rejects(raw.held(c.ref, c.expiresAt), { reason: 'permissions_too_open' });
+    await rejects(raw.held('front-raw/not-a-uuid', b.expiresAt), { reason: 'invalid_ref' });
+    // 받은 때보다 이른 시계.
+    await rejects(raw.held(b.ref, b.expiresAt + 1), { reason: 'clock_regressed' });
+    clock.now = b.expiresAt;
+    assert.equal(await raw.held(b.ref, b.expiresAt), false);
+    assert.deepEqual([await floorOf(dirs.dir), await floorOf(dirs.copyDir)], [b.expiresAt, b.expiresAt]);
+    clock.now = b.expiresAt - 1;
+    await rejects(store(dirs, { clock }).held(b.ref, b.expiresAt), { reason: 'clock_regressed' });
   });
 });
 
