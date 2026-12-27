@@ -1600,6 +1600,8 @@ test('정적: 발송 루프와 정리 박자는 링크를 켰을 때만 만들�
   assert.equal(main.match(/new FrontReplySender\(/g)?.length, 1);
   const block = main.slice(main.indexOf('  if (oliveLink) {'));
   assert.match(block, /^ {2}if \(oliveLink\) \{\s*\n {4}const replies = new FrontReplySender\(/);
+  // 빠지면 발송함 글에서만 ref가 없어지고 답에는 남는다.
+  assert.match(block, /new FrontReplySender\(\{[^;]*withoutRef: config\.frontPostWithoutRef,/);
   // 상한 거절의 안내는 장부를 만드는 자리에서 잇는다. 빠지면 거절만 남고 관리자에게는 아무것도 가지 않는다.
   assert.match(main, /new FrontReplies\(\{[^;]*noticeLimit: \(tx, job\) => noticeRefusal\(tx, store, job, 'open_limit'\) \}\)/);
   assert.match(block, /loop\('front_reply_send', \(\) => replies\.step\(\), false\);/);
