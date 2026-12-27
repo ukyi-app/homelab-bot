@@ -1430,6 +1430,32 @@ set = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "<작업 HOME>", LANG = "C
 - **막지 못하는 것:** 이미 발송함에 든 고정 안내와 접수 글, 이미 시작한 PR 요청은 취소와 똑같이 그대로 나간다. 관리자가 `>` 로 직접 옮긴 인용은 출처 기록이 없어 사본으로 찾지 못한다.
 - **앞 이미지로 되돌리면** 앞 봇은 뜨지만 이 표를 모른다. 잊은 말의 답과 원문 조각이 다시 나갈 수 있고, 감독에 싣지 못한 행은 다시 올릴 때까지 남는다.
 
+### 기다리던 경보 진단을 버리는 때
+
+자동 진단(`ALERT_THREADS=diagnose`)의 입력은 감독이 받은 뒤 대기열에서 오래 기다릴 수 있다(모델 계정이 모두 막힌 때 등). 감독이 그 원문을 물을 때(`source_fetch`) 봇이 아직 진단할 때인지 보고, 아니면 버린다. 판정과 표시는 `src/alert-diagnosis.ts` 의 `waitedAlerts`, 부르는 곳은 `src/front-source-responder.ts` 하나다.
+
+- **원문을 한 번이라도 내준 진단은 다시 판정하지 않는다.** 취소는 도는 진단도 끊는데, 봇은 원문을 내준 뒤에 진단이 시작했는지 모른다. 재연결이나 늦은 영수증으로 감독이 다시 물으면 원문을 그대로 준다.
+
+- **버리는 조건:** 둘 중 하나다.
+  - 경보가 처음 울린 때(`alert_diagnoses.started_at`, 봇이 새 울림을 받은 때)부터 `ALERT_DIAGNOSIS.waitWithinMs`(6시간)가 지났다. 정각부터 지난 것이다. 까닭은 `too_old`.
+  - 진단에 실은 경보가 하나도 울리고 있지 않다. 까닭은 `resolved`. 묶음이 울림이어도 실은 심각 경보가 모두 풀렸으면 풀린 것이다.
+- **버릴 때 적는 것:** 한 트랜잭션에서 취소 행(`front_input_cancels`)과 진단 행의 `dropped` 를 함께 적고, 감독에는 `unavailable` 로 답한 뒤 링크를 깨워 취소를 싣는다. 로그는 `alert_diagnosis_sent` 한 줄(`result: "dropped"`, `reason`, 처음 울린 때부터의 `waitedMs`)이다. 스레드에는 글을 내지 않고 하루 횟수는 돌려주지 않는다. 버린 진단은 간격과 묶음의 기준이 아니라서 같은 경보가 다시 울리면 새로 진단한다.
+- **모르면 진단한다:** 그 경보의 묶음에서 마지막 알림을 적지 못했거나(`alert_firing.notified` 가 `incidents.count` 와 다름), 행이 없거나, 판정의 질의가 실패하거나 `STALE_CHECK_MS` 를 넘기면 원문을 준다. 실패와 시한 넘김은 로그 `alert_diagnosis_check_failed` 에 남는다.
+- **내줬다는 표시:** 원문 조각을 보내기 직전에 진단 행(`alert_diagnoses`)을 `submitted` 이면서 `sending = false` 로 적는다. 접수만 된 행은 `sending` 이 참으로 남아 있어 둘이 갈린다. 표시가 DB에 있어 봇이 다시 떠도 남는다.
+  - **순서:** 판정은 그 행을 잠근 채 표시를 읽고 커밋한다. 표시가 먼저면 판정이 물러난다. 취소가 먼저면 표시가 그 커밋을 기다리고, 이어지는 마지막 확인이 취소를 읽어 원문을 주지 않는다. 그래서 판정의 커밋 결과를 몰라도 원문과 취소가 함께 나가지 않는다. 이때는 `alert_diagnosis_sent` 줄이 남지 않을 수 있다.
+  - **표시를 적지 못하면** 이번 물음에 답하지 않는다(`input_unreadable`). 감독이 다시 물으면 처음부터 본다.
+  - **이미 표시한 진단이면** 판정이 잠근 행에서 그 표시를 읽어 확인하고 다시 쓰지 않는다. 판정이 실패하거나 시한을 넘기면 확인한 것이 아니라서 표시를 쓴다.
+  - **첫 표시가 계속 실패하면**(`alert_diagnoses` 표 자체의 장애) 원문을 주지 못해, 표가 낫거나 그 입력이 취소되거나 만료될 때까지 감독의 대기열에서 뒤의 말도 밀린다.
+- **링크 깨우기:** 경보 진단의 취소를 볼 때마다 링크를 깨운다. 취소를 적은 때 커밋 결과를 몰랐으면 링크가 그 행을 놓쳤을 수 있고, 취소가 실리지 않으면 감독의 대기열이 그 입력에서 멈춘다.
+- **잠금:** 경보 수신과 같은 `alert_admission` 을 먼저 잡는다. 막 다시 울린 경보가 "얼마 전에 진단했다"로 걸러진 직후 그 앞 진단이 버려지는 일을 막는다. 판정의 시한(`STALE_CHECK_MS`)은 수신이 잠금을 기다리는 시간(`LOCK_WAIT_MS`)보다 짧다. 길면 판정이 느린 동안 온 경보 알림이 저장되지 못한다.
+- **함정, `diagnose` 를 껐다 켤 때:** `post` 인 봇은 표시를 적지 않고 원문을 내준다. `queued` 인 `alert` 입력이 끝나기 전에 다시 `diagnose` 로 올리면, 감독이 그 입력을 다시 물을 때 이미 시작한 진단을 버릴 수 있다.
+- **대가:**
+  - 올리브는 세션이 바빠도 원문을 먼저 받아 가고, 넣지 못하면 다시 묻는다. 그렇게 한 번 받아 간 진단은 그 뒤 오래 기다리거나 경보가 풀려도 한다. 6시간도 막지 않는다.
+  - 봇은 계정이 막혔는지 모른다. 원문을 처음 묻기 전에 풀린 경보는 기다린 까닭과 상관없이 버린다.
+  - 풀림 알림을 놓치면 울리는 것으로 보고 진단한다. 원문을 처음 물을 때 6시간이 지났으면 버린다.
+  - 계정이 오래 막힌 날에는 돌지 않은 진단이 하루 횟수를 다 쓸 수 있다. 관리자가 부탁한 진단은 막히지 않는다.
+- **닿지 않는 것:** 출처가 `alert` 가 아닌 입력과, 스위치가 `diagnose` 가 아닌 봇에서는 판정을 부르지 않아 질의도 늘지 않는다.
+
 ### 보낸 글을 ref 줄 없이 찾기
 
 Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_LOOKUP=on` 이면 그것으로 못 찾은 글을 다른 두 길로 찾고, 두 길이 `ref:` 와 같은 글을 짚는지 센다. 이 스위치는 글을 바꾸지 않는다. 줄을 빼는 것은 아래 "ref 줄을 달지 않기"다. 코드는 `src/sent-lookup.ts` 다. 스레드는 이름의 표식으로 찾으므로 다루지 않는다.
@@ -1586,6 +1612,12 @@ Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_L
 - 라벨은 코드의 고정 목록에서만 만든다(ID·본문 없음). 쿼리는 상수 3번이다. readiness 정의는 바꾸지 않았다(Gateway 장애에도 Ready).
 - RollingUpdate 동안 두 파드가 같은 DB 값을 낸다. 경보 룰은 `max()`로 묶는다(sum 금지). 스크레이프·룰·Telegram 경로는 플랫폼 D7 후속이다.
 - 모델 멈춤(C21, COLLEAGUE_SPEC §4.7 "운영 알림"): `homelab_bot_model_paused_jobs{kind}`(한도·인증 만료로 `waiting_user`인 작업 수, `kind`는 `rate_limit`·`auth_expired`·`billing`, 0 포함), `homelab_bot_model_pause_resets_at_seconds{kind}`(그 종류에서 가장 늦게 풀리는 시각, Unix 초, 모르면 0), `homelab_bot_model_account{account,method}`(지금 계정, 값 1. `model_accounts.current` 행의 이름과 방식(`subscription`·`api`)이고, 고른 계정이 없으면 계정 라벨 없이 `{method="none"}`. 이름이 계정 이름 규칙에 맞지 않으면 `account=""`로 비운다, C22), `homelab_bot_model_reviews_deferred`(리뷰 미루기 기한 안에 대기열에 남은 PR 리뷰 수, 기한 밖이면 0). 읽는 곳은 C19 멈춤 기록 `model_pauses`·`model_limit_state`이고 같은 쿼리에 묶여 왕복이 늘지 않는다. 멈춤 기록이 아직 없는 대기(배포 전 판, 비상 정지 중이라 예약 루프가 채우지 않은 것)는 `wait_reason`으로 종류를 정해 센다. 경보는 homelab `vmalert/rules/bot.yaml` `HomelabBotModelPaused`(Telegram만)다. 라벨·KST 표기 선택은 [DECISIONS](DECISIONS.md) "C21 운영 알림".
+- **감독 답 글(`src/front-reply-metrics.ts`):** olive 링크를 켠 봇만 낸다. 끈 봇에는 계열이 없고 답 글의 표도 읽지 않는다. 켠 봇의 수집에는 위의 쿼리에 한 번의 왕복이 더 든다.
+  - `homelab_bot_front_replies{state}`: 받았고 결과가 정해지지 않은 답의 수(DB gauge, 0 포함). 답 하나는 한 상태로만 센다. `unknown` 은 나갔는지 모르는 쪽이 있음, `sending` 은 Discord에 보내는 중인 쪽이 있음, `deferred` 는 다음 시도 시각이 앞날임, `pending` 은 지금 보낼 차례(감독에 내용을 묻는 중 포함)다. 여럿에 맞으면 이 차례로 앞의 것이다.
+  - `homelab_bot_front_reply_oldest_seconds`: 그 답 가운데 가장 먼저 받은 것의 나이(초). 없으면 0이다.
+  - `homelab_bot_front_reply_results_total{result,reason}`: 이 프로세스가 끝낸 답의 누적 수. 다시 뜨면 0부터다. `posted` 의 까닭은 `none` 하나이고, `refused` 의 까닭은 `REPLY_NOTICES`(`src/front-reply-notice.ts`)의 코드다. 그 표에 없는 낱말은 `other` 로 모은다. 받자마자 거절한 답도 센다. 앞쪽이 나간 뒤 거절된 답은 로그 `olive_reply_refused` 처럼 원래 까닭으로 센다.
+  - **배포 직전 확인:** `sum(max by (state) (homelab_bot_front_replies)) == 0` 이 값을 내야 남은 답이 없는 것이다. 빈 결과는 답이 남았거나 지표가 없다는 뜻이다. 값은 마지막 수집 때의 것이고, 올리브가 아직 만들고 있는 답은 세지 않는다.
+  - **`candidate_unavailable`:** 감독이 답의 내용을 줄 수 없다고 했다. 다시 뜬 감독이 접수를 열기 전에 물음을 받아도 이렇게 답하므로, 감독이 다시 뜬 무렵에 늘면 미뤄 둔 답을 잃었을 수 있다. 첫 조회에서 거절된 답도 포함하므로 이 수치만으로는 미룬 이력이나 원인을 확정할 수 없다. 감독이 내용을 잊었거나 보관소에서 지운 것도 같은 까닭이라 감독의 재시작 시각과 함께 본다.
 
 ### 잠금 순서 보강
 
