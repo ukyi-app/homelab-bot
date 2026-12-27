@@ -3027,5 +3027,7 @@ owner 결정(명세 질문 Q1 = C24 할 일 1a)의 구현. 결정은 [DECISIONS]
 - **겹침과 저장 실패를 고친 뒤의 실행(node 24):** `npm run check`·`npm run build`. 현관·링크·경보 경로의 시험 30개 파일 714개 실행, 통과 674·실패 1·skip 39(실제 PostgreSQL이 드는 시험 등). 실패 하나는 `front-history` 가 바뀐 반환값을 옛 값으로 단언한 것이라 고쳤고, 바뀐 시험 파일 4개를 다시 돌려 실패 0이다. 위 표의 새 시험 넷은 고치기 전 코드에서 모두 실패했다.
 - **그 변이 6개도 모두 실패로 잡힘:** 저장 실패를 바퀴 밖으로 던지기, 안내를 끝까지 고집하기, 시한을 견주지 않기, 실은 적 없을 때만 견주기, 행이 바뀌어도 쥐기, 취소가 트랜잭션 밖에서 고르기.
 - **취소의 시한을 고친 뒤의 실행(node 24):** `npm run build`. 닿는 시험 7개 파일 176개 실행, 통과 170·실패 0·skip 6(실제 PostgreSQL이 드는 시험). 변이 3개(시한을 되돌리지 않기, 잠금 시한만 남기기, 모든 트랜잭션의 문장 시한 풀기)는 모두 "취소의 트랜잭션만 …"에서 실패했다.
-- **실제 PostgreSQL이 드는 겹침 시험(`front-refused-notice-pg`)은 아직 돌리지 않았다.** `HOMELAB_TEST_PG_SOCKET` 이 있어야 돌고, CI의 시험 단계(`Dockerfile` 의 `test`)는 이 값을 주지 않아 건너뛴다. 행 잠금을 빼거나 세기를 바꾸는 변이는 연결이 하나인 PGlite로 잡을 수 없다.
+- **실제 PostgreSQL이 드는 겹침 시험(`front-refused-notice-pg`, 5개, PostgreSQL 18.6):** 혼자 10회와 다른 PostgreSQL 시험 파일 6개를 함께 돌린 부하(`--test-concurrency=4`) 10회에서 실패 0이다. 교착 판정을 200ms로 줄인 서버 기록에 교착과 잠금 시한 초과는 없고, 이 시험의 데이터베이스에는 문장 시한 초과도 없다.
+  - **흔들림과 처리:** 고치기 전에는 15회 중 6회가 떨어졌다(실패한 시험 7개). 모두 `terminating connection due to administrator command`(57P01)이고 서버의 끊김 기록과 수가 같다. `pool.end()` 직후의 `DROP DATABASE ... WITH (FORCE)` 가 닫히던 연결을 끊은 것이라, 세션이 빠질 때까지 다시 지우는 `test/drop-database.ts` 로 바꿨다. 제품 코드는 고치지 않았다.
+  - `HOMELAB_TEST_PG_SOCKET` 이 있어야 돌고, CI의 시험 단계(`Dockerfile` 의 `test`)는 이 값을 주지 않아 건너뛴다. 행 잠금을 빼거나 세기를 바꾸는 변이는 연결이 하나인 PGlite로 잡을 수 없고, 실제 PostgreSQL에서는 돌리지 않았다.
 - **못 잡는 범위:** 실제 Discord.
