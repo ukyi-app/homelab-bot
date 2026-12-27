@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Server } from 'node:http';
 import pg from 'pg';
-import { ALERT_DIAGNOSIS_TICK_MS, AlertDiagnosis } from './alert-diagnosis.js';
+import { ALERT_DIAGNOSIS_TICK_MS, AlertDiagnosis, dropStaleAlert } from './alert-diagnosis.js';
 import { alertContext } from './alert-threads.js';
 import { AlertIngress } from './alerts.js';
 import { presenceOf, showAway } from './away.js';
@@ -42,6 +42,7 @@ import { FrontPublisher } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import { FrontReviewer } from './front-review.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
+import type { InputJob } from './front-input-jobs.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
 import type { DiscordApi } from './discord-protocol.js';
@@ -263,8 +264,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   // 감독의 원문 조회에 답하는 처리기. 접수대가 있을 때만(링크를 켰을 때만) 만들고, 접수대의 보관소가 준비되지 않았으면 답하지 않는다.
-  const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log })
-    : undefined;
+  const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log,
+    ...(config.alertDiagnose ? { staleAlert: (job: InputJob) => dropStaleAlert({ db: deps.db, now, log, kick: again => oliveLink?.kickInputs(again) }, job) } : {}) }) : undefined;
   const frontReview = frontReviewPrecondition(config);
   if (config.frontReview) log('front_review_gate', frontReview.open ? { state: 'open' } : { state: 'closed', reason: frontReview.reason });
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).

@@ -1408,6 +1408,24 @@ set = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "<작업 HOME>", LANG = "C
 - **관찰:** `homelab_bot_front_ack_fallback_total{reason}`(대신한 글의 까닭)과 `homelab_bot_front_reaction_total{op,result}`, 로그 `front_ack_fallback`·`front_reaction_dropped`. `reason="forbidden"` 이 오르면 그 채널의 봇 권한을, `unauthorized` 면 봇 토큰을 본다. `ended` 는 👀를 달기 전에 끝난 부탁이다.
 - **앞 이미지로 되돌리면** 남은 👀는 아무도 지우지 않는다. 표시만 남고 접수와 답에는 영향이 없다. 다시 올리면 남은 행을 이어서 정리한다.
 
+### 기다리던 경보 진단을 버리는 때
+
+자동 진단(`ALERT_THREADS=diagnose`)의 입력은 감독이 받은 뒤 대기열에서 오래 기다릴 수 있다(모델 계정이 모두 막힌 때 등). 감독이 그 원문을 물을 때(`source_fetch`) 봇이 아직 진단할 때인지 보고, 아니면 버린다. 판정은 `src/alert-diagnosis.ts` 의 `dropStaleAlert`, 부르는 곳은 `src/front-source-responder.ts` 하나다.
+
+- **버리는 조건:** 둘 중 하나다.
+  - 경보가 처음 울린 때(`alert_diagnoses.started_at`, 봇이 새 울림을 받은 때)부터 `ALERT_DIAGNOSIS.waitWithinMs`(6시간)가 지났다. 정각부터 지난 것이다. 까닭은 `too_old`.
+  - 진단에 실은 경보가 하나도 울리고 있지 않다. 까닭은 `resolved`. 묶음이 울림이어도 실은 심각 경보가 모두 풀렸으면 풀린 것이다.
+- **버릴 때 적는 것:** 한 트랜잭션에서 취소 행(`front_input_cancels`)과 진단 행의 `dropped` 를 함께 적고, 감독에는 `unavailable` 로 답한 뒤 링크를 깨워 취소를 싣는다. 로그는 `alert_diagnosis_sent` 한 줄(`result: "dropped"`, `reason`, 처음 울린 때부터의 `waitedMs`)이다. 스레드에는 글을 내지 않고 하루 횟수는 돌려주지 않는다. 버린 진단은 간격과 묶음의 기준이 아니라서 같은 경보가 다시 울리면 새로 진단한다.
+- **모르면 진단한다:** 그 경보의 묶음에서 마지막 알림을 적지 못했거나(`alert_firing.notified` 가 `incidents.count` 와 다름), 행이 없거나, 판정의 질의가 실패하거나 `STALE_CHECK_MS` 를 넘기면 원문을 준다. 실패와 시한 넘김은 로그 `alert_diagnosis_check_failed` 에 남는다. 포기한 판정은 뒤늦게 커밋하지 못한다.
+- **예외 하나:** 취소의 커밋을 보냈는데 결과를 모르면 이번 물음에만 답하지 않는다. 원문을 준 뒤 취소가 실리면 시작한 진단이 끊긴다. 감독이 다시 물으면 적힌 취소를 읽고 가른다. 이때는 `alert_diagnosis_sent` 줄이 남지 않을 수 있고, `alert_diagnosis_check_failed` 의 `result: "unknown"` 이 남는다.
+- **잠금:** 경보 수신과 같은 `alert_admission` 을 먼저 잡는다. 막 다시 울린 경보가 "얼마 전에 진단했다"로 걸러진 직후 그 앞 진단이 버려지는 일을 막는다.
+- **함정, 전제가 깨지면 도는 진단이 끊긴다:** 취소는 도는 진단도 끊는다. 봇은 진단이 시작했는지 모르고, 감독이 원문을 묻는 순간에만 아직 시작 전임을 안다. 감독은 처리 위치 뒤의 입력을 세션에 넣기 직전에만 묻기 때문이다. 올리브가 처리 위치를 지난 입력의 원문을 다시 묻게 바뀌면(계정을 바꿔 턴을 이어 가는 기능 등) 이 규칙이 도는 진단을 끊을 수 있으니, 그 변경과 함께 다시 본다. 같은 까닭으로 봇이 박자마다 훑어 취소하지 않는다.
+- **대가:**
+  - 봇은 계정이 막혔는지 모른다. 막히지 않았는데 앞 턴이 길어 기다린 사이 풀린 경보도 버린다.
+  - 풀림 알림을 놓치면 울리는 것으로 보고 진단한다. 6시간이 마지막 막이다.
+  - 계정이 오래 막힌 날에는 돌지 않은 진단이 하루 횟수를 다 쓸 수 있다. 관리자가 부탁한 진단은 막히지 않는다.
+- **닿지 않는 것:** 출처가 `alert` 가 아닌 입력과, 스위치가 `diagnose` 가 아닌 봇에서는 판정을 부르지 않아 질의도 늘지 않는다.
+
 ### 보낸 글을 ref 줄 없이 찾기
 
 Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_LOOKUP=on` 이면 그것으로 못 찾은 글을 다른 두 길로 찾고, 두 길이 `ref:` 와 같은 글을 짚는지 센다. 모든 글에는 스위치와 상관없이 `ref:` 줄이 달린다. 코드는 `src/sent-lookup.ts` 다. 스레드는 이름의 표식으로 찾으므로 다루지 않는다.

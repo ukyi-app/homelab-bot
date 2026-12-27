@@ -1,9 +1,10 @@
 // 감독의 입력 원문 조회(source_fetch)에 답하는 현관 처리기. 링크(olive-link.ts)가 받기 줄 밖에서 부르고, 링크가 꺼졌으면 만들지 않는다.
-// 계약의 확인 순서를 따른다: 이 현관이 낸 입력 행(033) 한 건 → 감독 접수 확정 → 취소 → 권한·대화 소유자 → 정지 → 만료 → 보관소 읽기
-// → 조각 → 읽은 뒤 다시 확인 → 보내기.
+// 계약의 확인 순서를 따른다: 이 현관이 낸 입력 행(033) 한 건 → 감독 접수 확정 → 취소 → 권한·대화 소유자 → 정지 → 만료 → (경보 진단이면) 아직 진단할
+// 때인가 → 보관소 읽기 → 조각 → 읽은 뒤 다시 확인 → 보내기.
 // 답은 조각 아니면 같은 { state: 'unavailable' } 하나다. 미발행·접수 거절·취소·다른 대화·다른 참조·삭제·잊음·만료·정지를 선로에서 가르지 않는다
 // (가르면 다른 대화의 입력이 있었는지가 샌다). 근거(입력 행·정책·원장·보관소)를 읽지 못했거나 손상이 의심되면 답하지 않는다(감독에는 모름).
 // 원문 바이트·base64는 기록·지표·예외에 싣지 않는다. 기록에는 고정 사유 코드만 남긴다.
+import type { StaleAlert } from './alert-diagnosis.js';
 import { Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
 import type { Database } from './database.js';
@@ -32,6 +33,8 @@ export interface SourceResponderPorts {
   raw: () => SourceReader | null;
   now: () => number;
   log: Log;
+  // 경보 진단의 입력이 아직 진단할 때인지 보고, 아니면 취소를 적는다(alert-diagnosis.ts의 dropStaleAlert). 자동 진단을 켠 봇만 준다.
+  staleAlert?: (job: InputJob) => Promise<StaleAlert>;
 }
 // 링크가 넘기는 연결 하나의 면. closed는 그 연결이 닫혔거나 다른 연결로 바뀌었는가.
 export interface SourceChannel {
@@ -105,6 +108,12 @@ export class FrontSourceResponder {
     if (job.outcome !== 'queued') return unavailable('not_queued');
     const before = await this.#standing(job, job.expiresAt);
     if (before) return before;
+    if (job.source === 'alert' && this.ports.staleAlert) {
+      const stale = await this.ports.staleAlert(job);
+      if (stale === 'withdrawn') return unavailable('withdrawn');
+      // 취소가 적혔는지 모른 채 원문을 주면 시작한 진단이 끊길 수 있다. 감독이 다시 물을 때 취소를 읽고 가른다.
+      if (stale === 'unknown') return unanswered('input_unreadable');
+    }
     const raw = this.ports.raw();
     if (!raw) return unanswered('not_ready');
     let record: SourceRecord | null;
