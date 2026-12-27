@@ -39,6 +39,7 @@ async function setup() {
       return { ref, digest: row.digest, expiresAt: row.expiresAt };
     },
     read: async ref => files.get(ref) ?? null,
+    held: async ref => files.has(ref),
     forget: async ref => files.delete(ref), metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };

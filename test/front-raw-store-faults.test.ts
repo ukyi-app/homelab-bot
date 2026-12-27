@@ -46,9 +46,9 @@ const S0 = Date.UTC(2026, 11, 11);
 const FUTURE_MARKER_AT = '2026-12-12T00:00:00Z';
 const BYTES = Buffer.from('{"v":1,"request":"전수 주입 원문","quoted":[]}');
 const QUOTA_KINDS = new Set<CallKind>(['create', 'link', 'rename', 'write', 'sync', 'close']);
-const OPS = ['put', 'put-expired', 'read', 'read-at', 'read-early-at', 'purge', 'forget', 'close', 'reopen'] as const;
-const READS = new Set<Op>(['read', 'read-at', 'read-early-at', 'reopen']);
-const PROBED = new Set<Op>(['put', 'read', 'read-at', 'read-early-at', 'reopen', 'purge']);
+const OPS = ['put', 'put-expired', 'read', 'read-at', 'read-early-at', 'held', 'purge', 'forget', 'close', 'reopen'] as const;
+const READS = new Set<Op>(['read', 'read-at', 'read-early-at', 'held', 'reopen']);
+const PROBED = new Set<Op>(['put', 'read', 'read-at', 'read-early-at', 'held', 'reopen', 'purge']);
 const ROLES = ['primary', 'copy'] as const;
 type Op = typeof OPS[number];
 type CallKind = 'lstat' | 'open' | 'create' | 'link' | 'rename' | 'unlink' | 'readdir' | 'stat' | 'read' | 'write' | 'sync' | 'close';
@@ -271,7 +271,7 @@ const shape = (value: unknown) => value === null ? 'null' : typeof value !== 'ob
 const describe = (fault: Fault) => fault.kind === 'none' ? '장애 없음' : fault.kind === 'io' ? `호출 ${fault.k} ${fault.call} ${fault.code}` : `표본 ${fault.k} ${fault.lie} ${fault.value}`;
 
 // 장애 없는 기준 결과. 시험 자료(상태·연산·기준 실행의 표본)만으로 정한다.
-type Expected = { reason: string; value?: 'ref' | 'bytes' | 'null' | boolean };
+type Expected = { reason: string; value?: 'ref' | 'bytes' | 'held' | 'null' | boolean };
 function expected(state: State, op: Op, samples: number[]): Expected {
   const markerLate = Date.parse(state.markerAt) > state.start;
   const floorAhead = state.floors.some(floor => floor !== null && floor > state.start);
@@ -284,7 +284,7 @@ function expected(state: State, op: Op, samples: number[]): Expected {
   if (op === 'put') return { reason: 'ok', value: 'ref' };
   if (op === 'put-expired') return { reason: 'expired' };
   const visible = has && op !== 'read-at' && Math.max(...samples) < state.files[0]!;
-  return { reason: 'ok', value: visible ? 'bytes' : 'null' };
+  return { reason: 'ok', value: !visible ? 'null' : op === 'held' ? 'held' : 'bytes' };
 }
 
 // observed: 이 실행에서 실제로 일어난 주입(describe와 같은 꼴). 끝나지 못한 실행은 비어 있다.
@@ -364,6 +364,8 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
         case 'read': case 'reopen': return store.read(ref);
         case 'read-at': return store.read(ref, maskAt);
         case 'read-early-at': return store.read(ref, earlyAt);
+        // 없음은 읽기의 null과 같은 자리에서 본다.
+        case 'held': return store.held(ref, targetExpiry ?? state.start + DAY).then(held => held ? 'held' : null);
         case 'purge': return store.purgeExpired();
         case 'forget': return store.forget(ref);
         case 'close': return store.close();
@@ -437,6 +439,10 @@ async function run(state: State, op: Op, fault: Fault): Promise<Result> {
         : !BYTES.equals(outcome.value.bytes) ? '원문 바이트가 다름'
         : unusable(targetExpiry - FRONT_RAW_RETENTION_MS, targetExpiry, at);
       if (problem) bad(`I1 원문을 냄: ${problem}`);
+    }
+    if (outcome.ok && outcome.value === 'held') {
+      const problem = targetExpiry === undefined ? '없는 파일' : unusable(targetExpiry - FRONT_RAW_RETENTION_MS, targetExpiry);
+      if (problem) bad(`I1 남아 있다고 함: ${problem}`);
     }
     if (outcome.ok && op === 'put') {
       const problem = unusable(putAt, putAt + FRONT_RAW_RETENTION_MS);
