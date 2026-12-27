@@ -52,6 +52,8 @@ export const REVIEW_POSTED_KEY = `${REVIEW_SAY_KEY}posted:`;
 export const APPROVAL_CARD_KEY = 'approval-card:';
 // "잊어 줘"의 끝 알림(front-forget-intake.ts)의 키 머리. 뒤에 그 글의 ID가 붙는다.
 export const FORGET_DONE_KEY = 'front-forget-done:';
+// 이름 경보의 채널 글(alerts.ts)의 키 머리. 뒤에 그 글에서 열 스레드 행의 키가 붙는다. 게시자는 이 글에 ref 줄을 달지 않는다.
+export const ALERT_POST_KEY = 'incident-post:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
@@ -716,6 +718,8 @@ export class Store {
   }
   // dailyNotes가 거짓이면 켜진 예약의 하루 글을 고르지 않는다. 그 글을 보낼지 막을지는 예약을 켠 봇이 정한다.
   // 꺼진 예약의 사본은 고른다. 게시자가 막아 끝내지 않으면(DiscordPublisher.scheduled) 대기 행으로 남는다.
+  // 채널 글에서 여는 스레드 행은 보통 글 뒤에 집고, 자기들끼리는 다시 할 수 있는 때(미룬 적이 없으면 넣은 때)의 차례다.
+  // 여는 요청이 429를 받을 때마다 채널 전체가 쉬므로, 앞에 두면 먼저 기다리던 답이 그 행의 수만큼 휴지를 더 기다린다.
   async claimDelivery(dailyNotes = true): Promise<Delivery | undefined> {
     return this.db.transaction(async tx => {
       // 실행기는 WHERE 조건 순서를 보장하지 않아 key 비교 전에 다른 키의 boolean(scheduler 등)을 bigint로 바꾸다 22023이 난다.
@@ -733,7 +737,7 @@ export class Store {
           AND dep.state IN ('pending','sending','unknown'))
         AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM briefing_copies c JOIN schedules s ON s.id=c.schedule_id AND s.enabled
           WHERE c.message_key=o.message_key))
-        ORDER BY o.created_at,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
+        ORDER BY ${OPENS_FROM_POST},CASE WHEN ${OPENS_FROM_POST} THEN o.available_at ELSE o.created_at END,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
       if (!row) return;
       return (await tx.query<Delivery>(`UPDATE outbox SET state='sending',attempt=attempt+1,dispatch_started=false,
         lease_until=$2,lease_token=$3 WHERE id=$1 RETURNING *`, [row.id, this.now() + DEFAULTS.leaseMs, randomUUID()])).rows[0];

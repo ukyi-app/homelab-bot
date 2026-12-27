@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { PolicyGate } from './policy.js';
+import { ALERT_POST_KEY } from './store.js';
 import type { Store } from './store.js';
 import { DEFAULTS, Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
@@ -130,7 +131,7 @@ export class AlertIngress {
       // 전제: Alertmanager가 alertname과 namespace로 묶어(homelab alertmanager.yml의 group_by) 묶음이 다르면 이 줄도 다르다. 같으면 응답을 잃은 두 글을 가르지 못해
       // 기한까지 모름으로 남는다. 건수만 싣는 service 경보의 글은 묶음끼리 같을 수 있어 채널 글 없이 표식 이름의 스레드부터 연다.
       const opening = { actor: p.owner, scope, conversation: conversationId, revision: p.revision, services };
-      const after = named && `incident-post:${deliveryKey}`;
+      const after = named && ALERT_POST_KEY + deliveryKey;
       if (after) await this.store.enqueue({ ...opening, key: after,
         payload: { kind: 'message', channel: scope.channel, content: alertPostLine(named.alerts, alert.status), classification: 'safe_summary' } }, tx);
       await this.store.enqueue({ ...opening, key: deliveryKey,

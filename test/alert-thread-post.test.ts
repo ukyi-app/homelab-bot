@@ -34,6 +34,7 @@ class FakeDiscord {
   readonly creates: string[] = [];
   readonly fates: { post: Fate[]; thread: Fate[] } = { post: [], thread: [] };
   getStatus: number | undefined;
+  retryAfter = 1;
   #seq = 0n;
   constructor(private readonly now: () => number) {}
   #id(): string { return String((BigInt(this.now() - 1_420_070_400_000) << 22n) + this.#seq++); }
@@ -44,7 +45,7 @@ class FakeDiscord {
     if (fate === 403) return this.#error(403, 50013, 'Missing Permissions');
     if (fate === 404) return this.#error(404, 10003, 'Unknown Channel');
     if (fate === 500) return this.#error(500, 0, 'Internal Server Error');
-    if (fate === 429) return Response.json({ message: 'You are being rate limited.', retry_after: 1, global: false }, { status: 429 });
+    if (fate === 429) return Response.json({ message: 'You are being rate limited.', retry_after: this.retryAfter, global: false }, { status: 429 });
     return undefined;
   }
   open(from: string, name: string, owner = BOT): Thread {
@@ -56,13 +57,21 @@ class FakeDiscord {
   }
   // 글을 지워도 거기서 연 스레드는 남는다.
   remove(id: string): void { this.messages.splice(this.messages.findIndex(m => m.id === id), 1); }
+  // 스레드를 지우면 그 안의 글도 없어지고, 그 채널로 가는 요청은 404다.
+  close(id: string): void {
+    this.threads.splice(this.threads.findIndex(t => t.id === id), 1);
+    this.messages.splice(0, this.messages.length, ...this.messages.filter(m => m.channel_id !== id));
+  }
   readonly api = discordHttpApi('fixture-token', async (url, init) => {
     const target = new URL(String(url));
     const path = target.pathname.slice('/api/v10'.length);
     const [, channel, message, kind] = /^\/channels\/([^/]+)(?:\/messages\/([^/]+))?(?:\/(messages|threads))?$/.exec(path) ?? [];
+    // 가짜의 스레드 ID만 숫자다.
+    const closed = kind === 'messages' && /^\d+$/.test(channel!) && !this.threads.some(t => t.id === channel);
     if (init!.method === 'GET') {
       this.gets.push(path);
       if (this.getStatus !== undefined) return this.getStatus === 429 ? this.#refuse(429)! : this.#error(this.getStatus, 0, 'error');
+      if (closed) return this.#error(404, 10003, 'Unknown Channel');
       if (channel && !message && !kind) {
         const found = channel === NOTIFY ? { id: NOTIFY, type: 0, guild_id: GUILD, parent_id: null } : this.threads.find(t => t.id === channel);
         return found ? Response.json(found) : this.#error(404, 10003, 'Unknown Channel');
@@ -85,6 +94,7 @@ class FakeDiscord {
     }
     const body = init!.body as string;
     if (init!.method === 'POST' && kind === 'messages') {
+      if (closed) return this.#error(404, 10003, 'Unknown Channel');
       const fate = this.fates.post.shift();
       const refused = this.#refuse(fate);
       if (refused) return refused;
@@ -133,10 +143,11 @@ async function setup(withoutRef = false, named = true) {
   const discord = new FakeDiscord(f.now);
   const log = () => {};
   const ingress = new AlertIngress(f.store, f.gate, named, log);
+  // main.ts와 같은 조립이다: 경보 스레드를 켜면 찾기를 늘 주고, 다른 글에도 쓸지는 ref를 끈 때만 참이다.
   const boot = (off: boolean) => {
     const protocol = new DiscordProtocol(discord.api, BOT, f.now);
-    const lookup = off ? new SentLookup({ db, discord: () => protocol, store: f.store, online: () => true, now: f.now, log }) : undefined;
-    return { lookup, publisher: new DiscordPublisher(f.store, f.gate, protocol, log, true, false, lookup, off) };
+    const lookup = off || named ? new SentLookup({ db, discord: () => protocol, store: f.store, online: () => true, now: f.now, log }) : undefined;
+    return { lookup, publisher: new DiscordPublisher(f.store, f.gate, protocol, log, true, false, lookup, off, off) };
   };
   let bot = boot(withoutRef);
   const h = {
@@ -180,7 +191,9 @@ for (const off of [false, true]) test('보이는 글(' + (off ? 'ref 끔' : 'ref
   assert.deepEqual(h.discord.rooms()[1], ['AdGuardDown, 심각, dns', 'AdGuardDown 경보가 울렸어요. (심각, 네임스페이스 dns)\nOOMKilled 경보가 울렸어요. (경고, 네임스페이스 app)\nTargetDown 경보가 울렸어요. (경고)']);
   assert.equal(h.discord.bodies.length, 6);
   for (const body of h.discord.bodies) assert.doesNotMatch(body, /secret|원문|example|homelab-/);
-  for (const message of h.discord.messages.filter(m => m.type === 0)) assert.equal(/\n-# ref:[0-9a-f]{24}$/.test(message.content), !off);
+  // 채널 글에는 설정과 상관없이 네 항목만 있다. 스레드 안의 글은 설정을 따른다.
+  assert.deepEqual(h.discord.messages.filter(m => m.channel_id === NOTIFY).map(m => m.content), [FIRED, 'AdGuardDown 경보가 울렸어요. (심각, 네임스페이스 dns) 외 2건']);
+  for (const message of h.discord.messages.filter(m => m.type === 0 && m.channel_id !== NOTIFY)) assert.equal(/\n-# ref:[0-9a-f]{24}$/.test(message.content), !off);
 });
 
 test('service 라벨로 고른 경보는 채널 글 없이 표식 이름의 스레드부터 연다', async () => {
@@ -245,6 +258,21 @@ for (const off of [false, true]) {
   });
 }
 
+test('ref를 켠 봇: 응답을 잃은 채널 글은 돌아온 nonce로 바로 확정하고, 다른 글은 새 찾기를 쓰지 않고 ref로만 찾는다', async () => {
+  const h = await setup();
+  h.discord.fates.post.push('lost', 'ok', 'lost');
+  await h.receive();
+  const [post] = h.discord.messages;
+  h.lookup().seen({ id: post!.id, channel: NOTIFY, nonce: post!.nonce });
+  await h.later(1);
+  assert.deepEqual([h.discord.posts(), h.discord.rooms(), h.discord.gets], [[FIRED], ONE, []]);
+  await ask(h, '123');
+  await h.publish();
+  assert.deepEqual((await h.db.query("SELECT state, shown_digest FROM outbox WHERE idempotency_key='front:123'")).rows, [{ state: 'unknown', shown_digest: null }]);
+  await h.later(1);
+  assert.deepEqual((await h.db.query("SELECT state FROM outbox WHERE idempotency_key='front:123'")).rows, [{ state: 'sent' }]);
+});
+
 test('채널 글의 ID를 적고 보내기 전에 죽으면, 다시 뜬 봇이 같은 글에서 연다', async () => {
   const h = await setup();
   await h.ingress.receive(group());
@@ -298,6 +326,34 @@ for (const status of [403, 429, 500]) for (const removed of [false, true]) test(
   assert.deepEqual([h.discord.posts(), h.discord.rooms()], [removed ? [] : [FIRED], [['사람이 연 스레드', FIRED]]]);
 });
 
+for (const [label, first, read, rooms, states] of [
+  ['앞 요청이 스레드를 열었으면 그 스레드를 쓴다', 'lost', undefined, ONE, 'thread:sent'],
+  ['읽지 못하면 닫지 않는다', 'lost', 403, [[NAME]], 'thread:pending'],
+  ['읽어서 없으면 닫는다', 'never', undefined, [], 'thread:blocked'],
+] as [string, Fate, number | undefined, string[][], string][]) test('만들기의 응답을 잃은 뒤 다시 연 요청이 403이면 있는지 읽는다: ' + label, async () => {
+  const h = await setup();
+  h.discord.fates.thread.push(first, 403);
+  await h.receive();
+  h.discord.getStatus = read;
+  h.f.advance(MINUTE);
+  await h.publish();
+  assert.deepEqual([h.discord.rooms(), (await h.states())[1]], [rooms, states]);
+  h.discord.getStatus = undefined;
+  h.f.advance(MINUTE);
+  await h.receive();
+  await h.receive({ status: 'resolved' });
+  // 앞 요청이 연 스레드가 없던 때만 글이 하나 더 있다.
+  assert.deepEqual([h.discord.posts().length, h.discord.rooms().map(room => room.at(-1))], [first === 'lost' ? 1 : 2, [RESOLVED]]);
+});
+
+test('첫 만들기가 403이면 생긴 스레드가 없으므로 읽지 않고 닫는다', async () => {
+  const h = await setup();
+  h.discord.fates.thread.push(403);
+  h.discord.getStatus = 403;
+  await h.receive();
+  assert.deepEqual([await h.states(), h.discord.gets], [['message:sent', 'thread:blocked'], []]);
+});
+
 test('스레드를 열기 전에 채널 글을 지우면(404) 닫고, 다음 알림이 글과 스레드를 새로 연다', async () => {
   const h = await setup();
   await h.ingress.receive(group());
@@ -348,6 +404,49 @@ test('만들기가 거듭 429를 받아도 제한이 풀릴 때마다 뒤에 온
   h.f.advance(1000);
   await h.step();
   assert.deepEqual(h.discord.posts(), [FIRED, 'KubePodNotReady 경보가 울렸어요. (경고, 네임스페이스 b)']);
+});
+
+// 같은 채널에서 부탁한 말의 접수 글(front-intake.ts가 넣는 꼴).
+const ask = (h: Awaited<ReturnType<typeof setup>>, id: string) => h.f.store.enqueue({ key: 'front:' + id, actor: h.f.policy.owner, revision: h.f.policy.revision,
+  scope: { kind: 'channel', guild: GUILD, channel: NOTIFY, parent: null }, payload: { kind: 'message', channel: NOTIFY, content: '답 ' + id, classification: 'safe_summary', replyTo: id } });
+
+test('두 경보의 스레드 만들기가 번갈아 1분짜리 429를 받아도, 그사이 온 같은 채널의 답은 첫 휴지가 끝나면 나간다', async () => {
+  const h = await setup();
+  h.discord.retryAfter = 60;
+  h.discord.fates.thread.push('lost', ...Array<Fate>(8).fill(429));
+  await h.ingress.receive(group({ key: 'a', namespace: 'a' }));
+  h.f.advance(1);
+  await h.ingress.receive(group({ key: 'b', namespace: 'b' }));
+  await h.publish();
+  h.f.advance(1);
+  await ask(h, '123');
+  await h.publish();
+  assert.ok(!h.discord.posts().includes('답 123'));
+  h.f.advance(MINUTE);
+  await h.publish();
+  assert.ok(h.discord.posts().includes('답 123'));
+  // 미룬 스레드도 끝내 열린다.
+  await h.later(20);
+  assert.deepEqual([h.discord.posts().length, h.discord.rooms().map(room => room.length)], [3, [2, 2]]);
+});
+
+test('여는 때가 지난 스레드 행이 여럿 밀려 있어도 뒤에 온 답은 휴지 한 번만 기다린다', async () => {
+  const h = await setup();
+  h.discord.retryAfter = 60;
+  h.discord.fates.thread.push(...Array<Fate>(12).fill(429));
+  for (const key of ['a', 'b', 'c', 'd']) { await h.ingress.receive(group({ key, namespace: key })); h.f.advance(1); }
+  // 첫 답은 아직 한 번도 열어 보지 않은 행 셋보다, 둘째 답은 모두 미룬 뒤 때가 지난 행들보다 늦게 온다.
+  await h.publish();
+  await ask(h, '1');
+  h.f.advance(MINUTE);
+  await h.publish();
+  assert.ok(h.discord.posts().includes('답 1'));
+  for (let i = 0; i < 4; i++) { h.f.advance(MINUTE); await h.publish(); }
+  h.f.advance(MINUTE - 1);
+  await ask(h, '2');
+  h.f.advance(1);
+  await h.publish();
+  assert.ok(h.discord.posts().includes('답 2'));
 });
 
 for (const off of [false, true]) test('채널 글이 끝내 생기지 않으면 24시간 뒤 두 행이 닫히고, 다음 알림이 새로 연다(' + (off ? 'ref 끔' : 'ref 켬') + ')', async () => {
