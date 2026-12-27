@@ -1,5 +1,5 @@
 // olive-control/v2(후보)의 현관 쪽 독립 검증기: 공통부, 정지 묶음, 입력·이벤트 묶음, 출력 묶음, 후보 내용 묶음, 관측 묶음, 입력 원문 묶음,
-// 저장소 기준 묶음.
+// 저장소 기준 묶음, PR 고정 묶음.
 // 연결·저장소·Discord 없이 바이트와 값만 다룬다.
 export { BASE_UNAVAILABLE_REASONS } from './olive-control-bases.js';
 export type { BaseLookup, BaseReply, BaseUnavailableReason, RepositoryBase } from './olive-control-bases.js';
@@ -41,6 +41,8 @@ export type {
 } from './olive-control-outputs.js';
 export { NO_ANSWER_CAUSES, SOURCE_REF } from './olive-control-schema.js';
 export type { NoAnswerCause } from './olive-control-schema.js';
+export { PULL_UNAVAILABLE_REASONS } from './olive-control-pulls.js';
+export type { PinnedPull, PullCommit, PullLookup, PullReply, PullUnavailableReason } from './olive-control-pulls.js';
 export type { SourceChunkReply, SourceFetch, SourcePiece } from './olive-control-sources.js';
 export { stopRecordReply } from './olive-control-stop.js';
 export type { ReleaseCommitResult, ReleasePrepareResult, StopLedgerRead, StopRecord, StopRecordBody } from './olive-control-stop.js';

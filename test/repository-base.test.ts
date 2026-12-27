@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Policy } from '../src/policy.js';
-import { BASE_RESPONSE_LIMIT_BYTES, repositoryBaseReader } from '../src/repository-base.js';
+import { PUBLIC_RESPONSE_LIMIT_BYTES } from '../src/public-github-read.js';
+import { repositoryBaseReader } from '../src/repository-base.js';
 import type { RepositoryBasePorts } from '../src/repository-base.js';
 
 // 저장소와 커밋은 꾸며 낸 값이다. 응답의 모양은 docs.github.com의 "Get a repository"와 "Get a branch" 예시를 따른다.
@@ -133,7 +134,7 @@ test('GitHub의 오류·한도·리다이렉트와 규칙과 다른 응답은 �
     ['JSON 아님', () => new Response(`<html>${secret}`)],
     ['빈 객체', () => json({})],
     ['끊김', () => Promise.reject(new TypeError(secret))],
-    ['크기 초과', () => json({ ...REPOSITORY, ...branch, pad: 'x'.repeat(BASE_RESPONSE_LIMIT_BYTES) })],
+    ['크기 초과', () => json({ ...REPOSITORY, ...branch, pad: 'x'.repeat(PUBLIC_RESPONSE_LIMIT_BYTES) })],
   ];
   for (const at of [1, 2, 3]) {
     for (const [name, answer] of bad) {

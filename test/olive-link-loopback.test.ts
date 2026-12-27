@@ -22,7 +22,8 @@ import type { SourceReader } from '../src/front-source-responder.js';
 import { FRONT_RAW_RETENTION_MS } from '../src/front-raw-store.js';
 import { repositoryBaseReader } from '../src/repository-base.js';
 import type { RepositoryBaseReader } from '../src/repository-base.js';
-import type { RepositoryBase } from '../src/olive-control.js';
+import type { RepositoryPullReader } from '../src/repository-pull.js';
+import type { PinnedPull, RepositoryBase } from '../src/olive-control.js';
 import { PolicyGate } from '../src/policy.js';
 import type { Policy } from '../src/policy.js';
 import { localDatabase } from './helpers.js';
@@ -76,9 +77,9 @@ class SupervisorSide {
   send(action: string, body: unknown): string {
     const { requestId, nonce } = freshIds();
     const envelope = seal({ sender: 'supervisor', recipient: 'front-door', action, requestId, nonce, issuedAt: this.fake.now(), body }, supervisorKeys.privateKey);
-    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다. 원문 조각과 저장소 기준은 물은 본문을 되풀이해야 받아진다.
+    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다. 원문 조각, 저장소 기준, PR 고정은 물은 본문을 되풀이해야 받아진다.
     if (action.endsWith('_lookup')) this.awaiting.set(requestId, { action, job: action === 'job_lookup' ? body as AwaitedRequest['job'] : null });
-    if (action === 'source_fetch' || action === 'base_lookup') this.awaiting.set(requestId, { action, job: null, body });
+    if (action === 'source_fetch' || action === 'base_lookup' || action === 'pull_lookup') this.awaiting.set(requestId, { action, job: null, body });
     this.raw(Buffer.from(JSON.stringify(envelope)));
     return requestId;
   }
@@ -116,7 +117,7 @@ type LogLine = { event: string; fields: Record<string, unknown> };
 async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
   timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store;
-  sources?: FrontSourceResponder; bases?: RepositoryBaseReader } = {}) {
+  sources?: FrontSourceResponder; bases?: RepositoryBaseReader; pulls?: RepositoryPullReader } = {}) {
   // 시계는 멈춰 둔다. 실제 시계면 바쁜 기계에서 이벤트 루프나 DB가 requestTimeoutMs보다 오래 밀릴 때 링크가 인사 답을 처리하기 전에 연결을 닫는다.
   // 시한을 보는 시험은 now를 넘겨 스스로 민다.
   const started = Date.now();
@@ -134,7 +135,7 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
     db, store: options.store ?? queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
-    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases });
+    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases, pulls: options.pulls });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
   return { fake, link, logs, now, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
@@ -781,5 +782,71 @@ test('섞인 판: 기준을 묻지 않는 앞 판의 감독에는 기준 봉투�
   side.send('job_lookup', { job_id: '00000000-0000-4000-8000-0000000000bb', action: 'publication_candidate', request_digest: 'b'.repeat(64) });
   await waitFor(() => side.actions().includes('job_status') && side.actions().includes('stop_record'));
   assert.deepEqual(side.replies().sort(), ['handshake', 'job_status', 'stop_record']);
+  assert.equal(reads, 0);
+});
+
+const PULL: PinnedPull = { state: 'pinned', repository_id: 4242, draft: false, base: { commit: '1a'.repeat(20), tree: '2b'.repeat(20) }, head: { commit: '3c'.repeat(20), tree: '4d'.repeat(20) } };
+const ASKED_PULL = { repository: LOOKUP.repository, number: 42 };
+const pullAnswersOf = (side: SupervisorSide) => side.frames.map((frame, i) => ({ frame, i })).filter(({ frame }) => (frame.header as { action: string }).action === 'pull_reply');
+
+test('PR 고정 조회: 읽은 값을 물은 저장소와 번호와 함께 답하고, 감독의 검증기가 그 답을 받는다', async () => {
+  const asked: unknown[] = [];
+  const h = await harness({ pulls: async (repository, number) => { asked.push([repository, number]); return PULL; } });
+  const side = await agreedSide(h);
+  const id = side.send('pull_lookup', ASKED_PULL);
+  await waitFor(() => pullAnswersOf(side).length === 1);
+  const { frame, i } = pullAnswersOf(side)[0]!;
+  assert.deepEqual(bodyOf(frame), { in_reply_to: id, ...ASKED_PULL, pull: PULL });
+  assert.ok(side.check(i).ok);
+  assert.deepEqual(asked, [[ASKED_PULL.repository, 42]]);
+});
+
+test('PR 고정 조회: 연결당 상한을 넘는 물음에는 답하지 않고, 그동안 저장소 기준 조회의 자리는 그대로이며, 끝나면 다시 받는다', async () => {
+  const waiting: ((pull: PinnedPull) => void)[] = [];
+  const h = await harness({ pulls: () => new Promise(resolve => { waiting.push(resolve); }), bases: async () => BASE });
+  const side = await agreedSide(h);
+  for (let i = 0; i <= LINK_LIMITS.pullLookups; i++) side.send('pull_lookup', ASKED_PULL);
+  side.send('base_lookup', LOOKUP);
+  await waitFor(() => answersOf(side).length === 1);
+  assert.equal(waiting.length, LINK_LIMITS.pullLookups);
+  assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_pull').map(l => l.fields), [{ result: 'busy' }]);
+  assert.equal(pullAnswersOf(side).length, 0);
+  for (const resolve of waiting.splice(0)) resolve(PULL);
+  await waitFor(() => pullAnswersOf(side).length === LINK_LIMITS.pullLookups);
+  side.send('pull_lookup', ASKED_PULL);
+  await waitFor(() => waiting.length === 1);
+  waiting[0]!(PULL);
+  await waitFor(() => pullAnswersOf(side).length === LINK_LIMITS.pullLookups + 1);
+});
+
+test('PR 고정 조회: 연결이 닫히면 읽는 쪽에 알리고, 던지거나 없으면 답하지 않으며, 정책이 어긋난 연결의 물음은 읽지 않는다', async () => {
+  let closed: AbortSignal | undefined;
+  const cut = await harness({ pulls: (_repository, _number, signal) => { closed = signal; return new Promise(() => {}); } });
+  const first = await agreedSide(cut);
+  first.send('pull_lookup', ASKED_PULL);
+  await waitFor(() => closed !== undefined);
+  assert.equal(closed!.aborted, false);
+  first.socket.destroy();
+  await waitFor(() => closed!.aborted);
+  const throwing = await harness({ pulls: async () => { throw new Error('policy_unavailable'); } });
+  const without = await harness();
+  for (const h of [throwing, without]) {
+    const side = await agreedSide(h);
+    side.send('pull_lookup', ASKED_PULL);
+    side.send('stop_record_lookup', {});
+    await waitFor(() => side.actions().includes('stop_record'));
+    await settle();
+    assert.equal(pullAnswersOf(side).length, 0);
+    assert.equal(h.link.state(), 'agreed');
+  }
+  assert.ok(throwing.logs.some(l => l.event === 'olive_link_receive_failed'));
+  assert.deepEqual(without.logs.filter(l => l.event === 'olive_link_unhandled').map(l => l.fields), [{ action: 'pull_lookup' }]);
+  let reads = 0;
+  const mismatch = await harness({ pulls: async () => { reads++; return PULL; } });
+  const side = await mismatch.side(0);
+  side.replyHandshake('policy-8');
+  await waitFor(() => mismatch.link.state() === 'policy_mismatch');
+  side.send('pull_lookup', ASKED_PULL);
+  await waitFor(() => mismatch.logs.some(l => l.event === 'olive_link_rejected' && l.fields.reason === 'policy_mismatch'));
   assert.equal(reads, 0);
 });
