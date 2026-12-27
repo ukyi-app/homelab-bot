@@ -331,10 +331,21 @@ for (const fate of [429, 500, 'never', 'lost'] as const) test('만들기가 거�
     h.f.advance(Number(at) - h.f.now());
     await h.receive();
   }
-  assert.deepEqual(waits, [1, 2, 4, 8, 16, 32, 60]);
-  h.f.advance(MINUTE);
+  // 429면 Discord가 알려 준 1초 뒤에 간격을 더한다.
+  assert.deepEqual(waits.map(wait => wait - (fate === 429 ? 1 : 0)), [1, 2, 4, 8, 16, 32, 60]);
+  h.f.advance(2 * MINUTE);
   await h.publish();
   assert.deepEqual([h.discord.posts(), h.discord.rooms(), await h.states()], [[FIRED], ONE, ['message:sent', 'thread:sent']]);
+});
+
+test('만들기가 거듭 429를 받아도 제한이 풀릴 때마다 뒤에 온 경보의 글이 먼저 나간다', async () => {
+  const h = await setup();
+  h.discord.fates.thread.push(429, 429);
+  await h.receive();
+  await h.receive({ key: 'b', namespace: 'b' });
+  h.f.advance(1000);
+  await h.step();
+  assert.deepEqual(h.discord.posts(), [FIRED, 'KubePodNotReady 경보가 울렸어요. (경고, 네임스페이스 b)']);
 });
 
 for (const off of [false, true]) test('채널 글이 끝내 생기지 않으면 24시간 뒤 두 행이 닫히고, 다음 알림이 새로 연다(' + (off ? 'ref 끔' : 'ref 켬') + ')', async () => {

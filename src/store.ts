@@ -55,9 +55,7 @@ export const FORGET_DONE_KEY = 'front-forget-done:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
-// 채널 글에서 여는 경보 스레드의 행. 글 하나에는 스레드를 하나만 열 수 있어 같은 글에서 다시 열어도 둘이 되지 않는다.
-// 그래서 이 행은 결과를 몰라도 unknown으로 두지 않고 pending으로 돌려 다시 연다. 아래 SQL 조각과 같은 조건이어야 한다.
-export const opensFromPost = (row: Pick<Delivery, 'payload'>): boolean => row.payload.kind === 'thread' && row.payload.after !== undefined;
+// 채널 글에서 여는 경보 스레드의 행. 게시자의 opensFromPost(discord.ts)와 같은 조건이어야 한다.
 const OPENS_FROM_POST = "(payload->>'kind'='thread' AND payload ? 'after')";
 // 채널 글이 닫히면 그 글을 기다리던 스레드 행도 같은 문장에서 닫는다. 따로 닫으면 그 사이의 울림이 닫힐 행에 합쳐져 사라진다.
 // 경보 글을 닫을 수 있는 UPDATE는 changed(message_key, state)로 감싸 이 문장을 뒤에 붙인다.
@@ -836,17 +834,18 @@ export class Store {
         store.now() + Math.min(DEFAULTS.reconcileSearchMaxMs, DEFAULTS.retryDelayMs * 2 ** (count - 1))]);
     });
   }
-  // atLeast: 다시 잡기까지의 가장 짧은 간격(429의 retry_after).
-  async pauseDelivery(row: Delivery, reason: string, atLeast = 0): Promise<void> {
+  // wait는 Discord가 알려 준 제한이 풀릴 때까지다. 미루는 간격을 그 뒤에 더한다: 풀리는 때에 맞추면 먼저 넣은 이 행이 늘 먼저 집혀,
+  // 다시 429를 받을 때마다 같은 채널의 뒤 글이 함께 밀린다.
+  async pauseDelivery(row: Delivery, reason: string, wait = 0): Promise<void> {
     await this.atomic(async store => {
       const previous = (await store.db.query<{ pause_reason: string | null; pause_count: number }>(
         "SELECT pause_reason,pause_count FROM outbox WHERE id=$1 AND lease_token=$2 AND state='sending' FOR UPDATE", [row.id, row.lease_token])).rows[0];
       if (!previous) return;
       const count = previous.pause_reason === reason ? Math.min(previous.pause_count + 1, 7) : 1;
-      const delay = Math.max(atLeast, Math.min(60_000, DEFAULTS.retryDelayMs * 2 ** (count - 1)));
+      const delay = Math.min(60_000, DEFAULTS.retryDelayMs * 2 ** (count - 1));
       await store.db.query(`UPDATE outbox SET state='pending',attempt=GREATEST(0,attempt-1),
         pause_reason=$3,pause_count=$4,available_at=$5,dispatch_started=false WHERE id=$1 AND lease_token=$2`,
-      [row.id, row.lease_token, reason, count, store.now() + delay]);
+      [row.id, row.lease_token, reason, count, store.now() + wait + delay]);
       if (previous.pause_reason !== reason) await store.audit('delivery_paused', row.id, { reason });
     });
   }

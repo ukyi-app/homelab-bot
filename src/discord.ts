@@ -28,7 +28,7 @@ import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { APPROVAL_CARD_KEY, LaneClosed, opensFromPost } from './store.js';
+import { APPROVAL_CARD_KEY, LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -765,6 +765,9 @@ export function threadTitle(text: string): string {
 }
 // 게시 루프 한 바퀴가 반응 동기화를 기다리는 상한. 반응 REST가 멈춰도 다음 답 게시는 이만큼만 늦는다.
 export const REACTION_WAIT_MS = 1000;
+// 채널 글에서 여는 경보 스레드의 행. 글 하나에는 스레드를 하나만 열 수 있어 같은 글에서 다시 열어도 둘이 되지 않는다.
+// 그래서 이 행은 결과를 몰라도 unknown으로 두지 않고 pending으로 돌려 다시 연다. 같은 조건의 SQL이 store.ts의 OPENS_FROM_POST다.
+const opensFromPost = (row: Pick<Delivery, 'payload'>): boolean => row.payload.kind === 'thread' && row.payload.after !== undefined;
 export class DiscordPublisher {
   private readonly reactions: ReactionSync;
   constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog,
@@ -907,8 +910,9 @@ export class DiscordPublisher {
       });
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
-        await this.recordLimit(row, error);
+        await this.store.recordRateLimit(error, row.payload.channel);
         await this.store.deliveryState(row, row.attempt > DEFAULTS.maxRetries ? 'blocked' : 'pending', null, Math.max(1000, error.retryAfterMs));
+        await this.store.audit('discord_rate_limit', row.id, { attempt: row.attempt, retryAfterMs: error.retryAfterMs, global: error.global, bucket: error.bucket });
       }
       // 전송 자리에 닿기 전의 실패(발송함 대조의 DB 오류 등)는 보낸 것이 없다. 닿은 뒤의 실패만 결과 불명이다.
       else if (!dispatched || !wired) await this.store.pauseDelivery(row, 'before_dispatch');
@@ -929,12 +933,11 @@ export class DiscordPublisher {
     try { await this.confirm(row, thread); } catch { await this.store.deliveryState(row, 'unknown', thread); }
   }
   private async reopen(row: Delivery, error: unknown): Promise<void> {
-    if (error instanceof RateLimited) await this.recordLimit(row, error);
-    await this.store.pauseDelivery(row, 'thread_reopen', error instanceof RateLimited ? error.retryAfterMs : 0);
-  }
-  private async recordLimit(row: Delivery, error: RateLimited): Promise<void> {
-    await this.store.recordRateLimit(error, row.payload.channel);
-    await this.store.audit('discord_rate_limit', row.id, { attempt: row.attempt, retryAfterMs: error.retryAfterMs, global: error.global, bucket: error.bucket });
+    if (error instanceof RateLimited) {
+      await this.store.recordRateLimit(error, row.payload.channel);
+      await this.store.audit('discord_rate_limit', row.id, { attempt: row.attempt, retryAfterMs: error.retryAfterMs, global: error.global, bucket: error.bucket });
+    }
+    await this.store.pauseDelivery(row, 'thread_reopen', error instanceof RateLimited ? Math.max(1000, error.retryAfterMs) : 0);
   }
   // 봇이 이미 보낸 글을 고친다(카드 상태 표시 등). 같은 채널에 보낸 글(outbox의 sent 메시지)에만 가고, 본문은 발송 한 길의 검사를 지난다.
   async edit(input: { owner: string; scope: Scope; message: string; content: string }): Promise<void> {
