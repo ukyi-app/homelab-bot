@@ -1051,7 +1051,7 @@ test('S2 도구 호출 예산은 질문 뒤 재개까지 합산', async () => {
 test('S2 실제 프로세스: 예산을 넘는 도구 호출 시작을 보는 즉시 작업 그룹을 끝내 다음 호출이 일어나지 않음', async () => {
   const job = randomUUID();
   const run = await local('tools', job, { toolCalls: 1 });
-  assert.equal(run.result.kind === 'failed' && run.result.reason, 'tool_budget_exceeded');
+  assert.deepEqual(run.result, { kind: 'failed', reason: 'tool_budget_exceeded', threadId: 'local-thread-1', turns: 0, tools: 2 });
   assert.equal(await nodeFiles.read(join(taskPaths(root, job).workspace, 'third.txt')), null);
 });
 test('S3 실제 프로세스: 한 줄·전체 출력 상한을 넘으면 정리 뒤 실패, 출력을 쌓아 두지 않음', async () => {
