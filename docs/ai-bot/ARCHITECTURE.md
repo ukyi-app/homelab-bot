@@ -412,7 +412,7 @@ outbox를 함께 기록하고 종료 불확실만 unknown이다. monitor에서 �
 - **입력 중 표시(`typingActivity`):** REST 직전의 실행 중 재조회에 거부 목록 조건을 넣었다.
 - **읽기 REST(history 복구, 대조 `findDelivery`, 채널 조회, 명령 등록, gateway URL):** Discord에 아무것도 쓰지 않으므로 기준점 밖이다. 대조는 인가 실패면 기존처럼 `blocked`로 둔다.
 
-**한계.** 기준점 뒤에 커밋된 철회는 이미 시작한 외부 요청을 취소할 수 없다. outbox는 보낸 뒤 confirm의 재인가가 실패해 `unknown`으로 남고, 대조가 인가 실패로 `blocked`로 닫는다(보낸 글은 회수하지 않는다). 커밋되지 않은 철회 트랜잭션은 발송을 기다리게 하지 않는다. 기준점이 철회 쪽 커밋이라서다. `test/revoke-dispatch-pg.test.ts`가 실제 PostgreSQL 두 연결로 두 순서를 모두 고정한다.
+**한계.** 기준점 뒤에 커밋된 철회는 이미 시작한 외부 요청을 취소할 수 없다. outbox 발송은 보내기 직전에 한 번 더 인가하므로(`sendOutbound`의 `revision`) 그 재인가보다 먼저 커밋된 철회까지는 REST 없이 `blocked`로 닫힌다. 그 뒤의 철회면 outbox는 보낸 뒤 confirm의 재인가가 실패해 `unknown`으로 남고, 대조가 인가 실패로 `blocked`로 닫는다(보낸 글은 회수하지 않는다). 커밋되지 않은 철회 트랜잭션은 발송을 기다리게 하지 않는다. 기준점이 철회 쪽 커밋이라서다. `test/revoke-dispatch-pg.test.ts`가 실제 PostgreSQL 두 연결로 이 순서들을 모두 고정한다.
 
 Discord 401은 별도 오류로 pending을 유지한다. 토큰 갱신 후 새 REST 어댑터를 주입해 재개한다.
 
@@ -1545,7 +1545,7 @@ WORKER_EXECUTOR=codex WORKER_MODEL=cli-default WORKER_CREDENTIAL_KEY=CODEX_AUTH_
 
 ### 이미지 빌드
 
-이미지는 `docker build --target test .`(시험 단계)와 `docker build .`(최종)로 만든다. CI는 homelab `app-build`가 같은 두 빌드를 돈다.
+이미지는 `docker build --target test .`(시험 단계)와 `docker build .`(최종)로 만든다. CI는 homelab `app-build`가 같은 두 빌드를 돈다. 시험 단계에는 PostgreSQL이 없어 실제 PostgreSQL이 드는 시험을 건너뛴다. 그 시험은 PR의 `postgres` 검사(`.github/workflows/postgres.yaml`)가 PostgreSQL 18을 소켓으로 붙여 `tools/pg-tests.mjs` 로 돌린다.
 
 ### 버전 고정
 
