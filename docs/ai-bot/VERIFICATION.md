@@ -3092,10 +3092,13 @@ owner 결정(명세 질문 Q1 = C24 할 일 1a)의 구현. 결정은 [DECISIONS]
 | 읽지 못하는 잊기 한 줄은 그것만 알리고 나머지는 나간다 | "링크: 읽지 못하는 잊기 한 줄은 …" |
 | 기록과 겹쳐 저장된 사본도 잊는다. 사본으로 먼저 적힌 말을 직접 골라도 같다 | "링크: 앞말을 읽어 간 뒤에 …", `front-forget-races` 의 "사본: …" 셋 |
 | 거둠을 읽고 내보내기까지 잊기가 끼어들지 못한다 | `front-forget-races` 의 "답 발송 …", "원문 조각 …", "확인 카드 …", "발송함 …", 그리고 "입력 행을 잠그고 …" |
+| 커밋되지 않은 취소와 겹친 답, PR 리뷰 안내, 원문 조각은 취소의 끝을 따른다. 잠금 대기 시한을 넘겨도 잃거나 두 번 보내지 않는다 | `front-forget-races` 의 "취소가 이긴다 …", "취소가 잠금 대기 시한보다 …" |
+| 원문을 읽는 사이 취소됐으면 권한을 읽지 못해도 줄 수 없다고 답한다 | `front-source-responder` 의 "읽는 사이 …" |
 | 잊은 말의 답, 원문 조각, 앞말, 카드, PR, PR 리뷰, 반응이 나가지 않는다 | `front-reply-sender`, `front-replies`, `front-source-responder`, `front-history`, `front-approval`, `front-publication`, `front-review`, `front-reactions`, `status-answer` 의 "잊음"·"잊기" 줄 |
 | 표가 비어 있으면 싣는 것이 그대로이고 쓰지 않는다 | "표가 비어 있으면 …" |
 | 취소 표만 보는 출구와 `recordForget` 을 부르는 운영 코드가 없다 | "거뒀는지를 입력으로 묻는 SQL은 …", "recordForget을 부르는 …" |
 
 - **실행(node 24, 실제 PostgreSQL 18):** 현관·링크·발송·이관에 닿는 시험 파일 89개, 1,976건을 실행해 통과 1,976, 실패 0, skip 0이다. 두 연결의 겹침(`front-forget-races` 7건)은 20번 되풀이해 모두 통과했다. 전체 시험은 돌리지 않았다.
-- **변이로 실패를 확인한 것:** 입력 잠금을 `FOR NO KEY UPDATE` 로 낮추기, 답 발송의 잠금 빼기, 원문 조각의 잠금 빼기, 사본 표의 잠금 빼기, 사본을 고른 말로 올리지 않기, 발송 시작의 잠금 빼기.
+- **취소와 겹치는 시험 둘을 더한 뒤의 실행(node 24, 실제 PostgreSQL 18):** `front-forget-races`, `front-forgets`, `front-reply-sender`, `front-review`, `front-source-responder` 132건을 실행해 통과 132, 실패 0, skip 0이다. `front-forget-races` 9건은 20번 되풀이해 모두 통과했다.
+- **변이로 실패를 확인한 것:** 입력 잠금을 `FOR NO KEY UPDATE` 로 낮추기, 답 발송의 잠금 빼기, 원문 조각의 잠금 빼기, 사본 표의 잠금 빼기, 사본을 고른 말로 올리지 않기, 발송 시작의 잠금 빼기. 취소와 겹치는 쪽은 입력 잠금 빼기, 답과 발송함에서 보내기 전 실패를 결과 모름으로 적기, 권한을 못 읽었을 때 취소를 다시 보지 않기다.
 - **못 잡는 범위:** 실제 감독과의 왕복. 거둠을 묻는 SQL의 소스 검사는 `EXISTS` 꼴만 찾는다.

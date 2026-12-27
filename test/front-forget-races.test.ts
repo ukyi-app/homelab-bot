@@ -8,6 +8,7 @@ import { FrontApprovals } from '../src/front-approval.js';
 import { forgetTarget, recordForget } from '../src/front-forgets.js';
 import { insertCancel, insertInput, inputByMessage, inputWithdrawn, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
+import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import { FrontSourceResponder } from '../src/front-source-responder.js';
 import type { SourceReader } from '../src/front-source-responder.js';
@@ -17,7 +18,7 @@ import { REVIEW_SAY_KEY, Store } from '../src/store.js';
 import { dropDatabase } from './drop-database.js';
 import { fixture, thread } from './helpers.js';
 
-// 잊기와 내보내기, 잊기와 사본 쓰기의 두 연결 겹침. 잠금을 기다린 문장이 무엇을 보는지는 연결이 하나인 PGlite로 볼 수 없다.
+// 잊기와 내보내기, 취소와 내보내기, 잊기와 사본 쓰기의 두 연결 겹침. 잠금을 기다린 문장이 무엇을 보는지는 연결이 하나인 PGlite로 볼 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
 const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
@@ -173,6 +174,77 @@ test('원문 조각: 읽은 뒤 권한을 다시 묻는 사이에 잊힌 사본�
   const chunk = await responder(new Map([[kept.sourceRef, bytes]]), undefined, afterForgetRead(async () => { late = forget(kept); order = await reach(late); })).ask(kept);
   await late;
   assert.deepEqual([order, chunk], ['waits', ['chunk']]);
+});
+
+// ---- 취소와 내보내기
+
+const undone = new Error('취소를 되돌린다');
+type End = 'COMMIT' | 'ROLLBACK';
+// 봇의 취소를 적고 커밋하기 전에 다른 연결의 일을 시작하고, 그 일이 끝나거나 기다린 뒤에 끝낸다. outlast면 그 일이 끝날 때까지 커밋하지 않는다.
+async function whileCancelling<T>(end: End, start: () => Promise<T>, outlast = false): Promise<{ order: 'done' | 'waits'; result: T }> {
+  let work!: Promise<T>;
+  let order!: 'done' | 'waits';
+  const desk = new FrontOliveDesk({ query: (sql, params) => db.query(sql, params), transaction: (fn, deadline) => db.transaction(async tx => {
+    const written = await fn(tx);
+    work = start();
+    order = await reach(work);
+    if (outlast) await work;
+    if (end === 'ROLLBACK') throw undone;
+    return written;
+  }, deadline) }, null, f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  const cancelled = desk.cancel({ messageId: nextId(), channelId: thread.channel, actorId: f.policy.owner });
+  if (end === 'COMMIT') assert.equal(await cancelled, 'recorded');
+  else await assert.rejects(cancelled, error => error === undone);
+  return { order, result: await work };
+}
+// 거둠을 보고 내보내는 세 자리. go는 한 번 내보내 보고 그 뒤의 모습을 준다. held는 취소를 기다리다 시한에 걸린 뒤의 모습이다.
+interface Exit { name: string; held: unknown; sent: unknown; withdrawn: unknown; open: () => Promise<{ input: InputJob; go: () => Promise<unknown> }> }
+const EXITS: readonly Exit[] = [
+  { name: '답', held: [null, null, 0], sent: ['posted', null, 1], withdrawn: ['refused', 'input_withdrawn', 0], open: async () => {
+    const { input, sent, sender, outcome } = await reply();
+    return { input, go: async () => { await sender.step(); const row = await outcome(); return [row.outcome, row.refusal, sent.length]; } };
+  } },
+  { name: '리뷰 안내', held: ['pending', 0], sent: ['sent', 1], withdrawn: ['blocked', 0], open: async () => {
+    await clearOutbox();
+    const input = await say();
+    const key = `${REVIEW_SAY_KEY}refused:${input.jobId}:${randomUUID()}`;
+    const content = `안내 ${input.messageId}`;
+    await f.store.enqueue({ key, actor: f.policy.owner, scope: thread, revision: f.policy.revision, payload: { kind: 'message', channel: thread.channel, content, classification: 'safe_summary' } });
+    return { input, go: async () => {
+      await f.publisher.deliver();
+      const { state } = (await db.query<{ state: string }>('SELECT state FROM outbox WHERE idempotency_key LIKE $1', [`${key}%`])).rows[0]!;
+      return [state, f.rest.messages.filter(message => message.body.content.includes(content)).length];
+    } };
+  } },
+  { name: '원문 조각', held: [], sent: ['chunk'], withdrawn: ['unavailable'], open: async () => {
+    const bytes = Buffer.from(SECRET);
+    const input = await say({ bytes });
+    const { ask } = responder(new Map([[input.sourceRef, bytes]]));
+    return { input, go: () => ask(input) };
+  } },
+];
+
+test('취소가 이긴다: 커밋되지 않은 취소와 겹친 답, 리뷰 안내, 원문 조각은 기다렸다가, 커밋되면 나가지 않고 되돌리면 나간다', { skip }, async () => {
+  for (const { name, open, sent, withdrawn } of EXITS) for (const end of ['COMMIT', 'ROLLBACK'] as const) {
+    f.advance(1);
+    const { input, go } = await open();
+    const result = end === 'COMMIT' ? withdrawn : sent;
+    assert.deepEqual(await whileCancelling(end, go), { order: 'waits', result }, `${name} ${end}`);
+    assert.equal(await inputWithdrawn(db, input.jobId), end === 'COMMIT', `${name} ${end}`);
+  }
+});
+
+test('취소가 잠금 대기 시한보다 오래 커밋되지 않으면 그 박자는 아무것도 보내지 않고, 다음 박자가 취소의 끝을 따라 한 번만 내보낸다', { skip }, async () => {
+  for (const { name, open, held, sent, withdrawn } of EXITS) for (const end of ['COMMIT', 'ROLLBACK'] as const) {
+    f.advance(1);
+    const { go } = await open();
+    assert.deepEqual(await whileCancelling(end, go, true), { order: 'waits', result: held }, `${name} ${end}`);
+    const result = end === 'COMMIT' ? withdrawn : sent;
+    for (const again of ['다음 박자', '그다음 박자']) {
+      f.advance(5_000);
+      assert.deepEqual(await go(), result, `${name} ${end} ${again}`);
+    }
+  }
 });
 
 // ---- 사본을 붙이는 쓰기
