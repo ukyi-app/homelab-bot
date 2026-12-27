@@ -1,4 +1,4 @@
-// 감독의 답 글을 확정 거절했을 때 관리자에게 내는 고정 안내. 답 글 발송기(front-reply-sender.ts)가 거절을 적는 트랜잭션 안에서 부른다:
+// 감독의 답 글을 확정 거절했을 때 관리자에게 내는 고정 안내. 답 글 발송기(front-reply-sender.ts)와 출력 장부(front-replies.ts, 열린 답 글 상한)가 거절을 적는 트랜잭션 안에서 부른다:
 // 거절과 안내 행이 함께 커밋되거나 함께 되돌려진다. 보내기는 게시자(DiscordPublisher)가 다른 현관 글과 같은 길로 한다.
 // 막힌 글·걸린 값·사유 코드는 싣지 않는다. 여기 있는 고정 글만 나간다.
 import type { Database } from './database.js';
@@ -13,7 +13,7 @@ export const REPLY_NOTICE_TEXT = Object.freeze({
   partial: '답의 뒷부분을 보내지 못했어요. 한 번 더 말해 주세요.',
 });
 
-// 발송기의 거절 코드마다 낼 안내. null은 내지 않는다. 코드를 더하면 여기에 정하기 전에는 컴파일되지 않는다.
+// 거절 코드마다 낼 안내. null은 내지 않는다. 코드를 더하면 여기에 정하기 전에는 컴파일되지 않는다.
 export const REPLY_NOTICES = Object.freeze({
   public_check: 'secret',
   front_reply_too_large: 'undelivered',
@@ -29,6 +29,8 @@ export const REPLY_NOTICES = Object.freeze({
   // 감독은 세대가 바뀐 답을 새 작업으로도 다시 내지 않는다. 여기서 말하지 않으면 답이 조용히 사라진다.
   generation_mismatch: 'undelivered',
   input_expired: 'undelivered',
+  // 출력 장부가 받자마자 거절한다. 부를 때는 시작 글이 나간 부탁뿐이다(FrontReplies).
+  open_limit: 'undelivered',
   front_reply_partial: 'partial',
   // 나갔는지 모르는 쪽이 있다. 이미 보이는 답에 "보내지 못했어요"라고 말할 수 있어 내지 않는다.
   front_reply_unresolved: null,

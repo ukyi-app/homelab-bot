@@ -9,11 +9,11 @@ import { Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
-import { inputByMessage, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
+import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, replyKind } from '../src/front-reactions.js';
+import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -866,6 +866,114 @@ test('목적 칸이 start인 글은 낱말과 상관없이 시작이다: 게시�
     assert.deepEqual(h.api.take(), [`DELETE 👀 ${silent}`]);
     await opened.pop()!.pg.close();
   }
+});
+
+// 시작 글(목적 칸 start)이 나간 부탁 하나. 👀가 붙어 있고 지금까지의 요청은 비웠다.
+async function announced() {
+  const h = await setup();
+  const id = await h.ask();
+  await h.react();
+  await h.reply(id, NAMED_STARTS[0]!, 'start');
+  await h.react();
+  h.api.take();
+  return { h, id };
+}
+
+test('목적 칸이 start인 글이 나가고 두 시간이 지난 뒤에 온 답에도 ✅를 단다. 그사이 봇이 다시 떠도 👀를 다시 달지 않는다', async () => {
+  const { h, id } = await announced();
+  h.f.advance(FOLLOW_UP_MS);
+  await h.react();
+  assert.deepEqual(h.api.take(), [`DELETE 👀 ${id}`]);
+  h.f.advance(60_000);
+  await h.react(h.boot());
+  await h.offer(id, MEMO);
+  await h.react(h.boot());
+  assert.deepEqual(h.api.take(), []);
+  await h.send();
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, id), `PUT ✅ ${id}`]);
+  assert.deepEqual(await h.rows(), []);
+});
+
+test('목적 칸이 start인 글이 나간 부탁은 두 시간 뒤 👀를 지우고, 취소·철회·만료에 요청 없이 행을 정리한다', async () => {
+  const ends: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>][] = [
+    ['취소', async (h, id) => insertCancel(h.db, { inputJobId: (await inputByMessage(h.db, id))!.jobId, messageId: '7' }, h.f.now())],
+    ['철회', h => h.db.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, h.f.now()])],
+    ['만료', async h => { h.f.advance(168 * 3_600_000); }],
+  ];
+  for (const [name, end] of ends) {
+    const { h, id } = await announced();
+    h.f.advance(FOLLOW_UP_MS);
+    await h.react();
+    assert.deepEqual([h.api.take(), (await h.rows()).length], [[`DELETE 👀 ${id}`], 1], name);
+    await end(h, id);
+    await h.react();
+    await h.publish();
+    assert.deepEqual([h.api.take(), await h.rows()], [[], []], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('목적 칸이 start인 글이 나간 부탁의 👀를 두 시간 뒤 지우지 못하는 동안에도 행을 놓지 않고, 그사이 답이 열려도 👀를 다시 달지 않는다', async () => {
+  // 👀가 붙었는지 모르는 부탁이다. 붙은 것을 아는 부탁과 달리, 기다리는 상태로 돌아가면 👀를 다시 다는 길에 들 수 있다.
+  const h = await setup();
+  const id = await h.ask();
+  await h.reply(id, NAMED_STARTS[0]!, 'start');
+  h.api.before = call => { if (!call.startsWith('POST')) throw new Error('fixture_reset'); };
+  await h.react();
+  h.f.advance(FOLLOW_UP_MS);
+  h.api.take();
+  for (let i = 0; i < SETTLE_ATTEMPTS + 1; i++) { await h.react(); h.f.advance(600_000); }
+  assert.deepEqual(h.api.take(), Array(SETTLE_ATTEMPTS + 1).fill(`DELETE 👀 ${id}`));
+  h.api.before = () => {};
+  await h.offer(id, MEMO);
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  await h.send();
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, id), `DELETE 👀 ${id}`, `PUT ✅ ${id}`]);
+});
+
+test('목적 칸이 start인 글이 나간 부탁은 답 하나가 막히거나 실패 안내로 끝나 👀를 지웠어도 뒤의 답에 ✅를 단다', async () => {
+  const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
+  for (const [first, shown] of [['담당자는 someone@example.com 이에요', []], [failed, [failed]]] as const) {
+    const { h, id } = await announced();
+    await h.reply(id, first);
+    await h.react();
+    assert.deepEqual(h.api.take(), [...shown.map(text => post(text, id)), `DELETE 👀 ${id}`]);
+    await h.reply(id, MEMO);
+    await h.react();
+    assert.deepEqual(h.api.take(), [post(MEMO, id), `PUT ✅ ${id}`]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+// 결과를 말하는 글이지만 낱말로는 시작 알림으로 읽힌다.
+const STARTED_IN_RESULT = '조사를 시작했을 때 이미 메모리가 가득 차 있었어요. 원인은 메모리 부족이었어요.';
+
+test('목적 칸이 start인 글이 나간 뒤의 answer는 낱말이 시작처럼 읽혀도 답이다. 그 앞에 온 answer와 answer만 온 부탁은 낱말대로 가른다', async () => {
+  assert.equal(replyKind(STARTED_IN_RESULT), 'start');
+  const { h, id } = await announced();
+  await h.reply(id, STARTED_IN_RESULT);
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(STARTED_IN_RESULT, id), `DELETE 👀 ${id}`, `PUT ✅ ${id}`]);
+
+  const [before, only] = [await h.ask(), await h.ask()];
+  await h.react();
+  for (const one of [before, only]) await h.reply(one, START);
+  h.f.advance(1);
+  await h.reply(before, NAMED_STARTS[0]!, 'start');
+  h.api.take();
+  await h.react();
+  assert.deepEqual(h.api.take(), []);
+  // answer만 온 부탁은 두 시간에 행까지 정리한다. 뒤의 답에는 ✅가 없다.
+  h.f.advance(FOLLOW_UP_MS);
+  await h.react();
+  assert.deepEqual(h.api.take().sort(), [`DELETE 👀 ${before}`, `DELETE 👀 ${only}`].sort());
+  assert.deepEqual((await h.rows()).map(row => row.key), [`front-reaction:${before}`]);
+  await h.reply(only, MEMO);
+  await h.react();
+  assert.deepEqual(h.api.take(), [post(MEMO, only)]);
 });
 
 test('목적 칸이 start인 글도 비밀이 섞이면 나가지 않고, 막힌 답처럼 안내를 내고 👀를 지운다', async () => {

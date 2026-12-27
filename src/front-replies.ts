@@ -58,7 +58,9 @@ const sameJob = (row: OutputRow, job: Job): boolean => row.action === job.action
 const UNKNOWN: JobStatus = { state: 'unknown' };
 
 // publish: PR 후보를 열어 게시기(front-publication.ts)에 맡긴다. 없으면 받자마자 not_posted로 확정한다.
-export interface FrontRepliesPorts { db: Db; now: () => number; log: Log; publish?: boolean }
+// noticeLimit: 시작 글을 본 관리자에게 상한으로 거절한 답을 알린다. 거절을 적은 트랜잭션 안에서 부른다.
+export interface FrontRepliesPorts { db: Db; now: () => number; log: Log; publish?: boolean;
+  noticeLimit?: (tx: Database, job: { jobId: string; inputJobId: string }) => Promise<void> }
 
 export class FrontReplies {
   readonly #counts = new Map<string, number>();
@@ -93,6 +95,7 @@ export class FrontReplies {
         if (!raced) throw new Error('output_row_missing');
         return sameJob(raced, job) ? { status: statusOf(raced), result: 'repeat' as const } : { status: UNKNOWN, result: 'conflict' as const };
       }
+      if (plan.state === 'confirmed' && plan.refusal === 'open_limit' && body.purpose === 'answer') await this.#limited(tx, job.job_id, String(body.input_job_id));
       const row: OutputRow = { jobId: job.job_id, action, requestDigest: job.request_digest, state: plan.state,
         outcome: plan.state === 'confirmed' ? plan.outcome : null, prNumber: null };
       return { status: statusOf(row), result: (plan.state === 'open' ? 'open' : plan.outcome) as Received,
@@ -120,6 +123,13 @@ export class FrontReplies {
     return lines.join('')
       + `homelab_bot_olive_link_output_lookup_total{result="found"} ${this.#lookups.found}\n`
       + `homelab_bot_olive_link_output_lookup_total{result="unknown"} ${this.#lookups.unknown}\n`;
+  }
+
+  // 상한의 거절은 받자마자 끝나 발송기의 거절 안내를 거치지 않는다. 시작 글이 나간 부탁이면 관리자가 답을 기다리므로 여기서 안내를 맡긴다.
+  async #limited(tx: Database, jobId: string, inputJobId: string): Promise<void> {
+    const started = (await tx.query("SELECT 1 FROM front_output_jobs WHERE input_job_id = $1 AND action = 'reply_candidate' AND purpose = 'start' AND outcome = 'posted' LIMIT 1",
+      [inputJobId])).rows.length > 0;
+    if (started) await this.ports.noticeLimit?.(tx, { jobId, inputJobId });
   }
 
   // PR 후보를 열어 둘지. 맡긴 입력을 모르면 결과를 말할 스레드도 모르므로 만들지 않는다. 그 밖의 거절은 게시기가 까닭을 스레드에 내며 확정한다.

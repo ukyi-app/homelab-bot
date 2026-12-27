@@ -39,6 +39,7 @@ import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReactions } from './front-reactions.js';
 import { FrontReplies } from './front-replies.js';
 import { FrontPublisher } from './front-publication.js';
+import { noticeRefusal } from './front-reply-notice.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -253,7 +254,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.source(), now, log })
     : undefined;
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
-  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true }) : undefined;
+  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true,
+    noticeLimit: (tx, job) => noticeRefusal(tx, store, job, 'open_limit') }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
