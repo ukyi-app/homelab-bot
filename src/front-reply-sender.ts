@@ -193,6 +193,9 @@ export class FrontReplySender {
     return false;
   }
 
+  // 이 프로세스가 확정한 답 글의 수(front-reply-metrics.ts). 거절은 앞쪽이 나간 답이어도 원래 까닭으로 센다(기록 olive_reply_refused와 같다).
+  results(): { posted: number; refused: ReadonlyMap<string, number> } { return this.#counts; }
+
   metrics(): string {
     const c = this.#counts;
     return `homelab_bot_olive_reply_fetch_total ${c.fetches}\n`

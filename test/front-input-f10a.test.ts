@@ -795,7 +795,9 @@ test('켜짐 진입점: 반응 요청이 401을 받아도 답 발송과 수신�
   assert.equal(reactions.length, 1);
 });
 
-test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말이 접수되고 감독의 답이 나간다', async () => {
+// 켜짐 진입점에 붙는 감독. 인사와 실행 세대에 답하고, 그 밖의 봉투는 answer가 답한다. 받은 봉투는 seen에 쌓는다.
+type Asked = { header: { action: string; request_id: string }; body: Record<string, unknown> };
+async function liveSupervisor(env: Record<string, string> = {}, answer: (asked: Asked) => [string, object] | undefined = () => undefined) {
   const { makePki, FRONT_DOOR_NS, SUPERVISOR_DNS, SUPERVISOR_NS } = await import('./olive-link-certs.js');
   const pki = makePki();
   const [leaf, cert] = [pki.frontDoor(), pki.supervisor()];
@@ -803,31 +805,43 @@ test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말�
   const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem,
     '/v/sign': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
     '/v/sup': supervisorKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString() };
-  // 인사, 실행 세대, 답 글의 조각에 답하는 감독. 접수대는 인사를 마친 연결이 있을 때만 새 말을 받는다.
-  const ANSWER = '401 뒤에 나가는 답이에요.';
-  const answer = Buffer.from(JSON.stringify({ v: 1, text: ANSWER }));
   const sockets: tls.TLSSocket[] = [];
-  const supervisor = tls.createServer({ cert: cert.pem, key: cert.keyPem, ca: pki.ca.pem, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3' }, socket => {
+  const seen: Asked[] = [];
+  const send = (action: string, body: object) => {
+    const frame = encodeFrame(Buffer.from(JSON.stringify(seal({ sender: 'supervisor', recipient: 'front-door', action, ...freshIds(), issuedAt: Date.now(), body }, supervisorKeys.privateKey))));
+    assert.ok(frame.ok);
+    sockets.at(-1)!.write(frame.frame);
+  };
+  const server = tls.createServer({ cert: cert.pem, key: cert.keyPem, ca: pki.ca.pem, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3' }, socket => {
     sockets.push(socket);
     const decoder = new FrameDecoder();
     socket.on('error', () => {});
     socket.on('data', chunk => {
       for (const envelope of decoder.push(chunk).envelopes) {
-        const { header, body: asked } = envelope.value as { header: { action: string; request_id: string }; body: Record<string, unknown> };
-        const [action, body] = header.action === 'handshake' ? ['handshake_reply', { policy_revision: 'policy-7' }]
-          : header.action === 'execution_generation_lookup' ? ['execution_generation_reply', { generation: 1 }]
-          : header.action === 'candidate_fetch' ? ['candidate_chunk', { ...asked, piece: { state: 'chunk', total: answer.length, chunk_b64url: answer.toString('base64url') } }] : [];
-        if (!action) continue;
-        const frame = encodeFrame(Buffer.from(JSON.stringify(seal({ sender: 'supervisor', recipient: 'front-door', action, ...freshIds(), issuedAt: Date.now(),
-          body: { in_reply_to: header.request_id, ...body as object } }, supervisorKeys.privateKey))));
-        assert.ok(frame.ok);
-        socket.write(frame.frame);
+        const asked = envelope.value as Asked;
+        seen.push(asked);
+        const reply = asked.header.action === 'handshake' ? ['handshake_reply', { policy_revision: 'policy-7' }] as const
+          : asked.header.action === 'execution_generation_lookup' ? ['execution_generation_reply', { generation: 1 }] as const : answer(asked);
+        if (reply) send(reply[0], { in_reply_to: asked.header.request_id, ...reply[1] });
       }
     });
   });
-  await new Promise<void>(resolve => supervisor.listen(0, '127.0.0.1', resolve));
-  const loaded = loadPublisherConfig({ ...BASE_ENV, ...ON_ENV, ...RAW_ENV, FRONT_HISTORY: 'on', OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
-  const oliveLink = { ...loaded.oliveLink!, supervisorHost: '127.0.0.1', supervisorPort: (supervisor.address() as AddressInfo).port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS };
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const loaded = loadPublisherConfig({ ...BASE_ENV, ...ON_ENV, ...RAW_ENV, ...env, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
+  const oliveLink = { ...loaded.oliveLink!, supervisorHost: '127.0.0.1', supervisorPort: (server.address() as AddressInfo).port, supervisorNamespace: SUPERVISOR_NS, supervisorDnsName: SUPERVISOR_DNS };
+  const close = async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  };
+  return { files, loaded, oliveLink, seen, send, close };
+}
+
+test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말이 접수되고 감독의 답이 나간다', async () => {
+  // 답 글의 조각에 답하는 감독. 접수대는 인사를 마친 연결이 있을 때만 새 말을 받는다.
+  const ANSWER = '401 뒤에 나가는 답이에요.';
+  const answer = Buffer.from(JSON.stringify({ v: 1, text: ANSWER }));
+  const { files, loaded, oliveLink, close } = await liveSupervisor({ FRONT_HISTORY: 'on' }, ({ header, body }) => header.action === 'candidate_fetch'
+    ? ['candidate_chunk', { ...body, piece: { state: 'chunk', total: answer.length, chunk_b64url: answer.toString('base64url') } }] : undefined);
   const d = await db();
   const before = Date.now() - 2 * 3_600_000;
   await insertInput(d.db, { messageId: '8301', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: before, stopGeneration: 0 }, before);
@@ -865,11 +879,43 @@ test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말�
     await waitFor(() => posts.includes(ANSWER), 10_000);
   } finally {
     await live.close();
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>(resolve => supervisor.close(() => resolve()));
+    await close();
   }
   assert.equal(histories, 1);
   assert.deepEqual(store.state.puts.map(bytes => (JSON.parse(bytes.toString('utf8')) as { quoted: string[] }).quoted.length), [1, 1]);
+});
+
+test('켜짐 진입점의 경보 스위치: 6시간 넘게 기다린 경보 입력의 원문을 off와 post는 경보 표를 읽지 않고 내주고, diagnose만 거절하고 감독에 취소를 싣는다', { timeout: 60_000 }, async () => {
+  const bytes = Buffer.from(JSON.stringify({ v: 1, request: '진단해 주세요.', quoted: [] }));
+  const HOUR = 3_600_000;
+  for (const mode of ['off', 'post', 'diagnose']) {
+    const { files, loaded, oliveLink, seen, send, close } = await liveSupervisor({ ALERT_THREADS: mode });
+    const d = await db();
+    const startedAt = Date.now() - 7 * HOUR;
+    await insertInput(d.db, { messageId: '8401', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: sha(bytes), receivedAt: startedAt, stopGeneration: 0, source: 'alert' }, startedAt);
+    const job = (await inputByMessage(d.db, '8401'))!;
+    await settleJob(d.db, 'front_input_jobs', job.jobId, 'queued', startedAt);
+    await d.db.query("INSERT INTO alert_diagnoses(korea_day, seq, post_key, alerts, started_at, state, message_id, conversation_id, sending, settled_at)"
+      + " VALUES ($1, 1, 'incident:g:1', '[]', $2, 'submitted', '8401', 'c', true, $2)", [Math.floor((startedAt + 9 * HOUR) / (24 * HOUR)), startedAt]);
+    const queries: string[] = [];
+    const spy: Database = { query: (sql, params) => { queries.push(sql); return d.db.query(sql, params); },
+      transaction: (fn, deadline) => d.db.transaction(tx => fn({ query: (sql, params) => { queries.push(sql); return tx.query(sql, params); }, transaction: tx.transaction }), deadline) };
+    const store = fakeStore();
+    const live = await bootLive(spy, publisherConfig({ oliveLink, frontRaw: loaded.frontRaw, alertThreads: loaded.alertThreads, alertDiagnose: loaded.alertDiagnose }), new Trace(), {
+      frontRaw: { open: () => ({ ...store.port, read: async () => ({ bytes: Buffer.from(bytes), digest: sha(bytes), receivedAt: startedAt, expiresAt: job.expiresAt }) }) }, oliveLink: { readFile: path => files[path]! } });
+    const got = (action: string) => seen.filter(({ header }) => header.action === action).map(({ body }) => body);
+    try {
+      await waitFor(async () => /homelab_bot_front_input_ready 1\n[\s\S]*homelab_bot_olive_link_agreed 1\n|homelab_bot_olive_link_agreed 1\n[\s\S]*homelab_bot_front_input_ready 1\n/
+        .test(await (await fetch(`http://127.0.0.1:${live.publisher.ports.app}/metrics`)).text()), 10_000);
+      send('source_fetch', { input_job_id: job.jobId, source_ref: job.sourceRef, source_digest: job.sourceDigest, offset: 0 });
+      await waitFor(() => got('source_chunk').length === 1, 10_000);
+      if (mode === 'diagnose') await waitFor(() => got('input_cancel').length === 1, 10_000);
+    } finally { await live.close(); await close(); }
+    const { state } = got('source_chunk')[0]!.piece as { state: string };
+    assert.deepEqual([state, got('input_cancel').map(body => body.input_job_id)], mode === 'diagnose' ? ['unavailable', [job.jobId]] : ['chunk', []], mode);
+    assert.equal(queries.some(sql => /alert_diagnos|alert_firing|alert_admission/.test(sql)), mode === 'diagnose', mode);
+    await d.close();
+  }
 });
 
 test('꺼짐 말 입구: 접수대가 없으면 "아니"와 새 부탁 모두 지금의 고정 안내이고 outbox 행이 바이트까지 같다(시각·ID 고정)', async () => {

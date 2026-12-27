@@ -4,7 +4,7 @@ import type { PolicyGate } from './policy.js';
 import type { Store } from './store.js';
 import { DEFAULTS, Denied } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { ALERT_DIAGNOSIS_ANCHOR, reserveSeat, targetOf } from './alert-diagnosis.js';
+import { ALERT_DIAGNOSIS_ANCHOR, lockAlertAdmission, reserveSeat, targetOf } from './alert-diagnosis.js';
 import type { CriticalAlert, Seat } from './alert-diagnosis.js';
 import { alertLines, pickNamedAlerts } from './alert-threads.js';
 import type { AlertRecord } from './alert-threads.js';
@@ -56,8 +56,7 @@ export class AlertIngress {
     let seat: Seat | undefined;
     const payload = JSON.stringify({ command: 'alert', group: key, text: content, services, ...(record ? { alert: record } : {}) });
     await this.store.db.transaction(async tx => {
-      await tx.query(`INSERT INTO controls VALUES ('alert_admission','false') ON CONFLICT DO NOTHING`);
-      await tx.query(`SELECT * FROM controls WHERE key='alert_admission' FOR UPDATE`);
+      await lockAlertAdmission(tx);
       const current = await this.gate.withDatabase(tx).authorize(p.owner, scope);
       if (!services.every(service => current.services.includes(service))) throw new Denied();
       // Serialize a group's first thread and repeats without executing a model.
