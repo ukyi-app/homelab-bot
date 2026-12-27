@@ -65,7 +65,8 @@ export function splitQuotes(text: string): { request: string; quoted: string[] }
   }
   return { request: request.join('\n').trim(), quoted };
 }
-// 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다. 번호가 옆 글자와 붙어 다른 번호가 될 자리("#12<@ID>3번")에만 빈칸 하나를 둔다.
+// 봇 자신을 부른 멘션 표기(<@ID>, <@!ID>)는 요청 글이 아니다. 화면에는 낱말 하나로 보이므로 양옆이 모두 공백이 아니면 빈칸 하나를 둔다.
+// 글자의 종류는 가리지 않는다: 붙으면 다른 번호("#12<@ID>3번")나 다른 저장소("PR<@ID>o/r#12")가 되는 글자를 다 적을 수 없다.
 // 이어진 멘션은 한 묶음으로 보고, <@ID>를 빼야 드러나는 <@!ID>도 묶음에 든다. bot은 숫자뿐인 snowflake라 정규식에 그대로 넣는다.
 export function withoutMention(text: string, bot?: string): string {
   if (!bot) return text;
@@ -73,7 +74,7 @@ export function withoutMention(text: string, bot?: string): string {
   const mentions = new RegExp(`(?:${plain}|${[...`<@!${bot}>`].join(`(?:${plain})*`)})+`, 'g');
   return text.replace(mentions, (run: string, at: number) => {
     const sides = [text[at - 1] ?? ' ', text[at + run.length] ?? ' '];
-    return sides.every(side => /\S/.test(side)) && sides.some(side => /[0-9#]/.test(side)) ? ' ' : '';
+    return sides.every(side => /\S/.test(side)) ? ' ' : '';
   });
 }
 const hasMention = (text: string, bot: string) => text.includes(`<@${bot}>`) || text.includes(`<@!${bot}>`);

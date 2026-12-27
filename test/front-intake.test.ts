@@ -154,7 +154,7 @@ test('인용 줄 안의 CR·U+2028·U+2029는 인용 글이다: 그 줄이 요�
   assert.deepEqual(splitQuotes('> 사과\r\n요약해 줘'), { request: '요약해 줘', quoted: ['사과\r'] });
 });
 
-test('봇 멘션 지우기: 번호가 옆 글자와 붙을 자리에만 빈칸 하나를 두고, 그 밖의 글은 빈칸을 더하지 않는다', () => {
+test('봇 멘션 지우기: 양옆이 모두 공백이 아니면 빈칸 하나를 두고, 한쪽이 공백이거나 글의 끝이면 빈칸을 더하지 않는다', () => {
   const plain = `<@${BOT}>`;
   const nick = `<@!${BOT}>`;
   for (const [text, expected] of [
@@ -166,6 +166,12 @@ test('봇 멘션 지우기: 번호가 옆 글자와 붙을 자리에만 빈칸 �
     [`o/r${plain}#12`, 'o/r #12'],
     [`o/r#12${plain}를`, 'o/r#12 를'],
     [`버전${plain}3`, '버전 3'],
+    [`PR${plain}o/r#12`, 'PR o/r#12'],
+    [`１２${plain}３초`, '１２ ３초'],
+    [`١٢${nick}٣초`, '١٢ ٣초'],
+    [`\u{1f51f}${plain}\u{1f51f}`, '\u{1f51f} \u{1f51f}'],
+    [`안녕${plain}하세요`, '안녕 하세요'],
+    [`안녕${plain}${nick}${plain}하세요`, '안녕 하세요'],
     // 여기부터는 빈칸을 더하지 않는다.
     [`${plain} o/r#12 리뷰해 줘`, ' o/r#12 리뷰해 줘'],
     [`${plain}12번 봐 줘`, '12번 봐 줘'],
@@ -174,19 +180,19 @@ test('봇 멘션 지우기: 번호가 옆 글자와 붙을 자리에만 빈칸 �
     [`o/r#12${plain} 3번`, 'o/r#12 3번'],
     [`o/r#12${plain}${nick} 3번`, 'o/r#12 3번'],
     [`1\n${plain}2`, '1\n2'],
-    [`안녕${plain}하세요`, '안녕하세요'],
     [`<${plain}@!${BOT}>끝`, '끝'],
     ['o/r#12<@1>3번', 'o/r#12<@1>3번'],
   ] as const) assert.equal(withoutMention(text, BOT), expected, text);
   assert.equal(withoutMention(`1${plain}2`), `1${plain}2`);
 });
 
-test('번호 사이의 봇 멘션: 접수한 요청이 다른 PR 번호가 되지 않는다', async () => {
+test('글자에 붙은 봇 멘션: 접수한 요청이 다른 번호나 다른 저장소가 되지 않는다', async () => {
   const intake = new FrontIntake(f.store, f.gate, f.reader);
   for (const said of ['example-org/example-app#12', 'https://github.com/example-org/example-app/pull/12']) {
     for (const mention of [`<@${BOT}>`, `<@!${BOT}>`]) {
       const outcome = await intake.receive(say('', { text: `${said}${mention}3번 파일만 봐 줘` }));
       assert.deepEqual(outcome, { outcome: 'unavailable', request: `${said} 3번 파일만 봐 줘`, quoted: [] });
+      assert.deepEqual(await intake.receive(say('', { text: `PR${mention}${said} 리뷰해 줘` })), { outcome: 'unavailable', request: `PR ${said} 리뷰해 줘`, quoted: [] });
     }
     assert.deepEqual(await intake.receive(say(`${said} 리뷰해 줘`)), { outcome: 'unavailable', request: `${said} 리뷰해 줘`, quoted: [] });
   }
