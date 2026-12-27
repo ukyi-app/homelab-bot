@@ -71,7 +71,12 @@ async function open(options: { approvals?: boolean } = {}) {
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   const desk = new FrontOliveDesk(db, null, f.now, log, { setInterval: () => 1, clearInterval: () => {} });
   const submitted: { request: string; quoted: readonly string[] }[] = [];
-  const olive = { submit: async (m: { request: string; quoted: readonly string[] }) => { submitted.push({ request: m.request, quoted: m.quoted }); return 'accepted' as const; },
+  // 실제 접수대처럼 접수했다고 답하기 전에 입력 행을 남긴다. 다시 온 메시지는 그 행으로 안다.
+  const olive = { submit: async (m: { messageId: string; actorId: string; scope: Scope; request: string; quoted: readonly string[] }) => {
+    submitted.push({ request: m.request, quoted: m.quoted });
+    await insertInput(db, { messageId: m.messageId, scope: m.scope, actorId: m.actorId, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0 }, f.now());
+    return 'accepted' as const;
+  },
     cancel: desk.cancel.bind(desk), intake: () => 'open' as const };
   // 부를 때마다 새로 만든다. 다시 뜬 봇처럼 기억이 DB에만 있다.
   const approvals = () => new FrontApprovals({ db, store: f.store, discord, now: f.now, log });
