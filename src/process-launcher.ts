@@ -34,6 +34,8 @@ export interface ProcessCleanup {
   busy(): boolean;
 }
 
+// 소멸 확인이 "모름"일 때 다시 훑는 횟수와 간격. 끝나는 중인 프로세스가 사라질 만큼만 짧게 둔다.
+const RESCAN = Object.freeze({ times: 4, waitMs: 25 });
 // 시작 시각을 아직 읽지 못한 그룹. 막 띄운 자식이라 재사용 번호 확인을 건너뛴다.
 const PENDING = -1;
 export class ProcessGroupLauncher implements ProcessLauncher {
@@ -113,7 +115,13 @@ export class ProcessGroupLauncher implements ProcessLauncher {
   }
   async survivors(job: string): Promise<number | null> {
     if (this.options.cleanup) return this.options.cleanup.survivors(job);
-    const scan = await this.members(job);
+    let scan = await this.members(job);
+    // 끝나는 중이라 메모리를 이미 놓은 프로세스도 environ 열기가 EACCES다. 같은 UID의 무관한 프로세스가 그 순간에 걸린 것만으로
+    // 확인 불가로 닫지 않게 다시 훑는다. 계속 못 읽는 프로세스는 그대로 확인 불가다.
+    for (let i = 0; i < RESCAN.times && !scan.found.length && !scan.complete; i++) {
+      await new Promise(resolve => setTimeout(resolve, RESCAN.waitMs));
+      scan = await this.members(job);
+    }
     // 남은 것이 보이면 그 수, 못 읽는 후보가 있으면 확인 불가다(fail-closed).
     return scan.found.length ? scan.found.length : scan.complete ? 0 : null;
   }
