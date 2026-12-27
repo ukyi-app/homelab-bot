@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { carriesContext, handledSql, waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
+import { ACCEPTED_TEXT, CANCELLED_AFTER_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -29,7 +29,7 @@ export const FRONT_TEXT = Object.freeze({
   // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다. 보통은 👀로 알리고 이 글은 대신할 때만 나간다.
   accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
-  cancelled: CANCELLED_TEXT,
+  cancelled: CANCELLED_AFTER_TEXT,
   nothingToCancel: '취소할 부탁이 없어요.',
 });
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;

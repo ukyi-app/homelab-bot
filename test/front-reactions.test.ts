@@ -13,7 +13,7 @@ import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseE
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
+import { CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -318,7 +318,7 @@ test('ref를 끈 봇은 접수 글, 취소 답, 거절 안내, 답에 ref 없이
   await h.open('다른 것도 봐 줘');
   await h.link('refused');
   await h.publish();
-  assert.deepEqual(h.api.posted.map(row => row.content), [FRONT_TEXT.accepted, MEMO, FRONT_TEXT.cancelled, REFUSED_TEXT]);
+  assert.deepEqual(h.api.posted.map(row => row.content), [FRONT_TEXT.accepted, MEMO, CANCELLED_TEXT, REFUSED_TEXT]);
 });
 
 test('결과를 모르는 실패는 세 번까지 다시 하고 글로 한 번 대신하며, 붙었을 수 있는 👀는 끝에서 지운다', async () => {
@@ -1234,6 +1234,8 @@ test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, �
 
 const CANCELLED = ['🚫', '✅', []];
 const SAID = ['', '', [FRONT_TEXT.cancelled]];
+// ✅를 달지 못해 대신한 글.
+const MISSED = ['', '', [CANCELLED_TEXT]];
 
 test('답이 나가지 않은 부탁의 취소는 글 없이 부탁에 🚫, 취소 말에 ✅로 알리고 👀를 지운다', async () => {
   const cases: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>][] = [
@@ -1328,8 +1330,8 @@ test('취소 말에 ✅를 달지 못하면 지금의 글을 한 번만 내고, 
     // 👀를 지우는 것도 401에는 다시 뜬 뒤에야 된다.
     h.f.advance(60_000);
     await h.settleAll();
-    assert.deepEqual(await h.screen(id, cancel), SAID, name);
-    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [FRONT_TEXT.cancelled], name);
+    assert.deepEqual(await h.screen(id, cancel), MISSED, name);
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [CANCELLED_TEXT], name);
     assert.equal(h.api.take().includes(`PUT 🚫 ${id}`), false, name);
     assert.deepEqual([await h.rows(), await h.cancelRows()], [[], []], name);
     assert.match(h.reactions.metrics(), new RegExp(`homelab_bot_front_ack_fallback_total\\{reason="${reason}"\\} 1\n`), name);
@@ -1374,7 +1376,7 @@ test('취소를 적은 직후, ✅ 뒤, 🚫 뒤, 👀를 지운 뒤에 죽어�
     ['✅ 뒤', 'PUT ✅', CANCELLED],
     ['🚫 뒤', 'PUT 🚫', CANCELLED],
     ['👀를 지운 뒤', 'DELETE 👀', CANCELLED],
-    ['✅가 붙은 뒤 죽고, 다시 뜨니 권한이 없음', 'PUT ✅', SAID, true],
+    ['✅가 붙은 뒤 죽고, 다시 뜨니 권한이 없음', 'PUT ✅', MISSED, true],
   ];
   for (const [name, die, expected, forbidden] of cases) {
     const h = await setup();
