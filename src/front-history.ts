@@ -276,7 +276,9 @@ export class FrontHistory {
       const message = one.messageId === null ? undefined : page.messages.get(one.messageId);
       const tail = `\n-# ref:${one.marker}`;
       if (!message?.own) return undefined;
-      return message.content.endsWith(tail) ? message.content.slice(0, -tail.length) : one.bare ? message.content : undefined;
+      if (message.content.endsWith(tail)) return message.content.slice(0, -tail.length);
+      // 공백뿐인 쪽은 Discord가 앞을 다듬어 표식 줄만 남는다. 그 줄은 답이 아니다.
+      return one.bare && message.content !== tail.trimStart() ? message.content : undefined;
     });
     // 나간 쪽이 지워졌거나 우리가 보낸 모양이 아니면 나머지만 옮기지 않는다.
     if (!parts.every(part => part !== undefined)) return plain(HISTORY_TEXT.unconfirmed);

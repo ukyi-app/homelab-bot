@@ -229,6 +229,25 @@ test('ref 줄 없는 답 글: shown_digest가 적힌 쪽만 이어받는다. 적
   assert.equal(quoted.includes('ref:'), false);
 });
 
+test('표식 한 줄만 남은 쪽은 shown_digest가 적혀 있어도 답으로 옮기지 않는다: 그 답은 확인하지 못한 것이고 답을 붙였다고 적지도 않는다', async () => {
+  for (const pages of [[' \n '], ['답', ' '.repeat(1800)]]) {
+    const h = await open({ replies: true });
+    const first = await h.say('첫 부탁');
+    const posts = await h.reply(first.id, pages);
+    // Discord는 글의 앞뒤 공백을 다듬는다.
+    for (const post of posts) post.content = post.content.trim();
+    assert.match(posts.at(-1)!.content, /^-# ref:[0-9a-f]{24}$/);
+    await h.db.query('ALTER TABLE front_reply_pages DISABLE TRIGGER front_reply_pages_guard');
+    await h.db.query("UPDATE front_reply_pages SET shown_digest = repeat('d', 64)");
+    await h.db.query('ALTER TABLE front_reply_pages ENABLE TRIGGER front_reply_pages_guard');
+    h.advance(HOUR);
+    const second = await h.say('다시 설명해 줘');
+    assert.deepEqual(second.quoted, [[HEAD, '관리자 01-15 17:00: 첫 부탁', '올리브: (답을 확인하지 못함)'].join('\n')]);
+    assert.deepEqual((await h.origins()).map(row => row.with_reply), [false]);
+    await h.close();
+  }
+});
+
 test('답 스위치가 꺼지면 답의 메시지 ID를 읽을 글의 목록에 넣지 않아, 답 글이 조각을 만드는 모듈에 오지 않는다', async () => {
   for (const replies of [false, true]) {
     const h = await open({ replies });
