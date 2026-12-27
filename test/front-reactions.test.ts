@@ -22,6 +22,7 @@ import { digestOf } from '../src/olive-control-canonical.js';
 import { ReactionSync } from '../src/reactions.js';
 import { recordForget } from '../src/front-forgets.js';
 import { InputFollower } from '../src/olive-link-input.js';
+import { purgeExpiredOutboxContent } from '../src/raw-text-retention.js';
 import { Store } from '../src/store.js';
 import { REFUSED_NOTICE_ATTEMPTS, REFUSED_NOTICE_WITHIN_MS, REFUSED_TEXT } from '../src/front-refused-notice.js';
 import { fixture, localDatabase } from './helpers.js';
@@ -1568,10 +1569,10 @@ test('취소를 적다가 실패하면 까닭을 글 하나로 알리고, 적혔
     assert.equal((await brokenFront(h, breaking(h.db, fault)).receive(message)).outcome, 'cancel', fault);
     await h.settleAll();
     assert.deepEqual(await h.screen(id, message.id), texts.length ? ['👀', '', texts] : CANCELLED, fault);
-    // 같은 말이 다시 오면 보통 취소처럼 적고 표시한다. 앞의 글은 남고 새 글은 없다.
+    // 같은 말이 다시 와도 화면은 그대로다.
     await h.front.receive(message);
     await h.settleAll();
-    assert.deepEqual(await h.screen(id, message.id), ['🚫', '✅', texts], fault);
+    assert.deepEqual(await h.screen(id, message.id), texts.length ? ['👀', '', texts] : CANCELLED, fault);
     assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), texts, fault);
     h.f.advance(1);
     const next = await h.ask();
@@ -1596,7 +1597,7 @@ async function unwrittenNotice(limit: () => Error | undefined) {
     const error = limit();
     if (error) throw error;
   };
-  return { h, tries, since: () => h.f.now() - at,
+  return { h, message, tries, since: () => h.f.now() - at,
     // 넣은 지 ms가 될 때까지 1초마다 한 바퀴 게시한다.
     until: async (ms: number) => { while (h.f.now() - at < ms) { h.f.advance(1_000); await h.publish(); } },
     shown: async () => (await h.screen(id, message.id))[2],
@@ -1668,6 +1669,46 @@ test('같은 키를 쓰는 접수 글은 429 세 번이면 닫힌다. 오래 붙
   h.api.take();
   for (let i = 0; i < 100; i++) { await h.publish(); h.f.advance(5_000); }
   assert.deepEqual([h.api.take(), h.api.posted], [Array.from({ length: 3 }, () => post(FRONT_TEXT.accepted, id)), []]);
+});
+
+test('적지 못했다고 알린 취소가 같은 ID로 다시 와도 그 뒤에 받은 부탁을 거두지 않는다. 새로 보낸 취소는 적는다', async () => {
+  // 본문은 7일 뒤 비워진다. 그 뒤에 다시 와도 같다.
+  for (const purged of [false, true]) {
+    let left = 3;
+    const { h, message, until, shown } = await unwrittenNotice(() => left-- > 0 ? new RateLimited(1_000, false, 'fixture') : undefined);
+    await until(MINUTE);
+    assert.deepEqual(await shown(), [CANCEL_FAILED_TEXT.unwritten]);
+    await h.react();
+    if (purged) {
+      h.f.advance(8 * 24 * 60 * MINUTE);
+      assert.equal(await purgeExpiredOutboxContent(h.db, h.f.now()), 1);
+    }
+    const next = await h.ask();
+    await h.reply(next, '첫 답이에요.');
+    await h.front.receive(message);
+    await h.settleAll();
+    assert.deepEqual((await h.db.query('SELECT message_id FROM front_input_cancels')).rows, [], String(purged));
+    await h.reply(next, '둘째 답이에요.');
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [CANCEL_FAILED_TEXT.unwritten, '첫 답이에요.', '둘째 답이에요.'], String(purged));
+    const again = await h.cancel();
+    assert.deepEqual((await h.db.query('SELECT message_id FROM front_input_cancels')).rows, [{ message_id: again }], String(purged));
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('취소를 적지 못했다는 글 둘이 번갈아 429를 받아도 같은 채널의 조회 답은 차례가 온다', async () => {
+  const h = await setup();
+  await h.ask();
+  for (let i = 0; i < 2; i++) {
+    await brokenFront(h, breaking(h.db, 'write')).receive(h.say('취소'));
+    h.f.advance(1);
+  }
+  const asked = h.say('지금 뭐 하고 있어?');
+  assert.equal((await h.front.receive(asked)).outcome, 'lookup');
+  h.api.before = call => { if (call.startsWith(`POST ${CANCEL_FAILED_TEXT.unwritten}`)) throw new RateLimited(2 * MINUTE, false, 'fixture'); };
+  // 제한이 풀릴 때마다 하나씩 집는다. 안내 둘이 한 번씩 받은 다음이 조회 답이다.
+  for (let i = 0; i < 30; i++) { await h.publish(); h.f.advance(2 * MINUTE); }
+  assert.equal(h.api.take().findIndex(call => call.endsWith(` -> ${asked.id}`)), 2);
 });
 
 test('취소를 적지 못한 사이 같은 대화에 접수된 자동 진단은 거두지 않는다', async () => {

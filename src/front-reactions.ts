@@ -99,6 +99,10 @@ export async function takeBackAck(tx: Pick<Database, 'query'>, message: { id: st
   const mark = receivedMark(message, now);
   await tx.query("INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = controls.value - 'told'", [mark.key, JSON.stringify(mark.value)]);
 }
+// 이 취소 말을 적지 못했다고 이미 알렸는가. 본문은 기한이 지나면 비워지므로(raw-text-retention.ts) 글자가 아니라 표시로 본다.
+export async function cancelFailureTold(db: Pick<Database, 'query'>, message: string): Promise<boolean> {
+  return (await db.query("SELECT 1 FROM outbox WHERE idempotency_key = $1 AND payload->>'waitsOutLimit' = 'true'", [ACK_KEY + message])).rows.length > 0;
+}
 // 보통 답이 아닌 답 글을 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다.
 export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind): Promise<void> {
   if (kind === 'answer') return;

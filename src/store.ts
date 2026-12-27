@@ -714,6 +714,7 @@ export class Store {
     return this.db.transaction(async tx => {
       // 실행기는 WHERE 조건 순서를 보장하지 않아 key 비교 전에 다른 키의 boolean(scheduler 등)을 bigint로 바꾸다 22023이 난다.
       // CASE 안에서만 형 변환하면 숫자가 아닌 값은 평가되지 않는다.
+      // 429로 미룬 waitsOutLimit 글은 다시 할 수 있는 시각으로 줄을 선다. 만든 시각으로 서면 그런 글 둘이 번갈아 429를 받으며 채널의 차례를 모두 가져간다.
       const row = (await tx.query<Delivery>(`SELECT o.* FROM outbox o WHERE o.state='pending' AND o.available_at<=$1
         AND NOT EXISTS (SELECT 1 FROM controls WHERE key='discord_global_after'
           AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1 ELSE false END)
@@ -727,7 +728,8 @@ export class Store {
           AND dep.state IN ('pending','sending','unknown'))
         AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM briefing_copies c JOIN schedules s ON s.id=c.schedule_id AND s.enabled
           WHERE c.message_key=o.message_key))
-        ORDER BY o.created_at,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
+        ORDER BY CASE WHEN o.payload->>'waitsOutLimit'='true' AND o.pause_reason='rate_limited' THEN o.available_at ELSE o.created_at END,
+          o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
       if (!row) return;
       return (await tx.query<Delivery>(`UPDATE outbox SET state='sending',attempt=attempt+1,dispatch_started=false,
         lease_until=$2,lease_token=$3 WHERE id=$1 RETURNING *`, [row.id, this.now() + DEFAULTS.leaseMs, randomUUID()])).rows[0];
@@ -827,8 +829,7 @@ export class Store {
         store.now() + Math.min(DEFAULTS.reconcileSearchMaxMs, DEFAULTS.retryDelayMs * 2 ** (count - 1))]);
     });
   }
-  // wait는 Discord가 알려 준 제한이 풀릴 때까지다. 미루는 간격을 그 뒤에 더한다: 풀리는 때에 맞추면 먼저 넣은 이 행이 늘 먼저 집혀,
-  // 다시 429를 받을 때마다 같은 채널의 뒤 글이 함께 밀린다.
+  // wait는 Discord가 알려 준 제한이 풀릴 때까지다. 미루는 간격을 그 뒤에 더한다: 429가 이어질수록 이 행의 시도가 뜸해져, 같은 채널의 다른 글이 먼저 나간다.
   async pauseDelivery(row: Delivery, reason: string, wait = 0): Promise<void> {
     await this.atomic(async store => {
       const previous = (await store.db.query<{ pause_reason: string | null; pause_count: number }>(
