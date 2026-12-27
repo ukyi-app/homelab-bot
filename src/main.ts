@@ -36,6 +36,7 @@ import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
+import { FrontReactions } from './front-reactions.js';
 import { FrontReplies } from './front-replies.js';
 import { FrontPublisher } from './front-publication.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
@@ -762,6 +763,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
+    const reactions = new FrontReactions({ db: deps.db, store, discord: () => protocol, now, log });
+    loop('front_reactions', () => reactions.step(), false);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
     const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send }) : undefined;
@@ -771,7 +774,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + (publications?.metrics() ?? ''));
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? ''));
     oliveLink.start();
     desk?.start();
   }

@@ -12,6 +12,7 @@ import type { DiscordMessageBody, DiscordRest } from './discord.js';
 import { messagePages } from './format.js';
 import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
+import { noteReplyKind, replyKind } from './front-reactions.js';
 import { MAX_REPLY_PAGES } from './front-replies.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import type { NoticeStore, ReplyRefusal } from './front-reply-notice.js';
@@ -259,6 +260,8 @@ export class FrontReplySender {
       this.ports.log('olive_reply_content_rejected', { job: job.jobId, fault: content.fault });
       return refuse('reply_malformed');
     }
+    // 시작 알림과 실패 안내는 답이 아니다. 보낸 뒤에는 글이 남지 않으므로 보내기 전에 갈래만 적는다.
+    await noteReplyKind(db, input.messageId, job.jobId, replyKind(content.text));
     // 공개 검사(글 전체). 모델이 쓴 글이라 대화 답과 같은 기준이다.
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }

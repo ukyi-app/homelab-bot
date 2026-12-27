@@ -206,14 +206,16 @@ test('입력 조건: 링크 인사·보관소 준비·보관소 설정·원장 �
     assert.deepEqual(await h.rows(), [], name);
     await h.d.close();
   }
-  // 넷이 맞으면 배정하고 받았다는 고정 안내다. outbox에 원문은 없다.
+  // 넷이 맞으면 배정하고 글 없이 반응할 말로만 적는다. 원문은 어디에도 적지 않는다.
   const h = await intake();
   assert.equal((await h.front.receive(say('배포 하나 봐 줘'))).outcome, 'submitted');
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted]);
+  assert.deepEqual(await h.outbox(), []);
   assert.equal(h.store!.state.puts.length, 1);
   assert.equal((await h.rows()).length, 1);
   assert.equal(h.link.kicks, 1);
-  assert.doesNotMatch(JSON.stringify((await h.d.db.query('SELECT payload FROM outbox')).rows), /배포 하나/);
+  const marks = (await h.d.db.query("SELECT key, value FROM controls WHERE key LIKE 'front-reaction:%'")).rows;
+  assert.equal(marks.length, 1);
+  assert.doesNotMatch(JSON.stringify(marks), /배포 하나/);
   // 정지가 풀린 세대면 본문의 정지 세대는 그 세대다.
   const r = await intake();
   await r.stop('stop_prepared', 2); await r.stop('stopped', 2); await r.stop('release_prepared', 2); await r.stop('released', 2);
@@ -284,7 +286,7 @@ test('같은 메시지: 다시 오면 같은 job_id·참조·digest·만료를 �
   assert.deepEqual(await openInputs(h.d.db), first);
   assert.equal(h.store!.state.puts.length, 1);
   assert.deepEqual(h.store!.state.forgets, []);
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted]);
+  assert.deepEqual(await h.outbox(), []);
 });
 
 test('보관소 실패: put이 실패하면 받을 수 없음 안내, 행 0, 경보 기록이고 다음 확인 전까지 입력 갈래가 닫힌다', async () => {
@@ -376,7 +378,7 @@ test('취소: 인용 밖 "아니"만 같은 대화·같은 사람의 마지막 �
   assert.deepEqual(elsewhere.outcome === 'cancel' && elsewhere.result, 'none');
   // 정지 중의 새 부탁은 지금의 정지 안내다.
   await h.front.receive(say('넷째 부탁'));
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted, FRONT_TEXT.accepted, FRONT_TEXT.accepted, FRONT_TEXT.cancelled, FRONT_TEXT.cancelled,
+  assert.deepEqual(await h.outbox(), [FRONT_TEXT.cancelled, FRONT_TEXT.cancelled,
     FRONT_TEXT.nothingToCancel, FRONT_TEXT.stopped]);
   // 관리 요청 거절이 취소보다 먼저다.
   assert.equal((await h.front.receive(say('비상 정지 걸어'))).outcome, 'admin_refused');
@@ -714,7 +716,7 @@ test('꺼짐(env 없음·명시적 off) 게시 서버: 보관소 열기·보관�
     assert.deepEqual(s.calls, { open: 0, timers: 0, connect: 0, readFile: 0 }, JSON.stringify(off));
     assert.deepEqual([store.state.puts.length, store.state.purges, store.state.forgets.length, store.state.closed], [0, 0, 0, 0]);
     assert.equal(logs.filter(l => l.event.startsWith('front_raw') || l.event.startsWith('front_input')).length, 0);
-    assert.doesNotMatch(metrics, /front_input|front_raw|source_fetch|source_unanswered/);
+    assert.doesNotMatch(metrics, /front_input|front_raw|front_ack|front_reaction|source_fetch|source_unanswered/);
   }
   // 켜짐 대조군: 같은 주입 자리로 보관소를 한 번 열고, 첫 정리를 돌고, 접수대 타이머를 건다.
   const { makePki, FRONT_DOOR_NS } = await import('./olive-link-certs.js');
@@ -734,6 +736,7 @@ test('꺼짐(env 없음·명시적 off) 게시 서버: 보관소 열기·보관�
   assert.equal(store.state.closed, 1);
   assert.deepEqual(logs.find(l => l.event === 'front_raw')?.fields, { mode: 'configured' });
   assert.match(metrics, /homelab_bot_front_input_ready 1/);
+  assert.match(metrics, /homelab_bot_front_ack_fallback_total\{reason="forbidden"\} 0\n/);
   // 원문 조회 응답기도 켜짐에서만 조립된다(지표가 그 근거).
   assert.match(metrics, /homelab_bot_olive_link_source_fetch_total\{result="chunk"\} 0\n/);
 });
@@ -754,6 +757,7 @@ test('꺼짐 말 입구: 접수대가 없으면 "아니"와 새 부탁 모두 �
   assert.deepEqual(rows, ['8101', '8102', '8103'].map(expected));
   assert.deepEqual((await d.db.query('SELECT * FROM front_input_jobs')).rows, []);
   assert.deepEqual((await d.db.query('SELECT * FROM front_input_cancels')).rows, []);
+  assert.deepEqual((await d.db.query("SELECT key FROM controls WHERE key LIKE 'front-reaction:%'")).rows, []);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다.
