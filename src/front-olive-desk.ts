@@ -7,7 +7,7 @@ import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
 import type { InputJob, InputSource } from './front-input-jobs.js';
 import { FrontRawBytesError, frontRawRequest } from './front-raw-bytes.js';
-import { receivedMark } from './front-reactions.js';
+import { markCancelled, receivedMark } from './front-reactions.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
@@ -42,7 +42,8 @@ const INPUT_FAULTS: ReadonlySet<string> = new Set(['too_large', 'empty', 'expire
 export type SubmitResult = 'accepted' | 'unavailable';
 // 새 부탁을 지금 받을 수 있는가. disconnected: 링크가 인사를 마치고 정책까지 맞은 연결이 없다. unprepared: 원문 보관소가 없거나 준비되지 않았다.
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
-export type CancelResult = 'recorded' | 'already' | 'none';
+// marked: 적었고 글을 내지 않는다. 알리는 것은 반응 루프의 일이다(front-reactions.ts). recorded: 적었지만 답이 이미 나가 글로 알린다.
+export type CancelResult = 'marked' | 'recorded' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
 
 type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
@@ -197,22 +198,26 @@ export class FrontOliveDesk {
   async cancel(message: DeskMessage): Promise<CancelResult> {
     const existing = await cancelByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_cancels_malformed');
-    if (existing) return 'recorded';
-    const result = await this.db.transaction(async (tx): Promise<CancelResult | 'inserted'> => {
+    // 같은 말이 다시 왔다. 그 말을 적은 처리가 알릴 것을 이미 정했으므로 글을 더하지 않는다.
+    if (existing) return 'marked';
+    const { result, inserted } = await this.db.transaction(async (tx): Promise<{ result: CancelResult; inserted?: true }> => {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);
       const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now(), this.#forgets !== null);
       if (target === null) throw new Error('front_input_jobs_malformed');
-      if (target.kind === 'none') return 'none';
-      if (target.kind === 'cancelled') return 'already';
-      if (await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, this.now())) return 'inserted';
-      // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었다.
-      return await cancelByMessage(tx, message.messageId) ? 'recorded' : 'already';
+      if (target.kind === 'none') return { result: 'none' };
+      // 앞에서 찾지 못한 이 말의 취소가 입력 행을 기다리는 사이 적혔을 수 있다.
+      if (target.kind === 'cancelled') return { result: target.cancel.messageId === message.messageId ? 'marked' : 'already' };
+      const now = this.now();
+      // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
+      if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : 'already' };
+      return { result: await markCancelled(tx, { id: message.messageId, channel: message.channelId }, target.input, now) ? 'marked' : 'recorded', inserted: true };
     });
-    if (result !== 'inserted') return result;
-    this.#counts.cancels++;
-    this.#link?.kickInputs();
-    return 'recorded';
+    if (inserted) {
+      this.#counts.cancels++;
+      this.#link?.kickInputs();
+    }
+    return result;
   }
 
   // 감독이 거절했거나(refused) 보낼 수 없게 끝난(lapsed) 입력의 원문, 쓰지 않게 된 원문을 두 폴더에서 지운다.
