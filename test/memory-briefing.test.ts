@@ -341,8 +341,8 @@ test('DATA-02 재적용은 ID와 created_at이 둘 다 맞을 때만, 원장을 
   await assert.rejects(closed.open(), /ledger_down/);
   await assert.rejects(closed.search('fixture-owner', thread, '되감긴'), MemoryNotReady);
 });
-// 원장은 잊은 말의 원문 참조도 담는다(front-forget-runner.ts). 이 서비스에는 그런 기억이 없다.
-test('DATA-02 재적용은 기억 표에 없는 원문 참조 항목에 기억·삭제 기록·브리핑을 하나도 바꾸지 않음', async () => {
+// 원장은 잊은 말의 원문 참조와 끝을 알린 기록도 담는다(front-forget-runner.ts). 이 서비스에는 그런 기억이 없다.
+test('DATA-02 재적용은 기억 표에 없는 원문 참조와 끝 기록 항목에 기억·삭제 기록·브리핑을 하나도 바꾸지 않음', async () => {
   const due = { access: ['fixture-notifications'], classification: 'safe_summary' as const, recheckAt: f.now() + 1 };
   await memory.remember('fixture-owner', notifications, config('브리핑에 실린 기억', due));
   const gone = await memory.remember('fixture-owner', notifications, config('지운 기억', due));
@@ -355,8 +355,9 @@ test('DATA-02 재적용은 기억 표에 없는 원문 참조 항목에 기억·
   assert.deepEqual([before.memories!.length, before.memory_deletions!.length, before.outbox!.map(row => row.state)], [2, 1, ['pending']]);
   const audits = (await rows('audit')).length;
   for (let i = 0; i < 2; i++) await ledger.append({ memoryId: 'front-raw/6b1f0c52-3c0e-4f0a-9d5b-0a4f5f1e2d3c', createdAt: f.now(), deletedAt: f.now() });
+  await ledger.append({ memoryId: 'front-forget-finished:7001', createdAt: 0, deletedAt: f.now() });
   const restarted = new MemoryService(database.db, f.gate, ledger, documents, f.now);
-  assert.deepEqual(await restarted.open(), { entries: 3, applied: 0 });
+  assert.deepEqual(await restarted.open(), { entries: 4, applied: 0 });
   assert.equal(await restarted.resume(), 0);
   assert.deepEqual(await state(), before);
   // 남는 것은 뜰 때마다 적는 재적용 기록 하나뿐이다.

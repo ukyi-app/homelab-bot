@@ -2,7 +2,7 @@ import { after, afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PGlite } from '@electric-sql/pglite';
@@ -80,7 +80,7 @@ async function setup(options: { db?: Database } = {}) {
     },
     forget: async (input: InputJob, request = nextId()) => { await recordForget(db, { inputJobId: input.jobId, requestMessageId: request }, clock.t); return request; },
     // 감독이 열린 잊기에 모두 답했다.
-    answer: async () => { for (const job of (await openForgets(db))!) await settleJob(db, 'front_input_forgets', job.jobId, 'recorded', clock.t); },
+    answer: async () => { for (const job of await openForgets(db)) await settleJob(db, 'front_input_forgets', job.jobId, 'recorded', clock.t); },
     held: (input: InputJob) => Object.values(dirs).filter(dir => existsSync(join(dir, input.sourceRef.slice('front-raw/'.length)))).length,
     row: async (input: InputJob) => (await db.query<{ removed: boolean; recorded: boolean; state: string }>('SELECT raw_removed_at IS NOT NULL AS removed, ledger_recorded_at IS NOT NULL AS recorded, state FROM front_input_forgets WHERE input_job_id = $1', [input.jobId])).rows[0] };
 }
@@ -89,6 +89,14 @@ const entryOf = (input: InputJob, deletedAt = NOW): DeletionEntry => ({ memoryId
 // 사본 디스크가 빠진 것과 같다: 마운트 지점은 남고 표식이 없다.
 const unplug = (bed: Bed) => rename(join(bed.dirs.copy, FRONT_RAW_MARKER_FILE), join(bed.root, 'marker'));
 const plug = (bed: Bed) => rename(join(bed.root, 'marker'), join(bed.dirs.copy, FRONT_RAW_MARKER_FILE));
+// 원장에서 원문 참조만. 끝을 알린 기록도 같은 원장에 있다.
+const rawEntries = async (bed: Bed) => (await bed.ledger.entries()).filter(entry => entry.memoryId.startsWith('front-raw/'));
+// 지운 원문 파일을 떠 두었다가 두 폴더에 되돌린다.
+const backup = async (bed: Bed, input: InputJob) => {
+  const id = input.sourceRef.slice('front-raw/'.length);
+  for (const role of ['primary', 'copy'] as const) await cp(join(bed.dirs[role], id), join(bed.root, `${role}-${id}`), { preserveTimestamps: true });
+  return async () => { for (const role of ['primary', 'copy'] as const) await cp(join(bed.root, `${role}-${id}`), join(bed.dirs[role], id), { preserveTimestamps: true }); };
+};
 
 test('차례: 원장에 적은 뒤 두 폴더에서 지우고, 감독이 답한 뒤에만 끝을 한 번 알린다. 잊지 않은 말의 원문은 그대로다', async () => {
   const bed = await setup();
@@ -127,7 +135,7 @@ test('한쪽 디스크를 지우지 못하면 다른 쪽은 지우고 행을 열
   assert.deepEqual(bed.logs, [{ event: 'front_forget_failed', fields: { failures: { 'raw:missing': 1 } } }]);
   await plug(bed);
   assert.deepEqual(await bed.runner().tick(), { done: 1, left: 0 });
-  assert.deepEqual([bed.held(input), bed.finished, (await bed.ledger.entries()).length], [0, [request], 1]);
+  assert.deepEqual([bed.held(input), bed.finished, (await rawEntries(bed)).length], [0, [request], 1]);
 });
 
 test('원장에 적지 못해도 파일은 지우고, 끝은 원장이 적힌 뒤에 알린다. 답만 잃은 기록은 다시 적지 않는다', async () => {
@@ -144,7 +152,7 @@ test('원장에 적지 못해도 파일은 지우고, 끝은 원장이 적힌 �
   assert.deepEqual(await lost.tick(), { done: 0, left: 1 });
   assert.deepEqual(bed.finished, []);
   assert.deepEqual(await runner.tick(), { done: 1, left: 0 });
-  assert.deepEqual([bed.finished, await bed.ledger.entries()], [[request], [entryOf(input)]]);
+  assert.deepEqual([bed.finished, await rawEntries(bed)], [[request], [entryOf(input)]]);
 });
 
 test('지운 뒤 행에 적기 전에 봇이 죽어도 새로 뜬 봇이 이어서 끝낸다. 파일이 원래 없던 말도 끝난다', async () => {
@@ -158,7 +166,7 @@ test('지운 뒤 행에 적기 전에 봇이 죽어도 새로 뜬 봇이 이어�
   assert.deepEqual(await bed.runner({ db: dying }).tick(), { done: 0, left: 2 });
   assert.deepEqual([bed.held(input), await bed.row(input), bed.finished], [0, { removed: false, recorded: false, state: 'confirmed' }, []]);
   assert.deepEqual(await bed.runner().tick(), { done: 2, left: 0 });
-  assert.deepEqual([bed.finished.sort(), (await bed.ledger.entries()).length], [requests.sort(), 2]);
+  assert.deepEqual([bed.finished.sort(), (await rawEntries(bed)).length], [requests.sort(), 2]);
 });
 
 test('보관소가 없는 배치에서는 원장만 적고 행을 열어 둔다', async () => {
@@ -190,6 +198,152 @@ test('지우지 못하는 행이 한 박자를 다 채워도 뒤의 행은 다�
   assert.equal(bed.held(input), 0);
   stuck.clear();
   assert.deepEqual(await runner.tick(), { done: FORGET_BATCH, left: 0 });
+});
+
+test('순회의 끝: 순회 도중에 박자마다 한 묶음씩 새 행이 이어져도, 한 번 실패한 행을 다음 순회에 다시 한다', async () => {
+  const bed = await setup();
+  const add = async () => {
+    bed.clock.t += 1;
+    const added: InputJob[] = [];
+    for (let i = 0; i < FORGET_BATCH; i++) {
+      const messageId = nextId();
+      await insertInput(bed.db, { messageId, scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt: NOW, stopGeneration: 0 }, bed.clock.t);
+      added.push((await inputByMessage(bed.db, messageId))!);
+      await bed.forget(added.at(-1)!);
+    }
+    return added;
+  };
+  // 두 묶음이라 첫 박자는 순회의 가운데에서 끝난다.
+  const [failed] = await add();
+  await add();
+  let failures = 1;
+  const runner = bed.runner({ ledger: { has: (...args) => bed.ledger.has(...args), entries: () => bed.ledger.entries(), append: async entry => {
+    if (entry.memoryId === failed!.sourceRef && failures-- > 0) throw new Error('once');
+    await bed.ledger.append(entry);
+  } } });
+  assert.deepEqual(await runner.tick(), { done: FORGET_BATCH - 1, left: FORGET_BATCH + 1 });
+  for (let i = 0; i < 2; i++) { await add(); await runner.tick(); }
+  assert.equal((await bed.row(failed!))!.recorded, true);
+});
+
+test('복원된 사본: 다시 지우지 못한 부탁의 끝만 미루고 다른 부탁은 알리며, 다시 지운 뒤에 알린다', async () => {
+  const bed = await setup();
+  const [stuck, fine] = [await bed.say(), await bed.say()];
+  const requests = { stuck: await bed.forget(stuck), fine: await bed.forget(fine) };
+  const restore = await backup(bed, stuck);
+  assert.deepEqual(await bed.runner().tick(), { done: 2, left: 0 });
+  // 봇이 멈춘 사이 파일을 되돌렸고, 감독의 답은 새 봇이 뜬 뒤에 온다.
+  await restore();
+  assert.equal(bed.held(stuck), 2);
+  let broken = true;
+  const runner = bed.runner({ raw: () => ({ forget: async ref => { if (broken && ref === stuck.sourceRef) throw new Error('io'); return bed.store.forget(ref); } }) });
+  assert.deepEqual(await runner.reapply(), { applied: 0, left: 1 });
+  await bed.answer();
+  await runner.tick();
+  assert.deepEqual([bed.held(stuck), bed.finished], [2, [requests.fine]]);
+  broken = false;
+  await runner.tick();
+  assert.deepEqual([bed.held(stuck), bed.finished], [0, [requests.fine, requests.stuck]]);
+});
+
+test('복원된 사본: 원장을 아직 읽지 못한 봇은 끝을 알리지 않고, reapply를 다시 부르지 않아도 박자가 읽어 지운 뒤 알린다', async () => {
+  const bed = await setup();
+  const input = await bed.say();
+  const request = await bed.forget(input);
+  const restore = await backup(bed, input);
+  await bed.runner().tick();
+  await restore();
+  await bed.answer();
+  let unread = true;
+  const runner = bed.runner({ ledger: { has: (...args) => bed.ledger.has(...args), append: entry => bed.ledger.append(entry), entries: async () => { if (unread) throw new Error('io'); return bed.ledger.entries(); } } });
+  await assert.rejects(runner.reapply(), { message: 'io' });
+  await runner.tick();
+  assert.deepEqual([bed.held(input), bed.finished], [2, []]);
+  unread = false;
+  await runner.tick();
+  assert.deepEqual([bed.held(input), bed.finished], [0, [request]]);
+});
+
+test('복원된 사본: 지웠지만 원장에 적지 못한 말의 파일이 돌아와도, 다시 지우기 전에는 끝을 알리지 않는다', async () => {
+  const bed = await setup();
+  const input = await bed.say();
+  const request = await bed.forget(input);
+  await bed.answer();
+  const restore = await backup(bed, input);
+  bed.faults.write = 'ENOSPC';
+  await bed.runner().tick();
+  assert.deepEqual(await bed.row(input), { removed: true, recorded: false, state: 'confirmed' });
+  bed.faults.write = undefined;
+  await restore();
+  let broken = true;
+  const runner = bed.runner({ raw: () => ({ forget: async ref => { if (broken) throw new Error('io'); return bed.store.forget(ref); } }) });
+  for (let i = 0; i < 2; i++) await runner.tick();
+  assert.deepEqual([bed.held(input), bed.finished], [2, []]);
+  broken = false;
+  await runner.tick();
+  assert.deepEqual([bed.held(input), bed.finished], [0, [request]]);
+});
+
+test('DB 복원: 알리기 직전으로 되돌려도 이미 알린 끝은 발송함에 다시 들지 않고, 아직 알리지 않은 부탁은 알린다', async () => {
+  const path = await mkdtemp('.local/front-forget-restore-');
+  folders.push(path);
+  let local = await localDatabase(`${path}/db`);
+  try {
+    const before = await setup({ db: local.db });
+    const input = await before.say();
+    const request = await before.forget(input);
+    const noticing = (db: Database): Partial<ForgetPorts> => ({ db, finished: (tx, id) => new Store(db, () => NOW).enqueue({ key: `notice:${id}`, actor: OWNER, scope: chat, revision: 'at-send',
+      payload: { kind: 'message', channel: 'fixture-chat', content: '잊었어요.', classification: 'safe_summary' } }, tx) });
+    const outbox = async (db: Database) => (await db.query<{ key: string; state: string }>("SELECT idempotency_key AS key, state FROM outbox ORDER BY created_at, id")).rows;
+    await before.runner(noticing(local.db)).tick();
+    await before.answer();
+    const pending = await before.say();
+    const later = await before.forget(pending);
+    await before.runner(noticing(local.db)).reapply();
+    await local.pg.close();
+    await cp(`${path}/db`, `${path}/backup`, { recursive: true });
+    local = await localDatabase(`${path}/db`);
+    await before.runner(noticing(local.db)).tick();
+    assert.deepEqual(await outbox(local.db), [{ key: `notice:${request}`, state: 'pending' }]);
+    await local.db.query("UPDATE outbox SET state = 'sent', external_id = '1'");
+    await local.pg.close();
+    await rm(`${path}/db`, { recursive: true });
+    await cp(`${path}/backup`, `${path}/db`, { recursive: true });
+    local = await localDatabase(`${path}/db`);
+    assert.deepEqual(await outbox(local.db), []);
+    const restored = before.runner(noticing(local.db));
+    await restored.reapply();
+    await restored.tick();
+    assert.deepEqual(await outbox(local.db), []);
+    for (const job of await openForgets(local.db)) await settleJob(local.db, 'front_input_forgets', job.jobId, 'recorded', NOW);
+    await restored.tick();
+    await restored.tick();
+    assert.deepEqual(await outbox(local.db), [{ key: `notice:${later}`, state: 'pending' }]);
+  } finally { await local.pg.close(); }
+});
+
+test('끝을 알린 기록: 원장에 적지 못하면 다시 알리지 않고 다음 박자에 적으며, 잊기가 다른 때로 다시 적힌 DB에서도 같은 부탁을 알아본다', async () => {
+  const bed = await setup();
+  const request = await bed.forget(await bed.say());
+  await bed.answer();
+  let failures = 1;
+  const runner = bed.runner({ ledger: { has: (...args) => bed.ledger.has(...args), entries: () => bed.ledger.entries(), append: async entry => {
+    if (!entry.memoryId.startsWith('front-raw/') && failures-- > 0) throw new Error('once');
+    await bed.ledger.append(entry);
+  } } });
+  const finishes = async () => (await bed.ledger.entries()).length - (await rawEntries(bed)).length;
+  await runner.tick();
+  assert.deepEqual([bed.finished, await finishes()], [[request], 0]);
+  for (let i = 0; i < 2; i++) await runner.tick();
+  assert.deepEqual([bed.finished, await finishes()], [[request], 1]);
+  const other = await setup();
+  other.clock.t += 5_000;
+  await other.forget(await other.say(), request);
+  await other.answer();
+  const fresh = await other.forget(await other.say());
+  await other.answer();
+  await other.runner({ ledger: bed.ledger }).tick();
+  assert.deepEqual(other.finished, [fresh]);
 });
 
 test('끝 알림: 알린 뒤 늦은 사본의 행이 더해지면 그 원문도 지우지만 다시 알리지 않는다. 알림이 실패하면 표식도 남지 않아 다시 하고 다른 부탁은 막지 않는다', async () => {

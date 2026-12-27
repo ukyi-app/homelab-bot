@@ -121,12 +121,20 @@ export async function inheritForget(db: Db, input: Pick<InputJob, 'jobId' | 'sou
 // 원문 지우기나 원장 기록이 남은 말 하나. 감독의 답을 기다리는지는 여기서 보지 않는다.
 export interface Erasure { jobId: string; sourceRef: string; receivedAt: number; forgottenAt: number; removed: boolean; recorded: boolean }
 const UNERASED = '(f.raw_removed_at IS NULL OR f.ledger_recorded_at IS NULL)';
-// after 다음부터 만든 차례대로 limit개. after가 null이면 처음부터다.
-export async function pendingErasures(db: Db, after: Pick<Erasure, 'jobId' | 'forgottenAt'> | null, limit: number): Promise<Erasure[]> {
+// 지우기가 남은 행의 차례에서 한 자리.
+export type ErasurePlace = Pick<Erasure, 'jobId' | 'forgottenAt'>;
+// 지금 남은 행의 마지막 자리. 남은 것이 없으면 null이다.
+export async function lastErasure(db: Db): Promise<ErasurePlace | null> {
+  const row = (await db.query<{ jobId: string; forgottenAt: string }>(`SELECT f.job_id AS "jobId", f.created_at::text AS "forgottenAt" FROM front_input_forgets f WHERE ${UNERASED}`
+    + ' ORDER BY f.created_at DESC, f.job_id DESC LIMIT 1')).rows[0];
+  return row ? { jobId: row.jobId, forgottenAt: Number(row.forgottenAt) } : null;
+}
+// after 다음부터 end까지 만든 차례대로 limit개. after가 null이면 처음부터다.
+export async function pendingErasures(db: Db, after: ErasurePlace | null, end: ErasurePlace, limit: number): Promise<Erasure[]> {
   const rows = (await db.query<Omit<Erasure, 'receivedAt' | 'forgottenAt'> & { receivedAt: string; forgottenAt: string }>('SELECT f.job_id AS "jobId", i.source_ref AS "sourceRef",'
     + ' i.received_at::text AS "receivedAt", f.created_at::text AS "forgottenAt", f.raw_removed_at IS NOT NULL AS removed, f.ledger_recorded_at IS NOT NULL AS recorded'
-    + ` FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id WHERE ${UNERASED} AND (f.created_at, f.job_id) > ($1::bigint, $2::text)`
-    + ' ORDER BY f.created_at, f.job_id LIMIT $3', [after?.forgottenAt ?? -1, after?.jobId ?? '', limit])).rows;
+    + ` FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id WHERE ${UNERASED} AND (f.created_at, f.job_id) > ($1::bigint, $2::text) AND (f.created_at, f.job_id) <= ($3::bigint, $4::text)`
+    + ' ORDER BY f.created_at, f.job_id LIMIT $5', [after?.forgottenAt ?? -1, after?.jobId ?? '', end.forgottenAt, end.jobId, limit])).rows;
   return rows.map(row => ({ ...row, receivedAt: Number(row.receivedAt), forgottenAt: Number(row.forgottenAt) }));
 }
 export async function countErasures(db: Db): Promise<number> {
@@ -138,20 +146,33 @@ export async function markErasure(db: Db, jobId: string, done: 'raw_removed_at' 
 }
 
 // 끝을 알린 부탁의 표식. controls에 두고 지우지 않는다: 끝난 부탁에도 늦은 사본의 행이 더해져(inheritForget) 다시 끝나므로, 행만 봐서는 알렸는지 모른다.
+// 값의 ledger는 같은 사실을 삭제 원장에도 적었는지다. DB를 되돌리면 표식과 발송함이 함께 되감기므로, 이미 알렸다는 근거는 원장에만 남는다.
 const FINISHED_KEY = 'front-forget-finished:';
+// 표식의 열쇠이자 원장 항목의 ID.
+export const finishedKey = (requestMessageId: string): string => FINISHED_KEY + requestMessageId;
 const COMPLETE = "(f.state = 'confirmed' AND f.raw_removed_at IS NOT NULL AND f.ledger_recorded_at IS NOT NULL)";
-// 행이 모두 끝났는데 아직 알리지 않은 부탁의 글 ID.
-export async function unannouncedForgets(db: Db): Promise<string[]> {
-  return (await db.query<{ id: string }>('SELECT f.request_message_id AS id FROM front_input_forgets f WHERE NOT EXISTS (SELECT 1 FROM controls c WHERE c.key = $1 || f.request_message_id)'
-    + ` GROUP BY f.request_message_id HAVING bool_and${COMPLETE} ORDER BY min(f.created_at), f.request_message_id`, [FINISHED_KEY])).rows.map(row => row.id);
+// 행이 모두 끝났는데 아직 알리지 않은 부탁의 글 ID. held는 다시 지워야 할 원문의 참조이고, 그 가운데 하나라도 든 부탁은 빼 둔다:
+// 지운 파일이 복원으로 돌아와도 raw_removed_at은 비울 수 없어(041의 트리거) 행만 봐서는 모른다.
+export async function unannouncedForgets(db: Db, held: readonly string[]): Promise<string[]> {
+  return (await db.query<{ id: string }>('SELECT f.request_message_id AS id FROM front_input_forgets f JOIN front_input_jobs i ON i.job_id = f.input_job_id'
+    + ' WHERE NOT EXISTS (SELECT 1 FROM controls c WHERE c.key = $1 || f.request_message_id)'
+    + ` GROUP BY f.request_message_id HAVING bool_and(${COMPLETE} AND i.source_ref <> ALL($2::text[])) ORDER BY min(f.created_at), f.request_message_id`, [FINISHED_KEY, held])).rows.map(row => row.id);
 }
 // 표식과 announce를 한 트랜잭션에 넣는다. announce가 던지면 표식도 없던 것이 되어 다음에 다시 한다. 이미 알렸거나 끝나지 않은 행이 있으면 false다.
-export async function announceForget(db: Pick<Database, 'transaction'>, requestMessageId: string, now: number, announce: (tx: Database, requestMessageId: string) => Promise<void>): Promise<boolean> {
+// announce가 null이면 표식만 넣는다: 원장에 이미 알린 기록이 있는 부탁이다.
+export async function announceForget(db: Pick<Database, 'transaction'>, requestMessageId: string, now: number, announce: ((tx: Database, requestMessageId: string) => Promise<void>) | null): Promise<boolean> {
   return db.transaction(async tx => {
-    const first = (await tx.query('INSERT INTO controls(key, value) SELECT $1 || $2::text, jsonb_build_object(\'at\', $3::bigint)'
+    const first = (await tx.query('INSERT INTO controls(key, value) SELECT $1 || $2::text, jsonb_build_object(\'at\', $3::bigint, \'ledger\', $4::boolean)'
       + ` WHERE NOT EXISTS (SELECT 1 FROM front_input_forgets f WHERE f.request_message_id = $2 AND NOT ${COMPLETE}) ON CONFLICT DO NOTHING RETURNING key`,
-    [FINISHED_KEY, requestMessageId, now])).rows.length === 1;
-    if (first) await announce(tx, requestMessageId);
+    [FINISHED_KEY, requestMessageId, now, announce === null])).rows.length === 1;
+    if (first && announce) await announce(tx, requestMessageId);
     return first;
   });
+}
+// 알렸지만 그 사실을 원장에 아직 적지 못한 부탁의 글 ID.
+export async function unloggedFinishes(db: Db): Promise<string[]> {
+  return (await db.query<{ id: string }>("SELECT substr(key, length($1) + 1) AS id FROM controls WHERE starts_with(key, $1) AND value->'ledger' = 'false'::jsonb ORDER BY key", [FINISHED_KEY])).rows.map(row => row.id);
+}
+export async function markFinishLogged(db: Db, requestMessageId: string): Promise<void> {
+  await db.query("UPDATE controls SET value = value || '{\"ledger\":true}'::jsonb WHERE key = $1", [finishedKey(requestMessageId)]);
 }

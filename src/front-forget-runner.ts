@@ -1,4 +1,4 @@
-// 잊은 말(front-forgets.ts)의 원문을 두 폴더에서 지우고 삭제 원장에 적는다. 셋(원장, 지우기, 감독의 답)이 모두 찬 부탁은 끝을 한 번 알린다.
+// 잊은 말(front-forgets.ts)의 원문을 두 폴더에서 지우고 삭제 원장에 적는다. 셋(원장, 지우기, 감독의 답)이 모두 찬 부탁은 끝을 한 번 알리고 그 사실도 원장에 적는다.
 // 모든 단계는 두 번 해도 같다. 실패한 단계는 행의 빈 칸으로 남고, 다음 박자나 다시 뜬 봇이 그 칸부터 이어 한다.
 // 지우는 대상은 잊기 행과 원장에 적힌 참조뿐이고 폴더를 훑지 않는다. 경로는 원문 보관소(front-raw-store.ts)가 참조로 만든다.
 // 이 모듈에는 타이머가 없다. 조립하는 쪽이 뜰 때 reapply를, FORGET_TICK_MS마다 tick을 부르고, 원장과 보관소를 닫기 전에 도는 tick을 기다린다.
@@ -6,8 +6,8 @@ import type { Clock } from './contracts.js';
 import type { Database } from './database.js';
 import { LedgerError } from './deletion-ledger.js';
 import type { DeletionLedger } from './deletion-ledger.js';
-import { announceForget, countErasures, markErasure, pendingErasures, unannouncedForgets } from './front-forgets.js';
-import type { Erasure } from './front-forgets.js';
+import { announceForget, countErasures, finishedKey, lastErasure, markErasure, markFinishLogged, pendingErasures, unannouncedForgets, unloggedFinishes } from './front-forgets.js';
+import type { Erasure, ErasurePlace } from './front-forgets.js';
 import { FRONT_RAW_REF, FrontRawError, frontRawExpiresAt } from './front-raw-store.js';
 import type { FrontRawStore } from './front-raw-store.js';
 import type { Log } from './log.js';
@@ -19,6 +19,9 @@ export const FORGET_TICK_MS = 60_000;
 // 대개 부탁 하나의 행(고른 말과 그 사본)은 한 박자에 끝난다.
 export const FORGET_BATCH = 20;
 
+// 끝을 알린 기록의 createdAt. 원장은 ID와 createdAt이 모두 같아야 같은 항목으로 본다. DB의 시각은 되돌린 뒤 다시 적으면 달라지므로 늘 같은 값을 쓴다.
+const FINISH_CREATED_AT = 0;
+
 export interface ForgetPorts {
   readonly db: Pick<Database, 'query' | 'transaction'>;
   readonly now: Clock;
@@ -29,6 +32,7 @@ export interface ForgetPorts {
   readonly ledger: Pick<DeletionLedger, 'append' | 'has' | 'entries'>;
   // 부탁 하나의 행이 모두 끝난 트랜잭션에서 부른다. 던지면 그 트랜잭션이 되돌아가고 다음 박자에 다시 부른다.
   // 함정: 되돌릴 수 없는 일(Discord 쓰기)을 여기서 바로 하면 다시 부를 때 두 번 나간다. tx로 발송함에 넣는다.
+  // 원장에 이미 알린 기록이 있으면(DB를 알리기 전으로 되돌렸다) 부르지 않는다.
   readonly finished: (tx: Database, requestMessageId: string) => Promise<void>;
 }
 // done은 이번에 지우기와 원장이 모두 끝난 행, left는 둘 가운데 하나라도 남은 행의 수다. 감독의 답만 기다리는 행은 세지 않는다.
@@ -36,16 +40,21 @@ export interface ForgetTick { done: number; left: number }
 // applied는 이번에 실제로 지운 파일이 있던 항목, left는 지우지 못해 tick이 다시 할 항목의 수다.
 export interface ForgetReapply { applied: number; left: number }
 
-type Step = 'ledger' | 'raw' | 'finish' | 'reapply';
+type Step = 'ledger' | 'raw' | 'finish' | 'finish_ledger' | 'reapply';
 class RawUnavailable extends Error {}
 const reasonOf = (error: unknown): string => error instanceof LedgerError || error instanceof FrontRawError ? error.reason
   : error instanceof RawUnavailable ? 'unavailable' : error instanceof Error ? error.name : 'unknown';
 
 export class FrontForgetRunner {
-  // 다음 박자가 이어 볼 자리. 늘 처음부터 보면 지우지 못하는 행이 FORGET_BATCH개만 되어도 뒤의 행이 차례를 얻지 못한다.
-  #after: Erasure | null = null;
+  // 도는 순회가 이어 볼 자리와 그 끝. 늘 처음부터 보면 지우지 못하는 행이 FORGET_BATCH개만 되어도 뒤의 행이 차례를 얻지 못한다.
+  // 끝은 순회를 시작할 때 정한다. 정하지 않으면 새 행이 이어지는 동안 순회가 끝나지 않아 앞에서 실패한 행으로 돌아가지 못한다.
+  #pass: { after: ErasurePlace | null; end: ErasurePlace } | null = null;
   #running: Promise<ForgetTick> | null = null;
-  // 원장에는 있는데 아직 지우지 못한 참조. DB를 되돌려 행이 없으면 다시 할 근거가 이것뿐이다.
+  // reapply와 박자는 한 줄로 돈다. 겹치면 박자가 다시 지울 목록이 차기 전에 끝을 알린다.
+  #tail: Promise<unknown> = Promise.resolve();
+  // 원장을 읽어 #unapplied를 채웠는가. 그 전에는 지운 파일이 복원으로 돌아왔는지 몰라 어느 끝도 알리지 않는다.
+  #loaded = false;
+  // 지웠어야 하는데 아직 지우지 못한 참조. DB를 되돌려 행이 없으면 다시 할 근거가 이것뿐이다. 여기 있는 말의 부탁은 끝을 알리지 않는다.
   readonly #unapplied = new Set<string>();
   #failures = new Map<string, number>();
 
@@ -53,34 +62,76 @@ export class FrontForgetRunner {
 
   // 겹쳐 부르면 도는 것을 함께 기다린다. DB를 읽지 못하면 던지고, 한 행이나 한 부탁의 실패는 던지지 않고 남긴다.
   tick(): Promise<ForgetTick> {
-    return this.#running ??= this.#round().finally(() => { this.#running = null; });
+    return this.#running ??= this.#serial(() => this.#round()).finally(() => { this.#running = null; });
   }
 
   // 원장에 적힌 원문을 다시 지운다. 받은 지 7일이 지난 것은 보관소의 정리가 지우므로 보지 않는다. 옛 기억의 항목은 참조의 꼴이 아니라 고르지 않는다.
-  // 원장을 읽지 못하면 던진다. 그때는 무엇을 지울지 모르므로 부르는 쪽이 다시 불러야 한다.
-  async reapply(): Promise<ForgetReapply> {
+  // 원장을 읽지 못하면 던진다. 그때는 박자가 원장을 읽을 때까지 다시 하고, 그동안 끝을 알리지 않는다.
+  reapply(): Promise<ForgetReapply> {
+    return this.#serial(async () => {
+      await this.#load();
+      const applied = await this.#applyLedger();
+      this.#report();
+      return { applied, left: this.#unapplied.size };
+    });
+  }
+
+  #serial<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.#tail.then(run);
+    this.#tail = result.catch(() => {});
+    return result;
+  }
+
+  async #load(): Promise<void> {
+    this.#loaded = false;
     const now = this.ports.now();
     for (const entry of await this.ports.ledger.entries()) {
       if (FRONT_RAW_REF.test(entry.memoryId) && frontRawExpiresAt(entry.createdAt) > now) this.#unapplied.add(entry.memoryId);
     }
-    const applied = await this.#applyLedger();
-    this.#report();
-    return { applied, left: this.#unapplied.size };
+    this.#loaded = true;
   }
 
   async #round(): Promise<ForgetTick> {
     const { db } = this.ports;
+    if (!this.#loaded) await this.#step('reapply', () => this.#load());
     await this.#applyLedger();
-    const rows = await pendingErasures(db, this.#after, FORGET_BATCH);
-    this.#after = rows.length === FORGET_BATCH ? rows.at(-1)! : null;
     let done = 0;
-    for (const row of rows) if (await this.#erase(row)) done++;
+    for (const row of await this.#next()) if (await this.#erase(row)) done++;
     // 감독의 답은 링크가 따로 적으므로, 이번에 지운 것이 없어도 끝난 부탁이 있을 수 있다.
-    for (const id of await unannouncedForgets(db)) await this.#step('finish', () => announceForget(db, id, this.ports.now(), this.ports.finished));
+    if (this.#loaded) for (const id of await unannouncedForgets(db, [...this.#unapplied])) await this.#step('finish', () => this.#finish(id));
+    for (const id of await unloggedFinishes(db)) await this.#step('finish_ledger', () => this.#logFinish(id));
     const left = await countErasures(db);
     this.#report();
     if (done) this.ports.log('front_forget_erased', { done, left });
     return { done, left };
+  }
+
+  async #next(): Promise<Erasure[]> {
+    const { db } = this.ports;
+    if (!this.#pass) {
+      const end = await lastErasure(db);
+      if (!end) return [];
+      this.#pass = { after: null, end };
+    }
+    const { after, end } = this.#pass;
+    const rows = await pendingErasures(db, after, end, FORGET_BATCH);
+    const last = rows.at(-1);
+    this.#pass = last && rows.length === FORGET_BATCH && last.jobId !== end.jobId ? { after: last, end } : null;
+    return rows;
+  }
+
+  async #finish(id: string): Promise<void> {
+    const { db, ledger, now, finished } = this.ports;
+    const told = await ledger.has(finishedKey(id), FINISH_CREATED_AT);
+    if (await announceForget(db, id, now(), told ? null : finished) && told) this.ports.log('front_forget_finish_known');
+  }
+
+  // 알림을 커밋한 뒤에 적는다. 먼저 적으면 커밋하기 전에 봇이 죽었을 때 알리지 않은 부탁을 알린 것으로 본다.
+  // 적기 전에 DB를 되돌리면 한 번 더 알린다. 반대로 적은 뒤 글이 나가기 전으로 되돌리면 그 끝은 알리지 않는다.
+  async #logFinish(id: string): Promise<void> {
+    const { db, ledger, now } = this.ports;
+    if (!await ledger.has(finishedKey(id), FINISH_CREATED_AT)) await ledger.append({ memoryId: finishedKey(id), createdAt: FINISH_CREATED_AT, deletedAt: now() });
+    await markFinishLogged(db, id);
   }
 
   // 원장이 먼저다: 지운 뒤 적기 전에 DB가 되돌아가면 다시 지울 근거가 없다. 그래도 원장의 실패가 지우기를 막지는 않는다.
@@ -91,8 +142,12 @@ export class FrontForgetRunner {
       if (!await ledger.has(row.sourceRef, row.receivedAt)) await ledger.append({ memoryId: row.sourceRef, createdAt: row.receivedAt, deletedAt: row.forgottenAt });
       await markErasure(db, row.jobId, 'ledger_recorded_at', now());
     });
-    const removed = row.removed || await this.#step('raw', async () => {
-      await this.#remove(row.sourceRef);
+    // 이미 지운 행도 다시 지운다. 원장에 없던 말이라, 그 파일이 복원으로 돌아왔으면 원장으로는 찾지 못한다.
+    const removed = await this.#step('raw', async () => {
+      try { await this.#remove(row.sourceRef); } catch (error) {
+        if (row.removed) this.#unapplied.add(row.sourceRef);
+        throw error;
+      }
       await markErasure(db, row.jobId, 'raw_removed_at', now());
     });
     return recorded && removed;
@@ -103,7 +158,6 @@ export class FrontForgetRunner {
     for (const ref of [...this.#unapplied]) {
       await this.#step('reapply', async () => {
         if (await this.#remove(ref)) applied++;
-        this.#unapplied.delete(ref);
       });
     }
     return applied;
@@ -112,7 +166,9 @@ export class FrontForgetRunner {
   async #remove(ref: string): Promise<boolean> {
     const raw = this.ports.raw();
     if (!raw) throw new RawUnavailable();
-    return raw.forget(ref);
+    const had = await raw.forget(ref);
+    this.#unapplied.delete(ref);
+    return had;
   }
 
   async #step(step: Step, run: () => Promise<unknown>): Promise<boolean> {
