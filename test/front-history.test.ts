@@ -203,6 +203,51 @@ test('스위치 네 조합: 앞말이 꺼지면 바이트와 Discord 호출이 �
   }
 });
 
+test('ref 줄 없는 답 글: shown_digest가 적힌 쪽만 이어받는다. 적힌 쪽도 ref 줄이 있으면 떼고, 옛 쪽과 섞여도 한 답으로 읽는다', async () => {
+  const h = await open({ replies: true });
+  const strip = (post: Posted) => { post.content = post.content.replace(/\n-# ref:[0-9a-f]{24}$/, ''); };
+  const shown: string[] = [];
+  const [bare] = await h.reply((await h.say('첫 부탁')).id, ['ref 없는 답']);
+  strip(bare!); shown.push(bare!.id);
+  h.advance(MIN);
+  const [, next] = await h.reply((await h.say('둘째 부탁')).id, ['옛 쪽', '새 쪽']);
+  strip(next!); shown.push(next!.id);
+  h.advance(MIN);
+  const [marked] = await h.reply((await h.say('셋째 부탁')).id, ['ref 있는 답']);
+  shown.push(marked!.id);
+  h.advance(MIN);
+  const [unknown] = await h.reply((await h.say('넷째 부탁')).id, ['적히지 않은 답']);
+  strip(unknown!);
+  // 끝난 쪽은 트리거가 고치기를 막는다. 실제로는 보내는 때에 적는다.
+  await h.db.query('ALTER TABLE front_reply_pages DISABLE TRIGGER front_reply_pages_guard');
+  await h.db.query("UPDATE front_reply_pages SET shown_digest = repeat('d', 64) WHERE external_id = ANY($1::text[])", [shown]);
+  await h.db.query('ALTER TABLE front_reply_pages ENABLE TRIGGER front_reply_pages_guard');
+  h.advance(HOUR);
+  const quoted = (await h.say('다시 설명해 줘')).quoted.join('\n');
+  for (const text of ['ref 없는 답', '옛 쪽', '새 쪽', 'ref 있는 답']) assert.ok(quoted.includes(text), text);
+  assert.equal(quoted.includes('적히지 않은 답'), false);
+  assert.equal(quoted.includes('ref:'), false);
+});
+
+test('표식 한 줄만 남은 쪽은 shown_digest가 적혀 있어도 답으로 옮기지 않는다: 그 답은 확인하지 못한 것이고 답을 붙였다고 적지도 않는다', async () => {
+  for (const pages of [[' \n '], ['답', ' '.repeat(1800)]]) {
+    const h = await open({ replies: true });
+    const first = await h.say('첫 부탁');
+    const posts = await h.reply(first.id, pages);
+    // Discord는 글의 앞뒤 공백을 다듬는다.
+    for (const post of posts) post.content = post.content.trim();
+    assert.match(posts.at(-1)!.content, /^-# ref:[0-9a-f]{24}$/);
+    await h.db.query('ALTER TABLE front_reply_pages DISABLE TRIGGER front_reply_pages_guard');
+    await h.db.query("UPDATE front_reply_pages SET shown_digest = repeat('d', 64)");
+    await h.db.query('ALTER TABLE front_reply_pages ENABLE TRIGGER front_reply_pages_guard');
+    h.advance(HOUR);
+    const second = await h.say('다시 설명해 줘');
+    assert.deepEqual(second.quoted, [[HEAD, '관리자 01-15 17:00: 첫 부탁', '올리브: (답을 확인하지 못함)'].join('\n')]);
+    assert.deepEqual((await h.origins()).map(row => row.with_reply), [false]);
+    await h.close();
+  }
+});
+
 test('답 스위치가 꺼지면 답의 메시지 ID를 읽을 글의 목록에 넣지 않아, 답 글이 조각을 만드는 모듈에 오지 않는다', async () => {
   for (const replies of [false, true]) {
     const h = await open({ replies });
@@ -792,9 +837,9 @@ test('이관 035: 034까지 쓰던 DB에 표 하나만 더하고 기존 행을 �
   const [columns, before] = [await shape(), (await d.query('SELECT * FROM front_input_jobs')).rows];
   // 게시 서버의 기동 검사(main.ts)와 같은 대조: 035가 없으면 빠진 이관으로 드러난다.
   const missing = async () => { const applied = await appliedMigrations(d); return MIGRATIONS.map(migrationVersion).filter(v => !applied.has(v)); };
-  assert.deepEqual(await missing(), [35, 36, 37, 38]);
+  assert.deepEqual(await missing(), [35, 36, 37, 38, 40]);
   await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
-  assert.deepEqual(await missing(), [36, 37, 38]);
+  assert.deepEqual(await missing(), [36, 37, 38, 40]);
   assert.deepEqual(await shape(), columns);
   assert.deepEqual((await d.query('SELECT * FROM front_input_jobs')).rows, before);
   // 옛 봇의 넣기 문장(출처 없음)은 그대로 된다.

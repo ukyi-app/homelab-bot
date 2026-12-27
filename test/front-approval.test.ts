@@ -952,7 +952,7 @@ test('이관 038: 036까지 쓰던 DB에 표 둘만 더하고 기존 표를 바�
   const shape = async () => (await d.query("SELECT table_name, column_name, data_type, column_default, is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name NOT LIKE 'front_approval%' ORDER BY 1, 2")).rows;
   const before = await shape();
   // 037이 목록에 있으면 함께 돈다. 038은 늘 마지막에 있고 앞 번호를 기다리지 않는다.
-  assert.equal((await migrate(d)).at(-1), 38);
+  assert.equal((await migrate(d)).at(-1), 40);
   if (!MIGRATIONS.some(name => migrationVersion(name) === 37)) assert.deepEqual(await shape(), before);
   await pg.exec(await readFile('migrations/038_front_approval.sql', 'utf8'));
   assert.deepEqual(await migrate(d), []);

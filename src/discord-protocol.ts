@@ -36,7 +36,9 @@ const MessageSchema = z.object({ id: z.string(), channel_id: z.string(), guild_i
   type: z.number().optional(), message_reference: z.object({ type: z.number().optional(), message_id: z.string().optional() }).nullable().optional(),
   message_snapshots: z.array(z.unknown()).nullable().optional(),
   // 고친 적이 없으면 null이다. 있는지만 본다.
-  edited_timestamp: z.unknown().optional() });
+  edited_timestamp: z.unknown().optional(),
+  // 우리가 보낸 값만 읽는다. 사람의 글에는 그 사람의 클라이언트가 정한 값(문자열이나 정수)이 오므로 형을 좁히면 그 글을 통째로 버리게 된다.
+  nonce: z.unknown().optional() });
 // Discord 메시지 종류 DEFAULT 0·REPLY 19만 사람이 쓴 글이다. 고정·스레드 생성·스레드 시작 글 같은 시스템 글은 요청이 아니다.
 const REQUEST_TYPES: ReadonlySet<number> = new Set([0, 19]);
 // 메시지 참조 종류 FORWARD(1). 전달은 다른 글을 그 시점 사본(message_snapshots)으로 싣는다. type이 없으면 DEFAULT(0, 답장)다.
@@ -54,6 +56,12 @@ export interface PickedMessage { authorId: string; person: boolean; own: boolean
 // count는 쪽에 있던 글 수, oldest는 그 가운데 가장 오래된 글의 ID다(더 오래된 글이 쪽 밖에 있을 수 있는지 가른다).
 export interface PickedPage { count: number; oldest: string | null; messages: ReadonlyMap<string, PickedMessage> }
 export const DISCORD_PAGE_MAX = 100;
+// 이 봇이 올린 글 하나. repliesTo는 답장한 글의 ID이고, 답장이 아니면 null이다.
+export interface OwnPost { id: string; content: string; repliesTo: string | null }
+// complete는 범위의 끝까지 봤다는 뜻이다. 아니면 posts 밖에 글이 더 있을 수 있다.
+export interface OwnPosts { complete: boolean; posts: OwnPost[] }
+export const OWN_POST_PAGES = 10;
+const MESSAGE_ID = /^\d{1,20}$/;
 const SourceSchema = z.object({ id: z.string(), thread: z.object({ id: z.string() }).nullable().optional() });
 // 버튼 custom_id 허용 목록. custom_id는 `이름` 또는 `이름:대상`이고 parts는 ':'로 나눈 칸 수다(정확히 그 수만 받는다).
 // route는 수신(DiscordIngress.receive)의 처리 분기다: control은 '/' 제어와 같은 경로, proposal은 실행 확인(src/proposals.ts),
@@ -91,7 +99,9 @@ const ownReaction = (channel: string, message: string, emoji: string) =>
 const RECEIVED = '👀';
 const DISPATCH = { timeoutMs: DISCORD_DISPATCH_REST_TIMEOUT_MS };
 export class DiscordProtocol implements DiscordRest {
-  constructor(private readonly api: DiscordApi, private readonly botId: string, private readonly now: Clock = Date.now) {}
+  constructor(private readonly api: DiscordApi, private readonly botId: string, private readonly now: Clock = Date.now,
+    // 자기 글의 이벤트가 실어 온 nonce를 받는 자리. 이벤트 차례 안에서 부르므로 기다리는 일을 하지 않는 것만 넘긴다.
+    private readonly own?: { seen(message: { id: string; channel: string; nonce: unknown }): void }) {}
   private async channel(id: string, options?: DiscordRequestOptions) {
     const c = ChannelSchema.parse(await this.api.request('GET', `/channels/${part(id)}`, undefined, options));
     if (c.id !== id) throw new Denied();
@@ -102,6 +112,7 @@ export class DiscordProtocol implements DiscordRest {
   async gateway(type: 'MESSAGE_CREATE' | 'INTERACTION_CREATE', raw: unknown, intake: { receive(input: EventInput): Promise<unknown> }): Promise<void> {
     if (type !== 'MESSAGE_CREATE') throw new Denied();
     const frame = MessageSchema.parse(raw);
+    if (frame.author.id === this.botId && !frame.webhook_id) this.own?.seen({ id: frame.id, channel: frame.channel_id, nonce: frame.nonce });
     if (frame.author.bot || frame.webhook_id || !requestFrame(frame)) return;
     await intake.receive(await gatewayMessage(frame, this.botId, id => this.channel(id, DISPATCH)));
   }
@@ -161,6 +172,29 @@ export class DiscordProtocol implements DiscordRest {
       if (messages.length < 100) return;
       before = messages[messages.length - 1]!.id;
     }
+  }
+  // after 뒤부터 until까지 이 봇이 올린 글. webhook 글, 고친 글, 시스템 글, 전달 글은 뺀다. take는 요청마다 먼저 부르고 거짓이면 멈춘다.
+  // after를 주면 Discord는 그 뒤의 가장 가까운 글부터 한 쪽을 준다. 쪽 안의 차례에는 기대지 않는다.
+  async ownPosts(channel: string, after: string, until: string, take: () => boolean): Promise<OwnPosts> {
+    const posts: OwnPost[] = [];
+    const end = BigInt(until);
+    let cursor = BigInt(after);
+    for (let page = 0; page < OWN_POST_PAGES; page++) {
+      if (!take()) return { complete: false, posts };
+      const messages = z.array(MessageSchema).parse(await this.api.request('GET', `/channels/${part(channel)}/messages?limit=${DISCORD_PAGE_MAX}&after=${cursor}`));
+      let newest = cursor;
+      for (const m of messages) {
+        if (!MESSAGE_ID.test(m.id)) return { complete: false, posts };
+        const id = BigInt(m.id);
+        if (id > newest) newest = id;
+        if (id > end || m.channel_id !== channel || m.author.id !== this.botId || m.webhook_id || m.edited_timestamp || !requestFrame(m)) continue;
+        posts.push({ id: m.id, content: m.content ?? '', repliesTo: m.message_reference?.message_id ?? null });
+      }
+      if (messages.length < DISCORD_PAGE_MAX || newest >= end) return { complete: true, posts };
+      if (newest === cursor) return { complete: false, posts };
+      cursor = newest;
+    }
+    return { complete: false, posts };
   }
   // before보다 앞의 글 한 쪽에서 wanted에 든 글만 돌려준다. 나머지 글은 여기서 버려 부른 쪽에 닿지 않는다.
   // Discord는 최신부터 준다. Read Message History 권한이 없으면 거절하지 않고 빈 목록을 준다(Discord 문서 Get Channel Messages).

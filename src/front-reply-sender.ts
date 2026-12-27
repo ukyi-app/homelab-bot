@@ -25,6 +25,8 @@ import { CANDIDATE_MAX_CHUNKS } from './olive-control-limits.js';
 import { DISCORD_REST_TIMEOUT_MS } from './discord-protocol.js';
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import type { Policy, PolicyGate } from './policy.js';
+import { shownDigest } from './sent-lookup.js';
+import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan, freeTextRisk } from './public-check.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
@@ -82,6 +84,8 @@ export interface ReplySenderPorts {
   now: () => number;
   log: Log;
   periods?: Partial<ReplySenderPeriods>;
+  // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
+  lookup?: SentLookup;
 }
 
 interface OpenReply {
@@ -105,6 +109,7 @@ const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').diges
 // 쪽의 발송 키와 Discord nonce·꼬리 표식. 게시자와 같은 식(발송 키 SHA-256 앞 24자)이라 같은 표식 검색이 찾는다.
 export const replyDeliveryKey = (jobId: string, index: number) => `olive-reply:${jobId}:${index}`;
 export const replyMarker = (jobId: string, index: number) => sha256(replyDeliveryKey(jobId, index)).slice(0, 24);
+const samePages = (pages: readonly PageRow[], digests: readonly string[]) => pages.length === digests.length && pages.every((page, i) => page.digest === digests[i]);
 const num = (value: unknown): number => {
   const n = typeof value === 'number' ? value : typeof value === 'string' && /^[0-9]{1,16}$/.test(value) ? Number(value) : NaN;
   if (!Number.isSafeInteger(n)) throw new Error('reply_row_malformed');
@@ -266,8 +271,14 @@ export class FrontReplySender {
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
     if (risk !== null) return refuse('public_check');
+    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다. ref 줄을 달지 않는 판은 공백뿐인 마지막 쪽이 거절되지 않게 끝 공백을 떼고 쪽을 적는다.
+    // 이 봇은 떼지 않고 적는다: 떼고 적으면 뗀 꼴을 읽지 못하는 앞 이미지로 되돌렸을 때 그 답을 거절한다.
+    const trimmed = content.text.trimEnd() || content.text;
     let texts: string[];
-    try { texts = messagePages(content.text); } catch (error) {
+    try {
+      texts = messagePages(content.text);
+      if (job.pageCount !== null && trimmed !== content.text && !samePages(pages, texts.map(sha256))) texts = messagePages(trimmed);
+    } catch (error) {
       if (error instanceof Error && error.message === 'message_item_too_large') return refuse('front_reply_item_too_large');
       throw error;
     }
@@ -292,7 +303,7 @@ export class FrontReplySender {
     const digests = texts.map(sha256);
     if (job.pageCount === null) {
       if (!await this.#recordPages(job.jobId, digests)) return { kind: 'stop' };
-    } else if (pages.length !== digests.length || pages.some((page, i) => page.digest !== digests[i])) {
+    } else if (!samePages(pages, digests)) {
       // 같은 digest면 같은 바이트지만, 봇을 새 판으로 올리는 사이 쪽 나누기가 바뀌면 경계가 달라진다. 앞 쪽과 이어지지 않는 쪽은 보내지 않는다.
       return refuse('page_mismatch');
     }
@@ -320,9 +331,9 @@ export class FrontReplySender {
     if (paused > this.ports.now()) return defer('discord_global_pause', paused);
     const token = randomUUID();
     const now = this.ports.now();
-    const claimed = (await db.query("UPDATE front_reply_pages SET state = 'sending', attempt = attempt + 1, lease_token = $3, lease_until = $4"
-      + " WHERE job_id = $1 AND page_index = $2 AND state = 'pending' AND available_at <= $5 RETURNING page_index",
-    [job.jobId, index, token, now + this.#periods.leaseMs, now])).rows.length === 1;
+    const claimed = (await db.query<{ sent_digest: string | null }>("UPDATE front_reply_pages SET state = 'sending', attempt = attempt + 1, lease_token = $3, lease_until = $4"
+      + " WHERE job_id = $1 AND page_index = $2 AND state = 'pending' AND available_at <= $5 RETURNING sent_digest",
+    [job.jobId, index, token, now + this.#periods.leaseMs, now])).rows[0];
     if (!claimed) return defer('page_busy');
     const marker = replyMarker(job.jobId, index);
     const first = index === 0;
@@ -330,25 +341,37 @@ export class FrontReplySender {
     // 다시 직렬화하면 `\u0040` 같은 이스케이프가 풀려 위 공개 검사가 본 쪽에 없던 이메일·사설 IP·홈 경로 꼴이 실린다. 꼬리 꼴이면 실리는
     // 본문은 검사한 쪽 그대로라 게시자처럼 저장한 쪽과 실릴 글을 견주는 검사(discordScan의 pages)가 필요 없다.
     // 원래 메시지 답장·답장 알림 끔은 첫 쪽에만 건다. 원래 메시지가 지워졌으면 Discord가 일반 글로 게시한다.
-    const body: DiscordMessageBody = { content: `${text}\n-# ref:${marker}`, nonce: marker, enforce_nonce: true,
+    const body = (content: string): DiscordMessageBody => ({ content, nonce: marker, enforce_nonce: true,
       allowed_mentions: first ? { parse: [], replied_user: false } : { parse: [] },
-      ...(first ? { message_reference: { message_id: input.messageId, fail_if_not_exists: false as const } } : {}) };
+      ...(first ? { message_reference: { message_id: input.messageId, fail_if_not_exists: false as const } } : {}) });
+    const lookup = this.ports.lookup;
+    const post = this.#post(job.jobId, index, input.channelId);
     const scope = inputScope(input);
     let admitted: AdmitVerdict | undefined;
     let wired = false;
     let remoteId: string | null = null;
     try {
-      const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body);
-      const check = checkOutbound(payload, { policyRevision: policy.revision, scan });
+      const sealed = (content: string) => {
+        const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body(content));
+        return { payload, check: checkOutbound(payload, { policyRevision: policy.revision, scan }) };
+      };
+      let { payload, check } = sealed(`${text}\n-# ref:${marker}`);
+      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). ref 줄을 달지 않는 판이 미룬 쪽을 이 봇이 이어받으면
+      // 그 꼴로 보낸다. 적힌 digest가 ref 없는 본문과 같을 때뿐이고, 처음 보내는 쪽에는 늘 ref 줄을 단다.
+      if (claimed.sent_digest !== null && claimed.sent_digest !== check.digest) {
+        const bare = sealed(text);
+        if (bare.check.digest === claimed.sent_digest) ({ payload, check } = bare);
+      }
       const response = await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 다음 시도가 새 판으로 다시 검사한다.
         revision: async () => (await this.ports.gate.authorize(input.actorId, scope)).revision,
-        ledger: { admit: async (_target, digest) => { admitted = await this.#admit(job, channel, index, token, digest); return admitted === 'ok'; } },
-        wire: { wire: (method, path, bytes) => { wired = true; return rest.wire(method, path, bytes); } },
+        ledger: { admit: async (_target, digest) => { admitted = await this.#admit(job, channel, index, token, digest, lookup && shownDigest(text)); return admitted === 'ok'; } },
+        wire: { wire: (method, path, bytes) => { wired = true; lookup?.begin(marker); return rest.wire(method, path, bytes); } },
       });
       const id = sentId(response).id;
       remoteId = id;
       if (!DISCORD_ID.test(id)) throw new Error('discord_response_invalid');
+      lookup?.placed(post, id, 'response');
       await this.#sent(job.jobId, index, id);
       return { kind: 'posted' };
     } catch (error) {
@@ -400,7 +423,8 @@ export class FrontReplySender {
   // 마지막 관문(발송 한 길의 admit). 한 트랜잭션에서 링크·정지 원장·실행 세대·033 입력·기한·철회·대화 소유자·lease·같은 바이트를 보고
   // 발송 시작과 보낸 바이트 digest를 적는다. 정책 판은 발송 한 길의 revision이 본다. 근거를 못 읽으면 던진다(보내지 않는다).
   // 함정: 이 관문의 COMMIT 왕복과 실제 전송(최대 5초) 사이에 정지 준비·연결 끊김이 오면 글은 나간다(게시자와 같은 창, 받는 위험).
-  async #admit(job: OpenReply, channel: ReplyChannel, index: number, token: string, digest: string): Promise<AdmitVerdict> {
+  // shown은 ref 줄 없이 찾을 때 견줄 digest다. 새 찾기가 꺼져 있으면 없고, 그 칸도 건드리지 않는다.
+  async #admit(job: OpenReply, channel: ReplyChannel, index: number, token: string, digest: string, shown?: string): Promise<AdmitVerdict> {
     return this.ports.db.transaction(async tx => {
       const state = (await tx.query<{ state: string }>('SELECT state FROM front_output_jobs WHERE job_id = $1 FOR UPDATE', [job.jobId])).rows[0]?.state;
       if (state !== 'open') return 'settled';
@@ -427,10 +451,10 @@ export class FrontReplySender {
         && (await tx.query('SELECT 1 FROM conversations WHERE id = $1 AND owner_id <> $2', [this.ports.store.scopeId(scope), input.actorId])).rows.length) return 'conversation';
       // 남은 lease가 전송 시한과 여유보다 짧으면 lost(놓고 다음 시도가 새로 잡는다).
       const leaseFloor = this.ports.now() + ADMIT_LEASE_RESERVE_MS;
-      const marked = (await tx.query('UPDATE front_reply_pages p SET dispatch_started = true, sent_digest = $4 WHERE p.job_id = $1 AND p.page_index = $2'
+      const marked = (await tx.query(`UPDATE front_reply_pages p SET dispatch_started = true, sent_digest = $4${shown === undefined ? '' : ', shown_digest = $6'}` + ' WHERE p.job_id = $1 AND p.page_index = $2'
         + " AND p.lease_token = $3 AND p.state = 'sending' AND p.lease_until > $5 AND p.external_id IS NULL AND (p.sent_digest IS NULL OR p.sent_digest = $4)"
         + ' AND NOT EXISTS (SELECT 1 FROM front_reply_pages o WHERE o.sent_digest = $4 AND (o.job_id <> p.job_id OR o.page_index <> p.page_index))'
-        + ' RETURNING p.page_index', [job.jobId, index, token, digest, leaseFloor])).rows.length === 1;
+        + ' RETURNING p.page_index', [job.jobId, index, token, digest, leaseFloor, ...(shown === undefined ? [] : [shown])])).rows.length === 1;
       if (!marked) return 'lost';
       // 마지막 await 뒤다. 그 사이 연결이 닫혔으면 표시를 되돌린다(던지면 트랜잭션이 되돌려진다).
       if (!channel.open()) throw new LinkClosed();
@@ -620,24 +644,45 @@ export class FrontReplySender {
     const rest = this.ports.discord();
     const channel = typeof row.channel_id === 'string' ? row.channel_id : null;
     if (!rest || channel === null || await this.ports.store.discordPauseUntil(channel) > now) return 'done';
+    const lookup = this.ports.lookup;
+    const post = this.#post(jobId, index, channel);
     let found: { id: string } | undefined;
-    try { found = await rest.findDelivery(channel, replyMarker(jobId, index), 'message'); } catch (error) {
+    let filled: Found | undefined;
+    try {
+      found = await rest.findDelivery(channel, post.nonce, 'message');
+      if (!found) filled = await lookup?.find(post);
+    } catch (error) {
       if (error instanceof RateLimited) { await this.ports.store.recordRateLimit(error, channel); return 'rate'; }
       found = undefined;
     }
-    if (found && DISCORD_ID.test(found.id)) { await this.#resolved(jobId, index, found.id); return 'done'; }
+    if (found && DISCORD_ID.test(found.id)) {
+      if (await this.#resolved(jobId, index, found.id)) lookup?.placed(post, found.id, 'ref');
+      return 'done';
+    }
+    if (lookup && filled) {
+      const claim = filled;
+      if (await this.#resolved(jobId, index, claim.id, tx => lookup.claimable(tx, post, claim))) { lookup.filled(post, claim); return 'done'; }
+    }
     const count = row.pause_reason === 'marker_not_found' ? Math.min(num(row.pause_count) + 1, SEARCH_COUNT_MAX) : 1;
     await this.ports.db.query("UPDATE front_reply_pages SET pause_reason = 'marker_not_found', pause_count = $3, reconcile_after = $4"
       + " WHERE job_id = $1 AND page_index = $2 AND state = 'unknown' AND external_id IS NULL",
     [jobId, index, count, now + Math.min(this.#periods.searchMaxMs, this.#periods.retryMinMs * 2 ** (count - 1))]);
     return 'done';
   }
-  async #resolved(jobId: string, index: number, externalId: string): Promise<void> {
-    this.#counts.reconciled++;
-    await this.ports.db.transaction(async tx => {
-      await tx.query("UPDATE front_reply_pages SET state = 'sent', external_id = $3 WHERE job_id = $1 AND page_index = $2 AND state = 'unknown'"
-        + ' AND (external_id IS NULL OR external_id = $3)', [jobId, index, externalId]);
+  #post(jobId: string, index: number, channel: string): Post {
+    return { ref: { table: 'reply', jobId, index }, kind: index === 0 ? 'reply_first' : 'reply_next', nonce: replyMarker(jobId, index), channel };
+  }
+  // guard는 확정하는 트랜잭션 안에서 본다. 거짓이면 아무것도 바꾸지 않는다. 이 호출이 쪽을 확정했을 때만 true다.
+  // 함정: 발송 루프와 정리 박자가 같은 쪽을 함께 찾을 수 있다. 늦은 쪽은 바꾼 행이 없다.
+  async #resolved(jobId: string, index: number, externalId: string, guard?: (tx: Pick<Database, 'query'>) => Promise<boolean>): Promise<boolean> {
+    const done = await this.ports.db.transaction(async tx => {
+      if (guard && !await guard(tx)) return false;
+      const changed = (await tx.query("UPDATE front_reply_pages SET state = 'sent', external_id = $3 WHERE job_id = $1 AND page_index = $2 AND state = 'unknown'"
+        + ' AND (external_id IS NULL OR external_id = $3) RETURNING page_index', [jobId, index, externalId])).rows.length === 1;
       await this.#confirmPosted(tx, jobId);
+      return changed;
     });
+    if (done) this.#counts.reconciled++;
+    return done;
   }
 }
