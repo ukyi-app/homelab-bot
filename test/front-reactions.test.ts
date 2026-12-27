@@ -1671,6 +1671,20 @@ test('같은 키를 쓰는 접수 글은 429 세 번이면 닫힌다. 오래 붙
   assert.deepEqual([h.api.take(), h.api.posted], [Array.from({ length: 3 }, () => post(FRONT_TEXT.accepted, id)), []]);
 });
 
+test('429로 미룬 보통 글은 만든 차례대로 뒤 글보다 먼저 나간다', async () => {
+  const h = await setup();
+  for (const content of ['앞의 글', '뒤의 글']) {
+    await h.f.store.enqueue({ key: `fixture-${content}`, actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content, classification: 'safe_summary' } });
+    h.f.advance(1);
+  }
+  let left = 1;
+  h.api.before = () => { if (left-- > 0) throw new RateLimited(20_000, false, 'fixture'); };
+  await h.publish();
+  h.f.advance(MINUTE);
+  await h.publish();
+  assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), ['앞의 글', '뒤의 글']);
+});
+
 test('적지 못했다고 알린 취소가 같은 ID로 다시 와도 그 뒤에 받은 부탁을 거두지 않는다. 새로 보낸 취소는 적는다', async () => {
   // 본문은 7일 뒤 비워진다. 그 뒤에 다시 와도 같다.
   for (const purged of [false, true]) {
