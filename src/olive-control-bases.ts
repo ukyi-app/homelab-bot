@@ -5,9 +5,9 @@ import { byTag, int, isPlainObject, literal, object, oneOf, pattern, uuid } from
 
 // "소유 계정/저장소". 점뿐인 저장소 이름(`.`·`..`)은 경로에서 다른 자리를 뜻해 받지 않는다.
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
-const repository = pattern(REPOSITORY);
+export const repository = pattern(REPOSITORY);
 // 커밋과 트리의 Git 객체 이름(SHA-1) 전부. 줄인 이름은 받지 않는다.
-const object40 = pattern(/^[0-9a-f]{40}$/);
+export const object40 = pattern(/^[0-9a-f]{40}$/);
 
 // repository_not_allowed: 정책이 허용하지 않는다. not_configured: 읽는 기능이 꺼졌다. read_failed: GitHub의 오류·한도나 규칙과 다른
 // 응답이고 다시 물어도 된다. 오류의 원문·주소·상태 코드를 싣는 칸은 없다(닫힌 객체라 unknown_field).

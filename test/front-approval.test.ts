@@ -100,7 +100,7 @@ async function open(options: { approvals?: boolean } = {}) {
   // 카드 하나를 실제 발송 길로 띄운다. id는 카드 글의 Discord ID다.
   const card = async (extra: Partial<CardRequest> = {}, scope: Scope = thread) => {
     const request: CardRequest = { cardJobId: randomUUID(), inputJobId: extra.inputJobId ?? await ask(scope), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main',
-      title: '지식 저장소의 main 규칙 추가', files: ['infra/github/rulesets.tf', 'docs/github.md'], ...extra };
+      files: ['infra/github/rulesets.tf', 'docs/github.md'], ...extra };
     assert.deepEqual(await approvals().open(request, f.policy), { opened: true });
     await deliver();
     return { ...request, id: f.rest.messages.at(-1)!.id, text: f.rest.messages.at(-1)!.body.content };
@@ -264,7 +264,7 @@ test('다른 스레드의 카드, 관리자가 아닌 사람, 카드보다 먼�
   assert.equal(await h.approved(), 0);
 
   const unsent = await open();
-  const request = { cardJobId: randomUUID(), inputJobId: await unsent.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] };
+  const request = { cardJobId: randomUUID(), inputJobId: await unsent.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', files: ['infra/a.tf'] };
   assert.deepEqual(await unsent.approvals().open(request, unsent.f.policy), { opened: true });
   assert.deepEqual((await unsent.say('올려')).outcome, { outcome: 'ignored' });
   assert.equal(await unsent.approved(), 0);
@@ -478,7 +478,7 @@ test('남은 카드를 닫지 못하고 종료된 끈 봇은 Discord에 붙지 �
 
 test('나갔는지 모르는 카드가 만료돼 무시한 "올려"는, 발송이 확정되고 봇의 시계가 되돌아간 뒤 다시 와도 승인되지 않는다', async () => {
   const h = await open();
-  const request = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] };
+  const request = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', files: ['infra/a.tf'] };
   assert.deepEqual(await h.approvals().open(request, h.f.policy), { opened: true });
   h.advance(24 * HOUR - MIN);
   h.f.rest.loseResponse = true;
@@ -627,7 +627,7 @@ test('같은 밀리초에 새 카드가 나와도, 두 요청이 겹쳐도 열�
 
   const both = await open();
   const inputJobId = await both.ask();
-  const request = () => ({ cardJobId: randomUUID(), inputJobId, candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] });
+  const request = () => ({ cardJobId: randomUUID(), inputJobId, candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', files: ['infra/a.tf'] });
   assert.deepEqual(await Promise.all([both.approvals().open(request(), both.f.policy), both.approvals().open(request(), both.f.policy)]), [{ opened: true }, { opened: true }]);
   assert.deepEqual((await both.states()).sort(), ['closed', 'waiting']);
 });
@@ -844,7 +844,7 @@ test('꺼짐: 카드가 기다리는 DB에서도 "올려"는 보통 말이고, �
 
 test('꺼진 봇은 켜져 있을 때 발송함에 남긴 카드를 보내지 않고 닫으며, 다른 글은 그대로 보낸다', async () => {
   const h = await open();
-  const request = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] };
+  const request = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', files: ['infra/a.tf'] };
   assert.deepEqual(await h.approvals().open(request, h.f.policy), { opened: true });
   await h.f.store.enqueue({ key: 'fixture:plain', actor: OWNER, scope: thread, revision: h.f.policy.revision, payload: { kind: 'message', channel: thread.channel, content: '보통 글', classification: 'safe_summary' } });
   while (await h.f.publisher.deliver()) { /* 발송함을 비운다 */ }
@@ -883,48 +883,36 @@ test('카드의 글: 무엇을, 왜, 어떻게 답하고 언제까지인지 말�
   const [text] = card.text.split('\n-# ref:');
   assert.equal(text!.trimEnd(), [
     '이 변경은 함부로 바꾸면 안 되는 파일을 건드려요. PR로 올려도 될까요?', '',
-    '- 올릴 곳: `ukyi-app/homelab`의 `main` 브랜치', '- 바뀌는 것: 지식 저장소의 main 규칙 추가 (파일 2개)',
-    '- 확인이 필요한 파일 1개: `infra/github/rulesets.tf`', '- 나머지 파일 1개: `docs/github.md`', '',
-    '승인하면 PR만 올려요. 병합은 직접 하셔야 하고, 병합하면 배포될 수 있어요.', '',
+    '- 올릴 곳: `ukyi-app/homelab`의 `main` 브랜치', '- 바뀌는 파일: 2개', '- 그중 확인이 필요한 파일 1개: `infra/github/rulesets.tf`', '',
+    '승인하면 초안 PR만 올려요. 병합은 관리자가 직접 해야 하고, 병합하면 배포될 수 있어요.', '',
     '올리려면 `올려`, 그만두려면 `취소`라고만 써 주세요. 1월 16일 17:00까지 받아요. 기다리는 카드가 여럿이면 이 글에 답장으로 써 주세요.',
   ].join('\n'));
   // 부탁한 글에 단 답장이다.
   assert.equal(h.f.rest.messages.at(-1)!.body.message_reference!.message_id, (await h.db.query<{ message_id: string }>('SELECT message_id FROM front_input_jobs')).rows[0]!.message_id);
 });
 
-test('공개 검사에 걸리거나 글을 깨는 이름과 제목은 싣지 않고 수로 알리며, 가장 긴 카드도 한 글이다', async () => {
+test('공개 검사에 걸리거나 글을 깨는 이름은 싣지 않고 수로 알리며, 가장 긴 카드도 한 글이다', async () => {
   const h = await open();
   const secret = `ghp_${'a'.repeat(24)}`;
-  const hidden = await h.card({ title: `열쇠 ${secret}`, files: [`infra/${secret}.tf`, 'infra/a`b.tf', 'infra/ok.tf', `docs/${secret}`] });
+  const hidden = await h.card({ files: [`infra/${secret}.tf`, 'infra/a`b.tf', 'infra/ok.tf', `docs/${secret}`] });
   assert.doesNotMatch(hidden.text, /ghp_|a`b/);
-  assert.match(hidden.text, /확인이 필요한 파일 3개: `infra\/ok\.tf`, 이름을 보일 수 없는 파일 2개/);
-  assert.match(hidden.text, /나머지 파일 1개: 이름을 보일 수 없는 파일 1개/);
-  const injected = await h.card({ title: '줄\n바꿈 `올려` https://example.com @everyone', files: ['infra/a.tf'] });
-  assert.match(injected.text, /- 바뀌는 것: 줄 바꿈 '올려' https:\u200b\/\/example\.com @\u200beveryone \(파일 1개\)/);
-
-  const long = (prefix: string) => Array.from({ length: 60 }, (_, i) => `${prefix}/${String(i).padStart(3, '0')}${'가'.repeat(80)}.md`);
-  const sent = h.f.rest.messages.length;
+  assert.match(hidden.text, /- 바뀌는 파일: 4개\n- 그중 확인이 필요한 파일 3개: `infra\/ok\.tf`, 이름을 보일 수 없는 파일 2개\n/);
   const repository = `${'o'.repeat(100)}/${'r'.repeat(100)}`;
-  // 바뀌면서 길어지는 글자마다, 파일 이름을 가득 채운 카드로 본다.
-  const full = (prefix: string) => Array.from({ length: 10 }, (_, i) => `${prefix}/${i}`.padEnd(45, 'a'));
-  // 바뀌기 전 길이가 상한을 넘는 제목과, 상한 안이지만 바뀌면 넘는 제목이다.
-  const titles = ['@', '<', '://', '![', '#1', 'GH-1 '].flatMap(text => [text.repeat(400), text.repeat(Math.floor(150 / text.length))]);
-  for (const [index, title] of titles.entries()) for (const files of [[...long('.github'), ...long('docs')], [...full('.github'), ...full('docs')]]) {
+  // 이름이 길어 줄이는 카드와, 상한까지 이름을 가득 채운 카드.
+  const long = Array.from({ length: 60 }, (_, i) => `.github/${String(i).padStart(3, '0')}${'가'.repeat(80)}.md`);
+  const full = Array.from({ length: 10 }, (_, i) => `.github/${i}`.padEnd(45, 'a'));
+  for (const files of [long, full]) {
     const before = h.f.rest.messages.length;
-    const card = await h.card({ repository, base: 'b'.repeat(128), title, files });
-    assert.equal(h.f.rest.messages.length, before + 1, `${index}`);
+    const card = await h.card({ repository, base: 'b'.repeat(128), files });
+    assert.equal(h.f.rest.messages.length, before + 1);
     assert.match(card.text, /이 글에 답장으로 써 주세요/);
+    assert.equal(/그 밖에 \d+개/.test(card.text), files === long);
   }
-  assert.equal(h.f.rest.messages.length, sent + titles.length * 2);
-  // 자르는 자리의 글자를 반으로 가르지 않는다.
-  const emoji = await h.card({ title: '가'.repeat(149) + '😀'.repeat(20), files: ['infra/a.tf'] });
-  assert.match(emoji.text, /가… \(파일 1개\)/);
-  assert.doesNotMatch(emoji.text, /\p{Surrogate}/u);
 });
 
 test('카드를 띄우지 않는 경우: 보호 경로가 없음, 막는 저장소, 모르는·취소된·만료된 부탁, 정지, 같은 ID의 다른 내용', async () => {
   const h = await open();
-  const base = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', title: 't', files: ['infra/a.tf'] };
+  const base = { cardJobId: randomUUID(), inputJobId: await h.ask(), candidateDigest: 'b'.repeat(64), repository: REPO, base: 'main', files: ['infra/a.tf'] };
   const refused = async (extra: Partial<CardRequest>, reason: string) => assert.deepEqual(await h.approvals().open({ ...base, ...extra }, h.f.policy), { opened: false, reason }, reason);
   await refused({ files: ['docs/a.md'] }, 'not_protected');
   await refused({ files: [] }, 'malformed');

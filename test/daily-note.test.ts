@@ -30,17 +30,18 @@ beforeEach(async () => {
 });
 after(async () => { await database.pg.close(); });
 
-// 원본 셋이 모두 정상인 하루. 시험마다 바꿀 것만 덮어쓴다.
+// 원본이 모두 정상인 하루. 시험마다 바꿀 것만 덮어쓴다.
 type World = { pulls: Record<string, OpenPull[] | Error>; night: NightAlerts | Error; observed: Record<string, Omit<Observation, 'observedAt'> | Error>; reads: number };
 const fine = (): World => ({ pulls: { homelab: [], 'homelab-bot': [] }, night: quietNight,
-  observed: { backup: { status: 'ok', summary: '' }, certificate: { status: 'ok', summary: '' }, scheduled_job: { status: 'ok', summary: '' } }, reads: 0 });
+  observed: { backup: { status: 'ok', summary: '' }, certificate: { status: 'ok', summary: '' },
+    disk: { status: 'ok', summary: '' }, scheduled_job: { status: 'ok', summary: '' } }, reads: 0 });
 function sourcesOf(world: World): BriefingSources {
   const give = <T>(value: T | Error): T => { world.reads++; if (value instanceof Error) throw value; return value; };
-  const observed = (kind: 'backup' | 'certificate' | 'scheduled_job', label: string) =>
+  const observed = (kind: 'backup' | 'certificate' | 'disk' | 'scheduled_job', label: string) =>
     ({ id: kind, kind, label, read: async () => ({ observedAt: f.now(), ...give(world.observed[kind]!) }) });
   return { pulls: Object.keys(world.pulls).map(repository => ({ repository, read: async () => give(world.pulls[repository]!) })),
     alerts: { read: async () => give(world.night) },
-    observations: [observed('backup', '백업'), observed('certificate', '인증서'), observed('scheduled_job', '예약 작업')] };
+    observations: [observed('backup', '백업'), observed('certificate', '인증서'), observed('disk', '디스크'), observed('scheduled_job', '예약 작업')] };
 }
 const at = (ts: number) => { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(); };
 const runs = async () => (await database.db.query<{ slot_date: string; state: string; reason: string | null }>(
@@ -69,7 +70,7 @@ test('하루 글: 할 일이 있는 날은 첫 줄에 수를 세고 PR, 밤사�
       '- homelab-bot #208(이미지 버전을 올림), 오늘부터 열려 있어요.'].join('\n'),
     ['→ 밤사이: 경보가 2개 있었어요.', '- 02:10에 앱 재시작 반복 경보가 울렸고 아직 풀리지 않았어요.', '- 23:40에 AdGuard 멈춤 경보가 울렸고 23:45에 풀렸어요.',
       '이 글이 설명하지 못하는 경보가 1개 있었고 모두 풀렸어요.'].join('\n'),
-    '→ 살펴본 것: 예약 작업 report의 마지막 실행이 실패했어요. 백업과 인증서는 정상이에요.',
+    '→ 살펴본 것: 예약 작업 report의 마지막 실행이 실패했어요. 백업, 인증서, 디스크는 정상이에요.',
   ].join('\n\n')]);
   assert.equal(await scheduler.tick(), 'idle');
 });
@@ -88,7 +89,7 @@ test('하루 글: 모두 정상인 날은 보내지 않고, 재시작해도 다�
   assert.equal(world.reads, read);
   at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
   assert.deepEqual(await notes(), ['**봐 주실 PR이 1개 있어요.**\n\n→ 기다리는 PR: homelab #5(새 PR), 어제부터 열려 있어요.\n\n'
-    + '→ 살펴본 것: 백업, 인증서, 예약 작업은 정상이에요. 멈춰 둔 예약 작업이 1개 있어요.']);
+    + '→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요. 멈춰 둔 예약 작업이 1개 있어요.']);
 });
 
 test('하루 글: 읽지 못한 것은 정상으로도 없음으로도 세지 않고 그날은 보냄(원본마다)', async () => {
@@ -96,7 +97,7 @@ test('하루 글: 읽지 못한 것은 정상으로도 없음으로도 세지 �
   const cases: [(world: World) => void, string][] = [
     [world => { world.pulls.homelab = broken; }, '→ 기다리는 PR: homelab 저장소의 PR은 확인하지 못했어요.'],
     [world => { world.night = broken; }, '→ 밤사이: 밤사이 경보는 확인하지 못했어요.'],
-    [world => { world.observed.certificate = broken; }, '→ 살펴본 것: 인증서는 확인하지 못했어요. 마지막으로 읽은 때는 1월 17일 08:50이에요. 백업과 예약 작업은 정상이에요.'],
+    [world => { world.observed.certificate = broken; }, '→ 살펴본 것: 인증서는 확인하지 못했어요. 마지막으로 읽은 때는 1월 17일 08:50이에요. 백업, 디스크, 예약 작업은 정상이에요.'],
   ];
   for (const [index, [breakOne, line]] of cases.entries()) {
     const world = fine(); breakOne(world);
@@ -116,7 +117,7 @@ test('하루 글: 한 저장소만 읽지 못하면 읽은 저장소의 PR은 �
   const scheduler = await start(world);
   at(SLOT); await scheduler.tick();
   assert.equal((await notes())[0], '**봐 주실 PR이 1개 있어요. 확인하지 못한 것도 1개 있어요.**\n\n'
-    + '→ 기다리는 PR: homelab-bot #7(고침), 어제부터 열려 있어요. homelab 저장소의 PR은 확인하지 못했어요.\n\n→ 살펴본 것: 백업, 인증서, 예약 작업은 정상이에요.');
+    + '→ 기다리는 PR: homelab-bot #7(고침), 어제부터 열려 있어요. homelab 저장소의 PR은 확인하지 못했어요.\n\n→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.');
 });
 
 test('하루 글: 시각 설정이 없으면 원본을 하나도 읽지 않고 발송함·회차·관측에 아무것도 쓰지 않음', async () => {
@@ -193,7 +194,7 @@ test('하루 글: 두 시간 전 정상, 숫자 요약, 소수 시각은 정상�
     await scheduler.ensure();
     at(SLOT + index * DAY); assert.equal(await scheduler.tick(), 'enqueued');
     const content = (await notes()).at(-1)!;
-    assert.ok(content.includes('인증서는 확인하지 못했어요.') && content.includes('백업과 예약 작업은 정상이에요.'), content);
+    assert.ok(content.includes('인증서는 확인하지 못했어요.') && content.includes('백업, 디스크, 예약 작업은 정상이에요.'), content);
     while (await f.publisher.deliver());
   }
 });
@@ -204,12 +205,13 @@ test('하루 글: 길어도 한 통이고, 이모지를 반으로 자르지 않�
   world.pulls['homelab-bot'] = [{ number: 1, title: `${'a'.repeat(59)}😀${'z'.repeat(25)}`, openedAt: SLOT - 41 * DAY }];
   world.night = { named: Array.from({ length: 6 }, () => ({ label: ALERT_LABELS.AdGuardTailnetQueriesMissing!, since: kst(2, 0), until: kst(3, 0) })), others: { count: 1, ringing: 1 } };
   world.observed.backup = { status: 'problem', summary: '가'.repeat(300), alsoUnsure: true };
+  world.observed.disk = { status: 'problem', summary: Array(3).fill('두 번째 디스크가 89% 찼고, 이 속도면 하루쯤 뒤에 여유가 10% 아래로 내려가요.').join(' ') };
   const scheduler = await start(world);
   at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
   const [content, ...rest] = await notes();
   assert.equal(rest.length, 0);
   assert.ok(content!.length <= PAGE_SIZE && !/\p{Cs}/u.test(content!), String(content!.length));
-  assert.ok(content!.startsWith('**봐 주실 PR이 7개, 확인해 주실 것이 2개 있어요. 확인하지 못한 것도 1개 있어요.**'), content);
+  assert.ok(content!.startsWith('**봐 주실 PR이 7개, 확인해 주실 것이 3개 있어요. 확인하지 못한 것도 1개 있어요.**'), content);
   assert.ok(content!.endsWith('→ 글 배달: 1월 16일 글은 보내지 못했어요.'), content);
 });
 

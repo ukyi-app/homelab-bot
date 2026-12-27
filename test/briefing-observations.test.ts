@@ -6,10 +6,10 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { BriefingScheduler } from '../src/briefing.js';
 import type { Observation } from '../src/briefing.js';
-import { BACKUP_STALE_MS, CERT_QUERIES, RESTORE_ANNOTATIONS, backupSource, briefingSources, certificateSource, restoreCheck,
-  scheduledJobSource } from '../src/briefing-observations.js';
+import { BACKUP_STALE_MS, CERT_QUERIES, DISK_QUERIES, RESTORE_ANNOTATIONS, backupSource, briefingSources, certificateSource, diskForecast, diskSource,
+  restoreCheck, scheduledJobSource } from '../src/briefing-observations.js';
 import { grafanaSeries, kubernetesTransport } from '../src/read-transports.js';
-import type { SeriesReader } from '../src/read-transports.js';
+import type { Series, SeriesReader } from '../src/read-transports.js';
 import { fixture, localDatabase } from './helpers.js';
 
 // 브리핑 관측 어댑터(B5). 가짜 Kubernetes API 응답만 쓴다. 실제 클러스터에는 연결하지 않는다.
@@ -451,24 +451,24 @@ test('[T20 B5] 글: 읽지 못한 것·문제·연결하지 않은 종류가 정
   const { day } = await daily(now => briefingSources({ kubernetes }, now));
   const backups = { items: [backup('b1', 'completed', SLOT - 10 * HOUR - 3000, SLOT - 10 * HOUR)] };
 
-  // 1일째: 백업과 예약 작업은 정상이고 인증서는 연결하지 않았다.
+  // 1일째: 백업과 예약 작업은 정상이고 인증서와 디스크는 연결하지 않았다.
   serve({ [CLUSTER_PATH]: cluster(), [CRONJOBS_PATH]: { items: [] }, [BACKUPS_PATH]: backups });
-  assert.equal(await day(0), '**확인된 할 일은 없지만, 확인하지 못한 것이 1개 있어요.**\n\n'
-    + '→ 살펴본 것: 인증서는 확인하지 못했어요. 백업과 예약 작업은 정상이에요. 백업을 되살려 본 기록은 아직 없어요.');
+  assert.equal(await day(0), '**확인된 할 일은 없지만, 확인하지 못한 것이 2개 있어요.**\n\n'
+    + '→ 살펴본 것: 인증서는 확인하지 못했어요. 디스크는 확인하지 못했어요. 백업과 예약 작업은 정상이에요. 백업을 되살려 본 기록은 아직 없어요.');
 
   // 2일째: 권한 없음(403). 마지막으로 읽은 때를 함께 적고 정상이라고 하지 않는다.
   serve({ [CLUSTER_PATH]: 403, [BACKUPS_PATH]: 403, [CRONJOBS_PATH]: 403 });
-  assert.equal(await day(1), '**확인된 할 일은 없지만, 확인하지 못한 것이 3개 있어요.**\n\n'
+  assert.equal(await day(1), '**확인된 할 일은 없지만, 확인하지 못한 것이 4개 있어요.**\n\n'
     + '→ 살펴본 것: 백업은 확인하지 못했어요. 마지막으로 읽은 때는 1월 16일 08:50이에요. '
-    + '예약 작업은 확인하지 못했어요. 마지막으로 읽은 때는 1월 16일 08:50이에요. 인증서는 확인하지 못했어요.');
+    + '예약 작업은 확인하지 못했어요. 마지막으로 읽은 때는 1월 16일 08:50이에요. 인증서는 확인하지 못했어요. 디스크는 확인하지 못했어요.');
 
   // 3일째: 백업이 밀리고 예약 작업이 실패했다.
   serve({ [CLUSTER_PATH]: cluster(), [BACKUPS_PATH]: backups,
     [CRONJOBS_PATH]: { items: [cronjob('a-valkey-backup', { lastScheduleTime: iso(SLOT + 2 * DAY - HOUR) })] },
     [JOBS_PATH]: { items: [job('a-valkey-backup', SLOT + 2 * DAY - HOUR, failedRun(SLOT + 2 * DAY - HOUR + 1000))] } });
-  assert.equal(await day(2), '**확인해 주실 것이 2개 있어요. 확인하지 못한 것도 1개 있어요.**\n\n'
+  assert.equal(await day(2), '**확인해 주실 것이 2개 있어요. 확인하지 못한 것도 2개 있어요.**\n\n'
     + '→ 살펴본 것: 마지막으로 성공한 백업이 58시간 전이에요(기준 26시간). 예약 작업 1개의 마지막 실행이 실패했어요. '
-    + '인증서는 확인하지 못했어요. 백업을 되살려 본 기록은 아직 없어요.');
+    + '인증서는 확인하지 못했어요. 디스크는 확인하지 못했어요. 백업을 되살려 본 기록은 아직 없어요.');
   await kubernetes.close();
 });
 
@@ -609,13 +609,191 @@ test('[T24] 인증서: /read와 같은 Grafana에 POST /api/ds/query, 같은 토
   await assert.rejects(source.read(), /read_http_500/);
 });
 
-test('[T24] briefingSources: Grafana 설정이 없으면 인증서 원본을 만들지 않고, 있으면 백업 다음에 둠', () => {
+test('[T24] briefingSources: Grafana 설정이 없으면 인증서와 디스크 원본을 만들지 않고, 있으면 백업 다음에 둠', () => {
   const kubernetes = mock({});
   assert.deepEqual(briefingSources({ kubernetes }, now).map(s => s.kind), ['backup', 'scheduled_job']);
-  assert.deepEqual(briefingSources({ kubernetes, certificates: undefined }, now).map(s => s.kind), ['backup', 'scheduled_job']);
-  const certificates = { series: grafanaFake({}).series, datasource: 'victoriametrics' };
-  assert.deepEqual(briefingSources({ kubernetes, certificates }, now).map(s => s.id),
-    ['backup:database/pg', 'certificate:cert-manager', 'scheduled_job:cronjobs']);
+  assert.deepEqual(briefingSources({ kubernetes, metrics: undefined }, now).map(s => s.kind), ['backup', 'scheduled_job']);
+  const metrics = { series: grafanaFake({}).series, datasource: 'victoriametrics' };
+  assert.deepEqual(briefingSources({ kubernetes, metrics }, now).map(s => s.id),
+    ['backup:database/pg', 'certificate:cert-manager', 'disk:node-filesystems', 'scheduled_job:cronjobs']);
+});
+
+// 디스크 예측. history[n]은 n일 전 여유의 비율이다.
+const steady = (free: number, perDay: number) => Array.from({ length: 8 }, (_, day) => free + day * perDay);
+const without = (history: number[], ...days: number[]) => history.map((value, day) => days.includes(day) ? undefined : value);
+const swap = (history: number[], day: number, value: number) => history.map((old, index) => index === day ? value : old);
+
+test('디스크 예측: 14일 정각까지만 말하고, 줄지 않거나 멀면 말하지 않으며, 자료가 모자라거나 이상하면 모른다고 함', () => {
+  const trend = steady(0.2, 0.01);
+  const cases: [string, number, (number | undefined)[], string, number?][] = [
+    ['14일 정각', 0.24, steady(0.24, 0.01), 'soon', 14],
+    ['13.9일', 0.239, steady(0.239, 0.01), 'soon', 13.9],
+    ['14.1일', 0.241, steady(0.241, 0.01), 'far'],
+    ['평평함', 0.2, steady(0.2, 0), 'far'],
+    ['여유가 늘어남', 0.2, steady(0.2, -0.01), 'far'],
+    ['꼭 10%는 아직 경보 전', 0.1, steady(0.1, 0.01), 'soon', 0],
+    ['이미 10% 아래', 0.0999, steady(0.0999, 0.01), 'full'],
+    ['이미 10% 아래면 지난 자료가 없어도 앎', 0, [], 'full'],
+    ['지난 자료 없음', 0.2, [], 'unknown'],
+    ['자료가 창보다 짧음', 0.2, trend.slice(0, 7), 'unknown'],
+    ['오늘 자료가 끊김', 0.2, without(trend, 0), 'unknown'],
+    ['가운데 하루 끊김', 0.2, without(trend, 3), 'soon', 10],
+    ['이틀 끊김', 0.2, without(trend, 3, 5), 'unknown'],
+    ['이어서 이틀 끊김', 0.2, without(trend, 3, 4), 'unknown'],
+    // 하루가 끊겨 한 번의 쓰기가 이틀로 나뉘면 이은 두 날 말고는 증가의 근거가 없다. 나머지 날의 작은 출렁임은 근거가 아니다.
+    ['끊긴 날에 한 번의 쓰기', 0.2, [0.2, undefined, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4], 'unknown'],
+    ['끊긴 날에 한 번의 쓰기, 나머지는 작게 출렁임', 0.2, [0.2, undefined, 0.4, 0.401, 0.401, 0.402, 0.402, 0.403], 'unknown'],
+    ['하루만 0', 0.2, swap(trend, 4, 0), 'soon', 10],
+    ['음수', 0.2, swap(trend, 4, -0.1), 'unknown'],
+    ['NaN', 0.2, swap(trend, 4, NaN), 'unknown'],
+    ['1보다 큼', 0.2, swap(trend, 4, 1.2), 'unknown'],
+    ['지금 값이 NaN', NaN, trend, 'unknown'],
+    ['지금 값이 음수', -0.1, trend, 'unknown'],
+  ];
+  for (const [name, free, history, state, days] of cases) {
+    const found = diskForecast(free, history);
+    assert.equal(found.state, state, name);
+    if (found.state === 'soon') assert.ok(Math.abs(found.days - days!) < 0.02, `${name}: ${found.days}`);
+  }
+});
+
+// 시간마다의 사용량(GiB)에서 질의가 돌려줄 값을 만든다. 점은 앞선 6시간 가운데 여유가 가장 컸던 값이다. t는 지금부터의 날이고 지난날은 음수다.
+const SIZE = 913;
+const forecastOf = (free: (t: number) => number) => diskForecast(free(0) / SIZE,
+  Array.from({ length: 8 }, (_, day) => Math.max(...Array.from({ length: 25 }, (_, i) => free(-day - i / 96))) / SIZE));
+
+test('디스크 예측: 열흘 동안 하루 15GiB는 알리고, 그 뒤 이틀에 1GiB로 멈추면 거둠', () => {
+  // 여유가 left일 때까지 하루 15GiB씩 열흘을 줄어 온 모양과, 그 뒤 이틀 동안 1GiB만 더 준 모양.
+  const growing = (left: number) => (t: number) => left - 15 * Math.max(t, -10);
+  const stopped = (left: number) => (t: number) => t < -2 ? growing(left)(t + 2) : left - (t + 2) / 2;
+  // 2026-11-14의 실제 값(여유 327GiB). 경보까지 15.7일이라 아직 싣지 않고, 이틀 더 이어지면 싣는다.
+  assert.equal(forecastOf(growing(327)).state, 'far');
+  const later = forecastOf(growing(297));
+  assert.ok(later.state === 'soon' && Math.abs(later.days - 13.7) < 0.1, JSON.stringify(later));
+  assert.equal(forecastOf(stopped(327)).state, 'far');
+  // 여유가 더 적어 한창 알리던 때에 멈춰도 이틀 뒤에는 거둔다.
+  assert.equal(forecastOf(growing(191)).state, 'soon');
+  assert.equal(forecastOf(stopped(191)).state, 'far');
+});
+
+test('디스크 예측: 하루 안의 출렁임과 한 번의 큰 쓰기는 알리지 않고, 날마다 고르지 않아도 이어진 증가는 알림', () => {
+  const hourOf = (t: number) => ((t % 1) + 1) % 1;
+  const cases: [string, (t: number) => number, string][] = [
+    ['날마다 낮에 80GiB를 쓰고 저녁에 치움', t => 200 - (hourOf(t) > 0.2 && hourOf(t) < 0.6 ? 80 : 0), 'far'],
+    ['지금 막 80GiB를 쓰는 중', t => 200 - (t > -0.1 ? 80 : 0), 'far'],
+    ['어제 100GiB를 쓰고 남겨 둠', t => 250 - (t > -1.5 ? 100 : 0), 'far'],
+    ['이틀에 한 번 30GiB', t => 200 - 30 * Math.floor((t + 0.5) / 2), 'soon'],
+    ['나흘 전에 200GiB를 치운 뒤에도 하루 15GiB', t => 200 - 15 * t - (t < -4.5 ? 200 : 0), 'soon'],
+  ];
+  for (const [name, free, state] of cases) assert.equal(forecastOf(free).state, state, name);
+});
+
+// 가짜 Grafana의 디스크 답. 장비와 기기 이름은 글에 나오면 안 되는 표식이다.
+// free가 없으면 쓸 수 있는데 여유를 못 읽은 디스크다. resized는 창 동안의 가장 큰 크기를 가장 작은 크기로 나눈 값이다.
+type Disk = { mountpoint: string; free: number | undefined; history: (number | undefined)[]; device?: string; fstype?: string; resized?: number };
+const LEAK = 'fixture-host';
+const diskSeries = (disks: Disk[], at: number) => {
+  const labelsOf = ({ mountpoint, device = 'lv', fstype = 'ext4' }: Disk) => ({ instance: LEAK, device: `/dev/mapper/${LEAK}-${device}`, fstype, mountpoint });
+  return {
+    free: disks.map((disk): Series => ({ labels: labelsOf(disk), value: disk.free ?? -1, at })),
+    history: disks.flatMap(disk => disk.history.flatMap((value, day): Series[] =>
+      value === undefined ? [] : [{ labels: { ...labelsOf(disk), day: String(day) }, value, at }])),
+    resized: disks.map((disk): Series => ({ labels: labelsOf(disk), value: disk.resized ?? 1, at })),
+  };
+};
+// 저장소처럼 질의의 by에 적힌 라벨로 묶어 가장 큰 값을 낸다. -1은 질의가 빠진 여유를 채울 때만 온다.
+const answerDisks = (answer: ReturnType<typeof diskSeries>, query: string): Series[] => {
+  if (query === DISK_QUERIES.free) return answer.free.filter(series => series.value >= 0 || query.includes(' or node_filesystem_readonly'));
+  const raw = query === DISK_QUERIES.history ? answer.history : query === DISK_QUERIES.resized ? answer.resized : assert.fail(query);
+  const by = [.../by \(([^)]*)\)/.exec(query)![1]!.split(','), 'day'], groups = new Map<string, Series>();
+  for (const { labels, value, at } of raw) {
+    const kept = Object.fromEntries(Object.entries(labels).filter(([label]) => by.includes(label)).sort()), key = JSON.stringify(kept);
+    groups.set(key, { labels: kept, value: Math.max(value, groups.get(key)?.value ?? -Infinity), at });
+  }
+  return [...groups.values()];
+};
+const readDisks = (answer: ReturnType<typeof diskSeries>) =>
+  diskSource({ datasource: 'victoriametrics', series: async ({ query }) => answerDisks(answer, query) }, now).read();
+const root = (free: number, perDay: number): Disk => ({ mountpoint: '/', free, history: steady(free, perDay) });
+const second = (free: number, perDay: number): Disk => ({ mountpoint: '/mnt/bulk', free, history: steady(free, perDay) });
+
+test('디스크: 경보 규칙과 같은 파일 시스템을 읽고, 디스크마다 급한 것부터 사람이 아는 이름으로 말함', async () => {
+  // homelab의 NodeFilesystemAlmostFull에서 기준(< 0.10)을 빼고, 쓸 수 있는데 여유가 없는 디스크를 -1로 더한 식이다.
+  assert.equal(DISK_QUERIES.free, '(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"} / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}'
+    + ' or node_filesystem_readonly{fstype=~"ext4|xfs|btrfs"} - 1) and node_filesystem_readonly{fstype=~"ext4|xfs|btrfs"} == 0');
+  const points = DISK_QUERIES.history.split(' or ');
+  assert.equal(points.length, 8);
+  assert.equal(points[0], 'label_set(max(max_over_time(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"}[6h])) by (instance,mountpoint,device,fstype)'
+    + ' / max(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}) by (instance,mountpoint,device,fstype), "day", "0")');
+  assert.ok(points[7]!.includes('[6h] offset 7d)') && points[7]!.endsWith('"day", "7")'), points[7]);
+  // 가장 오래된 점이 보는 6시간까지 크기를 본다.
+  assert.equal(DISK_QUERIES.resized, 'max(max_over_time(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}[7d6h])) by (instance,mountpoint,device,fstype)'
+    + ' / min(min_over_time(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}[7d6h])) by (instance,mountpoint,device,fstype)');
+
+  const cases: [Disk[], Observation['status'], string, true?][] = [
+    [[root(0.6, 0), second(0.99, 0)], 'ok', ''],
+    [[root(0.22, 0.0133), second(0.99, 0)], 'problem', '루트 디스크가 78% 찼고, 이 속도면 9일쯤 뒤에 여유가 10% 아래로 내려가요.'],
+    [[root(0.22, 0.0133), second(0.104, 0.0033)], 'problem', '두 번째 디스크가 89% 찼고, 이 속도면 하루쯤 뒤에 여유가 10% 아래로 내려가요. '
+      + '루트 디스크가 78% 찼고, 이 속도면 9일쯤 뒤에 여유가 10% 아래로 내려가요.'],
+    [[root(0.101, 0.01)], 'problem', '루트 디스크가 89% 찼고, 이 속도면 하루 안에 여유가 10% 아래로 내려가요.'],
+    // 이미 경보의 기준 아래면 며칠 뒤를 말하지 않고, 정상이라고도 하지 않는다.
+    [[root(0.08, 0.01), second(0.99, 0)], 'problem', '루트 디스크의 여유가 10% 아래예요.'],
+    [[root(0.6, 0), { ...second(0.99, 0), history: [0.99, 0.99] }], 'unsure', '두 번째 디스크가 언제 찰지는 자료가 모자라 확인하지 못했어요.'],
+    [[root(0.22, 0.0133), { ...second(0.99, 0), history: [] }], 'problem', '루트 디스크가 78% 찼고, 이 속도면 9일쯤 뒤에 여유가 10% 아래로 내려가요. '
+      + '두 번째 디스크가 언제 찰지는 자료가 모자라 확인하지 못했어요.', true],
+    [[{ ...root(0.2, 0.01), mountpoint: `/srv/${LEAK}` }, { ...root(0.15, 0.01), mountpoint: '/srv/other' }], 'problem',
+      '그 밖의 디스크가 85% 찼고, 이 속도면 5일쯤 뒤에 여유가 10% 아래로 내려가요.'],
+    [[], 'unsure', '디스크 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.'],
+  ];
+  for (const [disks, status, summary, alsoUnsure] of cases) {
+    assert.deepEqual(await readDisks(diskSeries(disks, NOW)), { observedAt: NOW, status, summary, ...(alsoUnsure ? { alsoUnsure } : {}) });
+  }
+});
+
+test('디스크: 다른 기기의 이력, 바뀐 크기, 빠진 여유로는 정상도 며칠 뒤도 말하지 않음', async () => {
+  const filling = [0.2, 0.21, 0.22, 0.23, 0.24, 0.25, 0.26, 0.27];
+  const at = (mountpoint: string, free: number | undefined, history: (number | undefined)[], extra: Partial<Disk> = {}): Disk => ({ mountpoint, free, history, ...extra });
+  const tenDays = '루트 디스크가 80% 찼고, 이 속도면 10일쯤 뒤에 여유가 10% 아래로 내려가요.';
+  const unsure = (name: string) => `${name}가 언제 찰지는 자료가 모자라 확인하지 못했어요.`;
+  const grown = [0.2, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17];
+  const cases: [string, Disk[], Observation['status'], string, true?][] = [
+    ['같은 자리의 다른 기기는 따로 셈', [at('/', 0.2, filling), at('/', 0.6, steady(0.6, 0), { device: 'other' })], 'problem', tenDays],
+    ['같은 기기라도 파일 시스템이 다르면 따로 셈', [at('/', 0.2, filling), at('/', 0.6, steady(0.6, 0), { fstype: 'xfs' })], 'problem', tenDays],
+    ['오늘 단 기기에 앞 기기의 이력을 잇지 않음', [at('/', 0.2, [0.2])], 'unsure', unsure('루트 디스크')],
+    ['같은 디스크로 온 값이 여럿', [at('/', 0.6, steady(0.6, 0)), at('/', 0.5, [])], 'unsure', unsure('루트 디스크')],
+    ['증설', [at('/', 0.2, grown, { resized: 100 / 90 })], 'unsure', unsure('루트 디스크')],
+    ['증설했어도 이미 10% 아래', [at('/', 0.08, grown, { resized: 100 / 90 })], 'problem', '루트 디스크의 여유가 10% 아래예요.'],
+    ['크기의 작은 흔들림', [at('/', 0.2, filling, { resized: 1.004 })], 'problem', tenDays],
+    ['작은 증설', [at('/', 0.2, filling, { resized: 1.01 })], 'unsure', unsure('루트 디스크')],
+    ['부팅 디스크의 지금 여유만 빠짐', [at('/', 0.6, steady(0.6, 0)), at('/boot', undefined, filling)], 'unsure', unsure('부팅 디스크')],
+    // 운영에서 읽은 값의 모양: 루트는 오늘 크게 썼고 나머지는 그대로다.
+    ['운영의 값', [at('/', 0.293, [0.335, 0.404, 0.424, 0.456, 0.46, 0.462, 0.464, 0.466]), at('/boot', 0.845, steady(0.845, 0)),
+      at('/mnt/bulk', 1, steady(1, 0)), at('/srv/other', 0.991, steady(0.991, 0))], 'ok', ''],
+  ];
+  for (const [name, disks, status, summary, alsoUnsure] of cases) {
+    assert.deepEqual(await readDisks(diskSeries(disks, NOW)), { observedAt: NOW, status, summary, ...(alsoUnsure ? { alsoUnsure } : {}) }, name);
+  }
+  // 크기의 기록이 없으면 바뀌지 않았다고 보지 않는다.
+  assert.equal((await readDisks({ ...diskSeries([at('/', 0.2, filling)], NOW), resized: [] })).status, 'unsure');
+});
+
+test('디스크: 라벨이 빠지거나 겹친 응답과 오류는 읽지 못한 것이고, 옛 응답은 그때의 관측임', async () => {
+  const good = diskSeries([root(0.6, 0)], NOW);
+  const whole = good.free[0]!.labels;
+  const bare = (labels: Record<string, string>): Series => ({ labels, value: 0.6, at: NOW });
+  // 묶음을 거치지 않고 그대로 온 응답이다.
+  const direct = (answer: typeof good) => diskSource({ datasource: 'victoriametrics', series: async ({ query }) =>
+    query === DISK_QUERIES.free ? answer.free : query === DISK_QUERIES.history ? answer.history : answer.resized }, now).read();
+  assert.equal((await direct(good)).status, 'ok');
+  for (const label of ['instance', 'mountpoint', 'device', 'fstype']) {
+    await assert.rejects(direct({ ...good, free: [bare({ ...whole, [label]: '' })] }), /unexpected_metric/, label);
+  }
+  for (const answer of [{ ...good, history: [...good.history, good.history[0]!] }, { ...good, history: [bare(whole)] },
+    { ...good, history: [bare({ ...whole, day: '8' })] }]) {
+    await assert.rejects(direct(answer), /unexpected_metric/);
+  }
+  await assert.rejects(diskSource({ datasource: 'victoriametrics', series: async () => { throw new Error('grafana_query_failed'); } }, now).read(), /grafana_query_failed/);
+  assert.equal((await readDisks({ ...good, free: diskSeries([root(0.6, 0)], NOW - 2 * HOUR).free })).observedAt, NOW - 2 * HOUR);
 });
 
 // T24 복원 검증 기록(Cluster pg annotation). 값 스키마 v1, 키 순서 고정·공백 없음(계약 2).
@@ -710,11 +888,13 @@ test('[T24] 백업 원본: 되살리기 실패·오래됨은 할 일, 기록 오
   assert.deepEqual([failing.status, failing.summary], ['problem', '백업 뒤에 바뀐 내용을 보관하지 못하고 있어요.']);
 });
 
-test('[T24] 글: 세 원본이 모두 정상인 날은 보내지 않고, 되살리기 실패와 인증서 만료 임박은 보냄', async () => {
+test('[T24] 글: 원본이 모두 정상인 날은 보내지 않고, 되살리기 실패와 인증서 만료 임박은 보냄', async () => {
   let annotations: unknown = {};
   let certs = healthyCerts();
-  const { day } = await daily(now => briefingSources({ certificates: { datasource: 'victoriametrics',
-    series: request => grafanaFake(certs).series(request) }, kubernetes: { get: async (path: string) => {
+  let disks = [root(0.6, 0.001), second(0.99, 0)];
+  const { day } = await daily(now => briefingSources({ metrics: { datasource: 'victoriametrics', series: async request => {
+    return Object.values(DISK_QUERIES).includes(request.query) ? answerDisks(diskSeries(disks, request.to), request.query) : grafanaFake(certs).series(request);
+  } }, kubernetes: { get: async (path: string) => {
     if (path === CLUSTER_PATH) return annotated(annotations);
     if (path === BACKUPS_PATH) return { items: [backup('b1', 'completed', now() - 10 * HOUR - 3000, now() - 10 * HOUR)] };
     if (path === CRONJOBS_PATH) return { items: [] };
@@ -725,5 +905,10 @@ test('[T24] 글: 세 원본이 모두 정상인 날은 보내지 않고, 되살�
   annotations = records(record('pass', SLOT - 2 * DAY), record('fail', SLOT + DAY - 3 * HOUR));
   certs = healthyCerts({ earliest: seconds(SLOT + DAY + 6 * DAY + HOUR) });
   assert.equal(await day(1), '**확인해 주실 것이 2개 있어요.**\n\n→ 살펴본 것: 백업은 정상이에요. 백업을 되살려 보는 시험이 3시간 전에 실패했어요. '
-    + '6일 뒤에 만료되는 인증서가 있어요. 예약 작업은 정상이에요.');
+    + '6일 뒤에 만료되는 인증서가 있어요. 디스크와 예약 작업은 정상이에요.');
+  // 디스크 예측만으로도 글을 보내고 할 일로 센다.
+  annotations = {}; certs = healthyCerts({ earliest: seconds(SLOT + 90 * DAY) });
+  disks = [root(0.22, 0.0133), second(0.99, 0)];
+  assert.equal(await day(2), '**확인해 주실 것이 1개 있어요.**\n\n→ 살펴본 것: 루트 디스크가 78% 찼고, 이 속도면 9일쯤 뒤에 여유가 10% 아래로 내려가요. '
+    + '백업, 인증서, 예약 작업은 정상이에요. 백업을 되살려 본 기록은 아직 없어요.');
 });

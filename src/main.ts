@@ -70,6 +70,7 @@ import { PolicyGate } from './policy.js';
 import { ReadAdapter } from './read.js';
 import { SERVICE_ACCOUNT, grafanaSeries, grafanaTransport, kubernetesTransport, routedTransport } from './read-transports.js';
 import { repositoryBaseReader } from './repository-base.js';
+import { repositoryPullReader } from './repository-pull.js';
 import { githubReviewIO, policyRepositories } from './github-review-io.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { GitHubIngress, RestrictedGitHub, ReviewDisabled, ReviewPolicySchema, ReviewPolicySource, ReviewPublisher, ReviewQueue,
@@ -253,7 +254,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
-      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined, policy: () => gate.current(), log, send, shutdown: stop.signal }) }) : undefined;
+      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined, policy: () => gate.current(), log, send, shutdown: stop.signal }),
+      // 옛 리뷰가 꺼져 있어도 정책의 저장소 목록은 읽는다. 그래서 REVIEW_ENABLED를 함께 보는 GatedReviewPolicy를 쓰지 않는다.
+      pulls: repositoryPullReader({ enabled: () => config.frontPullLookup === true, policy: () => new ReviewPolicySource(gate).current(), log, send, shutdown: stop.signal }) }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
@@ -330,13 +333,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       lock: advisoryLedgerLock(lockClient(databasePoolConfig(config.databaseUrl, { application_name: 'homelab-bot-ledger' }))) });
     // 문서 출처는 공개 저장소 두 곳의 커밋 고정 링크만 raw 파일 존재로 확인한다(document-source.ts, 기존 인터넷 443 egress).
     const memory = new MemoryService(deps.db, gate, ledger, deps.documents ?? githubDocuments({ send }), now);
-    // 관측 원본: 백업(CNPG, 복원 검증 기록 포함)·인증서(cert-manager 지표)·예약 작업(CronJob).
+    // 관측 원본: 백업(CNPG, 복원 검증 기록 포함)·인증서(cert-manager 지표)·디스크(node-exporter 지표)·예약 작업(CronJob).
     // kubernetes는 읽기 transport와 같은 연결(SA 토큰·CA)이고 닫기는 종료의 kubernetes.close()가 맡는다.
-    // 인증서와 경보는 /read와 같은 Grafana 자격·메트릭 datasource를 쓴다. 설정이 비면 두 원본을 만들지 않는다.
+    // 인증서, 디스크, 경보는 /read와 같은 Grafana 자격·메트릭 datasource를 쓴다. 설정이 비면 세 원본을 만들지 않는다.
     const datasource = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
     const metrics = config.grafana.url && config.grafana.token && datasource
       ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
-    const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, certificates: metrics }, now), pulls: pullSources(send),
+    const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, metrics }, now), pulls: pullSources(send),
       alerts: metrics && alertSource(metrics) };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
@@ -381,6 +384,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
+  // 확인 카드. 말 입구는 카드에 대한 말을 넘기고, 게시기는 카드를 띄우고 승인을 쓴다. Discord에 붙기 전에는 카드 글을 확인할 수 없어 던진다: 승인을 쓰지 않고 다시 한다.
+  const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, now, log, discord: { messageStands: async (channel, message) => {
+    if (!protocol) throw new Error('discord_not_ready');
+    return protocol.messageStands(channel, message);
+  } } }) : undefined;
   let reactionProtocol: DiscordProtocol | undefined;
   let runtimeStarted = false;
   // 수신 허용 목록. 리뷰가 열리면 같은 Set에 더한다(DiscordIngress는 이 참조를 본다).
@@ -649,7 +657,6 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
         const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: protocol, raw: () => desk.source(),
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
-        const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, discord: protocol, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
             config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined) };
@@ -747,11 +754,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (purged.events || purged.connections) log('external_task_purged', purged);
   });
   // 확인 카드를 끈 봇은 켜져 있을 때 남은 카드를 닫은 뒤에만 Discord에 붙는다. 끈 봇은 무시한 말을 적어 두지 않으므로, 카드를 남긴 채 말을 받으면
-  // 다시 켠 봇이 그 말을 처음 온 것으로 본다. 닫지 못하면 붙지 않고 다시 하며, 그사이 종료되면 붙지 않고 끝난다. 열린 카드가 없으면 쓰는 행이 없다.
+  // 다시 켠 봇이 그 말을 처음 온 것으로 본다. 게시만 끈 봇도 게시 후보의 카드를 닫는다. 닫지 못하면 붙지 않고 다시 하며, 그사이 종료되면 붙지 않고 끝난다. 열린 카드가 없으면 쓰는 행이 없다.
   const connect = async () => {
-    for (let attempt = 0; config.frontApproval !== true && !stop.signal.aborted; attempt++) {
+    for (let attempt = 0; !(config.frontApproval && config.frontPublication) && !stop.signal.aborted; attempt++) {
       try {
-        const closed = await closeLeftCards(deps.db, now());
+        const closed = await closeLeftCards(deps.db, now(), config.frontApproval ? 'published' : undefined);
         if (closed) log('front_approval_left_cards', { closed });
         break;
       }
@@ -770,8 +777,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
+    // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
-    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send }) : undefined;
+    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, approval: approvals }) : undefined;
     if (publications) loop('front_publication', () => publications.step(), false);
     // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036의 표를 읽지 않는다).
     if (config.alertDiagnose && desk) {
