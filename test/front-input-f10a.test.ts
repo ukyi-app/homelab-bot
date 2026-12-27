@@ -386,7 +386,7 @@ test('취소: 인용 밖 "아니"만 같은 대화·같은 사람의 마지막 �
   // 정지가 적혀도 취소는 받는다(정지 안내 앞).
   await h.stop('stop_prepared');
   const cancel = await h.front.receive(say('아니'));
-  assert.deepEqual(cancel.outcome === 'cancel' && cancel.result, 'recorded');
+  assert.deepEqual(cancel.outcome === 'cancel' && cancel.result, 'marked');
   const [row] = (await openCancels(h.d.db))!;
   assert.equal(row!.inputJobId, latest.jobId);
   assert.equal(row!.requestDigest, digestOf(cancelBody(row!)));
@@ -399,8 +399,8 @@ test('취소: 인용 밖 "아니"만 같은 대화·같은 사람의 마지막 �
   assert.deepEqual(elsewhere.outcome === 'cancel' && elsewhere.result, 'none');
   // 정지 중의 새 부탁은 지금의 정지 안내다.
   await h.front.receive(say('넷째 부탁'));
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.cancelled, FRONT_TEXT.cancelled,
-    FRONT_TEXT.nothingToCancel, FRONT_TEXT.stopped]);
+  // 첫 취소는 반응으로 알리므로 글이 없다.
+  assert.deepEqual(await h.outbox(), [FRONT_TEXT.cancelled, FRONT_TEXT.nothingToCancel, FRONT_TEXT.stopped]);
   // 관리 요청 거절이 취소보다 먼저다.
   assert.equal((await h.front.receive(say('비상 정지 걸어'))).outcome, 'admin_refused');
 });

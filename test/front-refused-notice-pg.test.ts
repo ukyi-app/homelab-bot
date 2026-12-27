@@ -70,9 +70,14 @@ async function setup() {
   // 👀가 거절돼 접수 글로 대신한다.
   const acknowledge = (over: Database = db) => new FrontReactions({ db: over, store: f.store, now: f.now, log: () => {},
     discord: () => ({ addReaction: async () => { throw new DiscordRejected(403); }, removeOwnReaction: async () => {} }) }).step();
+  // 감독의 답이 게시로 확정됐다.
+  const answered = async (inputJobId: string, over: Pick<Database, 'query'> = db) => {
+    await over.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,'
+      + "deadline_at,next_attempt_at,state,outcome,settled_at) VALUES ($1,'reply_candidate',$2,$3,$2,'answer',0,1,$4,$5,$4,'confirmed','posted',$4)", [randomUUID(), 'b'.repeat(64), inputJobId, f.now(), f.now() + 3_600_000]);
+  };
   const outbox = async () => (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox")).rows.map(row => row.content);
   const outcome = async (messageId: string) => (await inputByMessage(db, messageId))!.outcome;
-  return { db, f, open, overlap, settle, cancel, acknowledge, outbox, outcome, close: async () => {
+  return { db, f, open, overlap, settle, cancel, acknowledge, answered, outbox, outcome, close: async () => {
     try {
       await pool.end();
       await dropDatabase(admin, name);
@@ -85,7 +90,7 @@ test('취소와 거절이 겹치면 먼저 잠근 쪽만 남는다', { skip }, a
   const h = await setup();
   try {
     const cancelled = await h.open();
-    assert.deepEqual(await h.overlap(held => h.cancel(held), () => h.settle(cancelled, 'refused')), ['recorded', 'settled']);
+    assert.deepEqual(await h.overlap(held => h.cancel(held), () => h.settle(cancelled, 'refused')), ['marked', 'settled']);
     assert.deepEqual([await h.outcome(cancelled.messageId), await h.outbox()], ['refused', []]);
     const refused = await h.open();
     assert.deepEqual(await h.overlap(held => h.settle(refused, 'refused', held), () => h.cancel()), ['settled', 'none']);
@@ -94,12 +99,34 @@ test('취소와 거절이 겹치면 먼저 잠근 쪽만 남는다', { skip }, a
   } catch (error) { report(error); } finally { await h.close(); }
 });
 
+test('취소와 답의 확정이 겹쳐도 한 부탁에 ✅와 🚫가 함께 달리지 않는다', { skip }, async () => {
+  const h = await setup();
+  try {
+    const marks: string[] = [];
+    const loop = new FrontReactions({ db: h.db, store: h.f.store, now: h.f.now, log: () => {},
+      discord: () => ({ addReaction: async (_, message, emoji) => { marks.push(`${emoji} ${message}`); }, removeOwnReaction: async () => {} }) });
+    // 취소가 답을 보지 못한 채 커밋을 기다리는 사이 답이 확정되고, 반응 루프가 그 답을 보고 행을 쥐려 한다.
+    const first = await h.open();
+    const [result] = await h.overlap(held => h.cancel(held), async () => { await h.answered(first.jobId); await loop.step(); });
+    while (await loop.step()) { /* 한 바퀴씩 */ }
+    assert.equal(result, 'marked');
+    assert.deepEqual(marks.filter(mark => mark.endsWith(first.messageId)), [`🚫 ${first.messageId}`]);
+    // 반응 행을 먼저 쥔 쪽이 답을 확정했으면, 기다린 취소는 그 답을 본다.
+    const second = await h.open();
+    const answering = (held: Database) => held.transaction(async tx => {
+      await tx.query('SELECT 1 FROM controls WHERE key = $1 FOR UPDATE', [`front-reaction:${second.messageId}`]);
+      await h.answered(second.jobId, tx);
+    });
+    assert.deepEqual(await h.overlap(answering, () => h.cancel()), [undefined, 'recorded']);
+  } catch (error) { report(error); } finally { await h.close(); }
+});
+
 test('다른 연결이 입력 행을 1.2초 쥐어도 취소는 기다렸다가 적힌다', { skip }, async () => {
   const h = await setup();
   try {
     const input = await h.open();
     const lock = (held: Database) => held.transaction(async tx => (await tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [input.jobId])).rows.length);
-    assert.deepEqual(await h.overlap(lock, () => h.cancel(), 1200), [1, 'recorded']);
+    assert.deepEqual(await h.overlap(lock, () => h.cancel(), 1200), [1, 'marked']);
     assert.deepEqual((await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows, [{ input_job_id: input.jobId }]);
   } catch (error) { report(error); } finally { await h.close(); }
 });
