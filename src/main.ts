@@ -41,6 +41,7 @@ import { FrontReplies } from './front-replies.js';
 import { FrontPublisher } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import { FrontReviewer } from './front-review.js';
+import { frontReplyMetrics } from './front-reply-metrics.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -819,7 +820,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? ''));
+    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '')
+      + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();
   }

@@ -1542,6 +1542,12 @@ Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_L
 - 라벨은 코드의 고정 목록에서만 만든다(ID·본문 없음). 쿼리는 상수 3번이다. readiness 정의는 바꾸지 않았다(Gateway 장애에도 Ready).
 - RollingUpdate 동안 두 파드가 같은 DB 값을 낸다. 경보 룰은 `max()`로 묶는다(sum 금지). 스크레이프·룰·Telegram 경로는 플랫폼 D7 후속이다.
 - 모델 멈춤(C21, COLLEAGUE_SPEC §4.7 "운영 알림"): `homelab_bot_model_paused_jobs{kind}`(한도·인증 만료로 `waiting_user`인 작업 수, `kind`는 `rate_limit`·`auth_expired`·`billing`, 0 포함), `homelab_bot_model_pause_resets_at_seconds{kind}`(그 종류에서 가장 늦게 풀리는 시각, Unix 초, 모르면 0), `homelab_bot_model_account{account,method}`(지금 계정, 값 1. `model_accounts.current` 행의 이름과 방식(`subscription`·`api`)이고, 고른 계정이 없으면 계정 라벨 없이 `{method="none"}`. 이름이 계정 이름 규칙에 맞지 않으면 `account=""`로 비운다, C22), `homelab_bot_model_reviews_deferred`(리뷰 미루기 기한 안에 대기열에 남은 PR 리뷰 수, 기한 밖이면 0). 읽는 곳은 C19 멈춤 기록 `model_pauses`·`model_limit_state`이고 같은 쿼리에 묶여 왕복이 늘지 않는다. 멈춤 기록이 아직 없는 대기(배포 전 판, 비상 정지 중이라 예약 루프가 채우지 않은 것)는 `wait_reason`으로 종류를 정해 센다. 경보는 homelab `vmalert/rules/bot.yaml` `HomelabBotModelPaused`(Telegram만)다. 라벨·KST 표기 선택은 [DECISIONS](DECISIONS.md) "C21 운영 알림".
+- **감독 답 글(`src/front-reply-metrics.ts`):** olive 링크를 켠 봇만 낸다. 끈 봇에는 계열이 없고 답 글의 표도 읽지 않는다. 켠 봇의 수집에는 위의 쿼리에 한 번의 왕복이 더 든다.
+  - `homelab_bot_front_replies{state}`: 받았고 결과가 정해지지 않은 답의 수(DB gauge, 0 포함). 답 하나는 한 상태로만 센다. `unknown` 은 나갔는지 모르는 쪽이 있음, `sending` 은 Discord에 보내는 중인 쪽이 있음, `deferred` 는 다음 시도 시각이 앞날임, `pending` 은 지금 보낼 차례(감독에 내용을 묻는 중 포함)다. 여럿에 맞으면 이 차례로 앞의 것이다.
+  - `homelab_bot_front_reply_oldest_seconds`: 그 답 가운데 가장 먼저 받은 것의 나이(초). 없으면 0이다.
+  - `homelab_bot_front_reply_results_total{result,reason}`: 이 프로세스가 끝낸 답의 누적 수. 다시 뜨면 0부터다. `posted` 의 까닭은 `none` 하나이고, `refused` 의 까닭은 `REPLY_NOTICES`(`src/front-reply-notice.ts`)의 코드다. 그 표에 없는 낱말은 `other` 로 모은다. 받자마자 거절한 답도 센다. 앞쪽이 나간 뒤 거절된 답은 로그 `olive_reply_refused` 처럼 원래 까닭으로 센다.
+  - **배포 직전 확인:** `sum(max by (state) (homelab_bot_front_replies)) == 0` 이 값을 내야 남은 답이 없는 것이다. 빈 결과는 답이 남았거나 지표가 없다는 뜻이다. 값은 마지막 수집 때의 것이고, 올리브가 아직 만들고 있는 답은 세지 않는다.
+  - **`candidate_unavailable`:** 감독이 답의 내용을 줄 수 없다고 했다. 다시 뜬 감독이 접수를 열기 전에 물음을 받아도 이렇게 답하므로, 감독이 다시 뜬 무렵에 오르면 미뤄 둔 답을 잃은 것이다. 감독이 내용을 잊었거나 보관소에서 지운 것도 같은 까닭이라 감독의 재시작 시각과 함께 본다.
 
 ### 잠금 순서 보강
 
