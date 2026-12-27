@@ -13,7 +13,6 @@ import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { inputByMessage, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import { FrontReplies } from '../src/front-replies.js';
-import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
 import { runMigrations } from '../src/migrate-main.js';
@@ -1080,25 +1079,143 @@ test('ref를 끈 봇: 답의 모든 쪽과 발송함 글에 ref가 없고 그 �
   assert.deepEqual(h.seen('sent_lookup_post').map(row => row!.author), Array(7).fill('same'));
 });
 
-test('ref를 끈 봇의 끝 공백: 새 답은 떼고 쪽을 적어 공백뿐인 마지막 쪽이 생기지 않고, 모두 게시된다', async () => {
-  for (const text of ['답이에요\n\n', '가'.repeat(1799) + '\n\n']) {
-    const h = await setup({ withoutRef: true });
-    const job = await h.offer(await h.ask(), text);
-    await h.send();
-    assert.deepEqual(contentsOf(h.discord.take()), [text.trimEnd()]);
-    assert.deepEqual((await h.db.query('SELECT page_digest FROM front_reply_pages WHERE job_id = $1', [job])).rows, [{ page_digest: sha256(text.trimEnd()) }]);
-    assert.deepEqual([(await h.pages(job)).map(row => row.state), await refusals(h)], [['sent'], [null]]);
+test('ref를 끈 봇의 끝 공백과 공백뿐인 답: 쪽은 ref를 단 봇과 같게 나눠 적고, 공백뿐인 쪽만 ref를 단 봇과 같은 바이트로 나간다. 시작 알림 뒤의 공백뿐인 답도 조용히 끝나지 않는다', async () => {
+  for (const [text, contents] of [['답이에요\n\n', ['답이에요\n\n']], ['가'.repeat(1799) + '\n\n', ['가'.repeat(1799) + '\n', null]], [' \n ', [null]]] as const) {
+    const runs = [];
+    for (const withoutRef of [false, true]) {
+      const h = await setup({ withoutRef });
+      const id = await h.ask();
+      await h.offer(id, '조사를 시작했어요.');
+      await h.send();
+      h.discord.take();
+      const job = await h.offer(id, text);
+      await h.send();
+      assert.deepEqual([(await h.pages(job)).every(row => row.state === 'sent'), await refusals(h)], [true, [null, null]]);
+      await h.publish();
+      const digests = (await h.db.query('SELECT page_digest FROM front_reply_pages WHERE job_id = $1 ORDER BY page_index', [job])).rows;
+      runs.push({ digests, contents: contentsOf(h.discord.take()).map(content => content.replaceAll(markerOf('olive-reply:' + job + ':0'), 'M0').replaceAll(markerOf('olive-reply:' + job + ':1'), 'M1')) });
+    }
+    const [marked, bare] = runs;
+    assert.deepEqual(bare!.digests, marked!.digests);
+    assert.deepEqual(bare!.contents, contents.map((content, i) => content ?? marked!.contents[i]));
+    assert.ok(marked!.contents.every((content, i) => content.endsWith('\n-# ref:M' + i)));
   }
 });
 
-test('ref를 끈 봇에 온 공백뿐인 답은 보내지 않고 거절하며, 관리자에게 ref 없는 안내가 한 번 간다', async () => {
+test('남의 ref를 옮긴 쪽: ref를 끈 봇도 자기 ref를 달아, 옛 행이 그 글을 가져가지 않고 새 글은 확정되어 뒤 쪽까지 나간다', async () => {
+  const quotes: [string, (ref: string) => string][] = [['지금 꼬리', ref => '인용\n원문\n-# ref:' + ref], ['옛 꼬리', ref => '인용 [ref:' + ref + ']'], ['JSON 포장', ref => ' {"ref":"' + ref + '","data":{"a":1}}']];
+  for (const kind of ['답', '발송함 글'] as const) for (const [shape, quote] of quotes) {
+    const name = kind + ' ' + shape;
+    const h = await setup();
+    h.discord.events = 'never';
+    h.discord.fate = 'lost';
+    const old = kind === '답' ? await h.offer(await h.ask(), '원문') : '';
+    if (kind === '답') await h.send(); else { await h.say('old', '원문'); await h.publish(); }
+    h.restart(true, true);
+    h.discord.events = 'before';
+    h.discord.fate = 'lost';
+    h.f.advance(1_000);
+    const ref = markerOf(kind === '답' ? 'olive-reply:' + old + ':0' : 'old');
+    const text = quote(ref) + '\n' + '나'.repeat(1800);
+    const job = kind === '답' ? await h.offer(await h.ask(), text) : '';
+    if (kind === '답') await h.send(); else { await h.say('new', text); await h.publish(); }
+    const [a, b] = h.discord.posts;
+    for (let i = 0; i < 2; i++) await h.later();
+    if (kind === '답') await h.send(); else await h.publish();
+    const rows = kind === '답' ? [...await h.pages(old), ...await h.pages(job)] : await h.outbox();
+    assert.deepEqual(rows.map(row => [row.state, row.external_id]), [a, b, h.discord.posts[2]].map(row => ['sent', row?.id]), name);
+    assert.equal(h.discord.posts[2]!.content, '나'.repeat(1800), name);
+    assert.ok(b!.content.endsWith('\n-# ref:' + markerOf(kind === '답' ? 'olive-reply:' + job + ':0' : 'new')) || (JSON.parse(b!.content) as { ref: string }).ref === markerOf('new'), name);
+    await opened.pop()!.close();
+  }
+});
+
+test('ref 없이 보낸 글은 받은 nonce부터 본다: 채널을 읽는 GET이 거듭 실패하거나 429여도 확정하고 뒤 쪽을 보낸다', async () => {
+  for (const block of ['503', '429'] as const) {
+    const h = await setup();
+    // ref를 달고 나가 결과를 모르는 앞 글. GET을 먼저 써서 429를 받는다.
+    h.discord.events = 'never';
+    h.discord.fate = 'never';
+    await h.offer(await h.ask(), '앞 답이에요');
+    await h.send();
+    h.discord.fate = 'never';
+    await h.say('old', '앞 알림이에요');
+    await h.publish();
+    h.restart(true, true);
+    h.discord.events = 'before';
+    h.f.advance(1_000);
+    h.discord.fate = 'lost';
+    const job = await h.offer(await h.ask(), '가'.repeat(1700) + '\n' + '나'.repeat(300));
+    await h.send();
+    h.discord.fate = 'lost';
+    await h.say('new', '새 알림이에요');
+    await h.publish();
+    if (block === '503') h.discord.brokenGets = true;
+    for (let i = 0; i < 4; i++) { if (block === '429') h.discord.rateGet = true; h.f.advance(1_000); await h.reconcile(); }
+    h.f.advance(5_000);
+    await h.send();
+    assert.deepEqual((await h.pages(job)).map(row => [row.state, row.external_id]), [['sent', h.discord.posts[0]!.id], ['sent', h.discord.posts[2]?.id]], block);
+    assert.deepEqual((await h.outbox()).filter(row => row.key === 'new').map(row => [row.state, row.external_id]), [['sent', h.discord.posts[1]!.id]], block);
+    assert.deepEqual(ordered(h.seen('sent_lookup_filled')), ordered([{ kind: 'reply_first', by: 'nonce' }, { kind: 'outbox_plain', by: 'nonce' }]), block);
+    await opened.pop()!.close();
+  }
+});
+
+test('nonce부터 볼지는 지금 설정이 아니라 보낸 바이트가 정한다: 설정을 바꾼 뒤 429로 미룬 쪽을 다시 보내 응답을 잃은 때', async () => {
+  for (const bareFirst of [true, false]) {
+    const h = await setup({ withoutRef: bareFirst });
+    h.discord.fate = 'rate';
+    const job = await h.offer(await h.ask(), '답이에요');
+    await h.send();
+    h.restart(true, !bareFirst);
+    h.f.advance(5_000);
+    h.discord.fate = 'lost';
+    await h.send();
+    h.discord.take();
+    await h.reconcile();
+    assert.deepEqual([(await h.pages(job)).map(row => [row.state, row.external_id]), h.discord.gets()], [[['sent', h.discord.posts[0]!.id]], bareFirst ? [] : ['ref']]);
+  }
+});
+
+test('nonce가 짚은 글이 다른 행에 이미 적혔으면 ref 없이 보낸 글도 확정하지 않는다', async () => {
   const h = await setup({ withoutRef: true });
-  await h.offer(await h.ask(), ' \n ');
-  await h.send();
-  assert.deepEqual(h.discord.take(), []);
-  assert.deepEqual([await h.pages(), await refusals(h)], [[], ['reply_malformed']]);
+  await h.say('other', '다른 알림');
   await h.publish();
-  assert.deepEqual(contentsOf(h.discord.take()), [REPLY_NOTICE_TEXT.undelivered]);
+  h.discord.fate = 'lost';
+  const job = await h.offer(await h.ask(), '답이에요');
+  await h.send();
+  h.discord.fate = 'lost';
+  await h.say('new', '새 알림이에요');
+  await h.publish();
+  const [, answer, notice] = h.discord.posts;
+  await h.db.query("UPDATE outbox SET external_id = $1 WHERE idempotency_key = 'other'", [answer!.id]);
+  await h.reconcile();
+  assert.deepEqual((await h.pages(job)).map(row => [row.state, row.external_id]), [['unknown', null]]);
+  assert.deepEqual((await h.outbox()).filter(row => row.key === 'new').map(row => row.external_id), [notice!.id]);
+});
+
+test('JSON 앞의 공백을 Discord가 떼는 글: ref 없이 보내면 보일 꼴로 digest를 재어 작성자로 찾는다. ref를 단 글이 적는 digest는 그대로다', async () => {
+  const [text, rest] = ['\u00a0{ "a": 1 }\n', '나'.repeat(1800)];
+  for (const withoutRef of [true, false]) {
+    const h = await setup({ withoutRef });
+    h.discord.events = 'never';
+    h.discord.fate = 'lost';
+    const job = await h.offer(await h.ask(), text + rest);
+    await h.send();
+    h.discord.fate = 'lost';
+    await h.say('json', text);
+    await h.publish();
+    const digest = sha256(withoutRef ? '{"a":1}' : '{ "a": 1 }');
+    assert.deepEqual([(await h.pages(job))[0]!.shown_digest, (await h.outbox())[0]!.shown_digest], [digest, digest]);
+    if (!withoutRef) continue;
+    assert.deepEqual(h.discord.posts.map(row => row.content), ['{ "a": 1 }', '{ "a": 1 }']);
+    // 글이 같은 둘은 답장 대상으로도 가를 수 없어 하나가 풀려야 나머지가 풀린다.
+    await h.db.query("UPDATE outbox SET state = 'sent', external_id = $1 WHERE idempotency_key = 'json'", [h.discord.posts[1]!.id]);
+    await h.later();
+    h.f.advance(MIN);
+    await h.send();
+    assert.deepEqual((await h.pages(job)).map(row => [row.state, row.external_id]), [['sent', h.discord.posts[0]!.id], ['sent', h.discord.posts[2]?.id]]);
+  }
 });
 
 test('ref를 끈 봇도 공백뿐인 쪽에는 ref를 달아, 그 쪽이 거절되어 뒤 쪽이 사라지지 않는다. 응답을 잃어도 자기 글을 찾는다', async () => {
@@ -1141,7 +1258,7 @@ test('한 답을 보내는 사이 ref를 켜거나 꺼도 이어진다: 429로 �
       h.f.advance(5_000);
       await h.send();
       const resumed = h.discord.take();
-      const page = rest + (bareBefore ? '' : '\n\n');
+      const page = rest + '\n\n';
       const marked = page + '\n-# ref:' + markerOf('olive-reply:' + job + ':1');
       if (cut === 'rate') assert.deepEqual(resumed, [sent[1]], name);
       assert.deepEqual(contentsOf(resumed), [(cut === 'rate' ? bareBefore : bareAfter) ? page : marked], name + ' ' + cut);
@@ -1205,6 +1322,30 @@ test('되돌리기: ref 없이 나가 결과를 모르는 글은 ref를 다시 �
       assert.deepEqual([await rows(), await refusals(h)], [[['blocked', null], ['blocked', null]], ['front_reply_unresolved']]);
     }
     assert.equal(contentsOf(h.discord.take()).length, 2);
+  }
+});
+
+test('되돌리기: ref 없이 429로 미룬 답은 두 스위치를 함께 빼도 같은 바이트로 다시 나간다. 그 응답까지 잃으면 찾기를 켜 둔 봇만 확정하고 뒤 쪽을 보낸다', async () => {
+  for (const lookup of [true, false]) {
+    const h = await setup({ withoutRef: true });
+    h.discord.fate = 'rate';
+    const job = await h.offer(await h.ask(), '가'.repeat(1700) + '\n' + '나'.repeat(300));
+    await h.send();
+    const [first] = h.discord.take();
+    h.restart(lookup, false);
+    h.f.advance(5_000);
+    h.discord.fate = 'lost';
+    await h.send();
+    assert.deepEqual(h.discord.take(), [first]);
+    await h.later();
+    h.f.advance(MIN);
+    await h.send();
+    assert.deepEqual((await h.pages(job)).map(row => row.state), lookup ? ['sent', 'sent'] : ['unknown', 'pending']);
+    if (lookup) continue;
+    h.f.advance(168 * 60 * MIN);
+    await h.reconcile();
+    await h.send();
+    assert.deepEqual([(await h.pages(job)).map(row => row.state), await refusals(h), h.discord.posts.length], [['blocked', 'blocked'], ['front_reply_unresolved'], 1]);
   }
 });
 

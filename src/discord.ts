@@ -23,9 +23,8 @@ import { CHANGE_DIRECT_BUTTON, pressChangeQuestion } from './change-question.js'
 import type { ChangeQuestionPress } from './change-question.js';
 import { moveReactions, ReactionSync, recordReceived, settleReactions } from './reactions.js';
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
-import { shownDigest } from './sent-lookup.js';
-import type { Post, SentLookup } from './sent-lookup.js';
-import { blankPost } from './format.js';
+import { needsRef, shownDigest } from './sent-lookup.js';
+import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
@@ -851,7 +850,8 @@ export class DiscordPublisher {
       const target: OutboundTarget = row.payload.kind === 'thread'
         ? { kind: 'discord-thread', channel: row.payload.channel, ...(row.payload.fromMessage ? { from: row.payload.fromMessage } : {}) }
         : { kind: 'discord-message', channel: row.payload.channel };
-      const payload = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker));
+      const bare = this.bare(row);
+      const payload = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker, bare));
       const post = this.post(row);
       // 공개 검사는 이 행을 인가한 그 정책의 표식으로 한다. 결과는 같은 판에 묶여, 보내기 전에 판이 바뀌면 다시 검사된다.
       // 저장된 라벨(safe_summary)은 통과 근거가 아니다. 걸리면 blocked이고 사유 코드만 감사에 남는다.
@@ -867,8 +867,8 @@ export class DiscordPublisher {
       const sent = sentId(await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 행은 다시 잡혀 새 판으로 인가·검사된다.
         revision: async () => (await this.gate.authorize(row.owner_id, row.scope)).revision,
-        ledger: { admit: (target, digest) => this.store.admitOutbound(row, target, digest, post && shownDigest(this.bareContent(row))) },
-        wire: { wire: (method, path, body) => { wired = true; if (post) this.lookup?.begin(post.nonce); return this.rest.wire(method, path, body); } },
+        ledger: { admit: (target, digest) => this.store.admitOutbound(row, target, digest, post && shownDigest(this.bareContent(row), bare)) },
+        wire: { wire: (method, path, body) => { wired = true; if (post) this.lookup?.begin(post.nonce, bare); return this.rest.wire(method, path, body); } },
       }));
       remoteId = sent.id;
       if (post) this.lookup?.placed(post, sent.id, 'response');
@@ -943,22 +943,21 @@ export class DiscordPublisher {
   private bareContent(row: Delivery): string {
     return row.page_index === 0 && row.payload.ownerCall === true ? `<@${row.owner_id}> ${row.payload.content}` : row.payload.content;
   }
-  // 실제로 보낼 본문. ref 줄을 달지 않으면 저장한 글 그대로다: JSON도 {ref,data}로 감싸지 않는다(그 칸도 관리자에게 보인다).
-  // 공백뿐인 쪽은 ref 줄이 없으면 Discord가 거절해, 남은 쪽과 마지막 쪽의 버튼이 함께 사라진다.
-  private postedContent(row: Delivery, marker: string): string {
-    const content = this.bareContent(row);
-    return this.withoutRef && !blankPost(content) ? content : markedContent(content, marker);
+  // ref 없이 저장한 글 그대로 보낼 글인가. JSON도 {ref,data}로 감싸지 않는다(그 칸도 관리자에게 보인다).
+  private bare(row: Delivery): boolean {
+    return this.withoutRef && row.payload.kind === 'message' && !needsRef(this.bareContent(row));
   }
   // 답장·owner 호출은 첫 쪽에만 건다. 뒤 쪽까지 걸면 한 답에 알림·답장 줄이 쪽 수만큼 붙는다.
   // 답장 대상이 지워졌으면(fail_if_not_exists=false) Discord가 일반 글로 게시해 답이 막히지 않는다.
-  private messageBody(row: Delivery, marker: string): DiscordMessageBody {
+  private messageBody(row: Delivery, marker: string, bare: boolean): DiscordMessageBody {
     const first = row.page_index === 0;
     const call = first && row.payload.ownerCall === true;
     const reply = first ? row.payload.replyTo : undefined;
     const allowed: AllowedMentions = { parse: [], ...(call ? { users: [row.owner_id] as [string] } : {}), ...(reply ? { replied_user: false as const } : {}) };
     const buttons = row.payload.buttons;
     if (buttons?.some(button => !buttonAllowed(button.id))) throw new Denied();
-    return { content: this.postedContent(row, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
+    const content = this.bareContent(row);
+    return { content: bare ? content : markedContent(content, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
       ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: false as const } } : {}),
       ...(buttons?.length ? { components: [{ type: 1 as const, components: buttons.map(button => ({ type: 2 as const,
         style: button.style === 'primary' ? 1 as const : 2 as const, label: button.label, custom_id: button.id })) }] } : {}) };
@@ -986,22 +985,24 @@ export class DiscordPublisher {
     for (const row of (await this.store.db.query<Delivery>(`SELECT * FROM outbox WHERE state='unknown'
       AND (external_id IS NOT NULL AND available_at<=$1 OR external_id IS NULL AND COALESCE(reconcile_after,0)<=$1)
       ORDER BY (external_id IS NOT NULL) DESC,created_at LIMIT 100`, [this.store.now()])).rows) {
-      if (!row.external_id && (searchPaused || await this.store.discordPauseUntil(row.payload.channel) > this.store.now())) continue;
+      const post = this.post(row);
+      // ref 없이 보낸 글을 이미 받은 nonce가 짚으면 Discord를 읽지 않으므로 일시정지와 상관없이 확정한다.
+      const received = row.external_id || !post ? undefined : this.lookup?.received(post);
+      if (!row.external_id && !received && (searchPaused || await this.store.discordPauseUntil(row.payload.channel) > this.store.now())) continue;
       let searched = false;
       try {
         await this.authorized(row);
         let found: { id: string } | undefined = row.external_id ? { id: row.external_id } : undefined;
         if (!found) {
           searched = true;
-          found = await this.rest.findDelivery(row.payload.channel, deliveryMarker(row), row.payload.kind, row.payload.fromMessage);
+          if (!received) found = await this.rest.findDelivery(row.payload.channel, deliveryMarker(row), row.payload.kind, row.payload.fromMessage);
         }
-        const post = this.post(row);
         if (found) {
           const confirmed = await this.confirm(row, found.id);
           if (confirmed && searched && post) this.lookup?.placed(post, found.id, 'ref');
         }
         // A bounded search miss is not proof of absence; keep unknown, never auto-resend.
-        else if (!post || !await this.fill(row, post)) await this.store.deferSearch(row);
+        else if (!post || !await this.fill(row, post, received)) await this.store.deferSearch(row);
       } catch (error) {
         if (error instanceof RateLimited) {
           await this.store.recordRateLimit(error, row.payload.channel);
@@ -1018,10 +1019,10 @@ export class DiscordPublisher {
       }
     }
   }
-  // ref로 못 찾은 글을 새 찾기로 메운다. 확정했으면 true.
-  private async fill(row: Delivery, post: Post): Promise<boolean> {
+  // ref로 못 찾은 글을 새 찾기로 메운다. received는 nonce로 이미 찾은 글이다. 확정했으면 true.
+  private async fill(row: Delivery, post: Post, received: Found | undefined): Promise<boolean> {
     const lookup = this.lookup!;
-    const found = await lookup.find(post);
+    const found = received ?? await lookup.find(post);
     if (!found || !await this.confirm(row, found.id, store => lookup.claimable(store.db, post, found))) return false;
     lookup.filled(post, found);
     return true;

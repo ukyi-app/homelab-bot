@@ -47,7 +47,8 @@ type AuthorResult = 'unchecked' | 'failed' | 'same' | 'different' | Undecided;
 
 interface Watch { post: Post; id: string; by: 'response' | 'ref'; due: number; until: number }
 // session은 이 프로세스가 그 글을 보내기 시작한 때의 Gateway 세션 번호다. 없으면 이 프로세스가 보낸 기억이 없다.
-interface Entry { at: number; session?: number; seen?: Seen; watch?: Watch }
+// bare는 마지막으로 보낸 바이트에 ref가 없었다는 뜻이다. 429로 미룬 글은 지금 설정과 다른 꼴로 나갈 수 있어 설정으로는 알 수 없다.
+interface Entry { at: number; session?: number; bare?: boolean; seen?: Seen; watch?: Watch }
 type Seen = { id: string; channel: string } | 'twice';
 interface Target { channel: string; replyTo: string | null; digest: string | null; createdAt: number; endedAt: number; previous: string | null }
 
@@ -67,7 +68,9 @@ const idAt = (ms: number) => String(BigInt(Math.max(0, ms - DISCORD_EPOCH)) << 2
 const timeOf = (id: string) => Number(BigInt(id) >> 22n) + DISCORD_EPOCH;
 
 // 보일 글의 digest. Discord가 앞뒤 공백을 다듬을 수 있어 다듬은 글로 잰다. JSON으로 읽히는 글은 게시자가 ref를 넣으며 다시 직렬화하므로 같은 꼴로 맞춘다.
-export const shownDigest = (text: string) => createHash('sha256').update(shownContent(text).trim(), 'utf8').digest('hex');
+// 다듬은 뒤에야 JSON으로 읽히는 글이 있다(JSON.parse가 받지 않는 공백이 앞뒤에 있을 때). ref 없는 글(bare)은 Discord가 글 전체를 다듬으므로 먼저 다듬는다.
+// ref를 단 글의 digest는 앞 이미지가 적은 값과 같아야 해서 다듬기 전에 읽는다.
+export const shownDigest = (text: string, bare: boolean) => createHash('sha256').update(shownContent(bare ? text.trim() : text).trim(), 'utf8').digest('hex');
 
 // 받은 글이 될 수 있는 본문: 그대로, 그리고 표식을 뗀 것. 표식처럼 보이는 줄로 끝나는 글도 있어 둘 다 견준다.
 // 공백뿐인 쪽은 Discord가 앞을 다듬어 ref 줄이 글의 첫 줄이 된다.
@@ -79,6 +82,13 @@ function bodies(content: string): { text: string; ref: string | null }[] {
   try { value = JSON.parse(content); } catch { return [plain]; }
   const { ref, data } = (value !== null && typeof value === 'object' ? value : {}) as { ref?: unknown; data?: unknown };
   return typeof ref === 'string' && NONCE.test(ref) && data !== undefined ? [plain, { text: JSON.stringify(data), ref }] : [plain];
+}
+
+// ref를 달지 않는 봇도 자기 ref를 달아야 하는 글(쪽)인가. 공백뿐이면 Discord가 빈 글로 거절해 뒤 쪽까지 나가지 못한다.
+// 다듬은 글이 표식으로 읽히면(남의 ref를 옮긴 글) 그 ref를 찾는 다른 행이 이 글을 자기 글로 확정한다.
+export function needsRef(text: string): boolean {
+  const shown = text.trim();
+  return shown === '' || bodies(shown).some(({ ref }) => ref !== null);
 }
 
 const refParams = (ref: PostRef) => ref.table === 'outbox' ? [ref.id, null, null] : [null, ref.jobId, ref.index];
@@ -116,9 +126,10 @@ export class SentLookup {
 
   // 전송 바로 앞에서 부른다. 이벤트는 POST 응답보다 먼저 올 수 있다.
   // 기록의 나이도 지금부터 다시 센다: 첫 시도의 나이로 버리면 다시 보낸 글이 응답을 기다리는 사이 이미 받은 이벤트를 잃는다.
-  begin(nonce: string): void {
+  begin(nonce: string, bare = false): void {
     const entry = this.#entry(nonce);
     entry.session = this.#session;
+    entry.bare = bare;
     entry.at = this.ports.now();
   }
 
@@ -143,11 +154,19 @@ export class SentLookup {
     this.#entries.set(post.nonce, entry);
   }
 
+  // ref 없이 보낸 글을 이미 받은 nonce가 하나로 짚으면 그 글. 이런 글은 ref로 찾을 수 없으므로 채널을 읽기 전에 부른다:
+  // 그 GET이 거듭 실패하거나 채널이 쉬는 중이어도 확정할 수 있다. 확정은 find처럼 claimable을 거친다.
+  received(post: Post): Found | undefined {
+    const entry = this.#entries.get(post.nonce);
+    return entry?.bare ? byNonce(entry.seen, post) : undefined;
+  }
+
   // ref로 못 찾은 결과 모름 글을 찾는다. 확정은 부른 쪽이 claimable을 같은 트랜잭션에서 다시 본 뒤에 한다. 429는 그대로 던진다.
   async find(post: Post): Promise<Found | undefined> {
     const seen = this.#entries.get(post.nonce)?.seen;
     if (seen !== undefined) {
-      if (seen !== 'twice' && seen.channel === post.channel) return { id: seen.id, by: 'nonce' };
+      const found = byNonce(seen, post);
+      if (found) return found;
       this.#undecided(post, seen === 'twice' ? 'two_messages' : 'other_channel');
       return undefined;
     }
@@ -295,7 +314,7 @@ export class SentLookup {
     const matched = posts.filter(one => {
       const texts = bodies(one.content);
       if (filling && texts.some(({ ref }) => ref !== null && ref !== post.nonce)) return false;
-      return repliesTo(one, target.replyTo) && texts.some(({ text }) => shownDigest(text) === target.digest);
+      return repliesTo(one, target.replyTo) && texts.some(({ text, ref }) => shownDigest(text, ref === null) === target.digest);
     });
     if (!matched.length) return 'none';
     const taken = await this.#recorded(this.ports.db, post.ref, matched.map(one => one.id));
@@ -333,6 +352,8 @@ export class SentLookup {
 const startOf = (target: Target) => target.previous !== null && DISCORD_ID.test(target.previous) ? target.previous : idAt(target.createdAt - SENT_LOOKUP.skewMs);
 // 답장을 걸었어도 원래 말이 먼저 지워졌으면 답장 칸이 없는 글로 올라간다(fail_if_not_exists=false).
 const repliesTo = (post: OwnPost, wanted: string | null) => post.repliesTo === null || post.repliesTo === wanted;
+const byNonce = (seen: Seen | undefined, post: Post): Found | undefined =>
+  seen !== undefined && seen !== 'twice' && seen.channel === post.channel ? { id: seen.id, by: 'nonce' } : undefined;
 // nonce로 온 글이 id의 글과 어긋나는 까닭. 같은 글이면 null이다.
 const conflict = (seen: Seen, id: string, channel: string) => seen === 'twice' ? 'two_messages' : seen.id === id ? null : seen.channel === channel ? 'other_message' : 'other_channel';
 const bump = (counts: Map<string, number>, key: string) => { counts.set(key, (counts.get(key) ?? 0) + 1); };
