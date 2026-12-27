@@ -197,10 +197,11 @@ export class FrontHistory {
       const spoken = this.#spoken(place, message, request, scan);
       if (spoken) pairs.push({ lines: [spoken.line], origin: spoken.copied ? { inputJobId: place.jobId, withReply: false } : null, createdAt: place.createdAt });
     }
-    if (!pairs.length) return { kind: 'empty' };
     pairs.reverse();
     const render = () => this.#render(pairs, cut || now.older, false);
     while (chars(render()) > HISTORY_LIMITS.totalChars) { pairs = pairs.slice(1); cut = true; }
+    // 비밀로 보여 자리만 밝힌 줄뿐이면 넘길 글이 없다.
+    if (!pairs.some(pair => pair.origin)) return { kind: 'empty' };
     return { kind: 'read', text: render(), from: pairs.flatMap(pair => pair.origin ?? []), count: pairs.length, cut, missing };
   }
 

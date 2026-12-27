@@ -188,7 +188,7 @@ test('범위: 고른 말과 그 앞 여섯까지이고 잊은 말도 자리를 �
   assert.ok(result.kind === 'read');
   assert.deepEqual(result.from, from(...[1, 2, 4, 5, 6, 7].map(i => said[i]!)));
   assert.deepEqual([result.count, result.cut, result.missing, result.text.split('\n')[2]], [6, true, true, OLDER]);
-  assert.equal(rereadNotice(result), '길어서 고르신 말까지 6개만 읽었어요. 지우셨거나 취소했거나 잊은 말, 처리하지 못한 말은 뺐어요. 더 앞의 말은 그 말에 답장으로 다시 부탁해 주세요.');
+  assert.equal(rereadNotice(result), '길어서 6개만 읽었어요. 지우셨거나 취소했거나 잊은 말, 처리하지 못한 말은 뺐어요. 더 앞의 말은 그 말에 답장으로 다시 부탁해 주세요.');
 
   const a = await open();
   await a.say('다른 때의 말');
@@ -214,7 +214,7 @@ test('크기: 합계 4,000자를 넘으면 오래된 말부터 빼고 고른 말
   assert.ok(Array.from(result.text).length <= 4_000);
   assert.deepEqual([result.count, result.from.length, result.cut, result.missing], [4, 4, true, false]);
   assert.ok(result.text.endsWith(`: ${'끝'.repeat(800)}…[뒤가 잘림]`));
-  assert.equal(rereadNotice(result), '길어서 고르신 말까지 4개만 읽었어요. 더 앞의 말은 그 말에 답장으로 다시 부탁해 주세요.');
+  assert.equal(rereadNotice(result), '길어서 4개만 읽었어요. 더 앞의 말은 그 말에 답장으로 다시 부탁해 주세요.');
 
   const p = await open();
   await p.say('먼 말');
@@ -229,6 +229,10 @@ test('비밀로 보이는 글은 옮기지 않고 자리만 밝히며 출처로 
   const picked = await h.say('고른 말');
   const result = await h.reread(picked.id);
   assert.deepEqual(result, { kind: 'read', text: `${HEAD}\n관리자 01-15 17:00: (비밀로 보여 뺌)\n관리자 01-15 17:01: 고른 말`, from: from(picked), count: 2, cut: false, missing: false });
+  // 옮길 글이 하나도 없으면 읽은 것이 아니다.
+  const only = await open();
+  const hidden = await only.say(`열쇠는 ${SECRET}`);
+  assert.deepEqual(await only.reread(hidden.id), { kind: 'empty' });
 });
 
 test('고를 수 없는 글: 모르는 글, 다른 대화의 말과 답, 다른 사람의 말, 자동 진단과 그 답은 모두 없음이고 Discord를 부르지 않는다', async () => {
@@ -242,7 +246,7 @@ test('고를 수 없는 글: 모르는 글, 다른 대화의 말과 답, 다른 
   for (const id of ['12345', elsewhere.id, reply!.id, alert.id, diagnosis!.id, theirs.id]) assert.deepEqual(await h.reread(id), { kind: 'none' }, id);
   assert.deepEqual(await h.reread(mine.id, chat, 'someone-else'), { kind: 'none' });
   assert.deepEqual(h.calls, []);
-  assert.equal(rereadNotice({ kind: 'none' }), '다시 읽을 수 있는 말이 없어요. 이 대화에서 제가 받은 말만 읽을 수 있고, 지우셨거나 취소했거나 잊은 말은 읽지 않아요.');
+  assert.equal(rereadNotice({ kind: 'none' }), '다시 읽을 수 있는 말이 없어요. 이 대화에서 제가 받은 말만 읽을 수 있고, 지우셨거나 취소했거나 잊은 말과 비밀로 보이는 말은 읽지 않아요.');
 });
 
 test('실패의 갈래: 권한 없음(빈 목록, 403)과 잠깐 읽지 못함(429, 시한, 5xx)을 가르고, 전체 429만 적어 두며, 멈춘 동안에는 부르지 않는다', async () => {
@@ -315,7 +319,7 @@ test('다시 읽은 대화로 적어 두면 이어진 세션으로 보일 다음
 
 test('시작하는 말: "대화"를 다시 봐 달라는 첫 문장일 때만이고 뒤에 물음을 이어 써도 되며, 인용이 섞이면 아니다', () => {
   const heard = (text: string) => rereadRequest(splitQuotes(withoutMention(text, BOT)));
-  for (const text of ['그 대화 다시 봐 줘', '이 대화 다시 봐줘요.', '지난 대화 다시 봐 줘. 그때 디스크가 왜 찼다고 했지?', '예전 대화를 좀 다시 읽어 주세요', `<@${BOT}> 이전 대화 다시 읽어 줘\n뭐부터 하기로 했지?`]) {
+  for (const text of ['그 대화 다시 봐 줘', '이 대화 다시 봐줘요.', '지난 대화 다시 봐 줘. 그때 디스크가 왜 찼다고 했지?', '예전 대화를 좀 다시 읽어 주세요', `<@${BOT}> 이전 대화 다시 읽어 줘\n뭐부터 하기로 했지?`, '이 대화 다시 봐 줘, 그때 뭐랬지?', '이 대화 다시 봐 줘?', '이 대화 다시 봐 줘…']) {
     assert.equal(heard(text), true, text);
   }
   for (const text of ['다시 봐 줘', '이거 다시 봐 줘', '대화 다시 봐 줘', '그 대화 다시 봐 줘야 할까', '그 대화 다시 봐 줘라고 하면 뭐가 돼?', '아까 그 대화 다시 봐 줘', '> 그 대화 다시 봐 줘',
