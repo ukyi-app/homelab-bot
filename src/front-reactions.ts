@@ -19,8 +19,10 @@ import type { Store } from './store.js';
 export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answered: '✅', withdrawn: '🚫' });
 // 👀를 달지 못할 때 대신 내는 접수 글.
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
-// 취소 말에 ✅를 달지 못할 때와 답이 이미 나간 부탁을 취소할 때 내는 글.
+// 취소 말에 ✅를 달지 못할 때 대신 내는 글.
 export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
+// 답이 이미 나간 부탁을 취소할 때 내는 글. 맡긴 일이 남았는지 현관은 모르므로, 남았을 때와 끝났을 때에 모두 맞는 말만 한다.
+export const CANCELLED_AFTER_ANSWER_TEXT = '이미 답한 부탁이에요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
 // 취소를 적다가 실패했을 때 말 입구가 내는 글(front-intake.ts). unsure는 COMMIT의 결과를 모르고 취소 행도 보이지 않는다는 뜻이다.
 export const CANCEL_FAILED_TEXT = Object.freeze({
   unwritten: '취소를 적지 못했어요. 잠시 뒤 다시 보내 주세요.',
@@ -364,13 +366,13 @@ export class FrontReactions {
     this.#count('add_cancelled', 'ok');
     await this.#write(held, { step: 'target', attempt: 0, next: 0 });
   }
-  // 취소 글을 낸다. 행의 끝과 글을 한 트랜잭션에 적고 키가 접수대의 글과 같아 다시 떠도 한 번만 나간다. reason은 ✅를 대신할 때의 까닭이다.
+  // 취소 글을 낸다. 행의 끝과 글을 한 트랜잭션에 적고 키가 접수대의 글과 같아 다시 떠도 한 번만 나간다. reason은 ✅를 대신할 때의 까닭이고, null이면 답이 이미 나간 부탁이다.
   async #tellCancelled(held: Held<CancelRow>, reason: FallbackReason | null, maybe: boolean): Promise<void> {
     const told = await this.ports.db.transaction(async tx => {
       const input = await inputById(tx, held.row.input);
       if (!input) throw new Error('front_input_jobs_malformed');
       if (!await (maybe ? this.#write(held, { step: 'retract', attempt: 0, next: 0 }, tx) : this.#drop(held, tx))) return false;
-      await this.#enqueue(tx, held.message, input, CANCELLED_TEXT);
+      await this.#enqueue(tx, held.message, input, reason ? CANCELLED_TEXT : CANCELLED_AFTER_ANSWER_TEXT);
       return true;
     });
     if (told && reason) this.#fellBack(reason);

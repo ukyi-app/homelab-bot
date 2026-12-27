@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { cancelByMessage, waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, CANCEL_FAILED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
+import { ACCEPTED_TEXT, CANCEL_FAILED_TEXT, CANCELLED_AFTER_ANSWER_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -28,12 +28,12 @@ export const FRONT_TEXT = Object.freeze({
   // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다. 보통은 👀로 알리고 이 글은 대신할 때만 나간다.
   accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
-  cancelled: CANCELLED_TEXT,
+  cancelledAfterAnswer: CANCELLED_AFTER_ANSWER_TEXT,
   alreadyCancelled: '이미 취소한 부탁이에요.',
   nothingToCancel: '취소할 부탁이 없어요.',
 });
 // 글로 답하는 취소의 결과마다의 글. recorded에 "취소할 것이 없다"고 하지 않는다: 답이 나갔어도 맡긴 일이 남아 있을 수 있고, 그 일이 끝났는지 현관은 모른다.
-const CANCEL_TEXT = { none: FRONT_TEXT.nothingToCancel, already: FRONT_TEXT.alreadyCancelled, recorded: FRONT_TEXT.cancelled } as const;
+const CANCEL_TEXT = { none: FRONT_TEXT.nothingToCancel, already: FRONT_TEXT.alreadyCancelled, recorded: FRONT_TEXT.cancelledAfterAnswer } as const;
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 
 // 진행 중인 그 대화의 부탁을 거두는 말(discord.md §2: "취소"·"멈춰"·"아니"). 인용 밖 요청 글 전체가 이 낱말일 때만 맞는다:
