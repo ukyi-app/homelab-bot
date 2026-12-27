@@ -271,12 +271,12 @@ export class FrontReplySender {
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
     if (risk !== null) return refuse('public_check');
-    // ref 줄이 없으면 공백뿐인 마지막 쪽은 빈 글이라 Discord가 받지 않는다. 그래서 새 찾기가 켜진 봇은 새 답의 끝 공백을 떼고 나눈다.
-    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다: 그 답을 나눈 봇은 스위치나 판이 달랐을 수 있다. 공백뿐인 글은 떼지 않는다.
+    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다. ref 줄을 달지 않는 판은 공백뿐인 마지막 쪽이 거절되지 않게 끝 공백을 떼고 쪽을 적는다.
+    // 이 봇은 떼지 않고 적는다: 떼고 적으면 뗀 꼴을 읽지 못하는 앞 이미지로 되돌렸을 때 그 답을 거절한다.
     const trimmed = content.text.trimEnd() || content.text;
     let texts: string[];
     try {
-      texts = messagePages(this.ports.lookup && job.pageCount === null ? trimmed : content.text);
+      texts = messagePages(content.text);
       if (job.pageCount !== null && trimmed !== content.text && !samePages(pages, texts.map(sha256))) texts = messagePages(trimmed);
     } catch (error) {
       if (error instanceof Error && error.message === 'message_item_too_large') return refuse('front_reply_item_too_large');

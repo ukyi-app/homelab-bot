@@ -652,12 +652,12 @@ test('원래 말이 지워진 답: 올라가기 전에 지워져 답장 칸이 �
   assert.equal((await h.outbox())[0]!.state, 'unknown');
 });
 
-test('여러 쪽 답: 뒤 쪽은 앞 쪽의 글 뒤에서 찾고, 줄바꿈으로 끝난 쪽도 다듬은 글로 견준다. 빈 마지막 쪽은 생기지 않는다', async () => {
+test('여러 쪽 답: 뒤 쪽은 앞 쪽의 글 뒤에서 찾고, 줄바꿈으로 끝난 쪽도 다듬은 글로 견준다', async () => {
   const h = await setup();
   h.discord.bare = true;
   h.discord.events = 'never';
   const id = await h.ask();
-  const job = await h.offer(id, '가'.repeat(1700) + '\n\n' + '나'.repeat(1700) + '\n' + ' '.repeat(1900) + '\n');
+  const job = await h.offer(id, '가'.repeat(1700) + '\n\n' + '나'.repeat(1700) + '\n');
   // 첫 쪽이 올라간 뒤 둘째 쪽의 응답을 잃는다. 첫 쪽보다 먼저 올라간 같은 글은 범위 밖이다.
   h.discord.hold = async () => {
     h.discord.hold = undefined;
@@ -673,25 +673,37 @@ test('여러 쪽 답: 뒤 쪽은 앞 쪽의 글 뒤에서 찾고, 줄바꿈으�
   assert.deepEqual(h.seen('sent_lookup_filled'), [{ kind: 'reply_next', by: 'author' }]);
 });
 
-test('끝 공백 떼기: 켠 봇은 새 답만 떼고, 이미 쪽을 적은 답은 그 답을 나눈 꼴로 이어 보낸다. 끈 봇은 그대로 둔다', async () => {
+test('끝 공백: 켜든 끄든 떼지 않고 쪽을 적는다. 끝 공백을 뗀 쪽으로 적힌 답은 켜든 끄든 그 꼴로 이어 보낸다', async () => {
   const text = '답이에요\n\n';
-  for (const [first, second, content] of [[true, false, '답이에요'], [false, true, text]] as const) {
-    const h = await setup({ lookup: first });
+  for (const lookup of [false, true]) {
+    const h = await setup({ lookup });
     h.discord.fate = 'rate';
     const job = await h.offer(await h.ask(), text);
     await h.send();
-    h.restart(second);
+    const full = h.discord.take()[0]!.body!;
+    assert.equal((JSON.parse(full) as { content: string }).content.split('\n-# ref:')[0], text);
+    const digest = async () => (await h.db.query<{ page_digest: string }>('SELECT page_digest FROM front_reply_pages')).rows[0]!.page_digest;
+    assert.equal(await digest(), sha256(text), '앞 이미지가 견주는 값');
+    // 끝 공백을 떼는 판이 쪽을 적고 429를 받은 행과 같다. 트리거는 적은 digest를 바꾸지 않으므로 잠시 끈다.
+    const trimmed = full.replace('\\n\\n\\n-# ref:', '\\n-# ref:');
+    assert.notEqual(trimmed, full);
+    await h.db.query('ALTER TABLE front_reply_pages DISABLE TRIGGER front_reply_pages_guard');
+    await h.db.query('UPDATE front_reply_pages SET page_digest = $2, sent_digest = $3 WHERE job_id = $1', [job, sha256(text.trimEnd()), sha256(trimmed)]);
+    await h.db.query('ALTER TABLE front_reply_pages ENABLE TRIGGER front_reply_pages_guard');
     h.f.advance(5_000);
     await h.send();
-    const [refused, sent] = h.discord.take().map(call => call.body);
-    assert.equal(sent, refused);
-    assert.equal((JSON.parse(sent!) as { content: string }).content.split('\n-# ref:')[0], content);
+    assert.deepEqual(h.discord.take().map(call => call.body), [trimmed]);
     assert.equal((await h.pages(job))[0]!.state, 'sent');
   }
+  // 공백뿐인 쪽은 Discord가 앞을 다듬어 ref 줄만 남는다.
   const blank = await setup();
+  blank.discord.events = 'never';
   await blank.offer(await blank.ask(), ' \n ');
   await blank.send();
-  assert.match((JSON.parse(blank.discord.take()[0]!.body!) as { content: string }).content, /^ \n \n-# ref:/);
+  assert.match(blank.discord.posts[0]!.content, /^-# ref:/);
+  blank.f.advance(SENT_LOOKUP.waitMs);
+  await blank.lookup.step();
+  assert.deepEqual(blank.seen('sent_lookup_post'), [missing('reply_first', 'timeout', 'same')]);
 });
 
 test('429로 미룬 쪽: ref 없는 본문의 digest가 적혀 있으면 그 본문으로 잇는다. 그 밖에는 켜든 끄든 ref 없는 글이 나가지 않는다', async () => {
