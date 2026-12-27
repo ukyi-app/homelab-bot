@@ -159,7 +159,7 @@ test('잊은 말, 그 사본이 든 말, 취소한 말, 지운 말, 감독이 �
     await drop(h, middle);
     const result = await h.reread(picked.id);
     assert.deepEqual(result, { kind: 'read', text: `${HEAD}\n관리자 01-15 17:00: 첫 말\n관리자 01-15 17:02: 고른 말`, from: from(first, picked), count: 2, cut: false, missing: true }, name);
-    assert.equal(rereadNotice(result), '지우셨거나 취소했거나 잊은 말, 처리하지 못한 말은 빼고 읽었어요.', name);
+    assert.equal(rereadNotice(result), '지우셨거나 취소했거나 잊은 말, 비밀로 보이거나 처리하지 못한 말은 빼고 읽었어요.', name);
   }
   const h = await open();
   const elsewhere = await h.say('잊을-말', { scope: other });
@@ -188,7 +188,7 @@ test('범위: 고른 말과 그 앞 여섯까지이고 잊은 말도 자리를 �
   assert.ok(result.kind === 'read');
   assert.deepEqual(result.from, from(...[1, 2, 4, 5, 6, 7].map(i => said[i]!)));
   assert.deepEqual([result.count, result.cut, result.missing, result.text.split('\n')[2]], [6, true, true, OLDER]);
-  assert.equal(rereadNotice(result), '길어서 6개만 읽었어요. 지우셨거나 취소했거나 잊은 말, 처리하지 못한 말은 뺐어요. 더 앞의 말은 그 말에 답장으로 다시 부탁해 주세요.');
+  assert.equal(rereadNotice(result), '길어서 6개만 읽었어요. 지우셨거나 취소했거나 잊은 말, 비밀로 보이거나 처리하지 못한 말은 뺐어요. 더 앞의 말은 그 말에 답장으로 다시 부탁해 주세요.');
 
   const a = await open();
   await a.say('다른 때의 말');
@@ -228,7 +228,14 @@ test('비밀로 보이는 글은 옮기지 않고 자리만 밝히며 출처로 
   await h.say(`열쇠는 ${SECRET}`);
   const picked = await h.say('고른 말');
   const result = await h.reread(picked.id);
-  assert.deepEqual(result, { kind: 'read', text: `${HEAD}\n관리자 01-15 17:00: (비밀로 보여 뺌)\n관리자 01-15 17:01: 고른 말`, from: from(picked), count: 2, cut: false, missing: false });
+  assert.deepEqual(result, { kind: 'read', text: `${HEAD}\n관리자 01-15 17:00: (비밀로 보여 뺌)\n관리자 01-15 17:01: 고른 말`, from: from(picked), count: 1, cut: false, missing: true });
+  // 고른 말이 비밀로 보여도 조용히 빼지 않는다.
+  const last = await open();
+  const first = await last.say('첫 말');
+  const chosen = await last.say(`열쇠는 ${SECRET}`);
+  const partial = await last.reread(chosen.id);
+  assert.ok(partial.kind === 'read');
+  assert.deepEqual([partial.from, partial.count, rereadNotice(partial)], [from(first), 1, '지우셨거나 취소했거나 잊은 말, 비밀로 보이거나 처리하지 못한 말은 빼고 읽었어요.']);
   // 옮길 글이 하나도 없으면 읽은 것이 아니다.
   const only = await open();
   const hidden = await only.say(`열쇠는 ${SECRET}`);
@@ -246,7 +253,7 @@ test('고를 수 없는 글: 모르는 글, 다른 대화의 말과 답, 다른 
   for (const id of ['12345', elsewhere.id, reply!.id, alert.id, diagnosis!.id, theirs.id]) assert.deepEqual(await h.reread(id), { kind: 'none' }, id);
   assert.deepEqual(await h.reread(mine.id, chat, 'someone-else'), { kind: 'none' });
   assert.deepEqual(h.calls, []);
-  assert.equal(rereadNotice({ kind: 'none' }), '다시 읽을 수 있는 말이 없어요. 이 대화에서 제가 받은 말만 읽을 수 있고, 지우셨거나 취소했거나 잊은 말과 비밀로 보이는 말은 읽지 않아요.');
+  assert.equal(rereadNotice({ kind: 'none' }), '다시 읽을 수 있는 말이 없어요. 이 대화에서 제가 받은 말만 읽을 수 있고, 지우셨거나 취소했거나 잊은 말, 비밀로 보이거나 처리하지 못한 말은 읽지 않아요.');
 });
 
 test('실패의 갈래: 권한 없음(빈 목록, 403)과 잠깐 읽지 못함(429, 시한, 5xx)을 가르고, 전체 429만 적어 두며, 멈춘 동안에는 부르지 않는다', async () => {

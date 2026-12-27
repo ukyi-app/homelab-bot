@@ -205,14 +205,17 @@ export class FrontHistory {
         continue;
       }
       const spoken = this.#spoken(place, message, request, scan);
+      // 자리는 올리브에게만 보인다. 뺐다는 것을 관리자에게도 알린다.
+      if (spoken?.secret) missing = true;
       if (spoken) pairs.push({ lines: [spoken.line], origin: spoken.copied ? { inputJobId: place.jobId, withReply: false } : null, createdAt: place.createdAt });
     }
     pairs.reverse();
     const render = () => this.#render(pairs, cut || now.older, false);
     while (chars(render()) > HISTORY_LIMITS.totalChars) { pairs = pairs.slice(1); cut = true; }
     // 비밀로 보여 자리만 밝힌 줄뿐이면 넘길 글이 없다.
-    if (!pairs.some(pair => pair.origin)) return { kind: 'empty' };
-    return { kind: 'read', text: render(), from: pairs.flatMap(pair => pair.origin ?? []), count: pairs.length, cut, missing };
+    const from = pairs.flatMap(pair => pair.origin ?? []);
+    if (!from.length) return { kind: 'empty' };
+    return { kind: 'read', text: render(), from, count: from.length, cut, missing };
   }
 
   // 답장한 글로 고른 말. 올리브의 답이면 그 답을 부른 말이다: 지우는 "잊어 줘"와 달리 읽기는 되돌릴 일이 없어 넘어가도 된다.
