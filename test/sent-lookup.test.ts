@@ -187,6 +187,8 @@ async function harness(db: Database, options: { lookup?: boolean }) {
     },
     async publish(): Promise<void> { for (let i = 0; i < 20 && await bot.publisher.deliver(); i++) { /* 한 바퀴씩 */ } },
     async reconcile(): Promise<void> { await bot.publisher.reconcile(); await bot.sender.sweep(); },
+    // 기한이 된 글을 모두 센다. nonce가 온 글은 한 박자에 하나씩 센다.
+    async count(posts: number): Promise<void> { for (let i = 0; i < posts; i++) await bot.lookup.step(); },
     // 결과 모름 글의 찾는 범위가 끝나고 다음 찾기 간격도 지난 때로 간다.
     async later(ms = 2 * MIN): Promise<void> { f.advance(ms); await h.reconcile(); },
     pages: async (job?: string) => (await db.query<Record<string, unknown>>('SELECT page_index, state, external_id, sent_digest, shown_digest FROM front_reply_pages WHERE $1::text IS NULL OR job_id = $1 ORDER BY created_at, job_id, page_index', [job ?? null])).rows,
@@ -199,7 +201,7 @@ async function harness(db: Database, options: { lookup?: boolean }) {
 type Harness = Awaited<ReturnType<typeof setup>>;
 // 같은 때 넣은 발송함 글이 나가는 차례는 정해져 있지 않다.
 const ordered = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).sort();
-const same = (kind: string, by = 'response') => ({ kind, by, nonce: 'same', reason: 'none', author: 'unused' });
+const same = (kind: string, by = 'response', author = 'same') => ({ kind, by, nonce: 'same', reason: 'none', author });
 const missing = (kind: string, reason: string, author: string, by = 'response') => ({ kind, by, nonce: 'missing', reason, author });
 
 // ---- 응답을 잃지 않은 보통 게시
@@ -235,7 +237,7 @@ test('보통 게시: 켜든 끄든 나가는 요청이 같은 바이트이고, �
   assert.deepEqual(runs[0]!.logs.filter(row => row.event.startsWith('sent_lookup')), []);
 });
 
-test('보통 게시를 센다: nonce가 응답보다 먼저 오든 나중에 오든 같은 글이면 same이고 조회가 없다. 글, 메시지 ID, 채널은 싣지 않는다', async () => {
+test('보통 게시를 센다: nonce가 응답보다 먼저 오든 나중에 오든 같은 글이면 same이고, 글마다 작성자로도 한 번 찾아 견준다. 글, 메시지 ID, 채널은 싣지 않는다', async () => {
   for (const events of ['before', 'after'] as const) {
     const h = await setup();
     h.discord.events = events;
@@ -247,19 +249,20 @@ test('보통 게시를 센다: nonce가 응답보다 먼저 오든 나중에 오
     await h.publish();
     await h.discord.flush();
     h.f.advance(SENT_LOOKUP.waitMs - 1);
-    await h.lookup.step();
+    await h.count(4);
     assert.deepEqual(h.seen('sent_lookup_post'), [], '둘째 글이 늦게 올 수 있어 기한까지 기다린다');
-    h.f.advance(1);
-    await h.lookup.step();
-    assert.deepEqual(ordered(h.seen('sent_lookup_post')), ordered(['reply_first', 'reply_next', 'outbox_plain', 'outbox_reply'].map(kind => same(kind))), events);
     assert.deepEqual(h.discord.gets(), []);
+    h.f.advance(1);
+    await h.count(5);
+    assert.deepEqual(ordered(h.seen('sent_lookup_post')), ordered(['reply_first', 'reply_next', 'outbox_plain', 'outbox_reply'].map(kind => same(kind))), events);
+    assert.deepEqual(h.discord.gets(), Array(4).fill('new'));
     const out = h.lookup.metrics() + JSON.stringify(h.logs.filter(row => row.event.startsWith('sent_lookup')));
     for (const secret of ['알림이에요', '답장이에요', CHAT.channel, id, ...h.discord.posts.flatMap(row => [row.id, row.nonce!])]) assert.equal(out.includes(secret), false, secret);
-    assert.match(h.lookup.metrics(), /^homelab_bot_sent_lookup_posts_total\{kind="reply_first",by="response",nonce="same",reason="none",author="unused"\} 1$/m);
+    assert.match(h.lookup.metrics(), /^homelab_bot_sent_lookup_posts_total\{kind="reply_first",by="response",nonce="same",reason="none",author="same"\} 1$/m);
   }
 });
 
-test('nonce가 돌아오지 않은 글: 까닭을 가르고, 그 글만 조회 한 번으로 하나로 가려지는지 본다', async () => {
+test('nonce가 돌아오지 않은 글: 까닭을 가르고, 글마다 조회 한 번으로 하나로 가려지는지 본다', async () => {
   const cases: [string, (h: Harness) => void][] = [
     ['timeout', () => {}],
     ['offline', h => { h.net.online = false; }],
@@ -293,7 +296,7 @@ test('봇이 다시 뜸: 멈추는 봇은 기다리던 글을 지금 확인해 �
   await h.say('zero', '영');
   await h.publish();
   await h.lookup.close(1_000);
-  assert.deepEqual(h.seen('sent_lookup_post'), [same('outbox_plain')], 'nonce가 이미 온 글은 온 대로 적는다');
+  assert.deepEqual(h.seen('sent_lookup_post'), [same('outbox_plain', 'response', 'unchecked')], 'nonce가 이미 온 글은 조회하지 않고 적는다');
   assert.deepEqual(h.discord.gets(), []);
   h.logs.splice(0);
   h.discord.events = 'never';
@@ -328,7 +331,7 @@ test('두 방법이 다른 글을 짚으면 ref와 응답을 따르고 different
   await h.say('two', '둘');
   await h.publish();
   h.f.advance(SENT_LOOKUP.waitMs);
-  await h.lookup.step();
+  await h.count(2);
   assert.deepEqual(h.seen('sent_lookup_post').map(row => [row!.nonce, row!.reason]), [['different', 'other_message'], ['different', 'two_messages']]);
   assert.deepEqual((await h.outbox()).map(row => row.external_id), h.discord.posts.map(row => row.id));
 });
@@ -342,7 +345,7 @@ test('같은 nonce의 둘째 글이 응답 뒤에 늦게 와도 어긋남으로 
   await h.lookup.step();
   await h.discord.emit({ ...own, id: String(BigInt(own.id) + 5n) });
   for (let i = 0; i < 2; i++) { h.f.advance(SENT_LOOKUP.waitMs); await h.lookup.step(); }
-  assert.deepEqual(h.seen('sent_lookup_post'), [{ kind: 'outbox_plain', by: 'response', nonce: 'different', reason: 'two_messages', author: 'unused' }]);
+  assert.deepEqual(h.seen('sent_lookup_post'), [{ kind: 'outbox_plain', by: 'response', nonce: 'different', reason: 'two_messages', author: 'same' }]);
   assert.equal((await h.outbox())[0]!.external_id, own.id);
 });
 
@@ -369,8 +372,120 @@ test('다시 보낸 글: 첫 시도부터 한 시간이 지나거나 기억이 �
       assert.deepEqual(h.seen('sent_lookup_post'), [], `${crowded} ${at}`);
     }
     for (const at of [3_650, 3_655]) { until(at); await h.lookup.step(); }
-    assert.deepEqual(h.seen('sent_lookup_post'), [{ kind: 'outbox_plain', by: 'response', nonce: 'different', reason: 'two_messages', author: 'unused' }]);
+    assert.deepEqual(h.seen('sent_lookup_post'), [{ kind: 'outbox_plain', by: 'response', nonce: 'different', reason: 'two_messages', author: 'same' }]);
   }
+});
+
+test('다시 보낸 두 글이 겹치고 기억이 가득 차도, 먼저 응답받은 글 때문에 다른 글이 받은 이벤트를 잃지 않는다', async () => {
+  const h = await setup();
+  const start = h.f.now();
+  const until = (seconds: number) => h.f.advance(start + seconds * 1_000 - h.f.now());
+  const other = (i: number) => h.lookup.begin(i.toString(16).padStart(24, '0'));
+  const a = { ref: { table: 'outbox', id: 'a' }, kind: 'outbox_plain', nonce: 'a'.repeat(24), channel: 'fixture-a' } as const;
+  const b = { ref: { table: 'reply', jobId: 'b', index: 0 }, kind: 'reply_first', nonce: 'b'.repeat(24), channel: 'fixture-b' } as const;
+  // 첫 시도는 둘 다 429를 받아 begin만 남긴다.
+  h.lookup.begin(a.nonce);
+  until(1);
+  h.lookup.begin(b.nonce);
+  for (let i = 1; i <= SENT_LOOKUP.entries - 2; i++) { until(i * 3); other(i); }
+  until(3_000);
+  h.lookup.begin(a.nonce);
+  until(3_001);
+  h.lookup.begin(b.nonce);
+  h.lookup.seen({ id: '200', channel: a.channel, nonce: a.nonce });
+  h.lookup.seen({ id: '201', channel: b.channel, nonce: b.nonce });
+  until(3_002);
+  h.lookup.placed(a, '200', 'response');
+  until(3_003);
+  other(0);
+  until(3_004);
+  h.lookup.placed(b, '202', 'response');
+  until(3_010);
+  h.lookup.seen({ id: '202', channel: b.channel, nonce: b.nonce });
+  until(3_065);
+  await h.count(2);
+  assert.deepEqual(h.seen('sent_lookup_post').map(row => [row!.kind, row!.nonce, row!.reason]), [['outbox_plain', 'same', 'none'], ['reply_first', 'different', 'two_messages']]);
+});
+
+// ---- nonce가 온 글을 작성자로도 찾기
+
+test('nonce가 온 글의 작성자 찾기는 결과만 적는다: 무엇이 나와도 한 번만 찾고, 글의 상태와 보낸 수는 그대로다', async () => {
+  const text = '알림이에요';
+  const cases: [string, number, (h: Harness) => unknown][] = [
+    ['same', 1, () => {}],
+    // 장부의 ID와 다른 글 하나만 조건에 맞는다.
+    ['different', 1, h => { h.discord.posts.splice(0); h.discord.put(BOT, text); }],
+    ['none', 1, h => h.discord.posts.splice(0)],
+    ['many', 1, h => h.discord.put(BOT, text)],
+    ['rival', 0, async h => {
+      await h.say('twin', text);
+      await h.db.query("UPDATE outbox SET state = 'sending', dispatch_started = true, shown_digest = $1 WHERE idempotency_key = 'twin'", [sha256(text)]);
+    }],
+    ['failed', 1, h => { h.discord.brokenGets = true; }],
+  ];
+  for (const [author, gets, change] of cases) {
+    const h = await setup();
+    await h.say('plain', text);
+    await h.publish();
+    await change(h);
+    const rows = async () => (await h.db.query('SELECT * FROM outbox ORDER BY idempotency_key')).rows;
+    const before = await rows();
+    h.discord.take();
+    h.f.advance(SENT_LOOKUP.waitMs);
+    await h.lookup.step();
+    assert.deepEqual(h.seen('sent_lookup_post'), [same('outbox_plain', 'response', author)], author);
+    h.f.advance(SENT_LOOKUP.retryMs);
+    await h.lookup.step();
+    assert.equal(h.seen('sent_lookup_post').length, 1, author);
+    assert.deepEqual(h.discord.take().map(call => call.method), Array(gets).fill('GET'), author);
+    assert.deepEqual(await rows(), before, author);
+    assert.deepEqual([...h.seen('sent_lookup_filled'), ...h.seen('sent_lookup_undecided')], [], author);
+  }
+});
+
+test('세는 조회는 10분에 열다섯 번까지다. 넘친 글은 nonce가 왔으면 바로 unchecked로 적고 안 왔으면 미루며, 결과 모름 글은 그래도 찾는다', async () => {
+  for (const events of ['before', 'never'] as const) {
+    const h = await setup();
+    h.discord.events = events;
+    for (let i = 0; i < 17; i++) await h.say('n' + i, '알림 ' + i);
+    await h.publish();
+    assert.equal(h.discord.posts.length, 17);
+    h.discord.take();
+    h.f.advance(SENT_LOOKUP.waitMs);
+    await h.count(15);
+    const row = (author: string) => events === 'before' ? same('outbox_plain', 'response', author) : missing('outbox_plain', 'timeout', author);
+    assert.deepEqual(ordered(h.seen('sent_lookup_post')), ordered([...Array(15).fill(row('same')), ...(events === 'before' ? Array(2).fill(row('unchecked')) : [])]), events);
+    assert.equal(h.discord.gets().length, 15);
+    h.discord.bare = true;
+    h.discord.events = 'never';
+    h.discord.fate = 'lost';
+    await h.say('lost', '잃은 알림');
+    await h.publish();
+    await h.later();
+    assert.deepEqual(h.seen('sent_lookup_filled'), [{ kind: 'outbox_plain', by: 'author' }], events);
+    h.f.advance(SENT_LOOKUP.requestWindowMs);
+    await h.lookup.step();
+    assert.deepEqual(ordered(h.seen('sent_lookup_post').slice(15)), ordered(Array(2).fill(row(events === 'before' ? 'unchecked' : 'same'))), events);
+  }
+});
+
+test('nonce가 온 글을 찾다 429를 받으면 채널을 쉬게 하고 unchecked로 적는다. 쉬는 동안의 글은 조회하지 않고, 쉰 뒤에는 다시 찾는다', async () => {
+  const h = await setup();
+  for (const key of ['a', 'b', 'c']) await h.say(key, '알림 ' + key);
+  await h.publish();
+  h.discord.take();
+  h.f.advance(SENT_LOOKUP.waitMs);
+  h.discord.rateGet = true;
+  await h.lookup.step();
+  assert.ok(await h.f.store.discordPauseUntil(CHAT.channel) > h.f.now());
+  assert.deepEqual(h.seen('sent_lookup_post'), [same('outbox_plain', 'response', 'unchecked')]);
+  await h.lookup.step();
+  assert.equal(h.discord.gets().length, 1);
+  h.f.advance(5_000);
+  await h.lookup.step();
+  assert.equal(h.discord.gets().length, 1);
+  assert.deepEqual(h.seen('sent_lookup_post').map(row => row!.author), ['unchecked', 'unchecked', 'same']);
+  assert.deepEqual((await h.outbox()).map(row => row.state), ['sent', 'sent', 'sent']);
 });
 
 // ---- 응답을 잃음
@@ -394,7 +509,7 @@ test('응답을 잃고 ref로 찾음: nonce가 먼저 오든 나중에 오든 �
     assert.deepEqual(h.discord.gets(), ['ref', 'ref'], events);
     assert.deepEqual([(await h.pages(job))[0]!.external_id, (await h.outbox())[0]!.external_id], h.discord.posts.map(row => row.id));
     h.f.advance(SENT_LOOKUP.waitMs);
-    await h.lookup.step();
+    await h.count(2);
     assert.deepEqual(ordered(h.seen('sent_lookup_post')), ordered(['outbox_plain', 'reply_first'].map(kind => events === 'never' ? missing(kind, 'timeout', 'same', 'ref') : same(kind, 'ref'))), events);
     assert.equal(h.discord.posts.length, 2);
   }
@@ -964,12 +1079,12 @@ test('진입점: 켜면 보낸 글의 nonce가 Gateway로 돌아온 것을 지�
       e.advance(SENT_LOOKUP.waitMs);
       if (on) await waitFor(() => e.logs.length === 2, 15_000);
       const metrics = (await (await fetch('http://127.0.0.1:' + e.live.publisher.ports.app + '/metrics')).text()).split('\n').filter(line => line.includes('sent_lookup'));
-      assert.deepEqual(metrics, on ? ['homelab_bot_sent_lookup_requests_total 0',
-        'homelab_bot_sent_lookup_posts_total{kind="outbox_plain",by="response",nonce="same",reason="none",author="unused"} 1'] : []);
+      assert.deepEqual(metrics, on ? ['homelab_bot_sent_lookup_requests_total 1',
+        'homelab_bot_sent_lookup_posts_total{kind="outbox_plain",by="response",nonce="same",reason="none",author="none"} 1'] : []);
       await e.say('last');
       await waitFor(() => e.nonces.length === 2);
     } finally { await e.close(); }
-    assert.deepEqual(e.logs, on ? [['front_sent_lookup_mode', { mode: 'on' }], ['sent_lookup_post', same('outbox_plain')],
+    assert.deepEqual(e.logs, on ? [['front_sent_lookup_mode', { mode: 'on' }], ['sent_lookup_post', same('outbox_plain', 'response', 'none')],
       ['sent_lookup_post', missing('outbox_plain', 'restarted', 'none')]] : []);
   }
 });
