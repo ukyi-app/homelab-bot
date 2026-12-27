@@ -68,9 +68,7 @@ const idAt = (ms: number) => String(BigInt(Math.max(0, ms - DISCORD_EPOCH)) << 2
 const timeOf = (id: string) => Number(BigInt(id) >> 22n) + DISCORD_EPOCH;
 
 // 보일 글의 digest. Discord가 앞뒤 공백을 다듬을 수 있어 다듬은 글로 잰다. JSON으로 읽히는 글은 게시자가 ref를 넣으며 다시 직렬화하므로 같은 꼴로 맞춘다.
-// 다듬은 뒤에야 JSON으로 읽히는 글이 있다(JSON.parse가 받지 않는 공백이 앞뒤에 있을 때). ref 없는 글(bare)은 Discord가 글 전체를 다듬으므로 먼저 다듬는다.
-// ref를 단 글의 digest는 앞 이미지가 적은 값과 같아야 해서 다듬기 전에 읽는다.
-export const shownDigest = (text: string, bare: boolean) => createHash('sha256').update(shownContent(bare ? text.trim() : text).trim(), 'utf8').digest('hex');
+export const shownDigest = (text: string) => createHash('sha256').update(shownContent(text).trim(), 'utf8').digest('hex');
 
 // 받은 글이 될 수 있는 본문: 그대로, 그리고 표식을 뗀 것. 표식처럼 보이는 줄로 끝나는 글도 있어 둘 다 견준다.
 // 공백뿐인 쪽은 Discord가 앞을 다듬어 ref 줄이 글의 첫 줄이 된다.
@@ -86,9 +84,11 @@ function bodies(content: string): { text: string; ref: string | null }[] {
 
 // ref를 달지 않는 봇도 자기 ref를 달아야 하는 글(쪽)인가. 공백뿐이면 Discord가 빈 글로 거절해 뒤 쪽까지 나가지 못한다.
 // 다듬은 글이 표식으로 읽히면(남의 ref를 옮긴 글) 그 ref를 찾는 다른 행이 이 글을 자기 글로 확정한다.
+// 다시 직렬화하면 글자가 달라지는 JSON이면 다른 글과 digest가 같거나([1e400]과 [null]) 같은 글의 digest가 다듬기 앞뒤로 갈린다.
+// 그래서 ref 없이 나가는 글의 shownDigest는 언제나 다듬은 글자 그대로의 digest다.
 export function needsRef(text: string): boolean {
   const shown = text.trim();
-  return shown === '' || bodies(shown).some(({ ref }) => ref !== null);
+  return shown === '' || shownContent(shown) !== shown || bodies(shown).some(({ ref }) => ref !== null);
 }
 
 const refParams = (ref: PostRef) => ref.table === 'outbox' ? [ref.id, null, null] : [null, ref.jobId, ref.index];
@@ -154,12 +154,12 @@ export class SentLookup {
     this.#entries.set(post.nonce, entry);
   }
 
-  // ref 없이 보낸 글을 이미 받은 nonce가 하나로 짚으면 그 글. 이런 글은 ref로 찾을 수 없으므로 채널을 읽기 전에 부른다:
-  // 그 GET이 거듭 실패하거나 채널이 쉬는 중이어도 확정할 수 있다. 확정은 find처럼 claimable을 거친다.
-  received(post: Post): Found | undefined {
-    const entry = this.#entries.get(post.nonce);
-    return entry?.bare ? byNonce(entry.seen, post) : undefined;
-  }
+  // 이 프로세스가 ref 없이 보낸 글인가. 그런 글은 ref로 찾을 수 없으므로 부른 쪽은 그 조회를 건너뛴다: 그 GET이 거듭 실패하면
+  // nonce로도 작성자로도 찾지 못한다. 기억이 없으면(다시 뜬 봇) ref가 있었는지 알 수 없어 거짓이다.
+  bare(post: Post): boolean { return this.#entries.get(post.nonce)?.bare === true; }
+
+  // 이미 받은 nonce가 하나로 짚는 글. Discord를 읽지 않으므로 채널이 쉬는 중에도 쓸 수 있다. 확정은 find처럼 claimable을 거친다.
+  received(post: Post): Found | undefined { return byNonce(this.#entries.get(post.nonce)?.seen, post); }
 
   // ref로 못 찾은 결과 모름 글을 찾는다. 확정은 부른 쪽이 claimable을 같은 트랜잭션에서 다시 본 뒤에 한다. 429는 그대로 던진다.
   async find(post: Post): Promise<Found | undefined> {
@@ -314,7 +314,7 @@ export class SentLookup {
     const matched = posts.filter(one => {
       const texts = bodies(one.content);
       if (filling && texts.some(({ ref }) => ref !== null && ref !== post.nonce)) return false;
-      return repliesTo(one, target.replyTo) && texts.some(({ text, ref }) => shownDigest(text, ref === null) === target.digest);
+      return repliesTo(one, target.replyTo) && texts.some(({ text }) => shownDigest(text) === target.digest);
     });
     if (!matched.length) return 'none';
     const taken = await this.#recorded(this.ports.db, post.ref, matched.map(one => one.id));

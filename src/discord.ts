@@ -867,7 +867,7 @@ export class DiscordPublisher {
       const sent = sentId(await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 행은 다시 잡혀 새 판으로 인가·검사된다.
         revision: async () => (await this.gate.authorize(row.owner_id, row.scope)).revision,
-        ledger: { admit: (target, digest) => this.store.admitOutbound(row, target, digest, post && shownDigest(this.bareContent(row), bare)) },
+        ledger: { admit: (target, digest) => this.store.admitOutbound(row, target, digest, post && shownDigest(this.bareContent(row))) },
         wire: { wire: (method, path, body) => { wired = true; if (post) this.lookup?.begin(post.nonce, bare); return this.rest.wire(method, path, body); } },
       }));
       remoteId = sent.id;
@@ -943,7 +943,7 @@ export class DiscordPublisher {
   private bareContent(row: Delivery): string {
     return row.page_index === 0 && row.payload.ownerCall === true ? `<@${row.owner_id}> ${row.payload.content}` : row.payload.content;
   }
-  // ref 없이 저장한 글 그대로 보낼 글인가. JSON도 {ref,data}로 감싸지 않는다(그 칸도 관리자에게 보인다).
+  // ref 없이 저장한 글 그대로 보낼 글인가. 다시 직렬화해도 글자가 같은 JSON은 {ref,data}로 감싸지 않는다(그 칸도 관리자에게 보인다).
   private bare(row: Delivery): boolean {
     return this.withoutRef && row.payload.kind === 'message' && !needsRef(this.bareContent(row));
   }
@@ -980,14 +980,16 @@ export class DiscordPublisher {
   async reconcile(): Promise<void> {
     await this.store.retireUnknownDeliveries();
     const pause = (await this.store.db.query<{ value: number }>("SELECT value FROM controls WHERE key='discord_reconcile_after'")).rows[0];
-    const searchPaused = !!pause && pause.value > this.store.now();
+    let searchPaused = !!pause && pause.value > this.store.now();
     // 외부 ID가 없는 행은 available_at이 unknown 진입 시각(24시간 폐기 기준)이라, 검색 간격은 reconcile_after로 따로 본다.
     for (const row of (await this.store.db.query<Delivery>(`SELECT * FROM outbox WHERE state='unknown'
       AND (external_id IS NOT NULL AND available_at<=$1 OR external_id IS NULL AND COALESCE(reconcile_after,0)<=$1)
       ORDER BY (external_id IS NOT NULL) DESC,created_at LIMIT 100`, [this.store.now()])).rows) {
       const post = this.post(row);
-      // ref 없이 보낸 글을 이미 받은 nonce가 짚으면 Discord를 읽지 않으므로 일시정지와 상관없이 확정한다.
-      const received = row.external_id || !post ? undefined : this.lookup?.received(post);
+      const bare = !!post && this.lookup?.bare(post) === true;
+      // ref 없이 보낸 글을 이미 받은 nonce가 짚으면 Discord를 읽지 않으므로 일시정지와 상관없이 확정한다. ref를 끈 봇은 찾기가 쉬는 동안
+      // ref를 단 글도 그렇게 한다: 앞 행이 바퀴마다 429를 받으면 뒤 행의 차례가 오지 않는다.
+      const received = !row.external_id && post && (bare || (searchPaused && this.withoutRef)) ? this.lookup?.received(post) : undefined;
       if (!row.external_id && !received && (searchPaused || await this.store.discordPauseUntil(row.payload.channel) > this.store.now())) continue;
       let searched = false;
       try {
@@ -995,7 +997,7 @@ export class DiscordPublisher {
         let found: { id: string } | undefined = row.external_id ? { id: row.external_id } : undefined;
         if (!found) {
           searched = true;
-          if (!received) found = await this.rest.findDelivery(row.payload.channel, deliveryMarker(row), row.payload.kind, row.payload.fromMessage);
+          if (!received && !bare) found = await this.rest.findDelivery(row.payload.channel, deliveryMarker(row), row.payload.kind, row.payload.fromMessage);
         }
         if (found) {
           const confirmed = await this.confirm(row, found.id);
@@ -1011,7 +1013,8 @@ export class DiscordPublisher {
             ON CONFLICT (key) DO UPDATE SET value=to_jsonb(GREATEST(controls.value::bigint,$1::bigint))`,
           [this.store.now() + Math.max(1000, error.retryAfterMs)]);
           await this.store.audit('discord_reconcile_rate_limit', row.id, { retryAfterMs: error.retryAfterMs });
-          break;
+          searchPaused = true;
+          continue;
         }
         if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
         else if (row.external_id) await this.store.deferConfirmation(row);
