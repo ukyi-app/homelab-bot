@@ -23,6 +23,8 @@ import { CHANGE_DIRECT_BUTTON, pressChangeQuestion } from './change-question.js'
 import type { ChangeQuestionPress } from './change-question.js';
 import { moveReactions, ReactionSync, recordReceived, settleReactions } from './reactions.js';
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
+import { shownDigest } from './sent-lookup.js';
+import type { Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
@@ -737,7 +739,7 @@ export function markedContent(content: string, marker: string): string {
   return data === undefined ? `${content}\n-# ref:${marker}` : JSON.stringify({ ref: marker, data });
 }
 // markedContent가 표식 밖에 싣는 본문. JSON으로 읽히면 다시 직렬화한 글이라 저장한 글과 다를 수 있다(게시 직전 검사가 둘을 견준다).
-function shownContent(content: string): string {
+export function shownContent(content: string): string {
   const data = jsonBody(content);
   return data === undefined ? content : JSON.stringify(data);
 }
@@ -766,7 +768,9 @@ export class DiscordPublisher {
   constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog,
     private readonly dailyNotes = true,
     // 확인 카드에 대한 말을 받는가(FRONT_APPROVAL).
-    private readonly approvalCards = false) {
+    private readonly approvalCards = false,
+    // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
+    private readonly lookup?: SentLookup) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -845,6 +849,7 @@ export class DiscordPublisher {
         ? { kind: 'discord-thread', channel: row.payload.channel, ...(row.payload.fromMessage ? { from: row.payload.fromMessage } : {}) }
         : { kind: 'discord-message', channel: row.payload.channel };
       const payload = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker));
+      const post = this.post(row);
       // 공개 검사는 이 행을 인가한 그 정책의 표식으로 한다. 결과는 같은 판에 묶여, 보내기 전에 판이 바뀌면 다시 검사된다.
       // 저장된 라벨(safe_summary)은 통과 근거가 아니다. 걸리면 blocked이고 사유 코드만 감사에 남는다.
       const pages = await this.storedPages(row);
@@ -859,10 +864,11 @@ export class DiscordPublisher {
       const sent = sentId(await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 행은 다시 잡혀 새 판으로 인가·검사된다.
         revision: async () => (await this.gate.authorize(row.owner_id, row.scope)).revision,
-        ledger: { admit: (target, digest) => this.store.admitOutbound(row, target, digest) },
-        wire: { wire: (method, path, body) => { wired = true; return this.rest.wire(method, path, body); } },
+        ledger: { admit: (target, digest) => this.store.admitOutbound(row, target, digest, post && shownDigest(this.bareContent(row))) },
+        wire: { wire: (method, path, body) => { wired = true; if (post) this.lookup?.begin(post.nonce); return this.rest.wire(method, path, body); } },
       }));
       remoteId = sent.id;
+      if (post) this.lookup?.placed(post, sent.id, 'response');
       await this.confirm(row, sent.id);
     } catch (error) {
       if (remoteId !== null) await this.store.deliveryState(row, 'unknown', remoteId);
@@ -924,17 +930,26 @@ export class DiscordPublisher {
       await store.audit('delivery_blocked_colleague_off', row.id, { attempt: row.attempt });
     });
   }
+  // 새 찾기가 다루는 글. 스레드는 이름의 표식으로 찾으므로 넣지 않는다. 새 찾기가 꺼져 있으면 없다.
+  private post(row: Delivery): Post | undefined {
+    if (!this.lookup || row.payload.kind !== 'message') return undefined;
+    return { ref: { table: 'outbox', id: row.id }, kind: row.page_index === 0 && row.payload.replyTo ? 'outbox_reply' : 'outbox_plain',
+      nonce: deliveryMarker(row), channel: row.payload.channel };
+  }
+  // 표식을 넣기 전의 본문.
+  private bareContent(row: Delivery): string {
+    return row.page_index === 0 && row.payload.ownerCall === true ? `<@${row.owner_id}> ${row.payload.content}` : row.payload.content;
+  }
   // 답장·owner 호출은 첫 쪽에만 건다. 뒤 쪽까지 걸면 한 답에 알림·답장 줄이 쪽 수만큼 붙는다.
   // 답장 대상이 지워졌으면(fail_if_not_exists=false) Discord가 일반 글로 게시해 답이 막히지 않는다.
   private messageBody(row: Delivery, marker: string): DiscordMessageBody {
     const first = row.page_index === 0;
     const call = first && row.payload.ownerCall === true;
     const reply = first ? row.payload.replyTo : undefined;
-    const content = call ? `<@${row.owner_id}> ${row.payload.content}` : row.payload.content;
     const allowed: AllowedMentions = { parse: [], ...(call ? { users: [row.owner_id] as [string] } : {}), ...(reply ? { replied_user: false as const } : {}) };
     const buttons = row.payload.buttons;
     if (buttons?.some(button => !buttonAllowed(button.id))) throw new Denied();
-    return { content: markedContent(content, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
+    return { content: markedContent(this.bareContent(row), marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
       ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: false as const } } : {}),
       ...(buttons?.length ? { components: [{ type: 1 as const, components: buttons.map(button => ({ type: 2 as const,
         style: button.style === 'primary' ? 1 as const : 2 as const, label: button.label, custom_id: button.id })) }] } : {}) };
@@ -971,9 +986,13 @@ export class DiscordPublisher {
           searched = true;
           found = await this.rest.findDelivery(row.payload.channel, deliveryMarker(row), row.payload.kind, row.payload.fromMessage);
         }
-        if (found) await this.confirm(row, found.id);
+        const post = this.post(row);
+        if (found) {
+          await this.confirm(row, found.id);
+          if (searched && post) this.lookup?.placed(post, found.id, 'ref');
+        }
         // A bounded search miss is not proof of absence; keep unknown, never auto-resend.
-        else await this.store.deferSearch(row);
+        else if (!post || !await this.fill(row, post)) await this.store.deferSearch(row);
       } catch (error) {
         if (error instanceof RateLimited) {
           await this.store.recordRateLimit(error, row.payload.channel);
@@ -990,8 +1009,17 @@ export class DiscordPublisher {
       }
     }
   }
-  private async confirm(row: Delivery, externalId: string): Promise<void> {
-    await this.store.atomic(async store => {
+  // ref로 못 찾은 글을 새 찾기로 메운다. 확정했으면 true.
+  private async fill(row: Delivery, post: Post): Promise<boolean> {
+    const lookup = this.lookup!;
+    const found = await lookup.find(post);
+    if (!found || !await this.confirm(row, found.id, store => lookup.claimable(store.db, post, found))) return false;
+    lookup.filled(post, found);
+    return true;
+  }
+  // guard는 확정하는 트랜잭션 안에서 본다. 거짓이면 아무것도 바꾸지 않는다. 이 호출이 확정했으면 true.
+  private async confirm(row: Delivery, externalId: string, guard?: (store: Store) => Promise<boolean>): Promise<boolean> {
+    return this.store.atomic(async store => {
       if (row.payload.kind === 'thread') {
         // Same lock order as alert admission; payload coalescing and thread confirmation cannot cross.
         await store.db.query(`INSERT INTO controls VALUES ('alert_admission','false') ON CONFLICT DO NOTHING`);
@@ -999,7 +1027,8 @@ export class DiscordPublisher {
       }
       const current = (await store.db.query<{ state: string; service_ids: string[] }>(
         'SELECT state,service_ids FROM outbox WHERE id=$1 AND lease_token=$2 FOR UPDATE', [row.id, row.lease_token])).rows[0];
-      if (!current || !['sending', 'unknown'].includes(current.state)) return;
+      if (!current || !['sending', 'unknown'].includes(current.state)) return false;
+      if (guard && !await guard(store)) return false;
       const policy = await this.gate.withDatabase(store.db).authorize(row.owner_id, row.scope);
       if (!current.service_ids.every(service => policy.services.includes(service))) throw new Denied();
       if (row.payload.kind === 'thread') {
@@ -1037,6 +1066,7 @@ export class DiscordPublisher {
         'SELECT 1 FROM outbox WHERE message_key=$1 AND page_index>$2', [row.message_key, row.page_index])).rows.length) {
         await settleReactions(store.db, row.job_id, 'cleared');
       }
+      return true;
     });
   }
 }

@@ -81,6 +81,7 @@ import { RAW_TEXT_PURGE_EVERY_MS, purgeExpiredRawText } from './raw-text-retenti
 import { RecoveryScheduler } from './recovery.js';
 import { reportOverdueOnce, settleBeforeFirstStart } from './restart-prep.js';
 import { Runtime } from './runtime.js';
+import { SENT_LOOKUP_TICK_MS, SentLookup } from './sent-lookup.js';
 import { Store } from './store.js';
 import { TASK_ANSWER_PURGE_EVERY_MS, purgeExpiredTaskAnswers } from './task-bridge.js';
 import { TaskCommands } from './task-commands.js';
@@ -227,6 +228,8 @@ const closeServer = async (server: Server, timeoutMs: number) => {
 
 // 정상 종료 때 진행 중인 현관 조회를 기다리는 상한. 조회 전송 예산(5초)에 정책·DB 대기를 더해도 들어가고, 기본 종료 기한(20초)의 절반이다.
 const FRONT_STOP_WAIT_MS = 10_000;
+// 종료 때 nonce를 기다리던 글을 확인하는 데 쓰는 시간의 상한.
+const SENT_LOOKUP_STOP_MS = 3_000;
 export async function startPublisher(config: PublisherConfig, deps: PublisherDeps): Promise<Publisher> {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? jsonLog;
@@ -261,6 +264,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
   if (config.frontApproval) log('front_approval_mode', { mode: 'on' });
+  if (config.frontSentLookup) log('front_sent_lookup_mode', { mode: 'on' });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
     const response = await send(config.healthchecksUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -384,6 +388,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
+  const sentLookup = config.frontSentLookup ? new SentLookup({ db: deps.db, discord: () => protocol, store, online: () => gateway.state.connected, now, log }) : undefined;
   // 확인 카드. 말 입구는 카드에 대한 말을 넘기고, 게시기는 카드를 띄우고 승인을 쓴다. Discord에 붙기 전에는 카드 글을 확인할 수 없어 던진다: 승인을 쓰지 않고 다시 한다.
   const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, now, log, discord: { messageStands: async (channel, message) => {
     if (!protocol) throw new Error('discord_not_ready');
@@ -646,8 +651,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       }
     },
     onReady: async ready => {
+      sentLookup?.connected();
       if (!discord) {
-        protocol = new DiscordProtocol(api, ready.userId, now);
+        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup);
         reactionProtocol = new DiscordProtocol(reactionApi, ready.userId, now);
         // 기억 명령은 원장이 켜졌을 때만 받는다. 장벽 전·기억이 닫힌 동안은 MemoryNotReady로, 종료 중이면 바로 "쓸 수 없음"으로 답한다.
         const memoryCommands = t20 && new MemoryCommands(t20.memory, () => t20.ledger.status().state, () => stop.signal.aborted, now, config.colleagueEnabled === true);
@@ -659,7 +665,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -771,9 +777,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
-    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log });
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
+    if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
     const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
@@ -786,7 +793,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? ''));
+    health.watchOliveLink(() => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (sentLookup?.metrics() ?? ''));
     oliveLink.start();
     desk?.start();
   }
@@ -809,6 +816,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     // 넘으면 lease 만료가 unknown으로 남기고, 처리를 마치지 못한 메시지는 답 없이 남는다(재기동 뒤 지난 메시지를 읽지 않는다).
     await Promise.race([Promise.all([...loops, ...background, gateway.drained()]), sleep(left())]);
     clearTimeout(frontCut);
+    // 루프가 멈춘 뒤다. nonce를 기다리던 글은 다시 뜨면 기억에 없으므로 지금 확인하고 적는다.
+    await sentLookup?.close(Math.min(SENT_LOOKUP_STOP_MS, left()));
     // 원장: 위에서 루프가 멈춰 새 tick·resume·재열기가 없다. close()가 줄 선 쓰기를 마친 뒤 파일을 닫고 잠금을 놓는다.
     // 남은 기한(최소 1초)까지만 기다린다. 못 마쳐도 프로세스가 끝나면 잠금 연결이 닫혀 PostgreSQL이 세션 잠금을 푼다.
     await Promise.all([Promise.race([kubernetes.close(), sleep(1000)]),
