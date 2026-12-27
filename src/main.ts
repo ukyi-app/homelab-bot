@@ -385,10 +385,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const api = deps.discord ?? discordHttpApi(config.discordToken, send, now);
   // 현관 반응만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로, 함께 쓰면 반응의 401 하나가 답 발송과 수신을 멈춘다.
   const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now);
+  // 보낸 글을 ref 줄 없이 찾는 조회만의 전송. 나누는 까닭은 반응과 같다. 429의 멈춤은 store에 적어 함께 쓴다.
+  const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
-  const sentLookup = config.frontSentLookup ? new SentLookup({ db: deps.db, discord: () => protocol, store, online: () => gateway.state.connected, now, log }) : undefined;
+  let lookupProtocol: DiscordProtocol | undefined;
+  const sentLookup = lookupApi ? new SentLookup({ db: deps.db, discord: () => lookupProtocol, store, online: () => gateway.state.connected, now, log }) : undefined;
   // 확인 카드. 말 입구는 카드에 대한 말을 넘기고, 게시기는 카드를 띄우고 승인을 쓴다. Discord에 붙기 전에는 카드 글을 확인할 수 없어 던진다: 승인을 쓰지 않고 다시 한다.
   const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, now, log, discord: { messageStands: async (channel, message) => {
     if (!protocol) throw new Error('discord_not_ready');
@@ -655,6 +658,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       if (!discord) {
         protocol = new DiscordProtocol(api, ready.userId, now, sentLookup);
         reactionProtocol = new DiscordProtocol(reactionApi, ready.userId, now);
+        if (lookupApi) lookupProtocol = new DiscordProtocol(lookupApi, ready.userId, now);
         // 기억 명령은 원장이 켜졌을 때만 받는다. 장벽 전·기억이 닫힌 동안은 MemoryNotReady로, 종료 중이면 바로 "쓸 수 없음"으로 답한다.
         const memoryCommands = t20 && new MemoryCommands(t20.memory, () => t20.ledger.status().state, () => stop.signal.aborted, now, config.colleagueEnabled === true);
         const plainTaskCommands = taskBridge && new TaskCommands(store, gate, taskBridge, () => taskIntake, track, log);

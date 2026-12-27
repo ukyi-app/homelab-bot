@@ -896,6 +896,23 @@ test('진입점: 켜면 보낸 글의 nonce가 Gateway로 돌아온 것을 지�
   }
 });
 
+test('진입점: 새 찾기의 조회가 401을 받아도 수신과 발송은 이어진다', async () => {
+  let refused = 0;
+  let armed = false;
+  const e = await entry(true, () => { if (!armed) return Response.json([]); refused++; return new Response(null, { status: 401 }); });
+  try {
+    await e.say('first');
+    await waitFor(() => e.nonces.length === 1);
+    armed = true;
+    e.advance(SENT_LOOKUP.waitMs);
+    await waitFor(() => e.logs.some(([event]) => event === 'sent_lookup_failed'), 15_000);
+    assert.equal(refused, 1);
+    await e.heard('fixture-other');
+    await e.say('second');
+    await waitFor(() => e.nonces.length === 2);
+  } finally { await e.close(); }
+});
+
 test('이관 040: 글이 든 표에 빈 칸 하나씩과 인덱스 둘만 더하고 행은 그대로다. 앞 봇의 쓰기가 그대로 되고, 앞 번호가 나중에 와도 적용된다', async () => {
   const pg = new PGlite();
   opened.push(pg);
