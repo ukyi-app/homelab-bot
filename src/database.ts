@@ -47,8 +47,9 @@ export class Postgres implements Database {
       throw new DeadlineExceeded();
     }
     // transaction_timeout은 세션을 끊는다(FATAL). 대여 중인 클라이언트의 error를 듣는 쪽이 없으면 uncaught로 프로세스가 죽는다.
-    // 끊긴 클라이언트는 release 때 풀이 버리므로 여기서는 받아 두기만 한다.
-    const sessionLost = () => {};
+    // 여기서는 끊긴 것을 적어 두기만 하고, 연결은 아래 release에서 버린다.
+    let lostSession = false, failed = false;
+    const sessionLost = () => { lostSession = true; };
     client.on('error', sessionLost);
     let discarded = false;
     const discardTimer = discardIn === null ? undefined
@@ -88,12 +89,15 @@ export class Postgres implements Database {
     } catch (error) {
       // 버렸는지는 ROLLBACK을 기다리기 전에 본다: 기한 전의 진짜 실패 뒤 ROLLBACK을 기다리는 사이 버림 타이머가 끝나도 그 실패는 그대로 던진다.
       const lost = discarded;
+      failed = true;
       await client.query('ROLLBACK').catch(() => {});
       throw lost ? new DeadlineExceeded() : error;
     } finally {
       clearTimeout(discardTimer);
       client.removeListener('error', sessionLost);
-      if (!discarded) client.release();
+      // statement_timeout과 transaction_timeout이 함께 울리면 PostgreSQL은 앞의 것만 오류로 내고 뒤의 표시를 세션에 남긴다. ROLLBACK은 이 표시를
+      // 지우지 않아, 같은 연결의 다음 기한 트랜잭션이 자기 기한 전에 끊길 수 있다. 봇에서는 남았는지 볼 수 없어 실패하면 늘 버린다.
+      if (!discarded) client.release(deadline && (failed || lostSession) ? new Error('transaction_deadline') : undefined);
     }
   }
 }
