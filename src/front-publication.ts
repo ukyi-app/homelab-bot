@@ -79,7 +79,7 @@ export const PUBLICATION_TEXT = Object.freeze({
   cardLapsed: `승인하신 뒤 ${APPROVAL.spendMs / 60_000}분 안에 PR을 올리지 못해서 그 승인은 사라졌어요. 다시 부탁해 주세요.`,
   cardDeleted: '확인 카드가 지워져 있어서 PR을 올리지 않았어요. 다시 부탁해 주세요.',
   cardUndelivered: '확인 카드를 띄우지 못해서 PR을 올리지 않았어요. 잠시 뒤 다시 부탁해 주세요.',
-  cardSwitchedOff: '기다리는 사이 확인 카드 기능이 꺼져서 카드가 닫혔고, PR을 올리지 않았어요. 다시 부탁해 주세요.',
+  cardSwitchedOff: '기다리는 사이 PR을 올리는 기능이 꺼져서 확인 카드를 닫았고, PR을 올리지 않았어요. 다시 부탁해 주세요.',
   unresolved: 'PR이 올라갔는지 아직 확인하지 못했어요. 저장소의 PR 목록을 한 번 봐 주세요. 확인되면 알려 드릴게요.',
 });
 // 확정하는 실패의 이름표와 낼 글. null은 내지 않는다: 관리자가 거둔 부탁이거나, 말할 상대나 곳이 없거나, 이미 말했다.
