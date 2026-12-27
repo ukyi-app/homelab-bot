@@ -118,15 +118,17 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
+  // 반응 루프가 링크를 깨우는 자리. 링크를 붙인 시험만 바꾼다.
+  const link = { wake: (): void => {} };
   const boot = (over: Database = db) => {
     const own = connect();
-    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log });
+    return new FrontReactions({ db: over, store: f.store, discord: () => own, kickInputs: () => { link.wake(); }, now: f.now, log });
   };
   const reactions = boot();
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
     ({ id: String(ids++), actor: OWNER, scope: CHAT, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
   const h = {
-    db, f, api, logs, kicks, front, sender, reactions, boot, say, kinds,
+    db, f, api, logs, kicks, woken: link, front, sender, reactions, boot, say, kinds,
     // 부탁 하나를 받고 감독이 큐에 넣었다고 적는다.
     async ask(text = '배포 하나 봐 줘'): Promise<string> {
       const message = say(text);
@@ -1446,66 +1448,103 @@ test('같은 취소 말의 두 처리가 겹쳐도 글을 더하지 않는다', 
   assert.equal(await desk(h.db).cancel({ ...message, messageId: '6983' }), 'already');
 });
 
-// 취소의 시도마다 연결이 끊기는 때. read: 이 말의 취소를 찾을 때. write: 취소를 넣을 때. unsent: COMMIT이 서버에 닿기 전. lost: 커밋됐는데 응답만 잃음.
-// 오류는 pg가 끊긴 연결에 주는 것이고, 때마다 실제 서버와 드라이버가 이렇게 끝나는지는 front-cancel-failed-pg 시험이 본다.
+// 취소 한 번에 연결이 끊기는 때. read: 이 말의 취소를 찾을 때. write: 취소를 넣을 때. unsent: COMMIT이 서버에 닿기 전. lost: 커밋됐는데 응답만 잃음.
+// 오류는 pg가 끊긴 연결에 주는 것이고, 때마다 실제 서버와 드라이버가 이렇게 끝나는지는 front-cancel-failed-pg 시험이 본다. 끊긴 뒤에는 연결이 돌아온다.
+// failed는 접수대가 오류를 받기 직전에 부른다. unsent에서 land를 부르면 그때 비로소 커밋이 보인다: 응답을 잃은 COMMIT을 서버가 늦게 끝낸 것과 같다.
 type CancelFault = 'read' | 'write' | 'unsent' | 'lost';
-function breaking(real: Database, faults: CancelFault[]): Database {
-  const cut = () => new Error('Connection terminated unexpectedly');
-  let fault: CancelFault | undefined;
+function breaking(real: Database, fault: CancelFault | null, failed: (land: () => Promise<unknown>) => unknown = () => {}): Database {
+  const cut = () => { fault = null; return new Error('Connection terminated unexpectedly'); };
   return {
     query: async (sql, params) => {
-      if (sql.includes('FROM front_input_cancels') && (fault = faults.shift()) === 'read') throw cut();
+      if (fault === 'read' && sql.includes('FROM front_input_cancels')) throw cut();
       return real.query(sql, params);
     },
     transaction: async fn => {
-      const at = fault;
-      const value = await real.transaction(async tx => {
-        const done = await fn(at !== 'write' ? tx : { transaction: tx.transaction, query: async (sql, params) => {
-          if (sql.startsWith('INSERT INTO front_input_cancels')) throw cut();
+      if (fault === null) return real.transaction(fn);
+      if (fault === 'lost') await real.transaction(fn);
+      else await real.transaction(async tx => {
+        await fn(fault !== 'write' ? tx : { transaction: tx.transaction, query: async (sql, params) => {
+          if (sql.startsWith('INSERT INTO front_input_cancels')) throw new Error('fixture_write_failed');
           return tx.query(sql, params);
         } });
-        if (at === 'unsent') throw cut();
-        return done;
-      });
-      if (at === 'lost') throw cut();
-      return value;
+        throw new Error('fixture_unsent');
+      }).catch(() => {});
+      await failed(() => real.transaction(fn));
+      throw cut();
     },
   };
 }
+// 끊기는 DB를 쓰는 접수대와 말 입구. 글은 돌아온 DB에 넣는다.
+function brokenFront(h: Awaited<ReturnType<typeof setup>>, db: Database, kickInputs: (again?: boolean) => void = () => {}): FrontIntake {
+  const desk = new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  desk.attach({ agreed: () => true, kickInputs });
+  return new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {}, desk);
+}
 
-test('취소를 적다가 실패하면 한 번 더 적고, 그래도 안 되면 글 하나로 알린다. 같은 말이 다시 와도 글과 표시가 더해지지 않는다', async () => {
-  const { unwritten, unsure } = CANCEL_FAILED_TEXT;
-  const cases: [CancelFault[], string | null][] = [
-    [['read'], null], [['write'], null], [['unsent'], null], [['lost'], null], [['lost', 'read'], null],
-    [['write', 'write'], unwritten], [['read', 'write'], unwritten],
-    [['write', 'read'], unsure], [['unsent', 'write'], unsure], [['read', 'read'], unsure],
-  ];
-  for (const [faults, text] of cases) {
-    const name = faults.join(' → ');
+test('취소를 적다가 실패하면 까닭을 글 하나로 알리고, 적혔는데 응답만 잃었으면 글 없이 표시한다. 다시 보낸 취소는 적힌다', async () => {
+  for (const [fault, texts] of [['read', [CANCEL_FAILED_TEXT.unwritten]], ['write', [CANCEL_FAILED_TEXT.unwritten]], ['unsent', [CANCEL_FAILED_TEXT.unsure]], ['lost', []]] as const) {
     const h = await setup();
     const id = await h.ask();
-    const desk = new FrontOliveDesk(breaking(h.db, [...faults]), null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
-    let kicks = 0;
-    desk.attach({ agreed: () => true, kickInputs: () => { kicks++; } });
     const message = h.say('취소');
-    const front = new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {}, desk);
-    assert.equal((await front.receive(message)).outcome, 'cancel', name);
-    const expected = text === null ? CANCELLED : ['👀', '', [text]];
+    assert.equal((await brokenFront(h, breaking(h.db, fault)).receive(message)).outcome, 'cancel', fault);
     await h.settleAll();
-    assert.deepEqual(await h.screen(id, message.id), expected, name);
-    // 적힌 취소는 링크가 찾아 감독에 싣는다.
-    if (text === null) assert.ok(kicks > 0, name);
-    // DB가 돌아온 뒤 같은 말이 다시 왔다. 그사이 온 새 부탁도 거두지 않는다.
+    assert.deepEqual(await h.screen(id, message.id), texts.length ? ['👀', '', texts] : CANCELLED, fault);
+    // 같은 말이 다시 오면 보통 취소처럼 적고 표시한다. 앞의 글은 남고 새 글은 없다.
+    await h.front.receive(message);
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, message.id), ['🚫', '✅', texts], fault);
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), texts, fault);
     h.f.advance(1);
     const next = await h.ask();
-    assert.equal((await h.front.receive(message)).outcome, 'cancel', name);
-    await h.settleAll();
-    assert.deepEqual([await h.screen(id, message.id), h.api.marks(next)], [expected, '👀'], name);
-    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), text === null ? [] : [text], name);
-    // 다시 보낸 취소는 보통 취소다.
     const again = await h.cancel();
     await h.settleAll();
-    assert.deepEqual(await h.screen(next, again), CANCELLED, name);
+    assert.deepEqual(await h.screen(next, again), CANCELLED, fault);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('취소를 적지 못한 사이 같은 대화에 접수된 자동 진단은 거두지 않는다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  const message = h.say('취소');
+  await brokenFront(h, breaking(h.db, 'write', async () => {
+    h.f.advance(1);
+    await insertInput(h.db, { messageId: '6970', scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, source: 'alert' }, h.f.now());
+  })).receive(message);
+  await h.settleAll();
+  assert.ok(await inputByMessage(h.db, '6970'));
+  assert.deepEqual((await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows, []);
+  assert.deepEqual(await h.screen(id, message.id), ['👀', '', [CANCEL_FAILED_TEXT.unwritten]]);
+});
+
+test('COMMIT의 응답을 잃은 취소가 링크가 두 번 훑은 뒤에야 보여도 감독에 한 번 실린다', async () => {
+  for (const visible of ['글을 정하기 전', '글이 나간 뒤']) {
+    const h = await setup();
+    const id = await h.ask();
+    const sent: string[] = [];
+    const follower = new InputFollower({ db: h.db, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 }, { closed: () => false, agreed: () => true,
+      request: async (action, body) => { sent.push(`${action} ${String(body.input_job_id)}`); return { status: { state: 'confirmed', result: { outcome: 'cancelled' } } }; } });
+    h.woken.wake = () => { follower.kick(); };
+    const scan = async () => { follower.kick(); await follower.settled(); };
+    let land!: () => Promise<unknown>;
+    const message = h.say('취소');
+    await brokenFront(h, breaking(h.db, 'unsent', async commit => {
+      await scan();
+      await scan();
+      land = commit;
+      if (visible === '글을 정하기 전') await land();
+    }), again => { follower.kick(again); }).receive(message);
+    if (visible === '글이 나간 뒤') { await h.settleAll(); await land(); }
+    // ✅ 요청이 닿았을 때 이미 실린 수. Discord가 느려도 취소는 기다리지 않는다.
+    const before: number[] = [];
+    h.api.before = async call => { if (call.startsWith('PUT ✅')) { await follower.settled(); before.push(sent.length); } };
+    // 링크의 박자만으로는 이 취소를 찾지 못한다.
+    for (let i = 0; i < 3; i++) { follower.poll(); await follower.settled(); }
+    assert.deepEqual(sent, [], visible);
+    await h.settleAll();
+    for (let i = 0; i < 3; i++) { follower.poll(); await follower.settled(); }
+    assert.deepEqual([sent, before], [[`input_cancel ${(await inputByMessage(h.db, id))!.jobId}`], [1]], visible);
+    assert.deepEqual(await h.screen(id, message.id), ['🚫', '✅', visible === '글이 나간 뒤' ? [CANCEL_FAILED_TEXT.unsure] : []], visible);
     await opened.pop()!.pg.close();
   }
 });

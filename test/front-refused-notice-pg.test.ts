@@ -68,7 +68,7 @@ async function setup() {
   const cancel = (over: Database = db) => new FrontOliveDesk(over, null, f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} })
     .cancel({ messageId: String(++ids), channelId: thread.channel, actorId: f.policy.owner });
   // 👀가 거절돼 접수 글로 대신한다.
-  const acknowledge = (over: Database = db) => new FrontReactions({ db: over, store: f.store, now: f.now, log: () => {},
+  const acknowledge = (over: Database = db) => new FrontReactions({ db: over, store: f.store, now: f.now, log: () => {}, kickInputs: () => {},
     discord: () => ({ addReaction: async () => { throw new DiscordRejected(403); }, removeOwnReaction: async () => {} }) }).step();
   // 감독의 답이 게시로 확정됐다.
   const answered = async (inputJobId: string, over: Pick<Database, 'query'> = db) => {
@@ -103,7 +103,7 @@ test('취소와 답의 확정이 겹쳐도 한 부탁에 ✅와 🚫가 함께 �
   const h = await setup();
   try {
     const marks: string[] = [];
-    const loop = new FrontReactions({ db: h.db, store: h.f.store, now: h.f.now, log: () => {},
+    const loop = new FrontReactions({ db: h.db, store: h.f.store, now: h.f.now, log: () => {}, kickInputs: () => {},
       discord: () => ({ addReaction: async (_, message, emoji) => { marks.push(`${emoji} ${message}`); }, removeOwnReaction: async () => {} }) });
     // 취소가 답을 보지 못한 채 커밋을 기다리는 사이 답이 확정되고, 반응 루프가 그 답을 보고 행을 쥐려 한다.
     const first = await h.open();

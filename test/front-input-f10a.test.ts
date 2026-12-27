@@ -31,7 +31,7 @@ import { INPUT_SEND_MARGIN_MS, InputFollower, syncExecutionGeneration } from '..
 import type { InputChannel } from '../src/olive-link-input.js';
 import { startPublisher } from '../src/main.js';
 import type { LinkTimers } from '../src/olive-link.js';
-import { receivedMark } from '../src/front-reactions.js';
+import { markCancelled, receivedMark } from '../src/front-reactions.js';
 import { Store } from '../src/store.js';
 import { fixture, localDatabase, thread } from './helpers.js';
 import { Trace, boot as bootLive } from './t20-harness.js';
@@ -883,6 +883,32 @@ test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말�
   }
   assert.equal(histories, 1);
   assert.deepEqual(store.state.puts.map(bytes => (JSON.parse(bytes.toString('utf8')) as { quoted: string[] }).quoted.length), [1, 1]);
+});
+
+test('켜짐 진입점: 링크에 알리지 못한 채 적힌 취소도 반응 루프가 표시할 때 감독으로 간다', { timeout: 60_000 }, async () => {
+  const { files, loaded, oliveLink, seen, close } = await liveSupervisor();
+  const d = await db();
+  await insertInput(d.db, { messageId: '8501', scope: chat, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: Date.now(), stopGeneration: 0 }, Date.now());
+  const input = (await inputByMessage(d.db, '8501'))!;
+  await settleJob(d.db, 'front_input_jobs', input.jobId, 'queued', Date.now());
+  // 인사 뒤의 첫 훑기가 끝난 다음에 적어야 그 훑기가 대신 찾지 않는다.
+  let swept = false;
+  const spy: Database = { transaction: d.db.transaction, query: async (sql, params) => {
+    const result = await d.db.query(sql, params);
+    if (sql.includes('FROM front_input_cancels') && sql.includes("state = 'open'")) swept = true;
+    return result as never;
+  } };
+  const live = await bootLive(spy, publisherConfig({ oliveLink, frontRaw: loaded.frontRaw }), new Trace(), { frontRaw: { open: () => fakeStore().port }, oliveLink: { readFile: path => files[path]! } });
+  const cancels = () => seen.filter(({ header }) => header.action === 'input_cancel').map(({ body }) => body.input_job_id);
+  try {
+    await waitFor(() => swept, 10_000);
+    await d.db.transaction(async tx => {
+      await insertCancel(tx, { inputJobId: input.jobId, messageId: '8502' }, Date.now());
+      await markCancelled(tx, { id: '8502', channel: chat.channel }, input, Date.now());
+    });
+    await waitFor(() => cancels().length > 0, 10_000);
+  } finally { await live.close(); await close(); }
+  assert.deepEqual(cancels(), [input.jobId]);
 });
 
 test('켜짐 진입점의 경보 스위치: 6시간 넘게 기다린 경보 입력의 원문을 off와 post는 경보 표를 읽지 않고 내주고, diagnose만 거절하고 감독에 취소를 싣는다', { timeout: 60_000 }, async () => {

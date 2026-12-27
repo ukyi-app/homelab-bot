@@ -98,28 +98,30 @@ async function setup() {
     } };
 }
 
-test('취소의 COMMIT 앞뒤에서 연결이 끊겨도 취소는 하나이고, 적힌 취소를 적지 못했다고 하지 않는다', { skip }, async () => {
+test('취소의 COMMIT 앞뒤에서 연결이 끊기면 적힌 취소에는 글이 없고, 적히지 않았으면 확인하지 못했다고 한 번 알린다', { skip }, async () => {
   const h = await setup();
   try {
-    for (const [commit, refuse, result, left] of [
-      ['lost', 0, 'marked', [1, 1, []]],
-      ['unsent', 0, 'marked', [1, 1, []]],
-      ['lost', 1, 'unsure', [1, 1, []]],
-      ['unsent', 1, 'unsure', [0, 0, [CANCEL_FAILED_TEXT.unsure]]],
-    ] as const) {
-      const name = `${commit} ${refuse}`;
+    for (const [commit, left] of [['lost', [1, 1, []]], ['unsent', [0, 0, [CANCEL_FAILED_TEXT.unsure]]]] as const) {
       await h.ask();
       const message = h.say();
-      Object.assign(h.wire.state, { commit, refuse });
-      assert.equal(await h.cancel(message), result, name);
-      assert.deepEqual([h.wire.state.commit, h.wire.state.refuse], [undefined, 0], name);
-      assert.deepEqual(h.logs.splice(0).map(row => row.step), refuse ? ['commit', 'look'] : ['commit'], name);
-      assert.deepEqual(await h.left(message.id), left, name);
+      h.wire.state.commit = commit;
+      assert.equal(await h.cancel(message), 'unsure', commit);
+      assert.equal(h.wire.state.commit, undefined, commit);
+      assert.deepEqual(h.logs.splice(0).map(row => row.result), ['unsure'], commit);
+      assert.deepEqual(await h.left(message.id), left, commit);
+      // 글을 넣을 연결까지 끊기면 이벤트 처리의 실패로 끝난다.
+      await h.ask();
+      const down = h.say();
+      Object.assign(h.wire.state, { commit, refuse: 1 });
+      await assert.rejects(h.cancel(down), commit);
+      assert.deepEqual([h.wire.state.commit, h.wire.state.refuse], [undefined, 0], commit);
+      assert.deepEqual(await h.left(down.id), [left[0], left[1], []], commit);
+      h.logs.splice(0);
     }
   } finally { await h.close(); }
 });
 
-test('입력 행의 잠금을 두 번 다 시한까지 기다렸으면 적지 못했다고 한 번 알리고, 풀린 뒤 다시 보낸 취소는 적는다', { skip }, async () => {
+test('입력 행의 잠금을 시한까지 기다렸으면 적지 못했다고 한 번 알리고, 풀린 뒤 다시 보낸 취소는 적는다', { skip }, async () => {
   const h = await setup();
   try {
     const job = await h.ask();
@@ -129,11 +131,8 @@ test('입력 행의 잠금을 두 번 다 시한까지 기다렸으면 적지 �
       await tx.query("SET LOCAL statement_timeout = '10s'");
       assert.equal(await h.cancel(message), 'unwritten');
     });
-    assert.deepEqual(h.logs, [1, 2].map(attempt => ({ attempt, step: 'write', error: 'error', code: '57014' })));
-    const told = [0, 0, [CANCEL_FAILED_TEXT.unwritten]];
-    assert.deepEqual(await h.left(message.id), told);
-    assert.equal(await h.cancel(message), 'unwritten');
-    assert.deepEqual(await h.left(message.id), told);
+    assert.deepEqual(h.logs, [{ result: 'unwritten', error: 'error', code: '57014' }]);
+    assert.deepEqual(await h.left(message.id), [0, 0, [CANCEL_FAILED_TEXT.unwritten]]);
     const again = h.say();
     assert.equal(await h.cancel(again), 'marked');
     assert.deepEqual(await h.left(again.id), [1, 1, []]);

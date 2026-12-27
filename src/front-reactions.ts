@@ -21,7 +21,7 @@ export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answ
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
 // 취소 말에 ✅를 달지 못할 때와 답이 이미 나간 부탁을 취소할 때 내는 글.
 export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
-// 취소를 적다가 실패했을 때 말 입구가 내는 글(front-intake.ts). unsure는 적혔는지 끝내 보지 못했다는 뜻이다.
+// 취소를 적다가 실패했을 때 말 입구가 내는 글(front-intake.ts). unsure는 COMMIT의 결과를 모르고 취소 행도 보이지 않는다는 뜻이다.
 export const CANCEL_FAILED_TEXT = Object.freeze({
   unwritten: '취소를 적지 못했어요. 잠시 뒤 다시 보내 주세요.',
   unsure: '취소가 됐는지 확인하지 못했어요. 잠시 뒤 다시 보내 주세요.',
@@ -185,13 +185,6 @@ export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: s
   return !answered;
 }
 
-// 취소를 적지 못했다는 글을 이미 넣은 말인가. 취소를 적는 트랜잭션이 적기 전에 본다: 다시 온 그 말을 적으면 글과 반응이 둘 다 보이고,
-// 그사이 새 부탁이 왔으면 그 부탁을 거둔다.
-export async function cancelFailureTold(tx: Pick<Database, 'query'>, message: string): Promise<boolean> {
-  return (await tx.query("SELECT 1 FROM outbox WHERE idempotency_key = $1 AND payload->>'content' = ANY($2::text[])",
-    [ACK_KEY + message, Object.values(CANCEL_FAILED_TEXT)])).rows.length > 0;
-}
-
 // 접수 글을 낼 자리인가. no: 관리자가 이 부탁의 답 글이나 거절 안내를 봤거나 부탁을 거뒀다. 그 뒤에 온 접수 글은 새 부탁을 받은 것처럼 읽힌다.
 // later: 거절 안내가 발송함에서 끝나지 않았다. 지금 접수 글을 내면 둘 다 나갈 수 있고, 안내를 본 것으로 치면 안내가 막혔을 때 아무것도 남지 않는다.
 // 막힌 안내(blocked)는 다시 나가지 않으므로 없는 것과 같다. 기다릴 만큼 기다린 안내는 바깥 글 ID로 가른다: 있으면 게시됐고 확정만 못 한 것이다.
@@ -225,6 +218,8 @@ export interface FrontReactionPorts {
   store: Pick<Store, 'enqueue' | 'discordPauseUntil' | 'recordRateLimit'>;
   // 첫 READY 뒤에만 있다. 함정: 답 발송·수신과 전송(discordHttpApi)을 나눠 써야 한다. 함께 쓰면 반응이 받은 401 하나로 답 발송과 수신까지 멈춘다.
   discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
+  // 링크가 입력·취소 표를 다시 읽게 한다. 기다리지 않는다.
+  kickInputs: () => void;
   now: () => number;
   log: Log;
 }
@@ -344,6 +339,8 @@ export class FrontReactions {
   async #cancelled(rest: Rest, key: string, row: CancelRow): Promise<boolean> {
     const lease = await this.#claim(key, row, row.step === 'ack' ? { maybe: true } : {});
     if (lease === null) return false;
+    // 접수대가 COMMIT의 응답을 잃었으면 링크는 이 취소가 있는 줄 모른다. 행이 보이면 함께 적힌 취소도 보이므로 첫 걸음에서 알린다.
+    if (row.step === 'ack' || row.step === 'text') this.ports.kickInputs();
     const held: Held<CancelRow> = { key, message: key.slice(CANCEL_KEY.length), row, lease };
     try {
       if (row.step === 'retract') {
