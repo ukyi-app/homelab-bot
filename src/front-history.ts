@@ -1,15 +1,16 @@
 // 새 입력에 붙일 "같은 대화의 앞말" 조각. 새로 뜬 감독 세션은 앞 대화를 모르므로 현관이 자료로 실어 준다.
 // 고르는 기준은 현관의 표(033·034)에 있는 메시지 ID뿐이다. 글의 내용이나 이름으로 고르지 않는다. 글은 보낼 때마다 Discord에서 새로 읽고
 // DB·기록에 남기지 않는다. 붙인 글은 입력 원문의 일부로만 보관소에 들어가고, 무엇을 붙였는지는 ID만 표(035)에 남는다.
-// 조각은 자료이고 명령·승인 권한이 없다. 어떤 실패도 관리자의 새 말을 막지 않는다.
+// 조각은 자료이고 명령·승인 권한이 없다. 어떤 실패도 관리자의 새 말을 막지 않는다. 관리자가 부탁한 다시 읽기(reread)만 실패를 갈래로 돌려준다.
 import { createHash } from 'node:crypto';
 import { DiscordRejected, RateLimited } from './contracts.js';
 import type { EventInput } from './contracts.js';
 import type { Database } from './database.js';
 import { DISCORD_PAGE_MAX } from './discord-protocol.js';
-import type { DiscordProtocol, PickedPage } from './discord-protocol.js';
+import type { DiscordProtocol, PickedMessage, PickedPage } from './discord-protocol.js';
 import type { ContextOrigin, ContextSource, ContextText } from './front-context.js';
-import { withdrawnSql } from './front-input-jobs.js';
+import { inputById, inputByMessage, withdrawnSql } from './front-input-jobs.js';
+import type { InputJob } from './front-input-jobs.js';
 import { splitQuotes, withoutMention } from './front-intake.js';
 import type { ReplyKinds } from './front-reactions.js';
 import type { Log } from './log.js';
@@ -34,6 +35,8 @@ export const HISTORY_LIMITS = Object.freeze({
   // 잊었거나 만료된 말을 건너뛰며 훑는 행 수의 상한.
   scanRows: 20,
 });
+// 다시 읽기(reread)는 관리자가 고른 말과 그 앞 pairs개까지다. 나이는 새 부탁이 아니라 고른 말에서 잰다. 나머지 한도는 앞말과 같다.
+const REREAD_MESSAGES = HISTORY_LIMITS.pairs + 1;
 // 감독의 하루 교체. 경계는 매일 04:00 Asia/Seoul(서머타임 없음)이고, 감독은 도는 턴을 기다린 뒤 다음 박자에 바꾸므로 실제 교체는 경계보다 늦다.
 // settleMs 안에 걸치면 앞 입력을 받은 세션이 이미 바뀌었는지 알 수 없다.
 export const SESSION_ROTATION = Object.freeze({ utcOffsetMs: 9 * HOUR_MS, hour: 4, settleMs: 10 * MINUTE_MS });
@@ -75,10 +78,24 @@ interface ReplyPage { messageId: string | null; state: string; marker: string; b
 interface Reply { outcome: string | null; pages: ReplyPage[] }
 interface AnswerLine { text: string; attached: boolean; secret: boolean }
 interface Pair { lines: string[]; origin: ContextOrigin | null; createdAt: number }
+// 관리자의 말 하나를 옮긴 줄. copied는 그 글이 줄에 들었는가다(인용뿐이거나 비밀로 보이면 들지 않는다).
+interface SpokenLine { line: string; copied: boolean; secret: boolean }
+// 다시 읽을 자리 하나. usable이 아니면 거뒀거나(취소, 잊기) 감독이 받지 않은 말이다.
+interface Place extends Said { usable: boolean }
+
+// 다시 읽기의 결과. 관리자에게 할 말은 front-reread.ts가 정한다.
+export type Reread =
+  // count는 옮긴 말의 수, cut은 한도 때문에 더 앞의 말이 빠졌는가, missing은 읽는 범위 안에서 빠진 말이 있는가다. 까닭은 가르지 않는다.
+  // 받은 때를 싣지 않는다: 다시 읽은 말은 새 입력이라 만료를 옛 말에 맞춰 당기지 않는다.
+  | { kind: 'read'; text: string; from: readonly ContextOrigin[]; count: number; cut: boolean; missing: boolean }
+  | { kind: 'empty' }
+  // 이 대화에 그 사람이 쓴 그런 말이 없다.
+  | { kind: 'none' }
+  | { kind: 'forbidden' | 'unavailable'; reason: string };
 
 // 앞말을 읽지 못한 까닭. 글·ID는 담지 않고 고정 낱말만 기록에 남긴다.
 class HistoryUnread extends Error {
-  constructor(readonly fields: Record<string, unknown>) { super('history_unread'); }
+  constructor(readonly fields: { reason: string; status?: number }) { super('history_unread'); }
 }
 
 const chars = (text: string) => Array.from(text).length;
@@ -94,6 +111,7 @@ const clock = (at: number) => new Date(at + SESSION_ROTATION.utcOffsetMs).toISOS
 const older = (a: string, b: string) => BigInt(a) < BigInt(b);
 // Discord ID(snowflake)에 든 게시 시각. 표에는 쪽을 나눈 때만 있고 나간 때는 없다.
 const postedAt = (id: string) => Number(BigInt(id) >> 22n) + 1_420_070_400_000;
+const conversationKey = (request: Pick<Request, 'actor' | 'scope'>) => `${request.scope.channel}:${request.actor}`;
 const isId = (value: string | null): value is string => value !== null && /^\d{1,20}$/.test(value);
 
 // at 이하에서 가장 늦은 교체 경계.
@@ -113,7 +131,7 @@ export class FrontHistory {
   }
 
   async #read(request: Request, signal: AbortSignal): Promise<ContextText | undefined> {
-    const key = `${request.scope.channel}:${request.actor}`;
+    const key = conversationKey(request);
     const owed = this.#owed.has(key);
     // 먼저 적어 둔다: 늦어서 버려진 읽기도 못 붙인 것이다.
     this.#owed.add(key);
@@ -133,6 +151,92 @@ export class FrontHistory {
         ...(error instanceof HistoryUnread ? error.fields : { reason: 'error', error: error instanceof Error ? error.name : 'unknown' }) });
       return { text: UNREAD };
     }
+  }
+
+  // 관리자가 답장으로 고른 글(repliedTo)부터 지난 말을 다시 읽는다. 관리자가 부탁했을 때만 부른다. 던지지 않는다.
+  // 앞말과 달리 나이와 이어짐을 보지 않고, 만료된 말도 읽는다. 그래서 원문이 남았는지(held)로는 잊은 말을 가를 수 없고 표의 거둠만 믿는다.
+  // 함정: 잊기를 끈 봇에서는 "잊어 줘"가 표에 남지 않아 이 가름이 비어 있다. 잊기를 켰을 때만 부른다.
+  async reread(request: Request, repliedTo: string): Promise<Reread> {
+    let result: Reread;
+    let status: number | undefined;
+    try { result = await this.#reread(request, repliedTo); }
+    catch (error) {
+      const fields = error instanceof HistoryUnread ? error.fields : { reason: error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'error' };
+      status = fields.status;
+      result = { kind: fields.reason === 'empty_page' || status === 403 ? 'forbidden' : 'unavailable', reason: fields.reason };
+    }
+    this.ports.log('front_reread', { result: result.kind, ...('reason' in result ? { reason: result.reason } : {}), ...(status === undefined ? {} : { status }),
+      ...(result.kind === 'read' ? { count: result.count, cut: result.cut, missing: result.missing } : {}) });
+    return result;
+  }
+
+  // 다시 읽은 말을 받은 세션은 최근 앞말을 모른다. 적어 두지 않으면 다음 말이 이어진 세션으로 보여 최근 앞말이 빠진다.
+  owe(request: Pick<Request, 'actor' | 'scope'>): void { this.#owed.add(conversationKey(request)); }
+
+  async #reread(request: Request, repliedTo: string): Promise<Reread> {
+    const picked = await fromTable(() => this.#picked(request, repliedTo));
+    if (!picked) return { kind: 'none' };
+    if (!isId(picked.messageId)) throw new HistoryUnread({ reason: 'message_id' });
+    const wanted = new Set((await this.#places(request, picked)).places.filter(place => place.usable).map(place => place.messageId));
+    if (!wanted.size) return { kind: 'empty' };
+    // 고른 글도 쪽에 들게 그 바로 다음 ID보다 앞을 읽는다. ID는 시각 차례라 그 글이 실제로 없어도 된다.
+    const page = await this.#page(request.scope.channel, String(BigInt(picked.messageId) + 1n), wanted);
+    // 읽는 사이에 잊었거나 취소했을 수 있어, 읽어 온 글은 지금의 기록으로 다시 가른다.
+    const now = await this.#places(request, picked);
+    let cut = now.cut;
+    const scan = discordScan(await this.ports.gate.current());
+    let pairs: Pair[] = [];
+    let missing = false;
+    for (const place of now.places) {
+      const message = place.usable ? page.messages.get(place.messageId) : undefined;
+      if (!message) {
+        if (place.usable && !reached(page, place.messageId)) cut = true;
+        else missing = true;
+        continue;
+      }
+      const spoken = this.#spoken(place, message, request, scan);
+      if (spoken) pairs.push({ lines: [spoken.line], origin: spoken.copied ? { inputJobId: place.jobId, withReply: false } : null, createdAt: place.createdAt });
+    }
+    if (!pairs.length) return { kind: 'empty' };
+    pairs.reverse();
+    const render = () => this.#render(pairs, cut || now.older, false);
+    while (chars(render()) > HISTORY_LIMITS.totalChars) { pairs = pairs.slice(1); cut = true; }
+    return { kind: 'read', text: render(), from: pairs.flatMap(pair => pair.origin ?? []), count: pairs.length, cut, missing };
+  }
+
+  // 답장한 글로 고른 말. 올리브의 답이면 그 답을 부른 말이다: 지우는 "잊어 줘"와 달리 읽기는 되돌릴 일이 없어 넘어가도 된다.
+  // 함정: 경보 진단의 입력도 actor_id가 관리자다. source로 가른다.
+  async #picked(request: Request, repliedTo: string): Promise<InputJob | undefined> {
+    const { db } = this.ports;
+    let input = await inputByMessage(db, repliedTo);
+    if (input === undefined) {
+      const answered = (await db.query<{ id: string }>('SELECT o.input_job_id AS id FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id WHERE p.external_id = $1 LIMIT 1', [repliedTo])).rows[0];
+      if (answered) input = await inputById(db, answered.id);
+    }
+    if (input === null) throw new Error('front_input_jobs_malformed');
+    return input?.source === 'admin' && input.channelId === request.scope.channel && input.actorId === request.actor ? input : undefined;
+  }
+
+  // 고른 말부터 거슬러 읽을 자리, 최근 것부터. 거둔 말도 자리를 차지한다: 그 앞의 말로 채우면 고른 말의 앞 pairs개라는 범위를 넘는다.
+  // older는 나이 때문에, cut은 수 때문에 더 앞의 말을 뺐다는 뜻이다.
+  async #places(request: Request, picked: InputJob): Promise<{ places: Place[]; older: boolean; cut: boolean }> {
+    // 행보다 먼저 묻는다. 잊는 중이거나 삭제 원장을 다시 적용하기 전이면 표에 아직 없는 잊은 말이 있다.
+    if (!this.ports.raw(request.scope.channel)) throw new HistoryUnread({ reason: 'store_not_ready' });
+    // 받은 차례가 아니라 글의 차례로 고른다. 늦게 되살린 이벤트의 말은 나중에 받았어도 앞말이다. ID는 숫자뿐이라 길이와 글자로 견주면 수의 차례다.
+    const rows = (await fromTable(() => this.ports.db.query<{ job_id: string; message_id: string; created_at: string; usable: boolean }>(
+      'SELECT job_id, message_id, created_at::text AS created_at,'
+      + ` (outcome IS NOT DISTINCT FROM 'queued' AND NOT ${withdrawnSql('i.job_id')}) AS usable`
+      + " FROM front_input_jobs i WHERE channel_id = $1 AND actor_id = $2 AND source = 'admin' AND message_id ~ '^[0-9]{1,20}$'"
+      + ' AND (length(message_id), message_id COLLATE "C") <= (length($3::text), $3::text)'
+      + ' ORDER BY length(message_id) DESC, message_id COLLATE "C" DESC LIMIT $4', [request.scope.channel, request.actor, picked.messageId, REREAD_MESSAGES + 1]))).rows;
+    const places: Place[] = [];
+    for (const row of rows) {
+      const createdAt = Number(row.created_at);
+      if (picked.createdAt - createdAt >= HISTORY_LIMITS.maxAgeMs) return { places, older: true, cut: false };
+      if (places.length === REREAD_MESSAGES) return { places, older: false, cut: true };
+      places.push({ jobId: row.job_id, messageId: row.message_id, createdAt, usable: row.usable });
+    }
+    return { places, older: false, cut: false };
   }
 
   // 앞 입력을 받은 세션이 지금도 이어지고 있다고 볼 수 있는가. 하나라도 모르면 아니다(앞말을 붙인다).
@@ -172,7 +276,7 @@ export class FrontHistory {
     const wanted = new Set(said.map(row => row.messageId));
     for (const page of [...replies?.values() ?? []].flat().flatMap(reply => reply.pages)) if (page.messageId) wanted.add(page.messageId);
     signal.throwIfAborted();
-    const page = await this.#page(request, wanted);
+    const page = await this.#page(request.scope.channel, request.id, wanted);
     // 이미 버려진 읽기가 "붙였다"고 기록하지 않게 한다.
     signal.throwIfAborted();
     const scan = discordScan(await this.ports.gate.current());
@@ -186,22 +290,19 @@ export class FrontHistory {
         if (!reached(page, row.messageId)) cutOld = true;
         continue;
       }
-      if (!message.person || message.authorId !== request.actor) continue;
-      const { request: text, quoted } = splitQuotes(withoutMention(message.content, request.botUser));
-      const head = `관리자 ${clock(row.createdAt)}: `;
-      if (scan([message.content, text])) {
+      const spoken = this.#spoken(row, message, request, scan);
+      if (!spoken) continue;
+      if (spoken.secret) {
         secrets++;
-        pairs.push({ lines: [head + HISTORY_TEXT.secret], origin: null, createdAt: row.createdAt });
+        pairs.push({ lines: [spoken.line], origin: null, createdAt: row.createdAt });
         continue;
       }
-      // 첨부만 있던 말은 붙일 글이 없다.
-      if (!text && !quoted.length) continue;
       const answers = replies ? this.#answers(replies.get(row.jobId) ?? [], page, scan) : [];
       secrets += answers.filter(answer => answer.secret).length;
       const withReply = answers.some(answer => answer.attached);
       // 인용만 있던 말은 옮긴 글이 없으므로, 답도 옮기지 않았으면 출처가 아니다.
-      pairs.push({ lines: [head + [...(text ? [shown(text)] : []), ...(quoted.length ? [HISTORY_TEXT.quotes] : [])].join(' '), ...answers.map(answer => answer.text)],
-        origin: text || withReply ? { inputJobId: row.jobId, withReply } : null, createdAt: row.createdAt });
+      pairs.push({ lines: [spoken.line, ...answers.map(answer => answer.text)],
+        origin: spoken.copied || withReply ? { inputJobId: row.jobId, withReply } : null, createdAt: row.createdAt });
     }
     pairs.reverse();
     while (pairs.length && chars(this.#render(pairs, cutOld)) > HISTORY_LIMITS.totalChars) { pairs = pairs.slice(1); cutOld = true; }
@@ -213,8 +314,18 @@ export class FrontHistory {
       ...(attached.length ? { receivedAt: Math.min(...attached.map(pair => pair.createdAt)) } : {}) };
   }
 
-  #render(pairs: readonly Pair[], dropped: boolean): string {
-    return [HISTORY_TEXT.head, ...(this.ports.replies ? [] : [HISTORY_TEXT.noReplies]), ...(dropped ? [HISTORY_TEXT.older] : []),
+  // 관리자의 말 하나를 옮긴다. 옮길 것이 없으면 undefined다: 그 사람이 직접 쓴 글이 아니거나, 첨부만 있던 말이다.
+  #spoken(row: Said, message: PickedMessage, request: Request, scan: ReturnType<typeof discordScan>): SpokenLine | undefined {
+    if (!message.person || message.authorId !== request.actor) return undefined;
+    const { request: text, quoted } = splitQuotes(withoutMention(message.content, request.botUser));
+    const head = `관리자 ${clock(row.createdAt)}: `;
+    if (scan([message.content, text])) return { line: head + HISTORY_TEXT.secret, copied: false, secret: true };
+    if (!text && !quoted.length) return undefined;
+    return { line: head + [...(text ? [shown(text)] : []), ...(quoted.length ? [HISTORY_TEXT.quotes] : [])].join(' '), copied: text !== '', secret: false };
+  }
+
+  #render(pairs: readonly Pair[], dropped: boolean, replies = this.ports.replies): string {
+    return [HISTORY_TEXT.head, ...(replies ? [] : [HISTORY_TEXT.noReplies]), ...(dropped ? [HISTORY_TEXT.older] : []),
       ...pairs.flatMap(pair => pair.lines)].join('\n');
   }
 
@@ -304,10 +415,10 @@ export class FrontHistory {
     return { text: head + shown(whole) + (sent.length < reply.pages.length ? HISTORY_TEXT.partial : ''), attached: true, secret: false };
   }
 
-  async #page(request: Request, wanted: ReadonlySet<string>): Promise<PickedPage> {
+  async #page(channel: string, before: string, wanted: ReadonlySet<string>): Promise<PickedPage> {
     if (await this.ports.limits.discordPauseUntil() > this.ports.now()) throw new HistoryUnread({ reason: 'rate_limited' });
     let page: PickedPage;
-    try { page = await this.ports.reader.pickMessages(request.scope.channel, request.id, wanted); }
+    try { page = await this.ports.reader.pickMessages(channel, before, wanted); }
     catch (error) {
       if (error instanceof DiscordRejected) throw new HistoryUnread({ reason: 'rejected', status: error.status });
       if (error instanceof RateLimited) {
@@ -323,6 +434,10 @@ export class FrontHistory {
   }
 }
 
+// 표를 읽지 못한 것을 Discord의 실패와 가른다.
+async function fromTable<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); } catch { throw new HistoryUnread({ reason: 'table' }); }
+}
 // 쪽이 그 글의 자리까지 거슬러 닿았는가. 쪽이 다 차지 않았으면 대화의 처음까지 읽은 것이다.
 function reached(page: PickedPage, messageId: string): boolean {
   return page.count < DISCORD_PAGE_MAX || (isId(page.oldest) && older(page.oldest, messageId));
