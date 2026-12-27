@@ -151,8 +151,10 @@ export function workerServer(worker: VersionedWorker, ready?: () => Promise<bool
       const result = req.url === '/v1/execute'
         ? await worker.execute(validated as WorkerRequest, auth.slice(11), new AbortController().signal)
         : await worker.cancel(validated, auth.slice(11));
+      // 직렬화가 던지면 catch가 500을 쓴다. 헤더를 먼저 보내면 그 500이 다시 던져 프로세스가 끝난다.
+      const text = JSON.stringify(result);
       closing();
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+      res.writeHead(200, { 'content-type': 'application/json' }).end(text);
     } catch (error) {
       closing();
       const rejected = !started || error instanceof WorkerRejected;

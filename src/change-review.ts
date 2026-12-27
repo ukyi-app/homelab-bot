@@ -655,8 +655,10 @@ export function changeReviewRoutes(worker: Pick<ChangeReviewWorker, 'review' | '
   const route: WorkerRoute = async (req, res) => {
     if (req.method !== 'POST') { res.writeHead(404).end(); return; }
     const send = (status: number, payload: unknown) => {
+      // 직렬화가 던지면 catch가 500을 쓴다. 헤더를 먼저 보내면 그 500이 다시 던져 프로세스가 끝난다.
+      const text = JSON.stringify(payload);
       if (accepting && !accepting()) res.shouldKeepAlive = false;
-      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(payload));
+      res.writeHead(status, { 'content-type': 'application/json' }).end(text);
     };
     const reject = (status: number) => send(status, { status: 'rejected', started: false });
     const auth = req.headers.authorization;
