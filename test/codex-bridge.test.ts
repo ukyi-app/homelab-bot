@@ -765,6 +765,32 @@ test('SEC-02 작업 시작 뒤 생긴 같은 UID 프로세스의 환경을 못 �
   assert.equal(run.result.kind === 'unknown' && run.result.reason, 'stop_unverifiable');
   process.kill(run.pid, 'SIGKILL');
 });
+test('SEC-02 소멸 확인: 환경을 못 읽은 프로세스는 다시 훑어, 사라졌으면 0·이 작업 것이면 1·계속 못 읽으면 확인 불가', async () => {
+  const job = randomUUID();
+  const uid = `Uid:\t${process.getuid!()}\n`;
+  const cases: [string, (dir: string) => Promise<void>, number | null][] = [
+    ['사라짐', dir => rm(dir, { recursive: true }), 0],
+    ['작업 표식이 보임', dir => writeFile(join(dir, 'environ'), `${TASK_MARKER}=${job}\0`), 1],
+    ['계속 못 읽음', async () => {}, null],
+  ];
+  for (const [name, change, expected] of cases) {
+    const proc = resolve(await mkdtemp('.local/proc-'));
+    try {
+      const dir = join(proc, '4194305');
+      await mkdir(dir);
+      await writeFile(join(dir, 'stat'), `4194305 (x) R 1 4194305 ${'0 '.repeat(16)}100`);
+      // launcher는 environ을 못 읽은 뒤에만 status로 UID를 본다. status를 FIFO로 두면 쓰기 쪽이 열린 때가 첫 훑기가 그 자리에 온 때다.
+      await new Promise<void>((done, fail) => execFile('mkfifo', [join(dir, 'status')], error => error ? fail(error) : done()));
+      const checked = new ProcessGroupLauncher(['/bin/false'], { proc }).survivors(job);
+      const first = await open(join(dir, 'status'), 'w');
+      await writeFile(join(proc, 'status'), uid);
+      await rename(join(proc, 'status'), join(dir, 'status'));
+      await change(dir);
+      await first.writeFile(uid); await first.close();
+      assert.equal(await checked, expected, name);
+    } finally { await rm(proc, { recursive: true, force: true }); }
+  }
+});
 // 옛 Codex 경로(ProcessGroupLauncher 기본값)의 한계만 기록한다. 비신뢰 코드가 도는 작업 레인은 이 방식을 쓰지 않고,
 // 같은 자식이 끝나는 회귀는 test/task-process-containment.test.ts의 envclear 사례다.
 test('SEC-02 한계 기록(옛 Codex 경로): 환경을 지우고 새 세션으로 빠져나간 자식은 그룹·표식으로 못 찾는다', async () => {
