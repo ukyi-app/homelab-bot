@@ -37,6 +37,9 @@ export const HISTORY_LIMITS = Object.freeze({
 });
 // 다시 읽기(reread)는 관리자가 고른 말과 그 앞 pairs개까지다. 나이는 새 부탁이 아니라 고른 말에서 잰다. 나머지 한도는 앞말과 같다.
 const REREAD_MESSAGES = HISTORY_LIMITS.pairs + 1;
+// 다시 읽기 한 번을 기다리는 상한. 표 조회와 Discord 조회를 모두 합친다. 이 동안 모든 채널의 뒤 이벤트가 기다린다.
+// Discord 조회는 1초에서 스스로 끊기므로 나머지 1초가 표 조회의 몫이다. 표가 그보다 늦으면 다시 해 달라고 답하는 편이 다른 채널의 말을 더 막는 것보다 낫다.
+export const REREAD_WAIT_MS = 2_000;
 // 감독의 하루 교체. 경계는 매일 04:00 Asia/Seoul(서머타임 없음)이고, 감독은 도는 턴을 기다린 뒤 다음 박자에 바꾸므로 실제 교체는 경계보다 늦다.
 // settleMs 안에 걸치면 앞 입력을 받은 세션이 이미 바뀌었는지 알 수 없다.
 export const SESSION_ROTATION = Object.freeze({ utcOffsetMs: 9 * HOUR_MS, hour: 4, settleMs: 10 * MINUTE_MS });
@@ -138,12 +141,14 @@ export class FrontHistory {
     const settled = () => { this.#owed.delete(key); };
     try {
       if (!owed && await this.#continues(request)) {
+        // 버려진 읽기는 적어 둔 것을 지우지 못한다. 그 말에는 앞말이 붙지 않았고, 그사이 owe가 적은 것일 수도 있다.
+        signal.throwIfAborted();
         settled();
         this.ports.log('front_history', { result: 'continued' });
         return undefined;
       }
       const text = await this.#collect(request, signal);
-      if (!text) { settled(); return undefined; }
+      if (!text) { signal.throwIfAborted(); settled(); return undefined; }
       return { ...text, onStored: settled };
     } catch (error) {
       if (signal.aborted) throw error;
@@ -153,18 +158,22 @@ export class FrontHistory {
     }
   }
 
-  // 관리자가 답장으로 고른 글(repliedTo)부터 지난 말을 다시 읽는다. 관리자가 부탁했을 때만 부른다. 던지지 않는다.
+  // 관리자가 답장으로 고른 글(repliedTo)부터 지난 말을 다시 읽는다. 관리자가 부탁했을 때만 부른다. 던지지 않고, REREAD_WAIT_MS 안에 답한다.
   // 앞말과 달리 나이와 이어짐을 보지 않고, 만료된 말도 읽는다. 그래서 원문이 남았는지(held)로는 잊은 말을 가를 수 없고 표의 거둠만 믿는다.
   // 함정: 잊기를 끈 봇에서는 "잊어 줘"가 표에 남지 않아 이 가름이 비어 있다. 잊기를 켰을 때만 부른다.
   async reread(request: Request, repliedTo: string): Promise<Reread> {
     let result: Reread;
     let status: number | undefined;
-    try { result = await this.#reread(request, repliedTo); }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cutoff = new AbortController();
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => { cutoff.abort(); reject(new HistoryUnread({ reason: 'deadline' })); }, REREAD_WAIT_MS); });
+    // 상한 뒤에 온 결과나 실패는 버린다. race가 이미 받은 약속이라 처리되지 않은 거절이 되지 않는다.
+    try { result = await Promise.race([this.#reread(request, repliedTo, cutoff.signal), late]); }
     catch (error) {
       const fields = error instanceof HistoryUnread ? error.fields : { reason: error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'error' };
       status = fields.status;
       result = { kind: fields.reason === 'empty_page' || status === 403 ? 'forbidden' : 'unavailable', reason: fields.reason };
-    }
+    } finally { clearTimeout(timer); }
     this.ports.log('front_reread', { result: result.kind, ...('reason' in result ? { reason: result.reason } : {}), ...(status === undefined ? {} : { status }),
       ...(result.kind === 'read' ? { count: result.count, cut: result.cut, missing: result.missing } : {}) });
     return result;
@@ -173,12 +182,13 @@ export class FrontHistory {
   // 다시 읽은 말을 받은 세션은 최근 앞말을 모른다. 적어 두지 않으면 다음 말이 이어진 세션으로 보여 최근 앞말이 빠진다.
   owe(request: Pick<Request, 'actor' | 'scope'>): void { this.#owed.add(conversationKey(request)); }
 
-  async #reread(request: Request, repliedTo: string): Promise<Reread> {
+  async #reread(request: Request, repliedTo: string, signal: AbortSignal): Promise<Reread> {
     const picked = await fromTable(() => this.#picked(request, repliedTo));
     if (!picked) return { kind: 'none' };
     if (!isId(picked.messageId)) throw new HistoryUnread({ reason: 'message_id' });
     const wanted = new Set((await this.#places(request, picked)).places.filter(place => place.usable).map(place => place.messageId));
     if (!wanted.size) return { kind: 'empty' };
+    signal.throwIfAborted();
     // 고른 글도 쪽에 들게 그 바로 다음 ID보다 앞을 읽는다. ID는 시각 차례라 그 글이 실제로 없어도 된다.
     const page = await this.#page(request.scope.channel, String(BigInt(picked.messageId) + 1n), wanted);
     // 읽는 사이에 잊었거나 취소했을 수 있어, 읽어 온 글은 지금의 기록으로 다시 가른다.

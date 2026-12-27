@@ -16,8 +16,10 @@ export const REREAD_TEXT = Object.freeze({
   forbidden: '이 채널의 지난 글을 읽지 못했어요. Discord에서 제게 "메시지 기록 보기" 권한이 있는지 봐 주세요.',
   unavailable: '지금은 지난 글을 읽지 못했어요. 잠시 뒤 다시 말해 주세요.',
   missing: `${OMITTED} 빼고 읽었어요.`,
+  // 접수는 됐는데 읽은 글이 그 입력에 들지 못했다.
+  lost: '읽은 지난 글을 올리브에 넘기지 못해서, 이 부탁은 지난 글 없이 처리돼요. 잠시 뒤 다시 말해 주세요.',
 });
-// 관리자에게 낼 글 하나. 다 읽었으면 없다. read가 아니면 이 글로 끝내고, read면 읽은 것을 넘긴 뒤 덧붙인다.
+// 관리자에게 낼 글 하나. 다 읽었으면 없다. read가 아니면 이 글로 끝내고, read면 읽은 것을 넘기기 전에 따로 낸다. 그래서 "읽었다"까지만 말한다.
 export function rereadNotice(result: Reread): string | undefined {
   if (result.kind === 'none') return REREAD_TEXT.empty;
   if (result.kind !== 'read') return REREAD_TEXT[result.kind];
