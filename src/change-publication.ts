@@ -218,10 +218,8 @@ export function publicScan(policy: ScanPolicy & { metadata: boolean }): PublicSc
   return (texts, parts) => {
     // 칸 사이에 쪼개 실은 값을 잇는다: 칸 이름을 뺀 값 전체와, 같은 칸 이름의 값끼리(리뷰 본문 + 댓글 본문들, 경로들).
     // base64로 감싼 토큰·전각 숫자 같은 바꾼 꼴은 탐지기 한계라 잡지 못한다(출처 label 차단이 우선이다).
-    const lists = parts ? [parts.values, ...parts.fields] : [texts];
-    const joined = lists.map(list => list.join(''));
-    // 비밀은 칸을 그냥 붙인 글과 줄바꿈으로 이은 글에서 모두 찾는다. 경계가 두 글에서 다르다.
-    if (texts.some(hasSecret) || joined.some(hasSecret) || lists.some(list => hasSecret(list.join('\n')))) return 'secret_detected';
+    const joined = parts ? [parts.values.join(''), ...parts.fields.map(field => field.join(''))] : [texts.join('')];
+    if (texts.some(hasSecret) || joined.some(hasSecret)) return 'secret_detected';
     if (texts.some(text => hasMarker(text, markers)) || joined.some(text => hasMarker(text, markers))) return 'internal_marker';
     if (policy.metadata && texts.map(stripInvisible).some(text => METADATA_PATTERNS.some(pattern => pattern.test(text)))) return 'metadata_sensitive';
     return null;
@@ -291,60 +289,13 @@ export class PublicReceipts {
 }
 
 // 탐지기는 완전성 증거가 아니다. 출처 label 차단이 우선이고 이 검사는 추가 방어다.
-// 아래 목록들이나 scanPublicText의 판정을 바꾸면 olive의 사본과 표본도 함께 바꾼다(test/fixtures/olive-public-check/SOURCE.md).
-// 기본 꼴. 원문과, 문자열 연결로 쪼갠 조각을 이은 글(joinPieces)에서 낱말 경계로 찾는다.
-const PLAIN_SECRETS = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20}/, /\bsk-[A-Za-z0-9_-]{20}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  // 호스트 이름을 끝에서 거꾸로 본다. 앞에서부터 읽으면 하이픈이 많은 긴 글에서 시간이 길이의 제곱으로 는다.
-  /\.ts\.net\b(?<=\b[a-z0-9-]+\.ts\.net)/i, /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
-// 글 꾸밈이나 줄바꿈으로 쪼갠 꼴. tidyJoints를 지난 글에서 찾고, 경계는 영문자와 숫자만 낱말로 친다.
-// 가로 공백과 쉼표는 잇지 않는다. 이으면 명령의 옵션이나 언어 코드 목록 같은 평범한 글이 한 값으로 읽힌다.
-const START = '(?<![A-Za-z0-9])';
-const END = '(?![A-Za-z0-9])';
-// 값의 글자 사이에 낄 수 있는 것(\x60은 백틱). 점·콜론은 호스트·IP의 글자라 넣지 않는다.
-const DECORATION = String.raw`"'\x60\\*~\[\]`;
-const INLINE = `[${DECORATION}]*`;
-const WRAPPED = `[${DECORATION}\n]*`;
-// 머리글과 칸 이름을 보는 꼴에는 글 꾸밈만 낀다. 따옴표와 줄바꿈까지 이으면 이름만 적은 평범한 글이 막힌다.
-const MARKUP = String.raw`_*~\x60\\\[\]`;
-const spread = (atoms: Iterable<string>, gap = WRAPPED): string => [...atoms].join(gap);
-const marked = (atoms: string): string => spread(atoms, `[${MARKUP}]*`);
-// 토큰 하나를 두 꼴로 찾는다. 첫 줄에 값이 여덟 글자 이상 이어지면 꾸밈이나 줄바꿈이 껴도 막는다.
-// 이름_ 뒤에 붙었거나 첫 줄의 값이 그보다 짧으면 숫자가 있을 때만 막는다. 파일·변수 이름과 줄마다 하나씩 적은 목록이 같은 모양이다.
-const token = (prefix: (gap: string) => string, atom: string): RegExp[] => {
-  const value = `(?:${atom}${WRAPPED}){19}${atom}`;
-  const long = `(?=(?:${atom}${INLINE}){8})`;
-  const digit = `(?=[A-Za-z0-9])(?=[A-Za-z_${DECORATION}\n-]{0,40}\\d)`;
-  return [new RegExp(`(?=[gs])(?<![A-Za-z0-9]_*)${prefix(INLINE)}${INLINE}${long}${value}`), new RegExp(`${START}${prefix(WRAPPED)}${WRAPPED}${digit}${value}`)];
-};
-const OCTET = `\\d(?:${WRAPPED}\\d){0,2}`;
-const SHARED = [['6', '[4-9]'], ['[7-9]', '\\d'], ['1', '[01]', '\\d'], ['1', '2', '[0-7]']].map(atoms => spread(atoms)).join('|');
-const DECORATED_SECRETS = [
-  ...token(gap => spread([`(?:${spread(['g', 'h', '[pousr]'], gap)}|${spread('github_pat', gap)})`, '_'], gap), '[A-Za-z0-9_]'),
-  ...token(gap => spread('sk-', gap), '[A-Za-z0-9_-]'),
-  new RegExp(spread(['[a-z0-9-]', '\\.', 't', 's', '\\.', 'n', 'e', 't']) + END, 'i'),
-  new RegExp(START + spread(['1', '0', '0', '\\.', `(?:${SHARED})`, '\\.', OCTET, '\\.', OCTET]) + END),
-  new RegExp(`${marked('-----BEGIN')}[${MARKUP}]* [A-Z ${MARKUP}]*${marked('PRIVATE KEY-----')}`),
-  // 앞에 다른 이름이 붙은 칸(has_refresh_token)은 이 칸이 아니다.
-  new RegExp(`r(?<![A-Za-z0-9]_*r)[${MARKUP}]*${marked('efresh_token')}[${MARKUP}]*["']\\s*:`),
-];
+// 아래 두 목록이나 scanPublicText의 판정을 바꾸면 olive의 사본과 표본도 함께 바꾼다(test/fixtures/olive-public-check/SOURCE.md).
+const SECRET_PATTERNS = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\b[a-z0-9-]+\.ts\.net\b/i,
+  /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
 // 공개 metadata·경로·브랜치에만 쓴다. 코드 안의 숫자·사설 IP까지 막으면 평범한 변경이 막힌다.
 const METADATA_PATTERNS = [/(?<![0-9a-f])\d{17,20}(?![0-9a-f])/, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/, /(?:^|[^A-Za-z0-9_])\/(?:home|Users|root)\//,
   /\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, /\b192\.168\.\d{1,3}\.\d{1,3}\b/, /\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b/];
 const stripInvisible = (text: string) => text.replace(/\p{Cf}/gu, '');
-// GitHub이 글로 푸는 HTML 문자 참조. 이름은 값에 쓰이거나 값 사이에 낄 수 있는 글자만 둔다.
-const REFERENCES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", lowbar: '_', UnderBar: '_', period: '.', colon: ':', comma: ',', plus: '+', ast: '*', midast: '*', grave: '`',
-  DiacriticalGrave: '`', bsol: '\\', lsqb: '[', lbrack: '[', rsqb: ']', rbrack: ']', nbsp: ' ', Tab: '\t', NewLine: '\n', shy: '', zwj: '', zwnj: '', ZeroWidthSpace: '', NoBreak: '' };
-const readReferences = (text: string) => text.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]{2,16}));/g, (whole, decimal?: string, hex?: string, name?: string) => {
-  if (name !== undefined) return Object.hasOwn(REFERENCES, name) ? REFERENCES[name]! : whole;
-  const point = decimal !== undefined ? Number(decimal) : Number.parseInt(hex!, 16);
-  return point <= 0x10ffff ? String.fromCodePoint(point) : whole;
-});
-// 비밀과 표식을 찾을 글의 모양들: 원문, 문자 참조를 푼 글, 링크의 주소를 접어 앞뒤가 이어진 글. 셋을 모두 본다.
-function readings(text: string): string[] {
-  const visible = stripInvisible(text);
-  const read = stripInvisible(readReferences(visible));
-  return [...new Set([visible, read, read.replace(/\]\([^()\n]*\)/g, ']')])];
-}
 // after에서 메타데이터 꼴에 맞는 조각 가운데 before(보이지 않는 글자를 뺀 원문)에 그대로 없는 것이 있는가.
 // 같은 글을 다른 꼴로 바꿔 실을 때(이스케이프를 푸는 재직렬화) 바꾸면서 생긴 꼴만 가려내는 데 쓴다.
 export function newMetadata(before: string, after: string): boolean {
@@ -352,6 +303,8 @@ export function newMetadata(before: string, after: string): boolean {
   return METADATA_PATTERNS.some(pattern => [...stripInvisible(after).matchAll(new RegExp(pattern.source, `${pattern.flags}g`))]
     .some(match => !visible.includes(match[0])));
 }
+// 문자열 연결로 쪼갠 토큰을 잇는다. 점·콜론은 남겨 호스트·IP 형태를 유지한다.
+const joinPieces = (text: string) => text.replace(/["'`+,\s\\]+/g, '');
 const alnumOnly = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
 function markerEncodings(marker: string): string[] {
   const bytes = Buffer.from(marker);
@@ -360,18 +313,12 @@ function markerEncodings(marker: string): string[] {
 function decodeUrlEncoding(text: string): string {
   return text.replace(/%[0-9a-f]{2}/gi, match => String.fromCharCode(Number.parseInt(match.slice(1), 16)));
 }
-// 문자열 연결로 쪼갠 토큰을 잇는다. 점·콜론은 남겨 호스트·IP 형태를 유지한다.
-const joinPieces = (text: string) => text.replace(/["'`+,\s\\]+/g, '');
-// 문자열 연결은 따옴표 하나로(머리글의 꾸밈에는 따옴표가 없어 이름만 적은 글을 잇지 않는다), 줄 끝과 들여쓰기는 줄바꿈 하나로 줄인다. 앞뒤 글자의 경계가 남아 꾸민 꼴이 이 글에서 시작점을 찾는다.
-const tidyJoints = (text: string) => text.replace(/["'`]\s*\+\s*["'`]/g, '"').split('\n').map(line => line.trim()).join('\n');
 function hasSecret(text: string): boolean {
-  return readings(text).some(reading => {
-    const joined = joinPieces(reading), tidy = tidyJoints(reading);
-    return PLAIN_SECRETS.some(pattern => pattern.test(reading) || pattern.test(joined)) || DECORATED_SECRETS.some(pattern => pattern.test(tidy));
-  });
+  const visible = stripInvisible(text);
+  return SECRET_PATTERNS.some(pattern => pattern.test(visible) || pattern.test(joinPieces(visible)));
 }
-const hasMarker = (text: string, markers: readonly string[]): boolean => markers.length > 0 && readings(text).some(reading => readingHasMarker(reading, markers));
-function readingHasMarker(visible: string, markers: readonly string[]): boolean {
+function hasMarker(text: string, markers: readonly string[]): boolean {
+  const visible = stripInvisible(text);
   const lowered = visible.toLowerCase();
   const decoded = decodeUrlEncoding(visible).toLowerCase();
   const squashed = alnumOnly(visible);

@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { publicReceiptScan, publicScan, renderPublication, scanPublicPayload } from '../src/change-publication.js';
+import { publicReceiptScan, renderPublication, scanPublicPayload } from '../src/change-publication.js';
 import type { PublicPayload } from '../src/change-publication.js';
 import { ChangePrivateInputs } from '../src/change-store.js';
 import { REPO, publishEnv } from './change-github-fake.js';
 import type { PublishEnv } from './change-github-fake.js';
 import { CONVERSATION, OWNER, fixtureBrief, fixtureBundle, fixtureMetadata, ok } from './change-store-fixture.js';
 import { localDatabase } from './helpers.js';
-import { discordScan } from '../src/public-check.js';
+import { discordScan, freeTextRisk } from '../src/public-check.js';
+import { reviewPublicScan } from '../src/review.js';
+import type { ReviewPolicy } from '../src/review.js';
 
 // DATA-01. canary는 모두 합성이다. 진짜 토큰·호스트·ID를 쓰지 않는다.
 const MARKER = 'fixture-private-canary-7f3a';
@@ -35,6 +37,9 @@ const withoutReceipt = (result: ReturnType<typeof scanPublicPayload>, file = 'ex
   return rest;
 };
 const inBody = (body: string) => ({ publication: { ...fixtureMetadata(), body } });
+// 값의 앞머리와 닮은 이름 뒤에 옵션, 목록, 다른 이름이 오는 운영 답의 흔한 글.
+const ORDINARY = ['id_ed25519_sk-github\nid_ed25519_sk-github.pub', 'ru-RU\nsk-SK\nsl-SI\nsv-SE\nth-TH\ntr-TR\nuk-UA\n\n7개 모두 지원합니다.', 'ssh -i ~/.ssh/id_ed25519_sk -o StrictHostKeyChecking=yes example.org',
+  '~/.ssh/id_ed25519_sk\n--------------------\n2026-12-27', '["ru-RU","sk-SK","sl-SI","sv-SE","th-TH","tr-TR","uk-UA"]', 'numpy\nsk-learn\nscikit-learn-intelex', 'env: vault_github_pat_for_homelab_bot_repository', '[문서](docs/a.md) 를 *본다*'];
 
 test('T19 B3 DATA-01: 깨끗한 공개 payload는 지난다', () => {
   assert.deepEqual(withoutReceipt(scanPublicPayload(payload(), POLICY)), { ok: true });
@@ -72,40 +77,34 @@ test('T19 B3 DATA-01: 분할·인코딩한 값도 막는다', () => {
   blocked(inBody(`fixture${String.fromCodePoint(0x200b)}-private-canary-7f3a`), 'internal_marker');
 });
 
-test('공개 전 검사: 변경 게시와 카드와 리뷰가 같은 기준으로 막고, 낱말 경계와 이어 붙이기만 보던 기준이 막는 글은 모두 막는다', () => {
-  // 판정의 하한으로 굳혀 둔 기준. 운영 규칙과 함께 고치지 않는다.
+test('운영 글의 공개 전 검사: 변경 게시, 카드, 현관 답, 옛 자동 리뷰는 고정한 기준이 막는 글만 막는다', () => {
+  // 운영 규칙과 함께 고치지 않는 사본. 현관 답은 오탐 하나로 답 전체를 잃으므로, 덜 막는 변경뿐 아니라 더 막는 변경도 여기서 드러나야 한다.
   const floor = [/\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\b[a-z0-9-]+\.ts\.net\b/i,
     /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, /\brefresh_token\\?["']\s*:/];
-  const below = (text: string) => [text, text.replace(/["'`+,\s\\]+/g, '')].some(shape => floor.some(pattern => pattern.test(shape)));
+  const expected = (...texts: string[]) => [...texts, texts.join('')].flatMap(text => [text, text.replace(/["'`+,\s\\]+/g, '')]).some(shape => floor.some(pattern => pattern.test(shape))) ? 'secret_detected' : null;
+  const review = reviewPublicScan({ internalMarkers: [] as string[] } as ReviewPolicy, []);
   const scans: [string, (text: string) => string | null][] = [
     ['변경 게시의 본문', text => { const result = scanPublicPayload(payload(inBody(text)), POLICY); return result.ok ? null : result.reason; }],
     ['변경 게시의 파일', text => { const result = scanPublicPayload(payload(inFile(text)), POLICY); return result.ok ? null : result.reason; }],
     ['카드', text => discordScan({})([text])],
-    ['리뷰', text => publicScan({ internalMarkers: [], metadata: false })([text], { values: [text], fields: [[text]] })],
+    ['현관 답', text => freeTextRisk(text, {})],
+    ['옛 자동 리뷰', text => review([text], { values: [text], fields: [[text]] })],
   ];
+  const seen = { secret_detected: 0, passed: 0 };
+  const check = (text: string) => {
+    seen[expected(text) ?? 'passed']++;
+    for (const [name, scan] of scans) assert.equal(scan(text), expected(text), `${name}: ${JSON.stringify(text.replaceAll(TOKEN, 'TOKEN'))}`);
+  };
   const values = [TOKEN, `github_pat_${'x1'.repeat(15)}`, `sk-${'y2'.repeat(15)}`, ['fixture-node', 'fixture-tail', 'ts', 'net'].join('.'), [100, 72, 13, 24].join('.')];
-  let held = 0;
-  for (const value of values) for (const at of [2, 3, 5, 8, value.length - 1]) for (const [open, close] of [['', ''], ['_', '_'], ['__', '__'], ['*', '*'], ['~~', '~~'], ['`', '`'], ['" + "', ''], ['\n', ''], ['[', '](//x)'], ['&#42;', '&ast;']] as const) {
-    for (const before of ['', '값 ', 'key ', '_', 'x_', '(']) for (const after of ['', ' 이다', '_', '.', ' end']) {
-      // 밑줄은 토큰과 호스트의 글자라 값의 가운데가 아니라 바깥에만 두른다.
-      const text = before + (open.startsWith('_') ? `${open}${value}${close}` : `${value.slice(0, at)}${open}${value.slice(at)}${close}`) + after;
-      if (below(text)) held++;
-      for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${JSON.stringify([open, before, after, at, value.slice(0, 3)])}`);
-    }
+  for (const value of values) for (const at of [3, 8, value.length - 1]) for (const join of ['', '" + "', '\n', ', ', '**', '&#42;']) for (const before of ['', 'key ', '_', '(']) for (const after of ['', '_', '.', ' end']) {
+    const [head, tail] = [before + value.slice(0, at) + join, value.slice(at) + after];
+    check(head + tail);
+    // 리뷰는 칸 사이도 이어 본다.
+    assert.equal(review([head, tail], { values: [head, tail], fields: [[head, tail]] }), expected(head, tail));
   }
-  assert.ok(held > 1_000);
-  for (const text of ['"refresh_token": 1', "{'refresh_token' : 1}", '-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN **PRIVATE** KEY-----', '"_refresh_token_": 1']) for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${text}`);
-  // 숫자가 없는 값도 한 줄 안의 꾸밈과 문자열 연결로는 숨지 못한다. 이름_ 뒤에 붙은 값은 숫자가 있으면 막는다.
-  const letters = `sk-${'abcdefghij'.repeat(3)}`;
-  for (const text of [`값 _${letters}_`, `key ${letters.slice(0, 9)}**${letters.slice(9)}**`, `key "${letters.slice(0, 9)}" + "${letters.slice(9)}"`, `key ${letters.slice(0, 15)}\n  ${letters.slice(15)}`, `backup_${values[2]}`, `backup_${TOKEN}`]) for (const [name, scan] of scans) assert.equal(scan(text), 'secret_detected', `${name}: ${text.slice(0, 12)}`);
-  // 낱말의 뒷부분이나 짧은 이름은 값이 아니다.
-  for (const text of ['disk-usage-of-the-longest-volume', '**task-queue-handler-implementation**', '`ghp_` 로 시작한다', 'refresh_token 칸', 'foo.ts 와 .net', '100.72 는 비율', '[문서](docs/a.md) 를 *본다*',
-    // 운영 답에 흔한 글. 값의 앞머리와 닮은 이름 뒤에 옵션, 목록, 다른 이름이 온다.
-    'ssh -i ~/.ssh/id_ed25519_sk -o StrictHostKeyChecking=yes example.org', 'ssh -i ~/.ssh/id_ecdsa_sk -p 2222 -o ServerAliveInterval=30 node1',
-    '-rw------- 1 u u 411 id_ed25519_sk\n-rw-r--r-- 1 u u 120 id_ed25519_sk.pub', '~/.ssh/id_ed25519_sk\n--------------------\n2026-12-27', 'id_ed25519_sk-homelab-backup-server',
-    '["ru-RU","sk-SK","sl-SI","sv-SE","th-TH","tr-TR","uk-UA"]', 'ru-RU sk-SK sl-SI sv-SE th-TH tr-TR uk-UA', 'ru-RU\nsk-SK\nsl-SI\nsv-SE\nth-TH\ntr-TR\nuk-UA', 'numpy\nsk-learn\nscikit-learn-intelex',
-    'GitHub prefixes ghp_, gho_, ghs_, ghu_, ghr_, github_pat_', 'env: vault_github_pat_for_homelab_bot_repository', 'index.ts, .NET runtime', 'values are 10, 0.70.1.2 and 0.71',
-    '{"has_refresh_token": true}']) for (const [name, scan] of scans) assert.equal(scan(text), null, `${name}: ${text}`);
+  for (const text of ['"refresh_token": 1', "{'refresh_token' : 1}", '-----BEGIN RSA PRIVATE KEY-----', '"_refresh_token_": 1', '{"has_refresh_token": true}', ...ORDINARY]) check(text);
+  assert.ok(seen.secret_detected > 300 && seen.passed > 300, JSON.stringify(seen));
+  for (const text of ORDINARY) assert.equal(expected(text), null, text);
 });
 
 test('T19 B3 DATA-01: 공개 metadata·경로에는 사용자·내부 식별자를 못 싣는다', () => {

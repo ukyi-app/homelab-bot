@@ -19,12 +19,14 @@ import type { FrontOliveDesk } from './front-olive-desk.js';
 import type { ReplyChannel } from './front-reply-sender.js';
 import { readReviewContent } from './front-review-content.js';
 import type { ReviewContent } from './front-review-content.js';
+import { frontReviewScan } from './front-review-scan.js';
 import { REVIEW_TEXT, renderReview, reviewPosted } from './front-review-text.js';
 import type { ReviewSummary } from './front-review-text.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { githubReviewIO, policyRepositories } from './github-review-io.js';
 import type { Log } from './log.js';
 import { OutboundRefused } from './outbound.js';
+import type { PublicScan } from './outbound.js';
 import type { PolicyGate } from './policy.js';
 import { GitHubError, RestrictedGitHub, ReviewPolicySource, reviewMarker, reviewPublicScan } from './review.js';
 import type { GitHubReader, ReviewContext } from './review.js';
@@ -189,7 +191,7 @@ export class FrontReviewer {
     const limits = context.review.publish;
     if (!repo || !limits || isWriteBlocked(repo.fullName, repo.id)) return refuse('repository_denied');
     if (repo.visibility !== 'public') return refuse('not_public');
-    const scan = reviewPublicScan(context.review, [job.jobId, job.inputJobId, job.digest, context.revision, ...(job.runId ? [job.runId] : [])]);
+    const scan = frontReviewScan(reviewPublicScan(context.review, [job.jobId, job.inputJobId, job.digest, context.revision, ...(job.runId ? [job.runId] : [])]));
     // 달 글은 문단을 접고 글자를 끼워 넣은 것이라 받은 글 그대로도 본다. 상한에 걸려 싣지 않는 지적까지 본다.
     const fields = (['path', 'title', 'detail'] as const).map(name => content.findings.map(finding => finding[name] ?? ''));
     if (scan(fields.flat(), { values: content.findings.flatMap(({ path, title, detail }) => [path, title ?? '', detail ?? '']), fields })) return refuse('public_check');
@@ -227,7 +229,7 @@ export class FrontReviewer {
   // ---- 달기와 찾기 ----
 
   async #post({ job, channel, input, content, context, scan, rendered }: { job: OpenReview; channel: ReplyChannel; input: InputJob; content: ReviewContent; context: ReviewContext;
-    scan: ReturnType<typeof reviewPublicScan>; rendered: NonNullable<ReturnType<typeof renderReview>> }): Promise<Step> {
+    scan: PublicScan; rendered: NonNullable<ReturnType<typeof renderReview>> }): Promise<Step> {
     const summary = summaryOf(content);
     let started = false;
     let stopped: CandidateHalt | Step | null = null;

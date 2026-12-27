@@ -10,7 +10,7 @@ export interface ReviewSummary { repository: string; repoId: number; number: num
 export type ReviewComment = { path: string; line: number; side: 'RIGHT'; body: string };
 
 const VERDICT_TEXT: Readonly<Record<ReviewContent['verdict'], string>> = {
-  pass: '고칠 것을 찾지 못했어요.',
+  pass: 'P0·P1 지적은 없었어요.',
   changes_requested: '고칠 것을 찾았어요.',
   cannot_review: '이 PR을 판정하지 못했어요. 통과했다는 뜻이 아니에요.',
 };

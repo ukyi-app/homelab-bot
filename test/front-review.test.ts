@@ -207,7 +207,8 @@ test('게시: 관리자가 적은 PR에 COMMENT 리뷰 하나를 달고, 지적�
 test('게시: 판정이 무엇이든 이벤트는 COMMENT이고, 못 본 파일과 싣지 못한 지적과 글을 뺀 지적을 숨기지 않는다', async () => {
   const s = await setup({ review: { publish: { ...LIMITS, maxFindings: 2 } } });
   const kinds: [Partial<ReviewContent>, RegExp[]][] = [
-    [{ verdict: 'pass', findings: [] }, [/^고칠 것을 찾지 못했어요\. 지적 0건/m]],
+    [{ verdict: 'pass', findings: [] }, [/^P0·P1 지적은 없었어요\. 지적 0건/m]],
+    [{ verdict: 'pass', findings: [finding({ severity: 'P2' }), finding({ severity: 'P3', from_line: null, to_line: null })] }, [/^P0·P1 지적은 없었어요\. 지적 2건\(P0 0, P1 0, P2 1, P3 1\)/m]],
     [{ verdict: 'cannot_review', findings: [], omitted: { binary: 3, rules: 1 } }, [/판정하지 못했어요\. 통과했다는 뜻이 아니에요/, /글이 아닌 파일 3개, 규칙 파일 1개/]],
     [{ counts: { P0: 1, P1: 1, P2: 0, P3: 4 }, left_out: 3, findings: [finding({ severity: 'P3', title: '사소한 것' }), finding({ title: null, detail: null }), finding({ severity: 'P0', from_line: null, to_line: null, title: '지운다', detail: '앞부분', cut: true })] },
       [/\*\*\[P0\] 지운다\*\* · `src\/queue\.ts`\n앞부분\. \(뒤가 길어 잘렸어요\)\n\n\*\*\[P1\] 글에 비밀로 보이는 값이 있어 내용을 싣지 않았어요\*\* · `src\/queue\.ts`:12-14\n/, /싣지 못한 지적이 4건 더 있어요\.$/]],
