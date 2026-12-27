@@ -26,7 +26,7 @@ import { CANDIDATE_MAX_CHUNKS } from './olive-control-limits.js';
 import { DISCORD_REST_TIMEOUT_MS } from './discord-protocol.js';
 import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import type { Policy, PolicyGate } from './policy.js';
-import { shownDigest } from './sent-lookup.js';
+import { needsRef, shownDigest } from './sent-lookup.js';
 import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan, freeTextRisk } from './public-check.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
@@ -87,6 +87,8 @@ export interface ReplySenderPorts {
   periods?: Partial<ReplySenderPeriods>;
   // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
   lookup?: SentLookup;
+  // 새 쪽에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 쪽을 찾을 길이 없다.
+  withoutRef?: boolean;
   // 읽은 답의 갈래를 앞말 붙이기에 알리는 곳. 앞말이 꺼져 있으면 없다.
   kinds?: Pick<ReplyKinds, 'note'>;
 }
@@ -279,7 +281,7 @@ export class FrontReplySender {
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
     if (risk !== null) return refuse('public_check');
-    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다. ref 줄을 달지 않는 판은 공백뿐인 마지막 쪽이 거절되지 않게 끝 공백을 떼고 쪽을 적는다.
+    // 이미 쪽을 적은 답은 적은 쪽과 맞는 꼴로 나눈다. 끝 공백을 뗀 쪽으로 적힌 답도 읽는다.
     // 이 봇은 떼지 않고 적는다: 떼고 적으면 뗀 꼴을 읽지 못하는 앞 이미지로 되돌렸을 때 그 답을 거절한다.
     const trimmed = content.text.trimEnd() || content.text;
     let texts: string[];
@@ -359,22 +361,22 @@ export class FrontReplySender {
     let wired = false;
     let remoteId: string | null = null;
     try {
-      const sealed = (content: string) => {
-        const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body(content));
-        return { payload, check: checkOutbound(payload, { policyRevision: policy.revision, scan }) };
+      const sealed = (bare: boolean) => {
+        const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body(bare ? text : `${text}\n-# ref:${marker}`));
+        return { bare, payload, check: checkOutbound(payload, { policyRevision: policy.revision, scan }) };
       };
-      let { payload, check } = sealed(`${text}\n-# ref:${marker}`);
-      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). ref 줄을 달지 않는 판이 미룬 쪽을 이 봇이 이어받으면
-      // 그 꼴로 보낸다. 적힌 digest가 ref 없는 본문과 같을 때뿐이고, 처음 보내는 쪽에는 늘 ref 줄을 단다.
+      let { bare, payload, check } = sealed(this.ports.withoutRef === true && !needsRef(text));
+      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). 그사이 ref 설정이 바뀌었으면 지금 설정과 달라도
+      // 적힌 꼴로 보낸다. 적힌 digest가 다른 꼴의 본문과 같을 때뿐이고, 처음 보내는 쪽은 늘 지금 설정을 따른다.
       if (claimed.sent_digest !== null && claimed.sent_digest !== check.digest) {
-        const bare = sealed(text);
-        if (bare.check.digest === claimed.sent_digest) ({ payload, check } = bare);
+        const other = sealed(!bare);
+        if (other.check.digest === claimed.sent_digest) ({ bare, payload, check } = other);
       }
       const response = await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 다음 시도가 새 판으로 다시 검사한다.
         revision: async () => (await this.ports.gate.authorize(input.actorId, scope)).revision,
         ledger: { admit: async (_target, digest) => { admitted = await this.#admit(job, channel, index, token, digest, lookup && shownDigest(text)); return admitted === 'ok'; } },
-        wire: { wire: (method, path, bytes) => { wired = true; lookup?.begin(marker); return rest.wire(method, path, bytes); } },
+        wire: { wire: (method, path, bytes) => { wired = true; lookup?.begin(marker, bare); return rest.wire(method, path, bytes); } },
       });
       const id = sentId(response).id;
       remoteId = id;
@@ -622,11 +624,12 @@ export class FrontReplySender {
       + ' FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id LEFT JOIN front_input_jobs i ON i.job_id = o.input_job_id'
       + " WHERE p.state = 'unknown' AND o.deadline_at > $1 AND (p.external_id IS NOT NULL OR COALESCE(p.reconcile_after, 0) <= $1)"
       + ' ORDER BY (p.external_id IS NOT NULL) DESC, p.created_at, p.job_id, p.page_index LIMIT 20', [now])).rows;
+    let limited = false;
     for (const row of rows) {
       const jobId = String(row.job_id);
       const index = num(row.page_index);
       if (typeof row.external_id === 'string') { await this.#resolved(jobId, index, row.external_id); continue; }
-      if (await this.#search(jobId, index, row, now) === 'rate') return;
+      if (await this.#search(jobId, index, row, now, limited) === 'rate') limited = true;
     }
   }
 
@@ -647,18 +650,22 @@ export class FrontReplySender {
   }
 
   // 외부 ID 없는 결과 모름 쪽의 표식 검색 한 번. 찾으면 그 ID로 확정, 못 찾으면 다시 보내지 않고 검색 간격을 늘린다.
-  // Discord READY 전·일시정지 중이면 찾지 않는다. 429면 'rate'(이 박자의 검색을 멈춘다).
-  async #search(jobId: string, index: number, row: Record<string, unknown>, now: number): Promise<'done' | 'rate'> {
+  // Discord READY 전·일시정지 중이면 찾지 않는다. 429면 'rate'(이 박자의 검색을 멈춘다). limited는 이 박자가 이미 429를 받았다는 뜻이다.
+  // ref 없이 보낸 쪽을 이미 받은 nonce가 짚으면 Discord를 읽지 않으므로 일시정지나 429와 상관없이 확정한다. ref를 끈 봇은 429를 받은 박자에
+  // ref를 단 쪽도 그렇게 한다: 앞 행이 박자마다 429를 받으면 뒤 행의 차례가 오지 않는다.
+  async #search(jobId: string, index: number, row: Record<string, unknown>, now: number, limited = false): Promise<'done' | 'rate'> {
     const rest = this.ports.discord();
     const channel = typeof row.channel_id === 'string' ? row.channel_id : null;
-    if (!rest || channel === null || await this.ports.store.discordPauseUntil(channel) > now) return 'done';
+    if (!rest || channel === null) return 'done';
     const lookup = this.ports.lookup;
     const post = this.#post(jobId, index, channel);
     let found: { id: string } | undefined;
-    let filled: Found | undefined;
+    const bare = lookup?.bare(post) === true;
+    let filled: Found | undefined = bare || (limited && this.ports.withoutRef) ? lookup?.received(post) : undefined;
+    if (!filled && (limited || await this.ports.store.discordPauseUntil(channel) > now)) return 'done';
     try {
-      found = await rest.findDelivery(channel, post.nonce, 'message');
-      if (!found) filled = await lookup?.find(post);
+      if (!filled && !bare) found = await rest.findDelivery(channel, post.nonce, 'message');
+      if (!found) filled ??= await lookup?.find(post);
     } catch (error) {
       if (error instanceof RateLimited) { await this.ports.store.recordRateLimit(error, channel); return 'rate'; }
       found = undefined;

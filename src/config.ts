@@ -81,6 +81,8 @@ export interface PublisherConfig {
   frontReview?: true;
   // 봇이 올린 글을 ref 줄 없이도 찾고 두 길이 같은 글을 짚는지 세는 스위치(FRONT_SENT_LOOKUP). 없으면 꺼짐이고 ref로만 찾는다. 링크를 켰을 때만 읽는다.
   frontSentLookup?: true;
+  // 새 글 끝에 ref 줄을 달지 않는 스위치(FRONT_POST_REF=off). 없으면 단다. 링크를 켰을 때만 읽고, 켜지면 frontSentLookup도 켜져 있다.
+  frontPostWithoutRef?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -144,6 +146,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontPullLookup = oliveLink ? frontPullLookupConfig(env, problems) : undefined;
   const frontReview = oliveLink ? frontReviewConfig(env, problems) : undefined;
   const frontSentLookup = oliveLink ? frontSentLookupConfig(env, problems) : undefined;
+  const frontPostWithoutRef = oliveLink ? frontPostRefConfig(env, frontSentLookup, problems) : undefined;
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -154,7 +157,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontPublication ? { frontPublication } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontReview ? { frontReview } : {}),
-    ...(frontSentLookup ? { frontSentLookup } : {}) };
+    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -199,6 +202,13 @@ function frontSentLookupConfig(env: Env, problems: string[]): PublisherConfig['f
   const raw = env.FRONT_SENT_LOOKUP;
   if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_SENT_LOOKUP(invalid)');
   return raw === 'on' ? true : undefined;
+}
+// 다른 현관 스위치와 달리 기본이 on이다(ref 줄을 단다). ref 줄이 없으면 응답을 잃은 글을 새 찾기로만 찾으므로, 그 찾기 없이 끄면 기동을 거절한다.
+function frontPostRefConfig(env: Env, sentLookup: PublisherConfig['frontSentLookup'], problems: string[]): PublisherConfig['frontPostWithoutRef'] {
+  const raw = env.FRONT_POST_REF;
+  if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_POST_REF(invalid)');
+  if (raw === 'off' && !sentLookup) problems.push('FRONT_POST_REF(off requires FRONT_SENT_LOOKUP=on)');
+  return raw === 'off' ? true : undefined;
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
   const mode = alertThreadsMode(env);
