@@ -318,6 +318,9 @@ test('접수대의 원문: 관리자가 새로 쓴 말만 주고 인용과 기�
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.deepEqual(await desk.request(input), { state: 'text', text: '리뷰해 줘' });
+  // 잊기를 켠 봇이 삭제 원장을 다시 적용하기 전에도 준다. 막히는 것은 앞말뿐이다.
+  desk.attachForgets(() => false);
+  assert.deepEqual([desk.source(), await desk.request(input)], [null, { state: 'text', text: '리뷰해 줘' }]);
   await assert.rejects(desk.request({ ...input, sourceDigest: 'b'.repeat(64) }), /front_raw_record_mismatch/);
   assert.deepEqual(await desk.request({ ...input, expiresAt: s.now() }), { state: 'gone' });
   read = () => null;

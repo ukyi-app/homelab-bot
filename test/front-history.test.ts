@@ -304,11 +304,16 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   const main = readFileSync(`${src}main.ts`, 'utf8');
   assert.equal(main.match(/new FrontHistory\(/g)?.length, 1);
   assert.match(main, /const history = config\.frontHistory && desk && oliveLink \? new FrontHistory\(/);
+  // 원장을 다시 적용하기 전의 가림은 접수대의 source가 하므로 켠 봇이 접수대에 그 답을 이어야 한다. 감독의 원문 조회는 가리지 않는 stored를 읽는다.
+  assert.match(main, /if \(forget\) desk\?\.attachForgets\(\(\) => forget\.runner\.ready\(\)\);/);
+  assert.match(main, /new FrontSourceResponder\(\{[^}]*raw: \(\) => desk\.stored\(\)/);
   assert.match(main, /replies: config\.frontHistory\.replies,/);
+  // 잊는 중인 채널에서는 앞말을 읽지 않는다.
+  assert.match(main, /new FrontHistory\(\{[^}]*raw: channel => forget\?\.intake\.busy\(channel\) \? null : desk\.source\(\),/);
+  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake\)/);
   // 답의 갈래는 발송기가 적고 앞말이 읽는다. 둘이 같은 것을 쥐어야 하고, 꺼져 있으면 발송기도 적지 않는다.
   assert.match(main, /new FrontHistory\([^;]*, kinds: replyKinds,/);
   assert.match(main, /new FrontReplySender\([^;]*, kinds: config\.frontHistory \? replyKinds : undefined \}\);/);
-  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals\)/);
   assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && /new FrontHistory\(/.test(readFileSync(src + name, 'utf8'))), ['main.ts']);
 });
 

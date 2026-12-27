@@ -21,7 +21,7 @@ import type { Database } from './database.js';
 import { APPROVAL, cardEnded } from './front-approval.js';
 import type { ApprovalCandidate, CardEnd, CardOpened, CardStanding, FrontApprovals } from './front-approval.js';
 import { CandidateReader, LOST, candidateActor, candidateInput } from './front-candidate.js';
-import { inputById, inputScope } from './front-input-jobs.js';
+import { forgottenSql, inputById, inputScope } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { BundleRejected, applyBundle, readBundle, wellFormed } from './front-publication-bundle.js';
 import type { ChangeBundle } from './front-publication-bundle.js';
@@ -66,6 +66,7 @@ export const PUBLICATION_TEXT = Object.freeze({
   expired: '시간 안에 PR을 올리지 못했어요. 잠시 뒤 다시 부탁해 주세요.',
   lost: 'PR 요청의 답을 받지 못했고, 저장소를 보니 PR이 만들어지지 않았어요. 다시 부탁해 주세요.',
   withdrawn: '이 변경을 맡긴 부탁이 취소돼서 PR을 올리지 않았어요.',
+  forgotten: '이 변경을 맡긴 말을 잊어서 PR을 올리지 않았어요.',
   inputEnded: '이 변경을 맡긴 부탁이 이미 끝나서 PR을 올리지 않았어요. 다시 부탁해 주세요.',
   cardChanged: '확인 카드를 띄운 뒤에 내용이 바뀌어서 PR을 올리지 않았어요. 바뀐 내용은 새 카드로만 올릴 수 있어요.',
   cardRepeated: '같은 내용의 확인 카드를 이미 띄운 적이 있어 다시 묻지 않았고, PR도 새로 올리지 않았어요. 기다리는 카드가 있으면 거기에 답하시고, 끝났으면 다시 부탁해 주세요.',
@@ -122,6 +123,8 @@ export interface PublisherPorts {
   now: () => number;
   log: Log;
   approval?: ProtectedApproval;
+  // 잊기를 켰는가. 켰을 때만 잊은 말의 변경에 취소가 아니라 잊었다고 말한다.
+  forgets?: boolean;
   repositories?: ReadonlyMap<number, string>;
   send?: typeof fetch;
 }
@@ -595,7 +598,9 @@ export class FrontPublisher {
         + " WHERE job_id = $1 AND state = 'open' AND attempts = $7 RETURNING job_id", [job.jobId, posted ? 'posted' : 'not_posted', posted ? null : reason, posted?.number ?? null, posted?.repo ?? null, now, job.attempt])).rows.length === 1;
       if (done) await this.ports.approval?.end(tx, job.jobId);
       const text = step.kind === 'posted' ? step.text : PUBLICATION_REFUSALS[step.code];
-      if (done && text !== null) await this.#say(tx, job, text, `front-publication:${job.jobId}`, step.pull);
+      // 이름표는 취소와 잊기가 같고 관리자에게 하는 말만 가른다.
+      const said = this.ports.forgets && text === 'withdrawn' && (await tx.query(`SELECT 1 WHERE ${forgottenSql('$1')}`, [job.inputJobId])).rows.length ? 'forgotten' : text;
+      if (done && said !== null) await this.#say(tx, job, said, `front-publication:${job.jobId}`, step.pull);
       return done;
     });
     // 선점을 잃은 시도의 결과는 적지 않는다. 이 시도가 PR을 만들었어도 시작이 적혀 있어 다음 시도가 찾는다.

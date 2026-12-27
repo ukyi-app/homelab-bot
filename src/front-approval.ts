@@ -9,7 +9,7 @@ import { DiscordRejected } from './contracts.js';
 import type { EventInput } from './contracts.js';
 import type { Database } from './database.js';
 import { CARD_ANSWERS, renderApprovalCard, whichCard } from './front-approval-text.js';
-import { holdInput, inputScope, lockInput, withdrawnSql } from './front-input-jobs.js';
+import { forgottenSql, handledSql, holdInput, inputScope, lockInput, withdrawnSql } from './front-input-jobs.js';
 import type { Log } from './log.js';
 import { digestOf } from './olive-control-canonical.js';
 import type { Policy } from './policy.js';
@@ -269,6 +269,8 @@ export interface FrontApprovalPorts {
   discord: { messageStands(channel: string, message: string): Promise<boolean> };
   now: () => number;
   log: Log;
+  // 잊기를 켰는가. 켰을 때만 잊은 말의 카드에 취소가 아니라 잊었다고 답한다.
+  forgets?: boolean;
 }
 
 export class FrontApprovals {
@@ -397,7 +399,8 @@ export class FrontApprovals {
   }
 
   async #apply(tx: Db, verdict: CardVerdict, seen: CardSeen | null, message: ApprovalMessage): Promise<{ result: string; cardJobId: string | null; content: string }> {
-    const answer = (result: keyof typeof CARD_ANSWERS, card?: ApprovalCard) => ({ result, cardJobId: card?.cardJobId ?? null, content: CARD_ANSWERS[result] });
+    const answer = async (result: Exclude<keyof typeof CARD_ANSWERS, 'forgotten'>, card?: ApprovalCard) => ({ result, cardJobId: card?.cardJobId ?? null,
+      content: CARD_ANSWERS[this.ports.forgets && result === 'withdrawn' && card && await forgottenCard(tx, card.cardJobId) ? 'forgotten' : result] });
     // 처음 판정한 뒤 다른 처리가 그 카드를 끝냈다. 올라갔을 수도 있으므로 올리지 않았다고 말하지 않는다.
     if (verdict.kind === 'pass') return answer('settled');
     if (verdict.kind === 'decline') {
@@ -422,12 +425,15 @@ export class FrontApprovals {
     }
   }
 }
+// 카드의 끝은 취소와 잊기가 같은 withdrawn이고, 관리자에게 하는 말만 가른다.
+const forgottenCard = async (db: Db, cardJobId: string): Promise<boolean> =>
+  (await db.query(`SELECT 1 FROM front_approval_cards c WHERE c.card_job_id = $1 AND ${forgottenSql('c.input_job_id')}`, [cardJobId])).rows.length > 0;
 // 카드에 대한 말이 아니라고 보고 보통 말로 넘긴 글의 기록.
 const PLAIN = 'plain';
 // 이 메시지를 처음에 어떻게 다뤘는가. 처음이면 null이다. 카드의 판정과 그 답 글은 함께 커밋되므로 한 문장으로 읽고 판정을 앞세운다: 나눠 읽으면 답 글만 보고
-// 보통 말로 잘못 안다. 스위치가 꺼져 있을 때 받은 글은 판정 행이 없어 답 글(front:<ID>)로, 글 없이 반응만 다는 접수와 답을 넣기 전에 끊긴 것은 입력과 취소의 행으로 안다.
+// 보통 말로 잘못 안다. 스위치가 꺼져 있을 때 받은 글은 판정 행이 없어 답 글(front:<ID>)로, 글 없이 반응만 다는 접수와 답을 넣기 전에 끊긴 것은 입력과 취소의 행으로 안다(handledSql).
 async function handledAs(db: Db, messageId: string): Promise<string | null> {
-  return (await db.query<{ result: string | null }>("SELECT COALESCE((SELECT result FROM front_approval_words WHERE message_id = $1), CASE WHEN EXISTS (SELECT 1 FROM outbox WHERE idempotency_key = 'front:' || $1::text)"
-    + ` OR EXISTS (SELECT 1 FROM front_input_jobs WHERE message_id = $1) OR EXISTS (SELECT 1 FROM front_input_cancels WHERE message_id = $1) THEN '${PLAIN}' END) AS result`, [messageId])).rows[0]?.result ?? null;
+  return (await db.query<{ result: string | null }>("SELECT COALESCE((SELECT result FROM front_approval_words WHERE message_id = $1), CASE WHEN"
+    + ` ${handledSql('$1')} THEN '${PLAIN}' END) AS result`, [messageId])).rows[0]?.result ?? null;
 }
 class RepeatedMessage extends Error { constructor() { super('approval_message_repeated'); } }

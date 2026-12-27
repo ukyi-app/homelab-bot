@@ -57,6 +57,8 @@ export class FrontOliveDesk {
   #timer: unknown = null;
   #stopped = false;
   #link: DeskLink | null = null;
+  // 잊기를 켰을 때만 있다. 삭제 원장을 다시 적용했는가를 답한다.
+  #forgets: (() => boolean) | null = null;
   readonly #counts = { accepted: 0, unavailable: 0, putFailed: 0, cancels: 0 };
 
   // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
@@ -66,6 +68,8 @@ export class FrontOliveDesk {
 
   // 링크와 접수대는 서로를 가리킨다. 링크를 만든 뒤 한 번 잇는다.
   attach(link: DeskLink): void { this.#link = link; }
+  // 잊기를 켠 봇이 뜰 때 한 번 잇는다. ready는 삭제 원장을 다시 적용했는가다(front-forget-runner.ts).
+  attachForgets(ready: () => boolean): void { this.#forgets = ready; }
 
   start(): void {
     if (!this.store) { this.log('front_raw', { mode: 'unconfigured' }); return; }
@@ -92,11 +96,16 @@ export class FrontOliveDesk {
 
   // 원문 조회 응답기(front-source-responder.ts)와 앞말 붙이기(front-history.ts)가 볼 보관소. 입력 갈래와 같은 준비 판정이고, 준비되지 않았으면 null이다(응답기는 답하지 않는다).
   // 같은 보관소 인스턴스라 읽기는 쓰기·정리·잊기와 한 줄로 차례로 돈다.
-  source(): Pick<FrontRawPort, 'read' | 'held'> | null { return this.store && this.#ready ? this.store : null; }
+  // 함정: 여기를 삭제 원장으로 막지 않는다. 감독은 줄 맨 앞의 말에 답이 올 때까지 멈추므로, 답하지 않으면 뒤의 새 부탁까지 모두 만료된다.
+  stored(): Pick<FrontRawPort, 'read' | 'held'> | null { return this.store && this.#ready ? this.store : null; }
+
+  // 앞말(front-history.ts)이 읽을 보관소. 잊기를 켠 봇은 원장을 다시 적용하기 전에는 내주지 않는다: 복원으로 돌아온 잊은 말이 새 말에 붙을 수 있다.
+  // 앞말이 없을 뿐 새 말은 그대로 간다.
+  source(): Pick<FrontRawPort, 'read' | 'held'> | null { return this.#forgets && !this.#forgets() ? null : this.stored(); }
 
   // 그 입력에 관리자가 새로 쓴 말. gone은 만료됐거나 잊은 것이고, unready는 지금 읽을 수 없는 것이라 다시 물어도 된다. 취소와 정지는 부르는 쪽이 본다.
   async request(input: Pick<InputJob, 'sourceRef' | 'sourceDigest' | 'expiresAt'>): Promise<{ state: 'text'; text: string } | { state: 'gone' | 'unready' }> {
-    const record = await this.source()?.read(input.sourceRef);
+    const record = await this.stored()?.read(input.sourceRef);
     if (record === undefined) return { state: 'unready' };
     if (record === null) return { state: 'gone' };
     try {
@@ -194,7 +203,7 @@ export class FrontOliveDesk {
     const { result, inserted } = await this.db.transaction(async (tx): Promise<{ result: CancelResult; inserted?: true }> => {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);
-      const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now());
+      const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now(), this.#forgets !== null);
       if (target === null) throw new Error('front_input_jobs_malformed');
       if (target.kind === 'none') return { result: 'none' };
       // 앞에서 찾지 못한 이 말의 취소가 입력 행을 기다리는 사이 적혔을 수 있다.
@@ -218,6 +227,11 @@ export class FrontOliveDesk {
     try { return await this.store.forget(ref); }
     catch (error) { this.#alert('forget', error); return false; }
   }
+
+  // 잊은 말의 원문을 지우는 쪽(front-forget-runner.ts)이 쓸 보관소. 지우지 못하면 던지고, 파일이 원래 없던 것은 false다(forget은 둘을 가르지 않는다).
+  // 준비 판정(#ready)을 보지 않는다: 사본 디스크가 빠져 준비되지 않은 동안에도 주 폴더의 원문은 지워야 하고, 폴더의 확인은 보관소가 지울 때마다 한다.
+  // 보관소 설정이 없는 배치면 null이다.
+  eraser(): Pick<FrontRawPort, 'forget'> | null { return this.store; }
 
   metrics(): string {
     return `homelab_bot_front_input_ready ${Number(this.#ready)}\n`

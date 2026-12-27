@@ -1631,7 +1631,7 @@ test('닫기 반환값: 한쪽 하한에만 남아도 close()는 성공하되 �
   });
 });
 
-test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스는 기동 설정(설정 함수)과 접수대(보관소·바이트)뿐이고, 접수대는 링크를 켰을 때만 만든다', () => {
+test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스는 기동 설정(설정 함수), 접수대(보관소·바이트), 잊은 말을 지우는 쪽(참조의 꼴과 만료)뿐이고, 접수대는 링크를 켰을 때만 만든다', () => {
   // 읽는 꼴이 넓은지 먼저 본다.
   assert.deepEqual(moduleSpecifiers([
     "import { a } from './a.js';", 'import "./b.js";', "export * from './c.js';", 'export { d } from "./d.js";',
@@ -1651,7 +1651,7 @@ test('정적(꺼짐 근거): 보관소 모듈 셋을 가져오는 운영 소스�
   assert.ok(edges.some(edge => edge.from === 'main.ts'));
   const key = (edge: { from: string; to: string }) => `${edge.from}>${edge.to}`;
   const outside = [...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && !NEW_MODULES.includes(edge.from)).map(key))].sort();
-  assert.deepEqual(outside, ['config.ts>front-raw-config.ts', 'front-context.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-config.ts'].sort());
+  assert.deepEqual(outside, ['config.ts>front-raw-config.ts', 'front-context.ts>front-raw-bytes.ts', 'front-forget-runner.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-bytes.ts', 'front-olive-desk.ts>front-raw-store.ts', 'front-olive-desk.ts>front-raw-config.ts'].sort());
   // 새 모듈 셋 안에서 허용한 간선은 보관소 → 설정과 봇 밖 정리 작업 → 진입 모듈·보관소·설정뿐이다.
   assert.deepEqual([...new Set(edges.filter(edge => NEW_MODULES.includes(edge.to) && NEW_MODULES.includes(edge.from)).map(edge => `${edge.from} -> ${edge.to}`))].sort(), [
     'front-raw-purge-main.ts -> front-raw-purge.ts', 'front-raw-purge.ts -> front-raw-config.ts', 'front-raw-purge.ts -> front-raw-store.ts',

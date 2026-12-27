@@ -83,6 +83,8 @@ export interface PublisherConfig {
   frontSentLookup?: true;
   // 새 글 끝에 ref 줄을 달지 않는 스위치(FRONT_POST_REF=off). 없으면 단다. 링크를 켰을 때만 읽고, 켜지면 frontSentLookup도 켜져 있다.
   frontPostWithoutRef?: true;
+  // 답장으로 고른 말을 잊는 스위치(FRONT_FORGET). 없거나 off면 꺼짐이고 "잊어 줘"는 보통 말이다. 켜지면 oliveLink, frontRaw, memory가 모두 있다.
+  frontForget?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -147,6 +149,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontReview = oliveLink ? frontReviewConfig(env, problems) : undefined;
   const frontSentLookup = oliveLink ? frontSentLookupConfig(env, problems) : undefined;
   const frontPostWithoutRef = oliveLink ? frontPostRefConfig(env, frontSentLookup, problems) : undefined;
+  const frontForget = frontForgetConfig(env, { OLIVE_LINK: oliveLink, [FRONT_RAW_KEYS.join(', ')]: frontRaw, MEMORY_LEDGER_DIR: memory }, problems);
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -157,7 +160,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontPublication ? { frontPublication } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontReview ? { frontReview } : {}),
-    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}) };
+    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -209,6 +212,16 @@ function frontPostRefConfig(env: Env, sentLookup: PublisherConfig['frontSentLook
   if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_POST_REF(invalid)');
   if (raw === 'off' && !sentLookup) problems.push('FRONT_POST_REF(off requires FRONT_SENT_LOOKUP=on)');
   return raw === 'off' ? true : undefined;
+}
+
+// 링크가 꺼져 있어도 값을 본다. 원문은 되돌릴 수 없게 지워지고, 하나라도 빠지면 "지우는 중"이라고 답한 뒤 끝내지 못하므로 기동을 거절한다.
+function frontForgetConfig(env: Env, needs: Readonly<Record<string, object | null | undefined>>, problems: string[]): PublisherConfig['frontForget'] {
+  const raw = env.FRONT_FORGET;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_FORGET(invalid)'); return undefined; }
+  const missing = Object.entries(needs).filter(([, ready]) => !ready).map(([key]) => key);
+  if (missing.length) problems.push(`FRONT_FORGET(on requires ${missing.join(', ')})`);
+  return true;
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {
   const mode = alertThreadsMode(env);

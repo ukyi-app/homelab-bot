@@ -83,8 +83,9 @@ export function publisherConfig(extra: Partial<PublisherConfig> = {}): Publisher
   };
 }
 
-export async function boot(db: Database, config: PublisherConfig, trace: Trace, deps: Partial<PublisherDeps> = {}) {
+export async function boot(db: Database, config: PublisherConfig, trace: Trace, deps: Partial<PublisherDeps> = {}, gateway: Partial<FakeGateway['options']> = {}) {
   const gw = new FakeGateway();
+  Object.assign(gw.options, gateway);
   gw.options.identifyIntervalMs = 250;
   await gw.start();
   const rest = new Rest(trace);

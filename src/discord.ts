@@ -93,7 +93,7 @@ const EventSchema = z.strictObject({
   bot: z.boolean().optional(), webhook: z.boolean().optional(), mention: z.boolean().optional(),
   command: z.string().optional(), target: z.string().optional(), urgent: z.boolean().optional(),
   botUser: z.string().regex(/^\d{1,20}$/).optional(), replyTo: z.string().regex(/^\d{1,20}$/).optional(), reply: z.literal(true).optional(),
-  replyRef: z.string().regex(/^\d{1,20}$/).optional(), edited: z.literal(true).optional(),
+  replyRef: z.string().regex(/^\d{1,20}$/).optional(), replyToMessage: z.string().regex(/^\d{1,20}$/).optional(), edited: z.literal(true).optional(),
 });
 export class DiscordIngress {
   constructor(private readonly store: Store, private readonly gate: PolicyGate,
@@ -1100,6 +1100,7 @@ export async function gatewayMessage(frame: GatewayFrame, botId: string,
   const channel = await lookup(frame.channel_id);
   const kind = channel.type === 1 ? 'dm' : channel.type === 11 ? 'thread' : channel.type === 0 ? 'channel' : undefined;
   if (!kind || (kind !== 'dm' && (!frame.guild_id || channel.guild_id !== frame.guild_id))) throw new Denied();
+  const repliedId = frame.message_reference?.message_id ?? frame.referenced_message?.id ?? '';
   return { id: frame.id, actor: frame.author.id, bot: frame.author.bot, webhook: !!frame.webhook_id,
     // 일반 채널(type 0)의 parent_id는 카테고리다. scope.parent는 스레드의 부모 채널만 뜻한다.
     scope: { kind, guild: frame.guild_id ?? null, channel: frame.channel_id, parent: kind === 'thread' ? channel.parent_id ?? null : null },
@@ -1107,6 +1108,7 @@ export async function gatewayMessage(frame: GatewayFrame, botId: string,
     ...(snowflake(botId) ? { botUser: botId } : {}),
     ...(frame.type === REPLY_TYPE ? { reply: true as const } : {}),
     ...(frame.type === REPLY_TYPE && !frame.referenced_message && snowflake(frame.message_reference?.message_id ?? '') ? { replyRef: frame.message_reference!.message_id! } : {}),
+    ...(frame.type === REPLY_TYPE && snowflake(repliedId) ? { replyToMessage: repliedId } : {}),
     ...(frame.edited_timestamp ? { edited: true as const } : {}),
     ...(frame.referenced_message?.author.id === botId && snowflake(frame.referenced_message.id) ? { replyTo: frame.referenced_message.id } : {}) };
 }
