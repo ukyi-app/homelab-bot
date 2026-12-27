@@ -1378,7 +1378,7 @@ async function withRealPg(run: (database: Database) => Promise<void>): Promise<v
     pool = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 });
     pool.on('error', () => {});
     const database = new Postgres(pool);
-    assert.equal((await migrate(database)).at(-1), 36);
+    assert.equal((await migrate(database)).at(-1), 37);
     assert.match((await database.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     await run(database);
   } finally {
@@ -1494,8 +1494,10 @@ const sources = readdirSync(SRC).filter(name => name.endsWith('.ts')).map(name =
 const code = (text: string) => text.replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
 const importers = (module: string) => sources.filter(s => new RegExp(`from '\\./${module}\\.js'`).test(s.text)).map(s => s.name).sort();
 
-test('정적: 발송기는 main.ts와 olive-link.ts(형만), 해석기는 발송기만 가져오고, 발송기는 링크·outbox·enqueue·게시자를 쓰지 않으며 발송 한 길 하나로 보낸다', () => {
-  assert.deepEqual(importers('front-reply-sender'), ['main.ts', 'olive-link.ts']);
+test('정적: 발송기는 main.ts와 olive-link.ts(형만)·front-publication.ts(조회 예산과 형만), 해석기는 발송기만 가져오고, 발송기는 링크·outbox·enqueue·게시자를 쓰지 않으며 발송 한 길 하나로 보낸다', () => {
+  assert.deepEqual(importers('front-reply-sender'), ['front-publication.ts', 'main.ts', 'olive-link.ts']);
+  assert.deepEqual(readFileSync(SRC + 'front-publication.ts', 'utf8').match(/^import .*front-reply-sender\.js';$/gm),
+    ["import { FetchBudget, REPLY_SENDER_PERIODS } from './front-reply-sender.js';", "import type { ReplyChannel } from './front-reply-sender.js';"]);
   assert.match(readFileSync(SRC + 'olive-link.ts', 'utf8'), /^import type \{ ReplyChannel \} from '\.\/front-reply-sender\.js';$/m);
   assert.deepEqual(importers('olive-link'), ['main.ts']);
   assert.deepEqual(importers('front-reply-content'), ['front-reply-sender.ts']);
