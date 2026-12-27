@@ -1,7 +1,7 @@
 # 올리브 PR 읽기 사본과 표본
 
 - 원본 저장소: `ukyi-app/olive`
-- 원본 커밋: `7a2f87acff95941e7674c24750c5bdf3323e626a`
+- 원본 커밋: `9184927655ce41b69979fd8f08162ada11577481`
 - 원본 경로: `src/supervisor/frontdoor/named-pull.ts` 는 `src/olive-named-pull.ts` 로, `test/fixtures/named-pull.json` 은 이 폴더의 `samples.json` 으로 가져왔다.
 - 파일은 바꾸지 않고 바이트 그대로 복사했다. 이름만 이 저장소에 맞췄다.
 - 봇은 관리자의 말을 스스로 다시 읽어 감독의 후보와 견준다(`src/front-review.ts`). 규칙은 두 번 구현하지 않는다: 한쪽이 더 좁게 읽으면 끝난 리뷰를 버린다.
@@ -10,6 +10,6 @@
 - 이 대조가 잡지 못하는 것: 올리브의 파일만 바뀌고 여기로 옮기지 않은 것.
 
 ```text
-70dd5c62b32668746edac58bb18e6f5b7f57042a15aa5225c4b6264f7c1dd561  src/olive-named-pull.ts
-102bcfb74d89116d6f862c5919d67257f408d5498dc7b778d82e73db9f2184ca  test/fixtures/olive-named-pull/samples.json
+f17287ed40103e2dbd9ce8b9623f5734627bc06f2167959ce9a0a8fc662f202b  src/olive-named-pull.ts
+a6952c3c48e9fb893c9708ea5258e4e67227461e950eaea52ff7bd6db24d6173  test/fixtures/olive-named-pull/samples.json
 ```
