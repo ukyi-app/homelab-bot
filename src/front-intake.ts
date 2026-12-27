@@ -164,13 +164,12 @@ export class FrontIntake {
     const cancel = !action && this.olive && cancelRequest(request)
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
     if (cancel === 'unwritten' || cancel === 'unsure') {
-      // 이 글만 429를 기다린다(waitsOutLimit). 같은 키를 쓰는 접수 글과 조회 답은 답보다 늦거나 낡은 채 나오면 뜻이 달라진다.
       // 취소가 없는 것을 글과 같은 트랜잭션에서 본다. COMMIT의 응답만 잃은 취소는 반응 루프가 표시로 알리므로 글까지 넣으면 둘 다 보인다.
       await this.store.db.transaction(async tx => {
         const written = await cancelByMessage(tx, input.id);
         if (written === null) throw new Error('front_input_cancels_malformed');
         if (!written) await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-          payload: { kind: 'message', channel: input.scope.channel, content: CANCEL_FAILED_TEXT[cancel], classification: 'safe_summary', replyTo: input.id, waitsOutLimit: true } }, tx);
+          payload: { kind: 'message', channel: input.scope.channel, content: CANCEL_FAILED_TEXT[cancel], classification: 'safe_summary', replyTo: input.id } }, tx);
       });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }

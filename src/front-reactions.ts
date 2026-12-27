@@ -19,10 +19,10 @@ import type { Store } from './store.js';
 export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answered: '✅', withdrawn: '🚫' });
 // 👀를 달지 못할 때 대신 내는 접수 글.
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
-// 취소 말에 ✅를 달지 못할 때 대신 내는 글.
-export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
-// 답이 이미 나간 부탁을 취소할 때 내는 글. 맡긴 일이 남았는지 현관은 모르므로, 남았을 때와 끝났을 때에 모두 맞는 말만 한다. "제 기록으로는"의 까닭은 front-intake.ts의 alreadyCancelled 옆에 있다.
-export const CANCELLED_AFTER_ANSWER_TEXT = '제 기록으로는 마지막 부탁에 이미 답했어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
+// 취소 말에 ✅를 달지 못할 때 대신 내는 글. 두 글이 기록에 대해서만 말하는 까닭은 front-intake.ts의 alreadyCancelled 옆에 있다.
+export const CANCELLED_TEXT = '제 기록의 마지막 부탁에 취소를 적었어요.';
+// 답이 이미 나간 부탁을 취소할 때 내는 글. 실패 안내만 나간 부탁에도 내므로 답했다고 하지 않는다. 맡긴 일이 남았는지 현관은 모르므로, 남았을 때와 끝났을 때에 모두 맞는 말만 한다.
+export const CANCELLED_AFTER_ANSWER_TEXT = '제 기록으로는 마지막 부탁에 답이나 안내를 이미 보냈어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
 // 취소를 적다가 실패했을 때 말 입구가 내는 글(front-intake.ts). unsure는 COMMIT의 결과를 모르고 취소 행도 보이지 않는다는 뜻이다.
 export const CANCEL_FAILED_TEXT = Object.freeze({
   unwritten: '취소를 적지 못했어요. 잠시 뒤 다시 보내 주세요.',
@@ -99,9 +99,9 @@ export async function takeBackAck(tx: Pick<Database, 'query'>, message: { id: st
   const mark = receivedMark(message, now);
   await tx.query("INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = controls.value - 'told'", [mark.key, JSON.stringify(mark.value)]);
 }
-// 이 취소 말을 적지 못했다고 이미 알렸는가. 본문은 기한이 지나면 비워지므로(raw-text-retention.ts) 글자가 아니라 표시로 본다.
-export async function cancelFailureTold(db: Pick<Database, 'query'>, message: string): Promise<boolean> {
-  return (await db.query("SELECT 1 FROM outbox WHERE idempotency_key = $1 AND payload->>'waitsOutLimit' = 'true'", [ACK_KEY + message])).rows.length > 0;
+// 이 말에 답한 글이 이미 발송함에 있는가. 본문은 기한이 지나면 비워지므로(raw-text-retention.ts) 행이 있는지만 본다.
+export async function noticeEnqueued(db: Pick<Database, 'query'>, message: string): Promise<boolean> {
+  return (await db.query('SELECT 1 FROM outbox WHERE idempotency_key = $1', [ACK_KEY + message])).rows.length > 0;
 }
 // 보통 답이 아닌 답 글을 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다.
 export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind): Promise<void> {

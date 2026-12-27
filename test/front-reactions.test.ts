@@ -175,9 +175,9 @@ async function setup(options: { withoutRef?: boolean } = {}) {
       assert.equal((await front.receive(message)).outcome, 'cancel');
       return message.id;
     },
-    // 관리자의 화면: 부탁의 반응, 취소 말의 반응, 취소 말에 답장해 게시된 글.
+    // 관리자의 화면: 부탁의 반응, 취소 말의 반응, 취소 말에 답장한 글.
     screen: async (asked: string, cancelled: string) => [api.marks(asked), api.marks(cancelled),
-      (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE payload->>'replyTo' = $1 AND state = 'sent'", [cancelled])).rows.map(row => row.content)],
+      (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE payload->>'replyTo' = $1", [cancelled])).rows.map(row => row.content)],
     cancelRows: async () => (await db.query<{ value: Record<string, unknown> }>("SELECT value FROM controls WHERE key LIKE 'front-cancel-mark:%' ORDER BY key")).rows.map(row => row.value),
     async publish(): Promise<void> { for (let i = 0; i < 20 && await publisher.deliver(); i++) { /* 한 바퀴씩 */ } },
     reconcile: () => publisher.reconcile(),
@@ -1271,6 +1271,32 @@ test('답이 나가지 않은 부탁의 취소는 글 없이 부탁에 🚫, 취
   assert.deepEqual(await h.screen(id, cancel), CANCELLED);
 });
 
+test('"취소"는 도는 진단에도, 답이 이미 나간 부탁에도 감독으로 input_cancel 하나를 보낸다', async () => {
+  const cases: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>, [string, string, number]][] = [
+    ['진단이 도는 중', (h, id) => h.reply(id, START), ['🚫', '✅', 0]],
+    ['답이 이미 나감', (h, id) => h.reply(id, MEMO), ['✅', '', 1]],
+  ];
+  for (const [name, before, shown] of cases) {
+    const h = await setup();
+    const id = await h.ask();
+    await h.react();
+    await before(h, id);
+    await h.react();
+    const sent: string[] = [];
+    const follower = new InputFollower({ db: h.db, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 }, { closed: () => false, agreed: () => true,
+      request: async (action, body) => { sent.push(`${action} ${String(body.input_job_id)}`); return { status: { state: 'confirmed', result: { outcome: 'cancelled' } } }; } });
+    const kicks = h.kicks.length;
+    const cancel = await h.cancel();
+    assert.equal(h.kicks.length, kicks + 1, name);
+    for (let i = 0; i < 2; i++) { follower.kick(); await follower.settled(); }
+    assert.deepEqual(sent, [`input_cancel ${(await inputByMessage(h.db, id))!.jobId}`], name);
+    await h.settleAll();
+    const [asked, word, texts] = await h.screen(id, cancel);
+    assert.deepEqual([asked, word, texts!.length], shown, name);
+    await opened.pop()!.pg.close();
+  }
+});
+
 test('거둘 부탁이 없거나, 답이 이미 나갔거나, 이미 거둔 부탁이면 까닭에 맞는 글로 알리고 새 반응을 달지 않는다', async () => {
   const h = await setup();
   const none = await h.cancel();
@@ -1339,7 +1365,7 @@ test('안녕, 답, 취소, 취소: 첫 취소는 감독으로 보내고 적었�
   const kicks = h.kicks.length;
   const first = await h.cancel();
   await h.settleAll();
-  assert.deepEqual(await h.screen(id, first), ['✅', '', ['제 기록으로는 마지막 부탁에 이미 답했어요. 남은 일이 있으면 멈추도록 취소를 적었어요.']]);
+  assert.deepEqual(await h.screen(id, first), ['✅', '', ['제 기록으로는 마지막 부탁에 답이나 안내를 이미 보냈어요. 남은 일이 있으면 멈추도록 취소를 적었어요.']]);
   assert.deepEqual([(await openCancels(h.db))!.map(row => row.messageId), h.kicks.length], [[first], kicks + 1]);
   h.f.advance(1);
   const second = await h.cancel();
@@ -1363,7 +1389,7 @@ test('답이 하나 나간 뒤에 일이 남았으면 취소를 감독으로 보
     await before(h, id);
     const cancel = await h.cancel();
     await h.settleAll();
-    assert.deepEqual((await h.screen(id, cancel))[2], ['제 기록으로는 마지막 부탁에 이미 답했어요. 남은 일이 있으면 멈추도록 취소를 적었어요.'], name);
+    assert.deepEqual((await h.screen(id, cancel))[2], ['제 기록으로는 마지막 부탁에 답이나 안내를 이미 보냈어요. 남은 일이 있으면 멈추도록 취소를 적었어요.'], name);
     assert.deepEqual((await openCancels(h.db))!.map(row => row.messageId), [cancel], name);
     await opened.pop()!.pg.close();
   }
@@ -1583,146 +1609,52 @@ test('취소를 적다가 실패하면 까닭을 글 하나로 알리고, 적혔
   }
 });
 
-// 취소를 적지 못했다는 글이 발송함에 막 들어간 때. 이 글의 POST에는 limit이 돌려준 오류를 준다. tries는 그 POST가 닿은 시각이다.
-async function unwrittenNotice(limit: () => Error | undefined) {
+test('취소를 적지 못했다는 글은 429 세 번이면 닫히고, 그동안 만든 같은 채널의 조회 답과 보통 글은 만든 차례로 뒤따른다', async () => {
   const h = await setup();
-  const id = await h.ask();
+  await h.ask();
   const message = h.say('취소');
   await brokenFront(h, breaking(h.db, 'write')).receive(message);
-  const at = h.f.now();
-  const tries: number[] = [];
-  h.api.before = call => {
-    if (call !== post(CANCEL_FAILED_TEXT.unwritten, message.id)) return;
-    tries.push(h.f.now() - at);
-    const error = limit();
-    if (error) throw error;
-  };
-  return { h, message, tries, since: () => h.f.now() - at,
-    // 넣은 지 ms가 될 때까지 1초마다 한 바퀴 게시한다.
-    until: async (ms: number) => { while (h.f.now() - at < ms) { h.f.advance(1_000); await h.publish(); } },
-    shown: async () => (await h.screen(id, message.id))[2],
-    state: async () => (await h.db.query<{ state: string }>('SELECT state FROM outbox WHERE idempotency_key = $1', [`front:${message.id}`])).rows[0]!.state };
-}
-const MINUTE = 60_000;
-
-test('취소를 적지 못했다는 글은 429가 세 번을 넘어도 기다렸다가, 풀리면 한 번만 나간다', async () => {
-  for (const global of [false, true]) {
-    let left = 5;
-    const n = await unwrittenNotice(() => left-- > 0 ? new RateLimited(20_000, global, 'fixture') : undefined);
-    await n.h.publish();
-    assert.deepEqual([n.tries, await n.shown()], [[0], []], String(global));
-    await n.until(10 * MINUTE);
-    assert.deepEqual([n.tries.length, await n.shown()], [6, [CANCEL_FAILED_TEXT.unwritten]], String(global));
-    // Discord가 알려 준 시각보다 먼저 다시 보내지 않는다.
-    assert.ok(n.tries.every((time, i) => i === 0 || time - n.tries[i - 1]! >= 20_000), n.tries.join());
-    await n.until(70 * MINUTE);
-    assert.deepEqual([n.tries.length, n.h.api.posted.length], [6, 1], String(global));
-    await opened.pop()!.pg.close();
-  }
+  h.f.advance(1);
+  const asked = h.say('지금 뭐 하고 있어?');
+  assert.equal((await h.front.receive(asked)).outcome, 'lookup');
+  h.f.advance(1);
+  await h.f.store.enqueue({ key: 'fixture-later', actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: '뒤의 글', classification: 'safe_summary', replyTo: '6971' } });
+  h.api.before = call => { if (call === post(CANCEL_FAILED_TEXT.unwritten, message.id)) throw new RateLimited(20_000, false, 'fixture'); };
+  for (let i = 0; i < 10; i++) { await h.publish(); h.f.advance(20_000); }
+  assert.deepEqual(h.api.take().map(call => call.split(' -> ')[1]), [message.id, message.id, message.id, asked.id, '6971']);
+  assert.deepEqual((await h.db.query('SELECT state FROM outbox WHERE idempotency_key = $1', [`front:${message.id}`])).rows, [{ state: 'blocked' }]);
 });
 
-test('취소를 적지 못했다는 글은 넣은 지 1시간이 되면 제한이 풀려도 나가지 않고 닫힌다', async () => {
-  // 제한이 1시간 앞에 풀리면 나간다. 한 번 받은 제한이 1시간을 넘어도, 봇이 그동안 보내지 못했어도 닫는다.
-  const cases: [string, (since: () => number) => Error | undefined, number, string][] = [
-    ['1시간 앞에 풀림', since => since() < 55 * MINUTE ? new RateLimited(20_000, false, 'fixture') : undefined, 0, 'sent'],
-    ['1시간 넘게 이어짐', since => since() < 60 * MINUTE ? new RateLimited(20_000, false, 'fixture') : undefined, 0, 'blocked'],
-    ['한 번의 긴 제한', since => since() < MINUTE ? new RateLimited(90 * MINUTE, false, 'fixture') : undefined, 0, 'blocked'],
-    ['긴 전체 제한', since => since() < MINUTE ? new RateLimited(90 * MINUTE, true) : undefined, 0, 'blocked'],
-    ['1시간 뒤에야 처음 집음', () => undefined, 60 * MINUTE, 'blocked'],
+test('글로만 답한 취소가 같은 ID로 다시 와도 그 뒤에 받은 부탁을 거두지 않는다. 새로 보낸 취소는 적는다', async () => {
+  const cases: [string, string, (h: Awaited<ReturnType<typeof setup>>, message: EventInput) => Promise<unknown>][] = [
+    ['적지 못함', CANCEL_FAILED_TEXT.unwritten, async (h, message) => { await h.ask(); await brokenFront(h, breaking(h.db, 'write')).receive(message); }],
+    ['거둘 부탁이 없음', FRONT_TEXT.nothingToCancel, (h, message) => h.front.receive(message)],
+    ['이미 거둠', FRONT_TEXT.alreadyCancelled, async (h, message) => { await h.ask(); await h.cancel(); await h.front.receive(message); }],
   ];
-  for (const [name, limit, idle, state] of cases) {
-    let since = (): number => 0;
-    const n = await unwrittenNotice(() => limit(since));
-    since = n.since;
-    n.h.f.advance(idle);
-    await n.h.publish();
-    await n.until(100 * MINUTE);
-    assert.deepEqual([await n.state(), await n.shown()], [state, state === 'sent' ? [CANCEL_FAILED_TEXT.unwritten] : []], name);
-    assert.ok(n.tries.every(time => time < 60 * MINUTE), name);
-    await opened.pop()!.pg.close();
-  }
-});
-
-test('429를 기다리던 글도 응답을 잃으면 결과 모름으로 남고 다시 보내지 않는다', async () => {
-  let left = 4;
-  const n = await unwrittenNotice(() => left-- > 0 ? new RateLimited(1_000, false, 'fixture') : undefined);
-  n.h.api.loseResponse = true;
-  await n.until(10 * MINUTE);
-  assert.deepEqual([await n.state(), n.tries.length, n.h.api.posted.length], ['unknown', 5, 1]);
-});
-
-test('취소를 적지 못했다는 글이 429를 기다리는 동안 같은 채널의 다른 글은 제한이 풀리는 대로 나간다', async () => {
-  const n = await unwrittenNotice(() => new RateLimited(2 * MINUTE, false, 'fixture'));
-  const { h } = n;
-  await h.publish();
-  await h.f.store.enqueue({ key: 'fixture-later', actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: '뒤의 글', classification: 'safe_summary' } });
-  await n.until(2 * MINUTE);
-  assert.deepEqual([n.tries, h.api.posted.map(row => row.content.split('\n')[0])], [[0], ['뒤의 글']]);
-});
-
-test('같은 키를 쓰는 접수 글은 429 세 번이면 닫힌다. 오래 붙들면 답보다 늦게 나와 새 부탁을 받은 것으로 읽힌다', async () => {
-  const h = await setup();
-  const id = await h.ask();
-  let left = 5;
-  h.api.before = call => { if (call.startsWith('PUT')) throw new DiscordRejected(403); if (left-- > 0) throw new RateLimited(1_000, false, 'fixture'); };
-  await h.react();
-  h.api.take();
-  for (let i = 0; i < 100; i++) { await h.publish(); h.f.advance(5_000); }
-  assert.deepEqual([h.api.take(), h.api.posted], [Array.from({ length: 3 }, () => post(FRONT_TEXT.accepted, id)), []]);
-});
-
-test('429로 미룬 보통 글은 만든 차례대로 뒤 글보다 먼저 나간다', async () => {
-  const h = await setup();
-  for (const content of ['앞의 글', '뒤의 글']) {
-    await h.f.store.enqueue({ key: `fixture-${content}`, actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content, classification: 'safe_summary' } });
-    h.f.advance(1);
-  }
-  let left = 1;
-  h.api.before = () => { if (left-- > 0) throw new RateLimited(20_000, false, 'fixture'); };
-  await h.publish();
-  h.f.advance(MINUTE);
-  await h.publish();
-  assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), ['앞의 글', '뒤의 글']);
-});
-
-test('적지 못했다고 알린 취소가 같은 ID로 다시 와도 그 뒤에 받은 부탁을 거두지 않는다. 새로 보낸 취소는 적는다', async () => {
   // 본문은 7일 뒤 비워진다. 그 뒤에 다시 와도 같다.
-  for (const purged of [false, true]) {
-    let left = 3;
-    const { h, message, until, shown } = await unwrittenNotice(() => left-- > 0 ? new RateLimited(1_000, false, 'fixture') : undefined);
-    await until(MINUTE);
-    assert.deepEqual(await shown(), [CANCEL_FAILED_TEXT.unwritten]);
-    await h.react();
+  for (const [name, text, tell] of cases) for (const purged of [false, true]) {
+    const label = `${name}, 본문 비움 ${purged}`;
+    const h = await setup();
+    const message = h.say('취소');
+    await tell(h, message);
+    await h.settleAll();
     if (purged) {
-      h.f.advance(8 * 24 * 60 * MINUTE);
-      assert.equal(await purgeExpiredOutboxContent(h.db, h.f.now()), 1);
+      h.f.advance(8 * 24 * 3_600_000);
+      assert.equal(await purgeExpiredOutboxContent(h.db, h.f.now()), 1, label);
     }
+    h.f.advance(1);
     const next = await h.ask();
+    const cancels = async () => (await h.db.query('SELECT message_id FROM front_input_cancels WHERE input_job_id = $1', [(await inputByMessage(h.db, next))!.jobId])).rows;
     await h.reply(next, '첫 답이에요.');
     await h.front.receive(message);
     await h.settleAll();
-    assert.deepEqual((await h.db.query('SELECT message_id FROM front_input_cancels')).rows, [], String(purged));
+    assert.deepEqual(await cancels(), [], label);
     await h.reply(next, '둘째 답이에요.');
-    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [CANCEL_FAILED_TEXT.unwritten, '첫 답이에요.', '둘째 답이에요.'], String(purged));
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [text, '첫 답이에요.', '둘째 답이에요.'], label);
     const again = await h.cancel();
-    assert.deepEqual((await h.db.query('SELECT message_id FROM front_input_cancels')).rows, [{ message_id: again }], String(purged));
+    assert.deepEqual(await cancels(), [{ message_id: again }], label);
     await opened.pop()!.pg.close();
   }
-});
-
-test('취소를 적지 못했다는 글 둘이 번갈아 429를 받아도 같은 채널의 조회 답은 차례가 온다', async () => {
-  const h = await setup();
-  await h.ask();
-  for (let i = 0; i < 2; i++) {
-    await brokenFront(h, breaking(h.db, 'write')).receive(h.say('취소'));
-    h.f.advance(1);
-  }
-  const asked = h.say('지금 뭐 하고 있어?');
-  assert.equal((await h.front.receive(asked)).outcome, 'lookup');
-  h.api.before = call => { if (call.startsWith(`POST ${CANCEL_FAILED_TEXT.unwritten}`)) throw new RateLimited(2 * MINUTE, false, 'fixture'); };
-  // 제한이 풀릴 때마다 하나씩 집는다. 안내 둘이 한 번씩 받은 다음이 조회 답이다.
-  for (let i = 0; i < 30; i++) { await h.publish(); h.f.advance(2 * MINUTE); }
-  assert.equal(h.api.take().findIndex(call => call.endsWith(` -> ${asked.id}`)), 2);
 });
 
 test('취소를 적지 못한 사이 같은 대화에 접수된 자동 진단은 거두지 않는다', async () => {

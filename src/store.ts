@@ -33,17 +33,13 @@ export interface Delivery {
     fromMessage?: string;
     // 버튼 한 줄. 여러 쪽으로 나뉘는 글이면 마지막 쪽에만 남는다. id는 discord-protocol BUTTONS 표의 custom_id 모양이어야 한다.
     buttons?: OutboxButton[];
-    // 429를 받아도 횟수로 버리지 않고 넣은 지 RATE_LIMIT_WAIT_MS가 될 때까지 기다리는 글. 그 시각이 지나면 보내지 않고 닫는다.
-    waitsOutLimit?: true;
     // 선행 글의 message_key. 그 글의 모든 쪽이 끝(sent·blocked·failed)나기 전에는 이 글을 집지 않는다(claimDelivery).
     // 같은 message_key의 쪽 순서만으로는 다른 글 사이의 순서가 지켜지지 않는다(앞 글의 뒤 쪽이 늦어지면 뒤 글이 먼저 나간다).
     after?: string };
-  state: string; external_id: string | null; lease_token: string; attempt: number; created_at: number | string;
+  state: string; external_id: string | null; lease_token: string; attempt: number;
   // 발송 한 길이 이 행으로 보낸 최종 payload의 sha256(admitOutbound).
   sent_digest?: string | null;
 }
-// waitsOutLimit 글을 붙들어 두는 시간. 더 늦게 나온 안내는 그 뒤의 새 부탁에 대한 말로 읽힌다.
-export const RATE_LIMIT_WAIT_MS = 3_600_000;
 export interface DeliveryNotice { ownerCall?: boolean }
 export interface OutboxButton { id: string; label: string; style: 'primary' | 'secondary' }
 // 이 머리로 시작하는 키의 글은 현관 접수가 닫힌 동안(정지 준비~풀기 확정 전) 보내지 않고 blocked로 닫는다(dispatchDelivery).
@@ -714,7 +710,6 @@ export class Store {
     return this.db.transaction(async tx => {
       // 실행기는 WHERE 조건 순서를 보장하지 않아 key 비교 전에 다른 키의 boolean(scheduler 등)을 bigint로 바꾸다 22023이 난다.
       // CASE 안에서만 형 변환하면 숫자가 아닌 값은 평가되지 않는다.
-      // 429로 미룬 waitsOutLimit 글은 다시 할 수 있는 시각으로 줄을 선다. 만든 시각으로 서면 그런 글 둘이 번갈아 429를 받으며 채널의 차례를 모두 가져간다.
       const row = (await tx.query<Delivery>(`SELECT o.* FROM outbox o WHERE o.state='pending' AND o.available_at<=$1
         AND NOT EXISTS (SELECT 1 FROM controls WHERE key='discord_global_after'
           AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1 ELSE false END)
@@ -728,8 +723,7 @@ export class Store {
           AND dep.state IN ('pending','sending','unknown'))
         AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM briefing_copies c JOIN schedules s ON s.id=c.schedule_id AND s.enabled
           WHERE c.message_key=o.message_key))
-        ORDER BY CASE WHEN o.payload->>'waitsOutLimit'='true' AND o.pause_reason='rate_limited' THEN o.available_at ELSE o.created_at END,
-          o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
+        ORDER BY o.created_at,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
       if (!row) return;
       return (await tx.query<Delivery>(`UPDATE outbox SET state='sending',attempt=attempt+1,dispatch_started=false,
         lease_until=$2,lease_token=$3 WHERE id=$1 RETURNING *`, [row.id, this.now() + DEFAULTS.leaseMs, randomUUID()])).rows[0];
@@ -829,8 +823,7 @@ export class Store {
         store.now() + Math.min(DEFAULTS.reconcileSearchMaxMs, DEFAULTS.retryDelayMs * 2 ** (count - 1))]);
     });
   }
-  // wait는 Discord가 알려 준 제한이 풀릴 때까지다. 미루는 간격을 그 뒤에 더한다: 429가 이어질수록 이 행의 시도가 뜸해져, 같은 채널의 다른 글이 먼저 나간다.
-  async pauseDelivery(row: Delivery, reason: string, wait = 0): Promise<void> {
+  async pauseDelivery(row: Delivery, reason: string): Promise<void> {
     await this.atomic(async store => {
       const previous = (await store.db.query<{ pause_reason: string | null; pause_count: number }>(
         "SELECT pause_reason,pause_count FROM outbox WHERE id=$1 AND lease_token=$2 AND state='sending' FOR UPDATE", [row.id, row.lease_token])).rows[0];
@@ -839,7 +832,7 @@ export class Store {
       const delay = Math.min(60_000, DEFAULTS.retryDelayMs * 2 ** (count - 1));
       await store.db.query(`UPDATE outbox SET state='pending',attempt=GREATEST(0,attempt-1),
         pause_reason=$3,pause_count=$4,available_at=$5,dispatch_started=false WHERE id=$1 AND lease_token=$2`,
-      [row.id, row.lease_token, reason, count, store.now() + wait + delay]);
+      [row.id, row.lease_token, reason, count, store.now() + delay]);
       if (previous.pause_reason !== reason) await store.audit('delivery_paused', row.id, { reason });
     });
   }

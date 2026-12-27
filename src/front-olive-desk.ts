@@ -7,7 +7,7 @@ import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
 import type { InputJob, InputSource } from './front-input-jobs.js';
 import { FrontRawBytesError, frontRawRequest } from './front-raw-bytes.js';
-import { cancelFailureTold, markCancelled, receivedMark } from './front-reactions.js';
+import { markCancelled, noticeEnqueued, receivedMark } from './front-reactions.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
@@ -43,7 +43,7 @@ const INPUT_FAULTS: ReadonlySet<string> = new Set(['too_large', 'empty', 'expire
 export type SubmitResult = 'accepted' | 'unavailable';
 // 새 부탁을 지금 받을 수 있는가. disconnected: 링크가 인사를 마치고 정책까지 맞은 연결이 없다. unprepared: 원문 보관소가 없거나 준비되지 않았다.
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
-// marked: 글을 더 내지 않는다. 적은 취소를 알리는 것은 반응 루프의 일이고(front-reactions.ts), 적지 못했다고 이미 알린 말이면 할 일이 없다. recorded: 적었지만 답이 이미 나가 글로 알린다.
+// marked: 글을 더 내지 않는다. 적은 취소를 알리는 것은 반응 루프의 일이고(front-reactions.ts), 이미 글로 답한 말이면 할 일이 없다. recorded: 적었지만 답이 이미 나가 글로 알린다.
 // already: 마지막 부탁의 취소가 이미 있어 적지 않았다. none: 거둘 부탁이 없다.
 // unwritten: 적지 못했다. unsure: COMMIT을 보냈지만 결과를 모른다. 글을 낼지는 부른 쪽이 취소 행을 보고 정한다.
 export type CancelResult = 'marked' | 'recorded' | 'already' | 'none' | 'unwritten' | 'unsure';
@@ -215,9 +215,9 @@ export class FrontOliveDesk {
     if (existing === null) throw new Error('front_input_cancels_malformed');
     // 같은 말이 다시 왔다. 그 말을 적은 처리가 알릴 것을 이미 정했으므로 글을 더하지 않는다.
     if (existing) return 'marked';
-    // 적지 못했다고 알린 말이 다시 온 것도 같다. 적으면 마지막 부탁을 새로 골라, 그 글 뒤에 받은 부탁을 거둔다.
-    // 실패 글의 커밋과 겹쳐 온 말은 여기서 가려지지 않는다.
-    if (await cancelFailureTold(this.db, message.messageId)) return 'marked';
+    // 취소 행 없이 글로만 답한 말(적지 못함, 거둘 부탁이 없음, 이미 거둠)이 다시 온 것도 같다. 적으면 마지막 부탁을 새로 골라, 그 글 뒤에 받은 부탁을 거둔다.
+    // 글의 커밋과 겹쳐 온 말은 여기서 가려지지 않는다.
+    if (await noticeEnqueued(this.db, message.messageId)) return 'marked';
     const { result, inserted } = await this.db.transaction(async (tx): Promise<{ result: CancelResult; inserted?: true }> => {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);

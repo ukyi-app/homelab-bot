@@ -28,7 +28,7 @@ import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { APPROVAL_CARD_KEY, LaneClosed, RATE_LIMIT_WAIT_MS } from './store.js';
+import { APPROVAL_CARD_KEY, LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -824,10 +824,6 @@ export class DiscordPublisher {
     let wired = false;
     let remoteId: string | null = null;
     try {
-      if (row.payload.waitsOutLimit && this.store.now() - Number(row.created_at) >= RATE_LIMIT_WAIT_MS) {
-        await this.store.audit('delivery_expired', row.id, { attempt: row.attempt });
-        throw new Denied();
-      }
       const policy = await this.authorized(row);
       await this.scheduled(row);
       // 켜져 있을 때 발송함에 남긴 카드를 끈 뒤에 보내면, 답해도 아무 일이 없는 카드가 뜬다.
@@ -895,9 +891,7 @@ export class DiscordPublisher {
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
         await this.store.recordRateLimit(error, row.payload.channel);
-        const wait = Math.max(1000, error.retryAfterMs);
-        if (row.payload.waitsOutLimit) await this.store.pauseDelivery(row, error.message, wait);
-        else await this.store.deliveryState(row, row.attempt > DEFAULTS.maxRetries ? 'blocked' : 'pending', null, wait);
+        await this.store.deliveryState(row, row.attempt > DEFAULTS.maxRetries ? 'blocked' : 'pending', null, Math.max(1000, error.retryAfterMs));
         await this.store.audit('discord_rate_limit', row.id, { attempt: row.attempt, retryAfterMs: error.retryAfterMs, global: error.global, bucket: error.bucket });
       }
       // 전송 자리에 닿기 전의 실패(발송함 대조의 DB 오류 등)는 보낸 것이 없다. 닿은 뒤의 실패만 결과 불명이다.
