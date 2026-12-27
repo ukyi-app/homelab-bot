@@ -1,63 +1,26 @@
-import { afterEach, test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { PGlite } from '@electric-sql/pglite';
-import { evaluateCi } from '../src/change-ci-policy.js';
-import { canonicalJson, gitBlobSha } from '../src/change-contracts.js';
-import { gitTreeSha, isProtectedPath } from '../src/change-policy.js';
-import type { BaseLeaf, ChangeRepositoryPolicy } from '../src/change-policy.js';
+import { isProtectedPath } from '../src/change-policy.js';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import type { Scope } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
-import { INPUT_RETENTION_MS, inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
+import { INPUT_RETENTION_MS, insertCancel, raiseExecutionGeneration } from '../src/front-input-jobs.js';
 import { applyBundle, BundleRejected, readBundle } from '../src/front-publication-bundle.js';
 import { FrontPublisher, PUBLICATION_REFUSALS, PUBLICATION_TEXT, PULL_SETTLE_MS, publicationBranch } from '../src/front-publication.js';
-import type { PublicationRefusal, PublisherPorts } from '../src/front-publication.js';
+import type { PublicationRefusal } from '../src/front-publication.js';
 import { FrontReplies, PUBLICATION_WINDOW_MS } from '../src/front-replies.js';
-import type { ReplyChannel } from '../src/front-reply-sender.js';
-import { digestOf } from '../src/olive-control-canonical.js';
-import type { CandidateFetchOutcome } from '../src/olive-control-candidates.js';
 import { CANDIDATE_CHUNK_MAX_BYTES } from '../src/olive-control-limits.js';
-import { PolicyGate } from '../src/policy.js';
-import type { Policy } from '../src/policy.js';
 import { commitStop, prepareStop } from '../src/stop-ledger.js';
-import { Store } from '../src/store.js';
-import { FakeGitHub, FAKE_APP_KEY, REPO, repositoryPolicy } from './change-github-fake.js';
+import { FakeGitHub, FAKE_APP_KEY, REPO } from './change-github-fake.js';
 import type { FaultMode } from './change-github-fake.js';
 import { localDatabase } from './helpers.js';
+import { BASE_FILES, BRANCH_MADE, BRANCH_READ, CHANGES, PULL_MADE, THREAD, WORKFLOW, WORKFLOW_PATH, branches, bundleOf, interrupt, nextMessageId, opened, pullLink, setup, sha256 } from './front-publication-harness.js';
+import type { Change, Edits, Ids, Setup } from './front-publication-harness.js';
 
 // 올리브의 변경 후보 게시: 묶음 읽기(올리브의 표본과 대조), 하나라도 다르면 쓰기 0번, 끊긴 자리마다 이어 가기, 스레드 안내, 스위치.
-
-const NOW = 1_800_000_000_000;
-const OWNER = 'fixture-owner';
-const THREAD: Scope = { kind: 'thread', guild: 'fixture-guild', channel: 'fixture-thread', parent: 'fixture-chat' };
-const opened: { pg: PGlite }[] = [];
-afterEach(async () => { for (const d of opened.splice(0)) await d.pg.close(); });
-const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-
-// ---- 묶음 ----
-
-type Change = { path: string; content?: string | Buffer; change?: 'deleted' | 'mode_changed'; mode?: string };
-interface Edits { title?: string; body?: string; repository?: number; baseCommit?: string; baseTree?: string; resultTree?: string }
-function bundleOf(base: { sha: string; tree: string; leaves: BaseLeaf[] }, changes: Change[], edits: Edits = {}): Buffer {
-  const leaves = new Map(base.leaves.map(leaf => [leaf.path, leaf]));
-  const contents: Buffer[] = [];
-  const entries = [...changes].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))).map(({ path, content, change, mode = '100644' }) => {
-    const old = leaves.get(path);
-    if (change === 'deleted') { leaves.delete(path); return { change, path, mode: old!.mode, blob: old!.blobSha }; }
-    if (change === 'mode_changed') { leaves.set(path, { ...old!, mode }); return { change, path, mode, blob: old!.blobSha }; }
-    const bytes = Buffer.from(content ?? '새 줄\n');
-    contents.push(bytes);
-    leaves.set(path, { path, mode, blobSha: gitBlobSha(bytes) });
-    return { change: old ? 'modified' : 'added', path, mode, blob: gitBlobSha(bytes), size: bytes.length };
-  });
-  const head = Buffer.from(canonicalJson({ format: 'olive-change-bundle/v1', repository: edits.repository ?? REPO.id, base_commit: edits.baseCommit ?? base.sha, base_tree: edits.baseTree ?? base.tree,
-    result_tree: edits.resultTree ?? gitTreeSha([...leaves.values()]), title: edits.title ?? 'fix: 값을 고친다', body: edits.body ?? '## Summary\n\n값을 고쳤다.\n', entries }));
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(head.length);
-  return Buffer.concat([length, head, ...contents]);
-}
 
 const FIXTURES = new URL('../../test/fixtures/olive-change-bundle/', import.meta.url);
 test('묶음 표본: 올리브가 받는 묶음은 받고 거절하는 묶음은 거절한다. 결과 트리도 진짜 git의 값과 같다', () => {
@@ -90,86 +53,6 @@ test('묶음의 이름: 다른 파일로 열리는 이름과 자리가 부딪히
 });
 
 // ---- 게시 ----
-
-const CHANGES: Change[] = [{ path: 'src/a.ts', content: 'export const a = 2;\n' }, { path: 'src/new.ts', content: 'export const n = 1;\n' }, { path: 'docs/old.md', change: 'deleted' }];
-let messages = 8000;
-// 게시를 막지 않는 자동 검사 하나. 승인값은 이 파일만 있는 .github에서 계산한다.
-const WORKFLOW = 'name: build\non:\n  pull_request:\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n';
-const WORKFLOW_PATH = '.github/workflows/build.yml';
-const CI = { approvedFingerprint: '0'.repeat(64), reusable: [], pushBranches: ['main'] };
-const WORKFLOW_BLOB = gitBlobSha(Buffer.from(WORKFLOW));
-const CI_POLICY = { ...CI, approvedFingerprint: (evaluateCi({ files: [{ path: WORKFLOW_PATH, mode: '100644', blobSha: WORKFLOW_BLOB }], workflows: [{ path: WORKFLOW_PATH, blobSha: WORKFLOW_BLOB, text: WORKFLOW }], reusable: [] }, CI) as { fingerprint: string }).fingerprint };
-const BASE_FILES = { [WORKFLOW_PATH]: WORKFLOW, 'README.md': '# 읽어보기\n', 'AGENTS.md': '# 지침\n', 'src/a.ts': 'export const a = 1;\n', 'docs/old.md': '옛 글\n', 'tool.sh': 'x\n' };
-interface Ids { job: string; run: string; input: string }
-async function setup(options: { policy?: Partial<ChangeRepositoryPolicy>; publish?: boolean; approval?: PublisherPorts['approval']; database?: Database } = {}) {
-  let db = options.database!;
-  if (!db) { const local = await localDatabase(); opened.push(local); db = local.db; }
-  await raiseExecutionGeneration(db, 3, NOW);
-  const clock = { t: NOW + 1_000 };
-  const github = new FakeGitHub();
-  const base = github.commitFiles(BASE_FILES);
-  github.refs.set('heads/main', base.sha);
-  const contents = new Map<string, Buffer>();
-  // lose: 그 위치를 한 번만 답하지 않는다. asked: 물은 위치.
-  const link = { id: 1, up: true, silent: false, lose: undefined as number | undefined, asked: [] as number[] };
-  const channelOf = (id: number): ReplyChannel => ({ id, open: () => link.up && link.id === id, execution: () => ({ known: false }), fetch: async (digest, offset): Promise<CandidateFetchOutcome> => {
-    link.asked.push(offset);
-    if (link.lose === offset) { link.lose = undefined; return { answered: false, cause: 'timeout' }; }
-    if (link.silent) return { answered: false, cause: 'timeout' };
-    const bytes = contents.get(digest);
-    const piece = bytes ? { state: 'chunk' as const, total: bytes.length, chunk_b64url: bytes.subarray(offset, offset + CANDIDATE_CHUNK_MAX_BYTES).toString('base64url') } : { state: 'unavailable' as const };
-    return { answered: true, reply: { in_reply_to: randomUUID(), candidate_digest: digest, offset, piece } };
-  } });
-  const policy = { revision: 'fixture-v1', confirmedAt: NOW, owner: OWNER, guild: 'fixture-guild', conversationChannel: 'fixture-chat', notificationChannel: 'fixture-notifications', dmEnabled: false,
-    services: [], change: { repositories: [repositoryPolicy({ ci: CI_POLICY, ...options.policy })] } } as unknown as Policy;
-  const logs: { event: string; fields: Record<string, unknown> }[] = [];
-  const log = (event: string, fields: Record<string, unknown> = {}) => { logs.push({ event, fields }); };
-  const now = () => { github.clock = clock.t; return clock.t; };
-  const store = new Store(db, now);
-  const ledger = new FrontReplies({ db, now, log, publish: options.publish ?? true });
-  // before·after: GitHub 요청의 앞과 뒤. transaction: 게시기의 트랜잭션이 시작되기 직전. query: 게시기의 트랜잭션 밖 질의가 DB에 닿기 직전.
-  const hook: { before?: (method: string, path: string) => Promise<void>; after?: (method: string, path: string) => Promise<void>; transaction?: () => Promise<void>; query?: (sql: string) => Promise<void> } = {};
-  const publisherDb: Pick<Database, 'query' | 'transaction'> = { query: async (sql, params) => { await hook.query?.(sql); return db.query(sql, params); }, transaction: async (fn, deadline) => { await hook.transaction?.(); return db.transaction(fn, deadline); } };
-  const send: typeof fetch = async (input, init) => { const at = [init?.method ?? 'GET', new URL(String(input)).pathname] as const; await hook.before?.(...at); const response = await github.send(input, init); await hook.after?.(...at); return response; };
-  const publisher = (time: () => number = now) => new FrontPublisher({ db: publisherDb, link: { replyChannel: () => link.up ? channelOf(link.id) : null }, gate: PolicyGate.fixed(policy, db, now), store, app: { appId: '12345', privateKey: FAKE_APP_KEY }, now: time, log, send,
-    approval: options.approval, repositories: new Map([[REPO.id, REPO.fullName]]) });
-  // 부를 때마다 새로 만들어 재시작 뒤처럼 메모리가 비어 있게 한다. 다른 게시기의 요청 도중에 부르면 겹쳐 뜬 다른 봇이다.
-  const step = () => publisher().step();
-  const ask = async (make: Buffer | ((ids: Ids) => Buffer), scope: Scope = THREAD, claim?: string, receivedAt = clock.t) => {
-    const messageId = String(messages++);
-    await insertInput(db, { messageId, scope, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt, stopGeneration: 0 }, receivedAt);
-    const input = (await inputByMessage(db, messageId))!;
-    await settleJob(db, 'front_input_jobs', input.jobId, 'queued', clock.t);
-    const ids: Ids = { job: randomUUID(), run: randomUUID(), input: input.jobId };
-    const bytes = typeof make === 'function' ? make(ids) : make;
-    const claimed = claim ?? sha256(bytes);
-    contents.set(claimed, bytes);
-    return { input, ids, ...await offer(claimed, input.jobId, 'pull_request', ids) };
-  };
-  const offer = async (digest: string, inputJobId: string | null, kind = 'pull_request', ids: Pick<Ids, 'job' | 'run'> = { job: randomUUID(), run: randomUUID() }) => {
-    const body = { job_id: ids.job, kind, candidate_digest: digest, run_id: ids.run, input_job_id: inputJobId, stop_generation: 0, execution_generation: 3 };
-    const job = { job_id: body.job_id, action: 'publication_candidate', request_digest: digestOf(body) };
-    return { digest, job, status: await ledger.receive(job, body) };
-  };
-  const row = async (jobId: string) => (await db.query<Record<string, unknown>>('SELECT state, outcome, refusal, retry_reason, pr_number, pull_started_at IS NOT NULL AS started, lease_until::text AS lease FROM front_output_jobs WHERE job_id = $1', [jobId])).rows[0]!;
-  const notices = async () => (await db.query<{ payload: { content: string; channel: string; replyTo: string } }>("SELECT payload FROM outbox WHERE idempotency_key LIKE 'front-publication:%' ORDER BY created_at, id")).rows.map(r => r.payload);
-  const checks = async () => (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key LIKE 'front-publication-check:%'")).rows.map(r => r.content);
-  return { db, clock, github, base, contents, link, logs, store, ledger, hook, publisher, step, ask, offer, row, notices, checks };
-}
-type Setup = Awaited<ReturnType<typeof setup>>;
-// 정한 요청의 바로 앞이나 뒤에서 한 번만 끼어든다. 끼어든 일이 다시 요청을 보내도 되부르지 않는다.
-function interrupt(s: Setup, when: 'before' | 'after', place: RegExp, run: () => Promise<unknown>): void {
-  s.hook[when] = async (method, path) => {
-    if (!place.test(`${method} ${path}`)) return;
-    s.hook[when] = undefined;
-    await run();
-  };
-}
-const BRANCH_READ = /^GET .*\/git\/ref\/heads\/bot\//;
-const BRANCH_MADE = /^POST .*\/git\/refs$/;
-const PULL_MADE = /^POST .*\/pulls$/;
-const pullLink = (number: number) => `\nhttps://github.com/${REPO.fullName}/pull/${number}`;
-const branches = (github: FakeGitHub) => [...github.refs.keys()].filter(name => name.startsWith('heads/bot/'));
 
 test('게시: 확인을 지난 후보로 브랜치와 초안 PR 하나를 만들고, main이 앞서 나가도 그대로 올린다', async () => {
   const s = await setup();
@@ -230,7 +113,7 @@ test('거절: 지문이 다른 내용, 거둔 부탁, 정지, 줄 수 없는 내
   await s.step();
   assert.equal((await s.row(gone.job.job_id)).refusal, 'candidate_unavailable');
   const withdrawn = await s.ask(bundleOf(s.base, CHANGES));
-  await insertCancel(s.db, { inputJobId: withdrawn.input.jobId, messageId: String(messages++) }, s.clock.t);
+  await insertCancel(s.db, { inputJobId: withdrawn.input.jobId, messageId: nextMessageId() }, s.clock.t);
   await s.step();
   assert.equal((await s.row(withdrawn.job.job_id)).refusal, 'input_withdrawn');
   assert.equal((await s.notices()).length, 2, '거둔 부탁에는 말하지 않는다');
@@ -242,19 +125,6 @@ test('거절: 지문이 다른 내용, 거둔 부탁, 정지, 줄 수 없는 내
   assert.deepEqual(s.github.mutations(), []);
   assert.ok((await s.notices()).some(n => n.content === PUBLICATION_TEXT.stopped));
 });
-test('승인 자리: 승인이 없으면 거절하고, 있어도 writer가 보호 경로를 다시 막아 승인을 쓰지 않은 채 아무것도 올라가지 않는다', async () => {
-  for (const [answer, code] of [[null, 'protected_path'], ['card', 'github_rejected']] as const) {
-    const seen: unknown[] = [];
-    let spent = 0;
-    const s = await setup({ approval: { look: async candidate => { seen.push([candidate.repository, candidate.base, candidate.files]); return answer; }, spend: async () => { spent++; return { spent: true, until: Infinity }; } } });
-    const x = await s.ask(bundleOf(s.base, [{ path: 'AGENTS.md', content: '새 지침\n' }, { path: 'src/a.ts', content: 'x\n' }]));
-    await s.step();
-    assert.deepEqual(seen, [[REPO.fullName, 'main', ['AGENTS.md', 'src/a.ts']]]);
-    assert.equal((await s.row(x.job.job_id)).refusal, code);
-    assert.deepEqual([s.github.mutations(), spent], [[], 0]);
-  }
-});
-
 test('이어 가기: 어느 요청이 잠깐 실패하거나 응답을 잃어도 열린 채 다시 하고, 브랜치와 PR은 하나다', async () => {
   const places = [/GET .*\/compare\//, /GET .*\/git\/trees\//, /POST .*access_tokens/, /POST .*\/git\/blobs/, /POST .*\/git\/trees/, /POST .*\/git\/commits/, /POST .*\/git\/refs/, /POST .*\/pulls/, /GET .*\/pulls/, /GET .*\/git\/blobs\//];
   const modes: FaultMode[] = [{ status: 502 }, { status: 429, headers: { 'retry-after': '30' } }, 'rate_limited', 'refused', 'lose_response', 'reset_before_apply'];
@@ -414,13 +284,13 @@ test('withdrawal: PR 요청의 허가보다 먼저 커밋된 취소는 PR을 막
   s.hook.transaction = async () => {
     if (cancelled || !branches(s.github).length) return;
     cancelled = true;
-    await insertCancel(s.db, { inputJobId: x.input.jobId, messageId: String(messages++) }, s.clock.t);
+    await insertCancel(s.db, { inputJobId: x.input.jobId, messageId: nextMessageId() }, s.clock.t);
   };
   await s.step();
   assert.deepEqual([cancelled, (await s.row(x.job.job_id)).refusal, s.github.pulls.length, await s.notices()], [true, 'input_withdrawn', 0, []]);
   const later = await setup();
   const y = await later.ask(bundleOf(later.base, CHANGES));
-  interrupt(later, 'before', PULL_MADE, () => insertCancel(later.db, { inputJobId: y.input.jobId, messageId: String(messages++) }, later.clock.t));
+  interrupt(later, 'before', PULL_MADE, () => insertCancel(later.db, { inputJobId: y.input.jobId, messageId: nextMessageId() }, later.clock.t));
   await later.step();
   assert.deepEqual([(await later.row(y.job.job_id)).outcome, later.github.pulls.length, (await later.notices()).length], ['posted', 1, 1]);
 });
@@ -784,6 +654,10 @@ test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, 쓰기 
   assert.equal(main.match(/new FrontPublisher\(/g)?.length, 1);
   assert.match(main, /const writerApp = config\.frontPublication \? /);
   assert.match(main, /publish: config\.frontPublication === true/);
+  // 게시기를 만드는 자리에서만 카드 쪽을 준다. 카드가 꺼져 있으면 그 값은 undefined다.
+  assert.match(main, /new FrontPublisher\(\{[^;]*approval: approvals \}\)/);
+  // 둘 다 켜졌을 때만 남은 카드를 그대로 둔다.
+  assert.match(main, /!\(config\.frontApproval && config\.frontPublication\) && !stop\.signal\.aborted/);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다. PGlite는 연결이 하나라 잠금을 기다리는 순서를 보지 못한다.
@@ -805,7 +679,7 @@ test('실제 PostgreSQL: PR 요청의 허가가 입력을 잠근 동안 온 취�
     const database: Database = { query: (sql, params) => real.query(sql, params), transaction: (fn, deadline) => real.transaction(tx => fn({ ...tx, transaction: tx.transaction, query: async (sql, params) => {
       const result = await tx.query(sql, params);
       if (/^LOCK TABLE front_stop_ledger/.test(sql) && branches(s.github).length && !cancel) {
-        cancel = insertCancel(real, { inputJobId: x.input.jobId, messageId: String(messages++) }, s.clock.t).then(made => { seen.push('cancel'); return made; });
+        cancel = insertCancel(real, { inputJobId: x.input.jobId, messageId: nextMessageId() }, s.clock.t).then(made => { seen.push('cancel'); return made; });
         await new Promise(resolve => setTimeout(resolve, 200));
         seen.push('permit');
       }

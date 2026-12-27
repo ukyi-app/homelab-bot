@@ -821,7 +821,9 @@ export class DiscordPublisher {
       const policy = await this.authorized(row);
       await this.scheduled(row);
       // 켜져 있을 때 발송함에 남긴 카드를 끈 뒤에 보내면, 답해도 아무 일이 없는 카드가 뜬다.
-      if (!this.approvalCards && row.idempotency_key.startsWith(APPROVAL_CARD_KEY)) throw new Denied();
+      // 보내기 전에 정지나 취소로 끝난 카드도 같다.
+      if (row.idempotency_key.startsWith(APPROVAL_CARD_KEY) && !(this.approvalCards && (await this.store.db.query("SELECT 1 FROM front_approval_cards WHERE card_job_id = $1 AND state = 'waiting'",
+        [row.idempotency_key.slice(APPROVAL_CARD_KEY.length)])).rows.length)) throw new Denied();
       // 켜짐 때 저장한 버튼 글을 스위치를 끈 게시 서버가 보낸다(AC-23). 지금 스위치로 다시 고르고, 꺼짐 판이 없는 글은 막는다.
       if (!this.store.colleague) {
         // 여러 쪽 글의 버튼은 마지막 쪽에만 있다. 앞 쪽도 같은 글(message_key)의 버튼으로 판단해야 동료 전용 글의 앞 쪽이 새지 않는다.

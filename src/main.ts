@@ -378,6 +378,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
+  // 확인 카드. 말 입구는 카드에 대한 말을 넘기고, 게시기는 카드를 띄우고 승인을 쓴다. Discord에 붙기 전에는 카드 글을 확인할 수 없어 던진다: 승인을 쓰지 않고 다시 한다.
+  const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, now, log, discord: { messageStands: async (channel, message) => {
+    if (!protocol) throw new Error('discord_not_ready');
+    return protocol.messageStands(channel, message);
+  } } }) : undefined;
   let runtimeStarted = false;
   // 수신 허용 목록. 리뷰가 열리면 같은 Set에 더한다(DiscordIngress는 이 참조를 본다).
   const acceptedCommands = new Set<string>([...FOUNDATION_COMMANDS, ...(t20 ? MEMORY_COMMANDS : []), ...(external ? EXTERNAL_TASK_COMMANDS : []), ...(config.changePr ? CHANGE_COMMANDS : [])]);
@@ -644,7 +649,6 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
         const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: protocol, raw: () => desk.source(),
           agreedSince: () => oliveLink.agreedSince(), limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
-        const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, discord: protocol, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
             config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined) };
@@ -742,11 +746,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (purged.events || purged.connections) log('external_task_purged', purged);
   });
   // 확인 카드를 끈 봇은 켜져 있을 때 남은 카드를 닫은 뒤에만 Discord에 붙는다. 끈 봇은 무시한 말을 적어 두지 않으므로, 카드를 남긴 채 말을 받으면
-  // 다시 켠 봇이 그 말을 처음 온 것으로 본다. 닫지 못하면 붙지 않고 다시 하며, 그사이 종료되면 붙지 않고 끝난다. 열린 카드가 없으면 쓰는 행이 없다.
+  // 다시 켠 봇이 그 말을 처음 온 것으로 본다. 게시만 끈 봇도 게시 후보의 카드를 닫는다. 닫지 못하면 붙지 않고 다시 하며, 그사이 종료되면 붙지 않고 끝난다. 열린 카드가 없으면 쓰는 행이 없다.
   const connect = async () => {
-    for (let attempt = 0; config.frontApproval !== true && !stop.signal.aborted; attempt++) {
+    for (let attempt = 0; !(config.frontApproval && config.frontPublication) && !stop.signal.aborted; attempt++) {
       try {
-        const closed = await closeLeftCards(deps.db, now());
+        const closed = await closeLeftCards(deps.db, now(), config.frontApproval ? 'published' : undefined);
         if (closed) log('front_approval_left_cards', { closed });
         break;
       }
@@ -763,8 +767,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
+    // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
-    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send }) : undefined;
+    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, approval: approvals }) : undefined;
     if (publications) loop('front_publication', () => publications.step(), false);
     // 심각 경보의 자동 진단. 스위치가 diagnose일 때만 만든다(그 밖에서는 036의 표를 읽지 않는다).
     if (config.alertDiagnose && desk) {

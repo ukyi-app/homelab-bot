@@ -4,18 +4,22 @@
 //   선점: 행을 고르는 UPDATE가 시도 번호(attempts)와 만료를 적고, 뒤의 쓰기와 확정은 그 번호가 아직 자기 것일 때만 한다.
 //   차례: 같은 저장소의 같은 지문이나 같은 스레드에서는 한 행만 기존 PR을 찾아보고 만든다(#takeTurn).
 //   시작: PR 요청은 "시작했다"를 커밋한 뒤에만 나간다(#permit). 시작을 적은 행은 다시 만들지 않고 찾기만 한다(#locate).
+// 보호 경로를 건드리는 후보는 관리자가 그 후보의 확인 카드(front-approval.ts)를 승인한 뒤에만 쓴다. 카드가 기다리는 동안 그 행은 고르지 않아 다른 후보를 막지
+// 않고, 카드의 처지가 DB에 있어 봇이 다시 떠도 이어진다. 카드 쪽을 주지 않으면 보호 경로를 늘 거절한다.
 // 잠깐의 실패는 행을 열어 둔 채 미루고, 확정하는 실패는 까닭을 부탁한 스레드에 내는 글과 한 트랜잭션에서 적는다.
 import { isWriteBlocked } from './blocked-repositories.js';
 import { judgeCi } from './change-ci-policy.js';
 import type { ChangeTarget, PublicMetadata, WriterOutcome, WriterPullSnapshot } from './change-contracts.js';
 import { PublicMetadataSchema, newChangeBranchName } from './change-contracts.js';
-import { compilePathPolicy, gitCommitSha, isProtectedPath, pathAllowed } from './change-policy.js';
+import { compilePathPolicy, gitCommitSha, isCiPath, isProtectedPath, pathAllowed, pathDenied } from './change-policy.js';
 import type { BaseLeaf, ChangeRepositoryPolicy } from './change-policy.js';
 import { PublicReceipts, neutralizePublicText, publicTraceId, pullCarries, scanPublicPayload } from './change-publication.js';
 import { changeRepositoryPolicies } from './change-runtime.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import { CommitWithdrawn } from './database.js';
 import type { Database } from './database.js';
+import { APPROVAL, cardEnded } from './front-approval.js';
+import type { ApprovalCandidate, CardEnd, CardOpened, CardStanding, FrontApprovals } from './front-approval.js';
 import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { BundleRejected, applyBundle, readBundle, wellFormed } from './front-publication-bundle.js';
@@ -56,6 +60,7 @@ export const PUBLICATION_TEXT = Object.freeze({
   unverified: 'PR은 만들어졌지만 제가 확인하지 않은 커밋이 들어 있어요. 바로 병합하지 말고 내용을 먼저 봐 주세요.',
   secret: '바꾼 내용에 밖으로 보이면 안 되는 값이 섞여 있어 PR을 올리지 않았어요. 그 값을 빼고 다시 부탁해 주세요.',
   protected: '사람이 직접 고쳐야 하는 파일이 들어 있어 PR을 올리지 않았어요.',
+  workflow: '저장소의 자동 검사 설정(`.github`)을 바꾸는 파일이 들어 있어 PR을 올리지 않았어요. 이 파일은 승인하셔도 제가 올릴 수 없으니 직접 고쳐 주세요.',
   outside: '이 저장소에서 고칠 수 있게 정해 둔 범위를 벗어나 PR을 올리지 않았어요.',
   repository: '이 저장소에는 PR을 올릴 수 없게 되어 있어요.',
   duplicate: '같은 일로 만든 PR이 이미 있어 새로 올리지 않았어요. 열려 있으면 병합하거나 닫은 뒤 다시 부탁해 주세요.',
@@ -66,18 +71,34 @@ export const PUBLICATION_TEXT = Object.freeze({
   github: 'GitHub이 받아 주지 않아 PR을 올리지 못했어요. 저장소 설정을 확인한 뒤 다시 부탁해 주세요.',
   expired: '시간 안에 PR을 올리지 못했어요. 잠시 뒤 다시 부탁해 주세요.',
   lost: 'PR 요청의 답을 받지 못했고, 저장소를 보니 PR이 만들어지지 않았어요. 다시 부탁해 주세요.',
+  withdrawn: '이 변경을 맡긴 부탁이 취소돼서 PR을 올리지 않았어요.',
+  inputEnded: '이 변경을 맡긴 부탁이 이미 끝나서 PR을 올리지 않았어요. 다시 부탁해 주세요.',
+  cardChanged: '확인 카드를 띄운 뒤에 내용이 바뀌어서 PR을 올리지 않았어요. 바뀐 내용은 새 카드로만 올릴 수 있어요.',
+  cardRepeated: '같은 내용의 확인 카드를 이미 띄운 적이 있어 다시 묻지 않았고, PR도 새로 올리지 않았어요. 기다리는 카드가 있으면 거기에 답하시고, 끝났으면 다시 부탁해 주세요.',
+  cardExpired: `확인 카드에 ${APPROVAL.cardMs / 3_600_000}시간 동안 답이 없어 만료됐고, PR을 올리지 않았어요. 필요하면 다시 부탁해 주세요.`,
+  cardLapsed: `승인하신 뒤 ${APPROVAL.spendMs / 60_000}분 안에 PR을 올리지 못해서 그 승인은 사라졌어요. 다시 부탁해 주세요.`,
+  cardDeleted: '확인 카드가 지워져 있어서 PR을 올리지 않았어요. 다시 부탁해 주세요.',
+  cardUndelivered: '확인 카드를 띄우지 못해서 PR을 올리지 않았어요. 잠시 뒤 다시 부탁해 주세요.',
+  cardSwitchedOff: '기다리는 사이 확인 카드 기능이 꺼져서 카드가 닫혔고, PR을 올리지 않았어요. 다시 부탁해 주세요.',
   unresolved: 'PR이 올라갔는지 아직 확인하지 못했어요. 저장소의 PR 목록을 한 번 봐 주세요. 확인되면 알려 드릴게요.',
 });
-// 확정하는 실패의 이름표와 낼 글. null은 내지 않는다: 관리자가 거둔 부탁이거나, 말할 상대나 곳이 없다.
+// 확정하는 실패의 이름표와 낼 글. null은 내지 않는다: 관리자가 거둔 부탁이거나, 말할 상대나 곳이 없거나, 이미 말했다.
+// card_의 뒤는 카드의 처지(front-approval.ts의 CARD_ENDS)다. 카드를 본 관리자는 답을 기다리므로 거둔 부탁이어도 말한다.
 export const PUBLICATION_REFUSALS = Object.freeze({
   unknown_input: null, input_refused: null, input_withdrawn: null, denied: null,
   intake_closed: 'stopped', generation_mismatch: 'failed',
   candidate_unavailable: 'failed', candidate_rejected: 'failed', bundle_invalid: 'failed', base_mismatch: 'failed',
-  repository_denied: 'repository', protected_path: 'protected', path_not_allowed: 'outside', public_check: 'secret',
+  repository_denied: 'repository', protected_path: 'protected', ci_path: 'workflow', path_not_allowed: 'outside', public_check: 'secret',
   base_not_ancestor: 'moved', ci_policy: 'ci', duplicate_pull: 'duplicate',
   branch_taken: 'github', github_rejected: 'github',
   expired: 'expired', create_lost: 'lost',
-} satisfies Record<string, keyof typeof PUBLICATION_TEXT | null>);
+  // 거절은 "취소"의 답(front-approval-text.ts의 declined)이 올리지 않는다고 말했다.
+  card_declined: null,
+  card_withdrawn: 'withdrawn', card_input_ended: 'inputEnded', card_stopped: 'stopped', card_changed: 'cardChanged', card_superseded: 'cardChanged', card_repeated: 'cardRepeated',
+  card_expired: 'cardExpired', card_lapsed: 'cardLapsed', card_deleted: 'cardDeleted', card_undelivered: 'cardUndelivered', card_switched_off: 'cardSwitchedOff',
+  // 후보가 열려 있는데 그 카드만 쓰였거나 닫힌 것은 있을 수 없는 짝이다. 올리지 않고 끝낸다.
+  card_spent: 'failed', card_ended: 'failed', card_refused: 'failed',
+} satisfies Record<string, keyof typeof PUBLICATION_TEXT | null> & Record<`card_${CardEnd}`, keyof typeof PUBLICATION_TEXT | null>);
 export type PublicationRefusal = keyof typeof PUBLICATION_REFUSALS;
 type Pull = { repo: number; number: number };
 type Step =
@@ -91,17 +112,15 @@ const defer = (reason: string, extra: Omit<Defer, 'kind' | 'reason'> = {}): Step
 // 선점이 끝났다. 더 쓰지 않는다. 다른 시도가 이 행을 맡았으면 결과도 적지 않는다(#finish가 시도 번호로 가른다).
 const LOST = defer('claim_lost');
 
-// 보호 경로를 건드리는 후보의 승인. 승인 길이 끼울 자리이고, 주지 않으면 늘 승인이 없다.
-export interface ApprovalCandidate { readonly inputJobId: string; readonly candidateDigest: string; readonly repository: string; readonly base: string; readonly files: readonly string[] }
-export interface ProtectedApproval<Seen = unknown> {
-  // 첫 GitHub 쓰기 전과 시작을 적는 트랜잭션 바로 앞에서 부른다. 승인을 쓰지 않는다. 승인이 없으면 null이다.
-  look(candidate: ApprovalCandidate): Promise<Seen | null>;
-  // 시작을 적는 트랜잭션 안에서 한 번 부른다. 되돌려지면 승인도 남는다. until은 이 시각 전에 커밋해야 한다는 뜻이다.
-  // 시작을 적은 뒤에는 다시 부르지 않으므로, 승인을 쓴 요청이 GitHub에 닿지 못하면 새 승인이 있어야 한다.
-  spend(tx: Database, candidate: ApprovalCandidate, seen: Seen | null): Promise<{ spent: true; until: number } | { spent: false; reason: string }>;
-}
-// 함정 둘: 승인해도 writer의 createBlobs·createTree가 보호 경로를 다시 막으므로 그 둘도 같은 승인으로 열어야 한다. 그리고 자동 검사 판정(#ci)은
-// 기준 트리만 보므로, .github 아래를 승인으로 열려면 결과 트리도 판정해야 한다.
+// 보호 경로를 건드리는 후보의 확인 카드와 승인. 스위치가 둘 다 켜졌을 때만 준다. 함정: 여기로 여는 것은 보호 경로뿐이다. 정책이 금지한 경로와 .github는 승인해도
+// 열리지 않는다(#attempt, github-writer.ts의 barred).
+export type ProtectedApproval = Pick<FrontApprovals, 'standings' | 'standing' | 'open' | 'look' | 'spend' | 'end'>;
+// 카드를 띄우지 못한 까닭. unverified는 잠깐이라 미룬다.
+const CARD_REFUSALS: Readonly<Record<Exclude<Extract<CardOpened, { opened: false }>['reason'], 'unverified'>, PublicationRefusal>> = {
+  stopped: 'card_stopped', input_withdrawn: 'card_withdrawn', input_ended: 'card_input_ended', input_expired: 'card_input_ended', unknown_input: 'unknown_input',
+  repeated: 'card_repeated', outdated: 'card_changed', blocked_repository: 'repository_denied', not_public: 'repository_denied',
+  malformed: 'card_refused', not_protected: 'card_refused', conflict: 'card_refused',
+};
 
 export interface PublisherPorts {
   db: Pick<Database, 'query' | 'transaction'>;
@@ -121,6 +140,8 @@ interface OpenJob {
   repo: number | null; startedAt: number | null; headSha: string | null;
   // 이 시도의 번호. 다른 시도가 행을 고르면 달라진다.
   attempt: number;
+  // 이 후보로 띄운 카드의 처지. 카드가 있는 행의 기한은 deadlineAt이 아니라 카드의 시한이다: 게시 창이 카드의 시한보다 짧다.
+  card?: CardStanding;
 }
 const COLUMNS = 'job_id, input_job_id, candidate_digest, stop_generation::text, execution_generation::text, received_at::text, deadline_at::text, publish_repo::text,'
   + ' pull_started_at::text, head_sha, attempts::text';
@@ -172,8 +193,10 @@ interface Active {
   // 같은 일의 다른 후보가 만든 PR 가운데 닫힌 것을 읽어 확인한 번호.
   closed: number[];
   input?: InputJob;
+  // 승인된 카드로 여는 보호 경로. writer는 이 안의 경로만 받고, 쓰기마다 #permit이 승인을 다시 본다.
+  approved?: { candidate: ApprovalCandidate; paths: ReadonlySet<string> };
   // 다음 쓰기가 PR 요청이다. 그 확인이 시작을 함께 적는다.
-  pull?: { repo: number; headSha: string; approval?: ApprovalCandidate };
+  pull?: { repo: number; headSha: string };
   started?: boolean;
   // 쓰기 직전 확인이 막은 까닭.
   stopped?: Step;
@@ -200,21 +223,23 @@ export class FrontPublisher {
       return policy && policy.writerAccepted && policy.fullName === this.#repositories.get(repoId) && !isWriteBlocked(policy.fullName, policy.repoId) ? policy : null;
     };
     const io = createGitHubWriter({ app: ports.app, repositories: policyWriterRepositories(this.#policyOf), authorizeWrite: () => this.#authorizeWrite(),
-      receipts: this.#receipts, now: ports.now, ...(ports.send ? { send: ports.send } : {}) });
+      receipts: this.#receipts, approvedPaths: () => this.#active?.approved?.paths, now: ports.now, ...(ports.send ? { send: ports.send } : {}) });
     this.#writer = io.writer;
     this.#preflight = io.preflight;
   }
 
-  // 한 바퀴. PR 요청을 시작한 행의 찾기와 기한이 지난 행의 마무리는 감독 연결이 없어도 하고, 그 밖의 행은 연결된 동안에만 다룬다.
+  // 한 바퀴. PR 요청을 시작한 행의 찾기와, 기한이 지났거나 카드가 끝난 행의 마무리는 감독 연결이 없어도 하고, 그 밖의 행은 연결된 동안에만 다룬다.
   async step(): Promise<boolean> {
     const now = this.ports.now();
     const channel = this.ports.link.replyChannel();
-    const job = await this.#claim(now, channel !== null);
+    const cards = await this.ports.approval?.standings() ?? new Map<string, CardStanding>();
+    const job = await this.#claim(now, channel !== null, cards);
     if (!job) return false;
     let step: Step;
     try {
       if (job.startedAt !== null) step = await this.#locate(job, job.startedAt);
-      else if (now >= job.deadlineAt) step = await this.#expire(job);
+      else if (job.card && cardEnded(job.card)) step = refuse(`card_${job.card}`);
+      else if (!job.card && now >= job.deadlineAt) step = await this.#expire(job);
       else {
         this.#active = { job, channel: channel!, renewedAt: now, closed: [] };
         step = await this.#attempt(this.#active);
@@ -223,6 +248,7 @@ export class FrontPublisher {
       step = error instanceof WriterReadError ? failed(error.message) : error instanceof BundleRejected ? refuse('bundle_invalid', { detail: error.fault })
         : defer('internal', { detail: error instanceof Error ? error.name : 'unknown' });
     } finally { this.#active = null; }
+    if (job.card && step.kind === 'refuse' && step.code === 'input_withdrawn') step = refuse('card_withdrawn');
     await this.#finish(job, step);
     return true;
   }
@@ -237,12 +263,17 @@ export class FrontPublisher {
   // ---- 선점과 차례 ----
 
   // 다룰 행 하나를 고르는 것과 선점이 한 문장이다. 시작하지 않은 행의 차례는 비우고 새로 얻게 한다. 선점이 살아 있는 행은 기한이 지났어도 고르지 않는다: 그 시도가 PR을 만드는 중일 수 있다.
-  async #claim(now: number, linked: boolean): Promise<OpenJob | undefined> {
-    return (await this.ports.db.query<Record<string, unknown>>('UPDATE front_output_jobs SET attempts = attempts + 1, lease_until = $2::bigint,'
+  // 카드가 기다리는 행은 고르지 않는다. 카드가 있는 행은 게시 창이 지났어도 그 까닭으로 끝내지 않고, 카드가 끝난 행은 연결이 없어도 고른다.
+  async #claim(now: number, linked: boolean, cards: ReadonlyMap<string, CardStanding>): Promise<OpenJob | undefined> {
+    const carded = (pick: (standing: CardStanding) => boolean) => [...cards].flatMap(([id, standing]) => pick(standing) ? [id] : []);
+    const job = (await this.ports.db.query<Record<string, unknown>>('UPDATE front_output_jobs SET attempts = attempts + 1, lease_until = $2::bigint,'
       + ' publish_repo = CASE WHEN pull_started_at IS NULL THEN NULL ELSE publish_repo END WHERE job_id = (SELECT job_id FROM front_output_jobs'
-      + " WHERE state = 'open' AND action = 'publication_candidate' AND (lease_until IS NULL OR lease_until <= $1::bigint)"
-      + ' AND ((next_attempt_at <= $1::bigint AND ($3::boolean OR pull_started_at IS NOT NULL)) OR (deadline_at <= $1::bigint AND pull_started_at IS NULL))'
-      + ` ORDER BY next_attempt_at, received_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING ${COLUMNS}`, [now, now + LEASE_MS, linked])).rows.map(jobOf)[0];
+      + " WHERE state = 'open' AND action = 'publication_candidate' AND (lease_until IS NULL OR lease_until <= $1::bigint) AND job_id <> ALL($4::text[])"
+      + ' AND ((next_attempt_at <= $1::bigint AND ($3::boolean OR pull_started_at IS NOT NULL OR job_id = ANY($5::text[])))'
+      + ' OR (deadline_at <= $1::bigint AND pull_started_at IS NULL AND job_id <> ALL($6::text[])))'
+      + ` ORDER BY next_attempt_at, received_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING ${COLUMNS}`,
+    [now, now + LEASE_MS, linked, carded(standing => standing === 'waiting' || standing === 'unverified'), carded(cardEnded), carded(() => true)])).rows.map(jobOf)[0];
+    return job && { ...job, card: cards.get(job.jobId) };
   }
   // 조각이나 PR을 여럿 읽는 사이에 부른다. 만료된 선점은 잃은 것으로 본다: 그사이 다른 행이 차례를 얻어 PR을 만들었을 수 있다.
   // UPDATE의 조건은 DB를 기다리기 전의 시각이라 기다리는 동안 끝난 선점도 늘린다. 그래서 늘린 뒤의 시각을 앞 만료와 다시 견준다.
@@ -305,7 +336,8 @@ export class FrontPublisher {
     const paths = head.entries.map(entry => entry.path);
     const guarded = paths.filter(path => isProtectedPath(path, policy.fullName));
     if (guarded.length && !this.ports.approval) return refuse('protected_path');
-    if (paths.some(path => !guarded.includes(path) && !pathAllowed(rules.policy, path))) return refuse('path_not_allowed');
+    if (guarded.some(isCiPath)) return refuse('ci_path');
+    if (paths.some(path => guarded.includes(path) ? pathDenied(rules.policy, path) : !pathAllowed(rules.policy, path))) return refuse('path_not_allowed');
     const firstAt = num((await db.query<{ at: string }>("SELECT min(received_at)::text AS at FROM front_output_jobs WHERE action = 'publication_candidate' AND candidate_digest = $1", [job.digest])).rows[0]?.at);
     const { publication, commit } = renderPublication(bundle, job.digest, policy.identity, firstAt);
     const branch = publicationBranch(job.digest);
@@ -322,8 +354,9 @@ export class FrontPublisher {
     const main = await this.#writer.readDefaultBranch({ target, commit: head.base_commit });
     if (!main.contains) return refuse('base_not_ancestor');
     if (!policy.baseBranches.includes(main.branch)) return refuse('repository_denied', { detail: 'default_branch' });
-    const approval = guarded.length ? { inputJobId: job.inputJobId, candidateDigest: job.digest, repository: policy.fullName, base: main.branch, files: paths } : undefined;
-    if (approval && await this.ports.approval!.look(approval) === null) return refuse('protected_path');
+    const candidate = guarded.length ? { inputJobId: job.inputJobId, candidateDigest: job.digest, repository: policy.fullName, base: main.branch, files: paths } : undefined;
+    const barred = candidate && job.card ? await this.#unapproved(db, job, candidate) ?? await this.#cardGone(candidate) : null;
+    if (barred) return barred;
 
     const waiting = await this.#takeTurn(active, input, repo);
     if (waiting) return waiting;
@@ -335,9 +368,34 @@ export class FrontPublisher {
     const unsafe = await this.#ci(target, policy, base.leaves, main.branch);
     if (unsafe) return unsafe;
     if (!await this.#renewed(active)) return LOST;
+    // 다른 까닭으로 올리지 못할 후보를 관리자에게 묻지 않으려고 모든 확인 뒤에 묻는다.
+    if (candidate && !job.card) return this.#ask(job, candidate);
+    if (candidate) active.approved = { candidate, paths: new Set(guarded) };
 
     this.#receipts.record(target.key, scanned.receipt);
-    return await this.#create({ active, bundle, publication, branch, target, base: main.branch, commit, approval });
+    return await this.#create({ active, bundle, publication, branch, target, base: main.branch, commit });
+  }
+
+  // ---- 확인 카드 ----
+
+  async #ask(job: OpenJob, candidate: ApprovalCandidate): Promise<Step> {
+    const card = await this.ports.approval!.open({ ...candidate, cardJobId: job.jobId }, await this.ports.gate.current());
+    if (card.opened) return this.#awaiting();
+    return card.reason === 'unverified' ? defer('gate_unreadable') : refuse(CARD_REFUSALS[card.reason], { detail: card.reason });
+  }
+  // 이 후보의 카드가 지금 승인된 채가 아니면 그 까닭이다.
+  async #unapproved(db: Pick<Database, 'query'>, job: OpenJob, candidate: ApprovalCandidate): Promise<Step | null> {
+    const standing = await this.ports.approval!.standing(db, job.jobId, candidate);
+    if (standing === 'approved') return null;
+    return cardEnded(standing) ? refuse(`card_${standing}`) : this.#awaiting(standing);
+  }
+  // 간격을 두지 않는다: 기다리는 카드의 행은 #claim이 고르지 않으므로, 간격은 카드에 답이 온 뒤의 게시만 늦춘다.
+  #awaiting(detail?: string): Step {
+    return defer('awaiting_approval', { until: this.ports.now(), ...(detail ? { detail } : {}) });
+  }
+  async #cardGone(candidate: ApprovalCandidate): Promise<Step | null> {
+    const seen = await this.ports.approval!.look(candidate);
+    return seen === null ? defer('card_unverified') : seen.stands ? null : refuse('card_deleted');
   }
 
   // 공개되는 바이트에 있으면 안 되는 이 일의 ID. 같은 후보나 같은 부탁에서 나온 앞 행의 것까지 본다. 앞 8자만 적은 꼴도 같은 ID로 본다.
@@ -411,29 +469,32 @@ export class FrontPublisher {
   // 선점, 기한, 입력, 정지와 두 세대, 연결을 한 트랜잭션에서 보고 선점을 늘린다. PR 요청이면 같은 트랜잭션에서 시작을 적는다.
   // 함정: 이 COMMIT과 실제 전송 사이에 온 취소와 정지는 시작보다 뒤의 일이다. 요청은 나가고, 결과는 찾아서 알린다.
   async #permit(active: Active): Promise<Step | null> {
-    const { job, channel, input, pull } = active;
+    const { job, channel, input, pull, approved } = active;
     const { db, approval } = this.ports;
-    const seen = pull?.approval ? await approval!.look(pull.approval) : null;
-    let until = job.deadlineAt;
+    const seen = pull && approved ? await approval!.look(approved.candidate) : null;
+    let until = job.card ? Infinity : job.deadlineAt;
     let passed = false;
     return db.transaction(async tx => {
       const now = this.ports.now();
       const mine = (await tx.query("UPDATE front_output_jobs SET lease_until = $3::bigint WHERE job_id = $1 AND state = 'open' AND attempts = $2 AND lease_until > $4::bigint RETURNING job_id",
         [job.jobId, job.attempt, now + LEASE_MS, now])).rows.length === 1;
       if (!mine) return LOST;
-      if (now >= job.deadlineAt) return refuse('expired');
+      if (now >= until) return refuse('expired');
       const gate = await this.#gates(tx, job, channel, true);
       if ('kind' in gate) return gate;
       if ((await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [gate.actorId])).rows.length) return refuse('denied');
+      const barred = approved ? await this.#unapproved(tx, job, approved.candidate) : null;
+      if (barred) return barred;
       passed = true;
       if (!pull) return null;
       // 시계가 다른 봇이 이 선점을 먼저 지난 것으로 보고 차례를 가져갔을 수 있다.
       if (await this.#rival(tx, job, input!, pull.repo, now)) return defer('thread_busy');
       // 순서를 바꾸면 안 된다: 번호를 먼저 보면 두 조회 사이에 확정된 행이 양쪽에서 빠진다.
       if (await this.#settledSince(tx, active, input!, pull.repo)) return defer('thread_busy');
-      if (pull.approval) {
-        const spent = await approval!.spend(tx, pull.approval, seen);
-        if (!spent.spent) return refuse('protected_path', { detail: spent.reason });
+      // 시작을 적는 것과 함께 커밋되고 함께 되돌려진다. 시작을 적은 행은 다시 만들지 않으므로 승인 하나로 나가는 PR 요청은 하나다.
+      if (approved) {
+        const spent = await approval!.spend(tx, approved.candidate, seen);
+        if (!spent.spent) return cardEnded(spent.reason) ? refuse(`card_${spent.reason}`) : spent.reason === 'unverified' ? defer('card_unverified') : refuse('card_refused', { detail: spent.reason });
         until = Math.min(until, spent.until);
       }
       await tx.query('UPDATE front_output_jobs SET pull_started_at = $2, head_sha = $3 WHERE job_id = $1', [job.jobId, now, pull.headSha]);
@@ -444,8 +505,8 @@ export class FrontPublisher {
 
   // ---- 만들기와 찾기 ----
 
-  async #create({ active, bundle: { head, files }, publication, branch, target, base, commit: sha, approval }: { active: Active; bundle: ChangeBundle; publication: PublicMetadata; branch: string;
-    target: ChangeTarget; base: string; commit: string; approval: ApprovalCandidate | undefined }): Promise<Step> {
+  async #create({ active, bundle: { head, files }, publication, branch, target, base, commit: sha }: { active: Active; bundle: ChangeBundle; publication: PublicMetadata; branch: string;
+    target: ChangeTarget; base: string; commit: string }): Promise<Step> {
     const { title, body, commitMessage: message, author, committer } = publication;
     const unwritten = (outcome: Exclude<WriterOutcome<unknown>, { kind: 'confirmed' }>): Step => active.stopped ?? failed(outcome.code);
     if (!await this.#writer.readBranchHead({ target, branch })) {
@@ -468,7 +529,7 @@ export class FrontPublisher {
     const now = await this.#writer.readBranchHead({ target, branch });
     if (!now) return defer('github', { detail: 'branch_missing' });
     if (now.sha !== sha) return refuse('branch_taken');
-    active.pull = { repo: target.repoId, headSha: sha, ...(approval ? { approval } : {}) };
+    active.pull = { repo: target.repoId, headSha: sha };
     const pull = await this.#writer.createPull({ target, branch, baseBranch: base, title, body, draft: true });
     if (pull.kind === 'confirmed') return this.#posted(active.job.digest, target.repoId, pull.value, sha);
     if (!active.started) return unwritten(pull);
@@ -480,14 +541,16 @@ export class FrontPublisher {
     }
     // GitHub이 거절했거나 요청이 닿지 않았다. PR은 없다. 승인을 쓴 요청은 다시 보낼 수 없어 시작을 남긴다.
     const step = failed(pull.code);
-    return step.kind === 'defer' && !approval ? { ...step, unsent: true } : step;
+    return step.kind === 'defer' && !active.approved ? { ...step, unsent: true } : step;
   }
 
   // 시작을 적은 행. 새로 만들지 않고 찾기만 한다. 조회하지 못한 것은 PR이 없다는 뜻이 아니므로 확정하지 않는다.
   async #locate(job: OpenJob, startedAt: number): Promise<Step> {
     const found = await this.#look(job.digest, job.repo!);
     const now = this.ports.now();
-    if (found && 'kind' in found) return found.kind === 'defer' && now >= job.deadlineAt ? { ...found, ask: true } : found;
+    // 카드를 기다린 행은 게시 창이 이미 지났을 수 있다. 시작한 때부터 센다.
+    const askAt = job.card ? startedAt + PULL_SETTLE_MS : job.deadlineAt;
+    if (found && 'kind' in found) return found.kind === 'defer' && now >= askAt ? { ...found, ask: true } : found;
     if (found) return this.#posted(job.digest, job.repo!, found, job.headSha!);
     return now - startedAt >= PULL_SETTLE_MS ? refuse('create_lost') : defer('pull_unknown');
   }
@@ -599,6 +662,7 @@ export class FrontPublisher {
       const posted = step.kind === 'posted' ? step.pull : null;
       const done = (await tx.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = $2, refusal = $3, pr_number = $4, publish_repo = COALESCE(publish_repo, $5), settled_at = $6, lease_until = NULL"
         + " WHERE job_id = $1 AND state = 'open' AND attempts = $7 RETURNING job_id", [job.jobId, posted ? 'posted' : 'not_posted', posted ? null : reason, posted?.number ?? null, posted?.repo ?? null, now, job.attempt])).rows.length === 1;
+      if (done) await this.ports.approval?.end(tx, job.jobId);
       const text = step.kind === 'posted' ? step.text : PUBLICATION_REFUSALS[step.code];
       if (done && text !== null) await this.#say(tx, job, text, `front-publication:${job.jobId}`, step.pull);
       return done;
