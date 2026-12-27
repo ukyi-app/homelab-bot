@@ -77,6 +77,8 @@ export function isProtectedPath(path: string, repository: string | null): boolea
   const folded = fold(path);
   return isCommonProtected(folded) || repositoryPaths(repository).some(item => folded === item || folded.startsWith(`${item}/`));
 }
+// 관리자가 승인해도 봇이 올리지 않는 보호 경로. 자동 검사 정책(change-ci-policy.ts)은 이미 있는 트리의 .github만 판정하고 변경의 결과는 판정하지 않는다.
+export const isCiPath = (path: string): boolean => fold(path).split('/').includes('.github');
 function isCommonProtected(folded: string): boolean {
   const segments = folded.split('/');
   const name = segments.at(-1)!;
@@ -126,8 +128,9 @@ export function compilePathPolicy(allowedGlobs: readonly string[], deniedGlobs: 
 }
 // 허용은 글자 그대로, 금지는 접어서 비교한다. 대소문자를 안 가리는 파일 시스템에서 같은 파일이면 금지가 이겨야 한다.
 const deniedMatches = (rule: CompiledRule, path: string) => rule.kind === 'exact' ? fold(rule.path) === fold(path) : fold(path).startsWith(`${fold(rule.prefix)}/`);
+export const pathDenied = (policy: CompiledPathPolicy, path: string): boolean => policy.denied.some(rule => deniedMatches(rule, path));
 export const pathAllowed = (policy: CompiledPathPolicy, path: string): boolean =>
-  policy.allowed.some(rule => matches(rule, path)) && !policy.denied.some(rule => deniedMatches(rule, path));
+  policy.allowed.some(rule => matches(rule, path)) && !pathDenied(policy, path);
 const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 // task 계약의 allowedPaths·forbiddenPaths로 내린다. 게시 서버의 최종 검사가 원래 의미로 다시 본다.
 // 작업자는 허용 범위 밖을 어차피 거절하고 목록의 길이에 상한이 있어, 보호 경로는 허용 범위와 겹치는 것만 싣는다. 공통 보호 이름을 여는 허용은 컴파일되지 않아 싣지 않는다.

@@ -1,6 +1,7 @@
 // 확인 카드와 "올려": 보호 경로를 건드리는 변경을 관리자가 이번에 받은 그 메시지로만 승인하게 한다(표는 migrations/038_front_approval.sql).
 // 판정은 judgeCardWord 하나다. 입력은 이번 메시지와 카드 행뿐이고 앞 대화, 인용 목록, 모델이 만든 글의 자리가 없다. 그래서 어떤 자료에 "올려"가
-// 있어도 승인이 되지 않는다. 게시하는 쪽은 spendApproval로 승인 하나를 한 번만 쓴다.
+// 있어도 승인이 되지 않는다. 게시하는 쪽(front-publication.ts)은 카드를 띄우고, 처지를 보고, spendApproval로 승인 하나를 한 번만 쓴다.
+// 카드의 ID는 그 카드로 물은 게시 후보의 작업 ID다. 그래서 후보 하나에 카드는 많아야 하나이고, 끝난 카드의 후보가 다시 묻지 않는다.
 import { isWriteBlocked, repositoryKey } from './blocked-repositories.js';
 import { BranchNameSchema } from './change-contracts.js';
 import { isProtectedPath } from './change-policy.js';
@@ -178,13 +179,15 @@ async function stopNow(db: Db): Promise<{ open: boolean; generation: number } | 
   if (ledger.state === 'unreadable') return null;
   return { open: intakeOpen(ledger), generation: ledger.state === 'recorded' ? ledger.generation : 0 };
 }
-async function closeCard(db: Db, cardJobId: string, reason: CardBlock | 'deleted', now: number): Promise<void> {
+async function closeCard(db: Db, cardJobId: string, reason: CardBlock | 'deleted' | 'ended', now: number): Promise<void> {
   await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = $2, settled_at = $3 WHERE card_job_id = $1 AND state IN ('waiting','approved')", [cardJobId, reason, now]);
 }
 
 // 꺼진 봇이 Discord에 붙기 전에 부른다. 꺼진 봇은 카드의 낱말을 적지 않으므로, 그 글이 다시 켠 뒤 또 들어와도 승인할 카드가 없게 남은 카드를 닫는다.
-export async function closeLeftCards(db: Db, now: number): Promise<number> {
-  return (await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = 'switched_off', settled_at = $1 WHERE state IN ('waiting','approved') RETURNING card_job_id", [now])).rows.length;
+// 카드만 켜고 게시를 끈 봇은 published로 부른다: 게시 후보의 카드만 닫는다. 승인해도 올릴 쪽이 없는데 "이제 올릴게요"라고 답하지 않게 한다.
+export async function closeLeftCards(db: Db, now: number, only?: 'published'): Promise<number> {
+  return (await db.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = 'switched_off', settled_at = $1 WHERE state IN ('waiting','approved')"
+    + `${only ? " AND card_job_id IN (SELECT job_id FROM front_output_jobs WHERE action = 'publication_candidate')" : ''} RETURNING card_job_id`, [now])).rows.length;
 }
 
 // 카드 글이 아직 그 자리에 있는지 Discord에 물은 결과. 행을 잠근 채 묻지 않으려고 트랜잭션 앞에서 만들고 안에서 대조한다.
@@ -238,16 +241,28 @@ export async function spendApproval(tx: Db, candidate: ApprovalCandidate, seen: 
   return done.moved ? { spent: true, cardJobId: card.cardJobId, messageId: card.approvedMessageId!, until: done.approvedAt + APPROVAL.spendMs } : { spent: false, reason: done.reason };
 }
 
+// ---- 게시 후보가 보는 카드의 처지
+
+// 다시 살아나지 않는 처지. blockOf의 까닭과 끝난 카드의 상태·까닭에, 카드 글이 나가지 못한 undelivered를 더한 것이다.
+export const CARD_ENDS = Object.freeze(['withdrawn', 'input_ended', 'changed', 'lapsed', 'expired', 'stopped', 'declined', 'deleted', 'superseded', 'undelivered', 'switched_off', 'ended', 'spent'] as const);
+export type CardEnd = typeof CARD_ENDS[number];
+// waiting과 unverified는 기다리고, approved만 올릴 수 있다.
+const Standing = z.enum(['waiting', 'unverified', 'approved', ...CARD_ENDS]);
+export type CardStanding = z.infer<typeof Standing>;
+export const cardEnded = (standing: string): standing is CardEnd => (CARD_ENDS as readonly string[]).includes(standing);
+// 발송함의 blocked는 끝 상태다. 그 카드에는 승인이 대조할 글 ID가 생기지 않으므로 24시간을 기다릴 까닭이 없다.
+const STANDING = "COALESCE(c.closed_reason, CASE WHEN c.state IN ('spent','declined') THEN c.state END, " + blockOf(true)
+  + ", CASE WHEN c.state = 'waiting' AND COALESCE(o.state, 'blocked') = 'blocked' THEN 'undelivered' END, c.state)";
+
 // ---- 카드 띄우기와 말 받기
 
 export interface CardRequest extends ApprovalCandidate {
-  // 감독의 approval_card_request job_id.
+  // 이 카드로 물은 게시 후보의 작업 ID.
   readonly cardJobId: string;
-  // 변경 묶음의 PR 제목. 모델이 쓴 글이라 카드에 보이기만 하고 판정에는 쓰지 않는다.
-  readonly title: string;
 }
 export type CardOpened = { opened: true } | { opened: false; reason: 'malformed' | 'blocked_repository' | 'not_protected' | 'not_public' | 'stopped' | 'unverified'
-  | 'unknown_input' | 'input_withdrawn' | 'input_ended' | 'input_expired' | 'conflict' };
+  // repeated: 이 부탁이 같은 내용으로 이미 물었다. outdated: 이 부탁이 더 나중의 내용으로 이미 물었다.
+  | 'unknown_input' | 'input_withdrawn' | 'input_ended' | 'input_expired' | 'conflict' | 'repeated' | 'outdated' };
 export interface FrontApprovalPorts {
   db: Pick<Database, 'query' | 'transaction'>;
   store: Pick<Store, 'enqueue'>;
@@ -280,6 +295,12 @@ export class FrontApprovals {
       await lockInput(tx, request.inputJobId);
       const existing = (await tx.query<{ subject: string }>('SELECT subject FROM front_approval_cards WHERE card_job_id = $1', [request.cardJobId])).rows[0];
       if (existing) return existing.subject === subject ? 'repeat' : 'conflict';
+      const { repeated, outdated } = (await tx.query<{ repeated: boolean | null; outdated: boolean | null }>('SELECT bool_or(j.candidate_digest = $3) AS repeated,'
+        + ' bool_or(j.received_at > (SELECT received_at FROM front_output_jobs WHERE job_id = $4)) AS outdated'
+        + ' FROM front_approval_cards c JOIN front_output_jobs j ON j.job_id = c.card_job_id WHERE c.input_job_id = $1 AND c.repository = $2',
+      [request.inputJobId, repository, request.candidateDigest, request.cardJobId])).rows[0]!;
+      if (repeated) return 'repeated';
+      if (outdated) return 'outdated';
       const input = await inputById(tx, request.inputJobId);
       if (input === null) throw new Error('input_row_malformed');
       if (!input) return 'unknown_input';
@@ -290,8 +311,7 @@ export class FrontApprovals {
       // 감독이 받았다는 확정이 아직 없다. 거절로 끝날 수도 있어 확정된 뒤에 다시 부르게 한다.
       if (input.state === 'open') return 'unverified';
       const expiresAt = now + APPROVAL.cardMs;
-      const content = renderApprovalCard({ repository: request.repository, base: request.base, title: request.title, guarded,
-        others: files.filter(path => !guarded.includes(path)), expiresAt }, policy);
+      const content = renderApprovalCard({ repository: request.repository, base: request.base, guarded, fileCount: files.length, expiresAt }, policy);
       if (content === null) return 'not_public';
       await tx.query("UPDATE front_approval_cards SET state = 'closed', closed_reason = 'superseded', settled_at = $3 WHERE input_job_id = $1 AND repository = $2"
         + " AND state IN ('waiting','approved')", [input.jobId, repository, now]);
@@ -305,6 +325,27 @@ export class FrontApprovals {
     if (result !== 'opened' && result !== 'repeat') return refuse(result);
     this.ports.log('front_approval_card', { result });
     return { opened: true };
+  }
+
+  // 끝나지 않은 게시 후보에 딸린 카드와 그 처지. 게시기는 이것으로 기다리는 후보를 건너뛰고 끝난 후보의 까닭을 말한다.
+  async standings(): Promise<Map<string, CardStanding>> {
+    const rows = (await this.ports.db.query<{ id: string; standing: string }>(`SELECT c.card_job_id AS id, ${STANDING} AS standing FROM ${CARDS}`
+      + " JOIN front_output_jobs j ON j.job_id = c.card_job_id WHERE j.state = 'open'", [this.ports.now()])).rows;
+    return new Map(rows.map(row => [row.id, Standing.parse(row.standing)]));
+  }
+  // 그 카드로 이 후보를 올려도 되는가. 카드가 보여 준 것과 대상이나 보호 경로가 다르면 changed다. 쓰기 직전에는 그 트랜잭션으로 부른다.
+  async standing(db: Db, cardJobId: string, candidate: ApprovalCandidate): Promise<CardStanding> {
+    const row = (await db.query<{ subject: string; standing: string }>(`SELECT c.subject, ${STANDING} AS standing FROM ${CARDS} WHERE c.card_job_id = $2`, [this.ports.now(), cardJobId])).rows[0];
+    if (!row) throw new Error('card_missing');
+    const standing = Standing.parse(row.standing);
+    return cardEnded(standing) || row.subject === approvalSubject(candidate) ? standing : 'changed';
+  }
+  spend(tx: Db, candidate: ApprovalCandidate, seen: CardSeen | null): Promise<ApprovalSpend> {
+    return spendApproval(tx, candidate, seen, this.ports.now);
+  }
+  // 후보가 끝났다. 남은 카드에 쓴 "올려"가 "이제 올릴게요"라는 답을 받지 않게, 후보를 확정하는 트랜잭션에서 함께 닫는다.
+  async end(tx: Db, cardJobId: string): Promise<void> {
+    await closeCard(tx, cardJobId, 'ended', this.ports.now());
   }
 
   // 게시가 승인을 쓰기 바로 앞에서, 트랜잭션 밖에서 부른다. 승인된 카드가 없거나 확인하지 못했으면 null이다.

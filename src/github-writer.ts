@@ -6,7 +6,7 @@ import type { ChangeTarget, ChangeWriterPort, WriterOutcome, WriterPullSnapshot 
 import { REUSABLE_USES } from './change-ci-policy.js';
 import type { CiContentReader } from './change-ci-policy.js';
 import { isWriteBlocked } from './blocked-repositories.js';
-import { isProtectedPath } from './change-policy.js';
+import { isCiPath, isProtectedPath } from './change-policy.js';
 import type { ChangeRepositoryPolicy } from './change-policy.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import { REFRESH_MARGIN_MS, TokenResponse, appJwt, grantedExactly } from './github-app.js';
@@ -87,6 +87,8 @@ export interface GitHubWriterOptions {
   // 게시자가 산출물 공개 검사(scanPublicPayload)를 통과시킨 영수증의 책. 쓰기마다 그 바이트가 영수증 안의 글·경로·파일 내용인지 본다.
   // 게시자(ChangePublisher)와 같은 책이어야 한다. 필수값이라 영수증 대조 없는 writer를 만들 수 없다.
   receipts: PublicReceipts;
+  // 이 대상에 관리자가 승인한 보호 경로. 주지 않거나 비었으면 보호 경로를 모두 막는다. 승인이 아직 살아 있는지는 쓰기마다 authorizeWrite가 다시 본다.
+  approvedPaths?: (target: ChangeTarget) => ReadonlySet<string> | undefined;
   send?: typeof fetch; now?: () => number;
 }
 
@@ -153,7 +155,7 @@ export interface GitHubWriterPort extends ChangeWriterPort {
 // receipts는 받은 책 그대로다. 게시자에 같은 책을 넘기는 자리(change-assembly)가 이 값을 쓴다.
 export interface GitHubWriterIO { writer: GitHubWriterPort; preflight: ChangePreflightPort; receipts: PublicReceipts }
 export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO {
-  const { app, repositories, authorizeWrite, receipts } = options;
+  const { app, repositories, authorizeWrite, receipts, approvedPaths } = options;
   const send = options.send ?? fetch;
   const now = options.now ?? Date.now;
   const tokens = new Map<string, { token: string; expiresAt: number }>();
@@ -312,6 +314,11 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       || (parsed?.form === 'legacy' && parsed.key.changeId === target.key.changeId && parsed.key.generation === target.key.generation);
   };
 
+  const barred = (target: ChangeTarget, repo: WriterRepository, files: readonly { path: string }[]): string | null => {
+    const approved = approvedPaths?.(target);
+    return files.some(({ path }) => isProtectedPath(path, repo.fullName) && (isCiPath(path) || !approved?.has(path))) ? 'input_invalid' : null;
+  };
+
   const writer: Pick<ChangeWriterPort, 'createBlobs' | 'createTree' | 'createCommit' | 'createRef' | 'createPull'> = {
     async createBlobs(raw) {
       const parsed = input(BlobsInput, raw);
@@ -337,7 +344,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
           shas.push(outcome.value);
         }
         return lost ?? { kind: 'confirmed', value: { shas } };
-      }, repo => parsed.files.some(file => isProtectedPath(file.path, repo.fullName)) ? 'input_invalid' : null);
+      }, repo => barred(raw.target, repo, parsed.files));
     },
     async createTree(raw) {
       const parsed = input(TreeInput, raw);
@@ -350,7 +357,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
           const created = CreatedSha.safeParse(json);
           return created.success ? { kind: 'confirmed', value: { treeSha: created.data.sha } } : invalid;
         });
-      }, repo => parsed.entries.some(entry => isProtectedPath(entry.path, repo.fullName)) ? 'input_invalid' : null);
+      }, repo => barred(raw.target, repo, parsed.entries));
     },
     async createCommit(raw) {
       const parsed = input(CommitInput, raw);
