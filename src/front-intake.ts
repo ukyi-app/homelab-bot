@@ -29,8 +29,11 @@ export const FRONT_TEXT = Object.freeze({
   accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
   cancelled: CANCELLED_TEXT,
+  alreadyCancelled: '이미 취소한 부탁이에요.',
   nothingToCancel: '취소할 부탁이 없어요.',
 });
+// 글로 답하는 취소의 결과마다의 글. recorded에 "취소할 것이 없다"고 하지 않는다: 답이 나갔어도 맡긴 일이 남아 있을 수 있고, 그 일이 끝났는지 현관은 모른다.
+const CANCEL_TEXT = { none: FRONT_TEXT.nothingToCancel, already: FRONT_TEXT.alreadyCancelled, recorded: FRONT_TEXT.cancelled } as const;
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 
 // 진행 중인 그 대화의 부탁을 거두는 말(discord.md §2: "취소"·"멈춰"·"아니"). 인용 밖 요청 글 전체가 이 낱말일 때만 맞는다:
@@ -172,7 +175,7 @@ export class FrontIntake {
     }
     if (cancel) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
+        payload: { kind: 'message', channel: input.scope.channel, content: CANCEL_TEXT[cancel],
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }

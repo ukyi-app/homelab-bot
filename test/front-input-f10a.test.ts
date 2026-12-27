@@ -400,7 +400,7 @@ test('취소: 인용 밖 "아니"만 같은 대화·같은 사람의 마지막 �
   // 정지 중의 새 부탁은 지금의 정지 안내다.
   await h.front.receive(say('넷째 부탁'));
   // 첫 취소는 반응으로 알리므로 글이 없다.
-  assert.deepEqual(await h.outbox(), [FRONT_TEXT.cancelled, FRONT_TEXT.nothingToCancel, FRONT_TEXT.stopped]);
+  assert.deepEqual(await h.outbox(), [FRONT_TEXT.alreadyCancelled, FRONT_TEXT.nothingToCancel, FRONT_TEXT.stopped]);
   // 관리 요청 거절이 취소보다 먼저다.
   assert.equal((await h.front.receive(say('비상 정지 걸어'))).outcome, 'admin_refused');
 });

@@ -44,6 +44,7 @@ export type SubmitResult = 'accepted' | 'unavailable';
 // 새 부탁을 지금 받을 수 있는가. disconnected: 링크가 인사를 마치고 정책까지 맞은 연결이 없다. unprepared: 원문 보관소가 없거나 준비되지 않았다.
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
 // marked: 적었고 글을 내지 않는다. 알리는 것은 반응 루프의 일이다(front-reactions.ts). recorded: 적었지만 답이 이미 나가 글로 알린다.
+// already: 마지막 부탁의 취소가 이미 있어 적지 않았다. none: 거둘 부탁이 없다.
 // unwritten: 적지 못했다. unsure: COMMIT을 보냈지만 결과를 모른다. 글을 낼지는 부른 쪽이 취소 행을 보고 정한다.
 export type CancelResult = 'marked' | 'recorded' | 'already' | 'none' | 'unwritten' | 'unsure';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
