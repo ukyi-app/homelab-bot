@@ -284,6 +284,11 @@ test('읽는 사이: 만료 정각·취소·정지·철회·대화 소유자 바
   const cases: [string, (h: Awaited<ReturnType<typeof setup>>, job: InputJob) => Promise<void>, { state: string } | null, Scope?][] = [
     ['만료', async (h, job) => { h.f.advance(job.expiresAt - h.f.now()); }, { state: 'unavailable' }],
     ['취소', async (h, job) => { await insertCancel(h.d.db, { inputJobId: job.jobId, messageId: '8950' }, h.f.now()); }, { state: 'unavailable' }],
+    ['정책 못 읽음', async h => { h.f.setPolicyUnavailable(true); }, null],
+    ['취소와 정책 못 읽음', async (h, job) => {
+      await insertCancel(h.d.db, { inputJobId: job.jobId, messageId: '8951' }, h.f.now());
+      h.f.setPolicyUnavailable(true);
+    }, { state: 'unavailable' }],
     ['정지', async h => { await h.stop('stop_prepared'); }, { state: 'unavailable' }],
     ['철회', async h => {
       await h.d.db.query('INSERT INTO denied_actors(actor_id,created_at,policy_revision,denial_id) VALUES ($1,$2,$3,$4)', [OWNER, h.f.now(), 'fixture-v1', randomUUID()]);

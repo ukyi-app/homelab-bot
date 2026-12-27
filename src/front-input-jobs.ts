@@ -181,6 +181,7 @@ export async function lockInput(tx: Db, jobId: string): Promise<void> {
   await tx.query('SELECT 1 FROM front_input_jobs WHERE job_id = $1 FOR UPDATE', [jobId]);
 }
 // 잠그고, 잠근 뒤의 행과 거둠을 읽는다. input은 inputById와 같다.
+// 겹치면 취소가 이긴다: 아직 커밋되지 않은 취소도 여기서 기다려, 커밋되면 거둔 것으로 읽고 되돌려지면 읽지 않는다. 잠금 시한을 넘기면 던지므로, 부른 쪽은 보내지 않은 것으로 두고 다시 한다.
 export async function holdInput(tx: Db, jobId: string): Promise<{ input: InputJob | null | undefined; withdrawn: boolean }> {
   await lockInput(tx, jobId);
   const rows = (await tx.query<Record<string, unknown>>(`SELECT ${INPUT_COLUMNS}, ${withdrawnSql('i.job_id')} AS withdrawn FROM front_input_jobs i WHERE job_id = $1`, [jobId])).rows;

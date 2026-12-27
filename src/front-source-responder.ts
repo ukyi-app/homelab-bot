@@ -129,6 +129,8 @@ export class FrontSourceResponder {
     // 읽은 뒤에 다시 본다: 읽는 사이 취소·잊기·자격 상실·정지·만료가 확정됐으면 이 조각은 내지 않는다.
     // 정책은 파일이나 네트워크에서 읽으므로 입력 행을 잠그기 전에 본다.
     const denied = await this.#denied(job);
+    // 권한을 읽지 못해도 이미 거둔 부탁이면 줄 수 없음이 확정이다. 답하지 않으면 감독이 시한까지 기다리고, 그동안 뒤의 입력도 멈춘다.
+    if (denied?.kind === 'unanswered' && await inputWithdrawn(this.ports.db, job.jobId).catch(() => false)) return unavailable('withdrawn');
     if (denied) return denied;
     let sending = false;
     let sent = false;
