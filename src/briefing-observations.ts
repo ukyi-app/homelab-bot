@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Observation, ObservationSource } from './briefing.js';
 import type { Clock } from './contracts.js';
-import type { KubernetesClient, SeriesReader } from './read-transports.js';
+import type { KubernetesClient, Series, SeriesReader } from './read-transports.js';
 import { pastTime, wholeList, wholeResponse } from './whole-reading.js';
 
 // 일일 브리핑의 실제 관측 원본. 봇 SA(ClusterRole homelab-readonly)와 /read의 Grafana 자격으로 읽히는 것만 연결한다.
@@ -9,11 +9,12 @@ import { pastTime, wholeList, wholeResponse } from './whole-reading.js';
 // - 예약 작업: CronJob 목록과 그 Job(batch cronjobs list, jobs list).
 // - 인증서: cert-manager 지표(수집 job cert-manager)를 /read와 같은 Grafana 자격으로 집계 질의한다.
 //   클러스터 안 Certificate CR만 본다. 공개 TLS(Cloudflare 종단)·ts.net 인증서는 cert-manager 밖이라 범위 밖이다.
+// - 디스크: node-exporter 지표를 같은 Grafana 자격으로 읽어, 지금 추세로 디스크 경보의 기준에 닿는 날을 코드가 셈한다.
 // - 복원 검증: `homelab db restore-check`가 Cluster pg에 남기는 annotation 두 개를 백업 원본이 이미 읽는
 //   Cluster 응답에서 읽는다. 백업이 성공했다는 것과 되살아난다는 것은 다른 사실이라 문장을 따로 쓴다.
 // 관측 시각은 요청 직전 시각이다. Kubernetes API는 현재 상태를 돌려주므로 "오래된 값"은 원본 안의 시각(백업 완료,
 // Job 시작)으로 판단한다. 읽기 실패·권한 없음(403)·모양이 틀린 응답은 throw해 글이 확인하지 못했다고 적게 한다.
-// 문장에는 나이와 개수만 넣는다. 예약 작업의 이름과 Backup의 status.error 같은 원문에는 내부 주소·경로가 섞일 수 있어 넣지 않는다.
+// 문장에는 나이, 개수, 비율만 넣는다. 지표의 instance·device 라벨에는 장비 이름이 있고, 예약 작업의 이름과 Backup의 status.error 같은 원문에는 내부 주소·경로가 섞일 수 있어 넣지 않는다.
 
 // 브리핑의 원본 시간 제한(BRIEFING.sourceTimeoutMs 10초)보다 짧게 끊어 늦은 요청이 뒤에 남지 않게 한다.
 export const OBSERVATION_TIMEOUT_MS = 8000;
@@ -284,9 +285,9 @@ export function scheduledJobSource(kubernetes: Kubernetes, now: Clock): Observat
   } };
 }
 
-export interface CertificateMetrics { series: SeriesReader; datasource: string }
+export interface ObservationMetrics { series: SeriesReader; datasource: string }
 // cert-manager 인증서. 질의 실패·응답 모양 오류는 throw한다(글이 확인하지 못했다고 적음).
-export function certificateSource(metrics: CertificateMetrics, now: Clock): ObservationSource {
+export function certificateSource(metrics: ObservationMetrics, now: Clock): ObservationSource {
   return { id: 'certificate:cert-manager', label: '인증서', kind: 'certificate', async read(): Promise<Observation> {
     const observedAt = now();
     const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
@@ -320,12 +321,100 @@ export function certificateSource(metrics: CertificateMetrics, now: Clock): Obse
   } };
 }
 
+// homelab vmalert NodeFilesystemAlmostFull(core.yaml)이 보는 파일 시스템과 기준. 그 규칙이 바뀌면 여기도 바꾼다.
+const DISK_FILTER = '{fstype=~"ext4|xfs|btrfs"}';
+export const DISK_ALERT_FREE = 0.1;
+export const DISK_SOON_DAYS = 14;
+// 추세의 창. 하루 간격 여덟 점으로 일곱 날의 증가를 본다. 한 주를 다 담아야 요일마다 다른 사용이 어느 날 읽어도 같은 비율로 든다.
+const DISK_TREND_DAYS = 7;
+// 증가가 멈춘 것을 알아보는 창. 일곱 날의 평균만 보면 멈춘 뒤에도 며칠 동안 옛 속도로 말한다.
+const DISK_RECENT_DAYS = 2;
+// 점 하나는 6시간 동안 가장 컸던 여유다. 그 안에 치워지는 임시 파일은 증가로 세지 않는다. 점은 모두 하루의 같은 시각이라
+// 날마다 되풀이되는 출렁임도 서로 지워진다. label_set은 MetricsQL이다. 지난 여유도 지금의 크기로 나눈다.
+const diskPoint = (day: number) => `label_set(max(max_over_time(node_filesystem_avail_bytes${DISK_FILTER}[6h]${day ? ` offset ${day}d` : ''})) by (instance,mountpoint)`
+  + ` / max(node_filesystem_size_bytes${DISK_FILTER}) by (instance,mountpoint), "day", "${day}")`;
+export const DISK_QUERIES = Object.freeze({
+  free: `node_filesystem_avail_bytes${DISK_FILTER} / node_filesystem_size_bytes${DISK_FILTER} and node_filesystem_readonly${DISK_FILTER} == 0`,
+  history: Array.from({ length: DISK_TREND_DAYS + 1 }, (_, day) => diskPoint(day)).join(' or '),
+});
+// 마운트 자리를 사람이 아는 말로 바꾼다. 모르는 자리는 경로를 싣지 않고 묶어서 부른다.
+const DISK_NAMES: Readonly<Record<string, string>> = Object.freeze({ '/': '루트 디스크', '/boot': '부팅 디스크', '/mnt/bulk': '두 번째 디스크' });
+const diskName = (mountpoint: string) => Object.hasOwn(DISK_NAMES, mountpoint) ? DISK_NAMES[mountpoint]! : '그 밖의 디스크';
+
+// full은 이미 경보의 기준 아래, soon은 DISK_SOON_DAYS 안에 닿음, far는 줄지 않거나 그보다 멂, unknown은 셈할 자료가 모자람이다.
+export type DiskForecast = { state: 'full' | 'far' | 'unknown' } | { state: 'soon'; days: number };
+const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
+// free는 지금 여유의 비율, history[n]은 n일 전 여유의 비율이다. 없는 날은 undefined다.
+export function diskForecast(free: number, history: readonly (number | undefined)[]): DiskForecast {
+  const ratio = (value: number | undefined): value is number => value !== undefined && value >= 0 && value <= 1;
+  if (!ratio(free)) return { state: 'unknown' };
+  if (free < DISK_ALERT_FREE) return { state: 'full' };
+  const points = Array.from({ length: DISK_TREND_DAYS + 1 }, (_, day) => history[day]);
+  // 수집이 하루 끊긴 것은 앞뒤 날의 가운데 값으로 잇는다. 끝의 날이 없거나 둘 이상 비면 추세를 말하지 않는다.
+  const gap = points.indexOf(undefined);
+  const before = points[gap + 1], after = points[gap - 1];
+  if (gap >= 0 && before !== undefined && after !== undefined) points[gap] = (before + after) / 2;
+  if (!points.every(ratio)) return { state: 'unknown' };
+  // 날마다 줄어든 여유. 앞이 최근이다. 가장 큰 날과 가장 작은 날을 빼 한 번의 큰 쓰기나 청소가 추세를 정하지 않게 한다.
+  const daily = points.slice(1).map((value, day) => value - points[day]!);
+  const week = mean(daily.toSorted((a, b) => a - b).slice(1, -1));
+  const pace = Math.min(week, mean(daily.slice(0, DISK_RECENT_DAYS)));
+  if (pace <= 0) return { state: 'far' };
+  const days = (free - DISK_ALERT_FREE) / pace;
+  // 비율의 뺄셈에서 생기는 부동소수점 오차로 꼭 14일이 밀려나지 않게 한다.
+  return days <= DISK_SOON_DAYS + 1e-9 ? { state: 'soon', days } : { state: 'far' };
+}
+function diskSentence(name: string, free: number, days: number): string {
+  // 90%로 올려 적으면 아직 닿지 않은 기준에 닿은 것처럼 읽힌다.
+  const used = Math.floor((1 - free) * 100 + 1e-9), rounded = Math.round(days);
+  const when = days < 1 ? '하루 안에' : rounded === 1 ? '하루쯤 뒤에' : `${rounded}일쯤 뒤에`;
+  return `${name}가 ${used}% 찼고, 이 속도면 ${when} 여유가 ${DISK_ALERT_FREE * 100}% 아래로 내려가요.`;
+}
+
+// 노드의 디스크. 질의 실패와 라벨이 빠진 응답은 throw한다(글이 확인하지 못했다고 적음).
+// 한계: 마운트가 풀렸거나 읽기 전용이 된 디스크는 시계열이 없거나 규칙처럼 걸러져 여기서 드러나지 않는다(homelab 경보 몫).
+export function diskSource(metrics: ObservationMetrics, now: Clock): ObservationSource {
+  return { id: 'disk:node-filesystems', label: '디스크', kind: 'disk', async read(): Promise<Observation> {
+    const observedAt = now();
+    const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
+    const read = (query: string) => metrics.series({ datasource: metrics.datasource, query, from: observedAt - 300_000, to: observedAt, signal });
+    const [current, past] = await Promise.all([read(DISK_QUERIES.free), read(DISK_QUERIES.history)]);
+    // 저장해 둔 옛 응답은 그때의 값이다. 가장 오래된 값의 시각을 관측 시각으로 낸다.
+    const valueAt = Math.min(observedAt, ...[...current, ...past].map(series => series.at));
+    const place = ({ labels: { instance, mountpoint } }: Series) => {
+      if (!instance || !mountpoint) throw new Error('unexpected_metric');
+      return { mountpoint, key: JSON.stringify([instance, mountpoint]) };
+    };
+    const history = new Map<string, (number | undefined)[]>();
+    for (const series of past) {
+      const { key } = place(series), days = history.get(key) ?? [], day = Number(series.labels.day);
+      if (!series.labels.day || !Number.isInteger(day) || day < 0 || day > DISK_TREND_DAYS || days[day] !== undefined) throw new Error('unexpected_metric');
+      days[day] = series.value;
+      history.set(key, days);
+    }
+    if (!current.length) return verdict(valueAt, [], ['디스크 상태를 알려 주는 값이 하나도 없어 확인하지 못했어요.']);
+    const problems = new Map<string, { days: number; text: string }>(), unknown = new Set<string>();
+    for (const series of current) {
+      const { mountpoint, key } = place(series), name = diskName(mountpoint);
+      const forecast = diskForecast(series.value, history.get(key) ?? []);
+      if (forecast.state === 'unknown') unknown.add(name);
+      if (forecast.state !== 'full' && forecast.state !== 'soon') continue;
+      const found = forecast.state === 'soon' ? { days: forecast.days, text: diskSentence(name, series.value, forecast.days) }
+        : { days: -1, text: `${name}의 여유가 ${DISK_ALERT_FREE * 100}% 아래예요.` };
+      // 같은 이름으로 부르는 디스크가 여럿이면 가장 급한 것만 말한다.
+      if (found.days < (problems.get(name)?.days ?? Infinity)) problems.set(name, found);
+    }
+    return verdict(valueAt, [...problems.values()].sort((a, b) => a.days - b.days).map(({ text }) => text),
+      unknown.size ? [`${[...unknown].join(', ')}가 언제 찰지는 자료가 모자라 확인하지 못했어요.`] : []);
+  } };
+}
+
 // 진입점이 BriefingScheduler에 넣는 관측 원본. kubernetes는 읽기 transport와 같은 연결(kubernetesTransport 반환값)을 쓴다.
-// certificates는 /read와 같은 Grafana 자격의 엄격한 읽기(grafanaSeries)와 메트릭 datasource uid다. 없으면 인증서 원본을 만들지 않는다
-// (글이 인증서를 확인하지 못했다고 적음).
-export function briefingSources(transports: { kubernetes: Kubernetes; certificates?: CertificateMetrics | undefined },
+// metrics는 /read와 같은 Grafana 자격의 엄격한 읽기(grafanaSeries)와 메트릭 datasource uid다. 없으면 인증서와 디스크 원본을 만들지 않는다
+// (글이 둘을 확인하지 못했다고 적음).
+export function briefingSources(transports: { kubernetes: Kubernetes; metrics?: ObservationMetrics | undefined },
   now: Clock): ObservationSource[] {
   return [...BACKUP_CLUSTERS.map(target => backupSource(transports.kubernetes, now, target)),
-    ...(transports.certificates ? [certificateSource(transports.certificates, now)] : []),
+    ...(transports.metrics ? [certificateSource(transports.metrics, now), diskSource(transports.metrics, now)] : []),
     scheduledJobSource(transports.kubernetes, now)];
 }
