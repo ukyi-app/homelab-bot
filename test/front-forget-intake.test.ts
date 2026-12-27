@@ -165,28 +165,29 @@ test('사본: 그 말을 붙인 뒤의 말도 함께 잊고 그 수를 말한다
   assert.equal((await h.marks())[later.jobId], 'asked');
 });
 
-test('적을 것이 없는 답장: 이미 잊은 말, 기한이 지난 말, 없는 글, 다른 채널의 말, 남의 말, 봇의 답과 안내와 경보 글을 저마다 다르게 답하고 아무것도 바꾸지 않는다', async () => {
+test('적을 것이 없는 답장: 이미 잊은 말, 없는 글, 다른 채널의 말, 남의 말, 봇의 답과 안내와 경보 글을 저마다 다르게 답하고 아무것도 바꾸지 않는다. 그 말의 기한이 지났어도 같다', async () => {
   const h = await open();
   const forgotten = await h.asked();
   await h.forget(forgotten.messageId);
-  const old = await h.asked();
-  h.f.advance(INPUT_RETENTION_MS);
-  const other = await h.asked({ scope: elsewhere });
-  const stranger = await h.asked({ actor: 'fixture-friend' });
-  const alert = await h.asked({ source: 'alert' });
   // 봇의 안내 글을 실제로 띄운다.
   await h.deliver();
   const notice = h.f.rest.messages.at(-1)!.id;
+  const others = async () => ({ other: await h.asked({ scope: elsewhere }), stranger: await h.asked({ actor: 'fixture-friend' }), alert: await h.asked({ source: 'alert' }) });
+  const old = await others();
+  h.f.advance(INPUT_RETENTION_MS);
+  const { other, stranger, alert } = await others();
   const live = await h.asked();
   const before = [await h.marks(), h.calls.kicks];
   const cases: [string, Say, keyof typeof FORGET_TEXT][] = [
     ['답장 아님', {}, 'unpicked'],
     ['참조가 빠진 답장', { reply: true }, 'unpicked'],
     ['이미 잊은 말', { replyToMessage: forgotten.messageId }, 'already'],
-    ['기한이 지난 말', { replyToMessage: old.messageId }, 'expired'],
     ['없는 글', { replyToMessage: '999' }, 'none'],
     ['다른 채널의 말', { replyToMessage: other.messageId }, 'none'],
     ['남의 말', { replyToMessage: stranger.messageId }, 'none'],
+    ['기한이 지난 다른 채널의 말', { replyToMessage: old.other.messageId }, 'none'],
+    ['기한이 지난 남의 말', { replyToMessage: old.stranger.messageId }, 'none'],
+    ['기한이 지난 경보 글', { replyRef: old.alert.messageId, replyToMessage: old.alert.messageId }, 'ours'],
     // 참조 글의 사본이 같이 오면 replyTo로, 오지 않으면 글의 기록으로 봇의 글임을 안다.
     ['봇의 글', { replyTo: '998', replyToMessage: '998' }, 'ours'],
     ['사본 없이 온 봇의 안내', { replyRef: notice, replyToMessage: notice }, 'ours'],
@@ -417,7 +418,30 @@ test('끝: 다른 부탁이 먼저 적은 원문이 남아 있으면 뒤의 부�
   assert.equal((await done()).length, 2);
 });
 
-test('만료: 고른 말의 원문이 먼저 만료됐어도 산 사본이 있으면 함께 잊는다. 이미 잊은 말을 골라도 같고, 산 사본이 없을 때만 새로 잊을 것이 없다고 답한다', async () => {
+test('만료: 산 사본이 없는 기한 지난 말도 적고 끝까지 한 번씩 답한다. 커밋하지 못하면 잊었다고 하지 않고, 다시 부탁하면 이미 잊은 말이다', async () => {
+  const h = await open();
+  const target = await h.asked();
+  h.f.advance(INPUT_RETENTION_MS);
+  const uncommitted: ForgetIntakePorts['db'] = { query: h.db.query, transaction: (fn, deadline) => h.db.transaction(async tx => { await fn(tx); throw new Error('commit_failed'); }, deadline) };
+  const lost = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
+  assert.equal(await new FrontForgetIntake({ db: uncommitted, store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} }).receive(lost, 'fixture-v1'), 'failed');
+  await h.runner().tick();
+  assert.deepEqual([await h.marks(), (await h.outbox()).map(row => row.content)], [{}, [FORGET_TEXT.failed]]);
+  const first = await h.forget(target.messageId);
+  assert.deepEqual([first.outcome, await h.answer(first.input.id), h.calls.kicks], [heard('recorded'), [FORGET_TEXT.recorded], 1]);
+  const again = await h.forget(target.messageId);
+  assert.deepEqual([again.outcome, await h.answer(again.input.id), await h.marks()], [heard('already'), [FORGET_TEXT.already], { [target.jobId]: 'asked' }]);
+  // 감독이 답하기 전에는 끝이 아니다.
+  await h.runner().tick();
+  assert.equal((await h.outbox()).some(row => row.content === FORGET_TEXT.done), false);
+  await h.settle();
+  for (let round = 0; round < 2; round++) await h.runner(async () => false).tick();
+  await h.deliver();
+  const answers = (id: string) => h.posts().filter(([, reply]) => reply === id).map(([content]) => content);
+  assert.deepEqual([lost.id, first.input.id, again.input.id].map(answers), [[FORGET_TEXT.failed], [FORGET_TEXT.recorded, FORGET_TEXT.done], [FORGET_TEXT.already]]);
+});
+
+test('만료: 고른 말의 원문이 먼저 만료됐어도 산 사본을 함께 잊는다. 이미 잊은 말을 골라도 같고, 새로 적을 말이 없을 때만 이미 잊었다고 답한다', async () => {
   const HOUR = 3_600_000;
   for (const before of ['none', 'copy', 'asked'] as const) {
     const h = await open();
@@ -435,12 +459,11 @@ test('만료: 고른 말의 원문이 먼저 만료됐어도 산 사본이 있�
     const picked = await h.forget(b.messageId);
     assert.deepEqual([picked.outcome, await h.answer(picked.input.id)], [heard('recorded'), [recordedText(1)]], before);
     assert.deepEqual(await h.marks(), { ...(before === 'copy' ? { [a.jobId]: 'asked' } : {}), [b.jobId]: 'asked', [c.jobId]: 'copy' }, before);
-    // 산 말이 남지 않았다.
+    // 새로 적을 말이 남지 않았다.
     const again = await h.forget(b.messageId);
     assert.deepEqual(again.outcome, heard('already'), before);
-    if (before !== 'copy') assert.deepEqual([(await h.forget(a.messageId)).outcome, (await h.marks())[a.jobId]], [heard('expired'), undefined], before);
+    if (before !== 'copy') assert.deepEqual([(await h.forget(a.messageId)).outcome, (await h.marks())[a.jobId]], [heard('recorded'), 'asked'], before);
   }
-  assert.doesNotMatch(FORGET_TEXT.expired, /7일/);
 });
 
 // ---- 취소와 확인 카드
