@@ -13,6 +13,7 @@ import { messagePages } from './format.js';
 import { inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { noteReplyKind, replyKind } from './front-reactions.js';
+import type { ReplyKinds } from './front-reactions.js';
 import { MAX_REPLY_PAGES } from './front-replies.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import type { NoticeStore, ReplyRefusal } from './front-reply-notice.js';
@@ -86,6 +87,8 @@ export interface ReplySenderPorts {
   periods?: Partial<ReplySenderPeriods>;
   // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
   lookup?: SentLookup;
+  // 읽은 답의 갈래를 앞말 붙이기에 알리는 곳. 앞말이 꺼져 있으면 없다.
+  kinds?: Pick<ReplyKinds, 'note'>;
 }
 
 interface OpenReply {
@@ -266,7 +269,9 @@ export class FrontReplySender {
       return refuse('reply_malformed');
     }
     // 시작 알림과 실패 안내는 답이 아니다. 보낸 뒤에는 글이 남지 않으므로 보내기 전에 갈래만 적는다.
-    await noteReplyKind(db, input.messageId, job.jobId, replyKind(content.text));
+    const kind = replyKind(content.text);
+    this.ports.kinds?.note(job.jobId, kind);
+    await noteReplyKind(db, input.messageId, job.jobId, kind);
     // 공개 검사(글 전체). 모델이 쓴 글이라 대화 답과 같은 기준이다.
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }

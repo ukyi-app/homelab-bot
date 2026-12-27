@@ -23,7 +23,7 @@ async function openDesk(agreed = true) {
       puts.push(Buffer.from(bytes).toString('utf8'));
       return { ref: `front-raw/${randomUUID()}`, digest: createHash('sha256').update(bytes).digest('hex'), expiresAt: receivedAt + 168 * 3_600_000 };
     },
-    forget: async () => true, read: async () => null, metrics: () => '', close: async () => {},
+    forget: async () => true, read: async () => null, held: async () => false, metrics: () => '', close: async () => {},
     purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }),
   };
   const logs: { event: string; fields?: Record<string, unknown> }[] = [];

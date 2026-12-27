@@ -10,6 +10,7 @@ import { DISCORD_PAGE_MAX } from './discord-protocol.js';
 import type { DiscordProtocol, PickedPage } from './discord-protocol.js';
 import type { ContextOrigin, ContextSource, ContextText } from './front-context.js';
 import { splitQuotes, withoutMention } from './front-intake.js';
+import type { ReplyKinds } from './front-reactions.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
 import { discordScan } from './public-check.js';
@@ -55,9 +56,11 @@ export interface HistoryPorts {
   gate: Pick<PolicyGate, 'current'>;
   reader: Pick<DiscordProtocol, 'pickMessages'>;
   // 준비된 원문 보관소. 원문이 남아 있는지만 본다(잊은 말은 원문이 없다). 준비되지 않았으면 null이다.
-  raw: () => { read(ref: string): Promise<object | null> } | null;
+  raw: () => { held(ref: string, expiresAt: number): Promise<boolean> } | null;
   // 지금 감독 연결이 인사를 마친 때. 연결이 없으면 null이다.
   agreedSince: () => number | null;
+  // 답 글 발송기가 읽은 답의 갈래.
+  kinds: Pick<ReplyKinds, 'of'>;
   limits: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
   // 올리브의 답 글도 붙이는가.
   replies: boolean;
@@ -133,13 +136,22 @@ export class FrontHistory {
 
   // 앞 입력을 받은 세션이 지금도 이어지고 있다고 볼 수 있는가. 하나라도 모르면 아니다(앞말을 붙인다).
   // 자동 진단의 입력에는 앞말을 붙이지 않으므로, 그 입력으로 열린 세션은 관리자의 앞말을 모를 수 있다.
-  // 남는 구멍: 이 안에서 세션만 깨져 다시 뜨면 현관은 알 수 없다.
+  // 답하지 못했다는 안내가 나갔으면 올리브가 그 세션을 끝내고 새로 열 수 있고, 답할 수 없다는 안내가 나간 말은 세션에 들어가지 않았다. 답이 여럿이면 하나만 실패여도 이어지지 않은 것으로 본다:
+  // 앞말을 아는 세션에 한 번 더 붙는 것이 모르는 채 이어지는 것보다 낫다. 올리브가 비밀이라 보내지 않았다는 안내도 replyKind가 실패로 가르며, 같은 까닭으로 따로 빼지 않는다.
+  // 읽지 못한 채 끝난 답은 모르는 것이다. 아직 읽지 않은 열린 답은 답이 없는 것과 같이 본다.
+  // 남는 구멍: 실패 안내를 읽기 전에 온 다음 말, 답을 다 낸 뒤 실패해 안내가 없는 말, 연결은 그대로인데 안내 없이 바뀐 세션은 알 수 없다.
   async #continues(request: Request): Promise<boolean> {
-    const last = (await this.ports.db.query<{ channel_id: string; actor_id: string; source: string; outcome: string | null; created_at: string; withdrawn: boolean }>(
+    const last = (await this.ports.db.query<{ channel_id: string; actor_id: string; source: string; outcome: string | null; created_at: string; withdrawn: boolean;
+      replies: Record<string, string> | null }>(
       'SELECT channel_id, actor_id, source, outcome, created_at::text AS created_at,'
-      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn'
+      + ' EXISTS (SELECT 1 FROM front_input_cancels c WHERE c.input_job_id = i.job_id) AS withdrawn,'
+      + " (SELECT jsonb_object_agg(o.job_id, o.state) FROM front_output_jobs o WHERE o.input_job_id = i.job_id AND o.action = 'reply_candidate' AND o.purpose = 'answer') AS replies"
       + ' FROM front_input_jobs i WHERE message_id <> $1 ORDER BY created_at DESC, job_id DESC LIMIT 1', [request.id])).rows[0];
     if (!last || last.channel_id !== request.scope.channel || last.actor_id !== request.actor || last.source !== 'admin' || last.outcome !== 'queued' || last.withdrawn) return false;
+    for (const [jobId, state] of Object.entries(last.replies ?? {})) {
+      const kind = this.ports.kinds.of(jobId);
+      if (kind === 'failed' || (kind === undefined && state !== 'open')) return false;
+    }
     const now = this.ports.now();
     const at = Number(last.created_at);
     const since = this.ports.agreedSince();
@@ -223,24 +235,25 @@ export class FrontHistory {
       // 늦게 되살린 이벤트면 그 뒤에 온 말이 표에 있을 수 있다. 앞말이 아니다.
       if (!isId(row.message_id) || !older(row.message_id, request.id)) continue;
       // 원문이 자기 기한보다 먼저 만료된 말(앞말을 붙여 당겨진 것)은 그 사이 잊었는지 확인할 길이 없어 붙이지 않는다.
-      if (Number(row.expires_at) <= now) { dropped = true; continue; }
+      const expiresAt = Number(row.expires_at);
+      if (expiresAt <= now) { dropped = true; continue; }
       const raw = this.ports.raw();
       if (!raw) throw new HistoryUnread({ reason: 'store_not_ready' });
       signal.throwIfAborted();
       // 잊은 말은 보관소에 원문이 없다. Discord에 글이 남아 있어도 붙이지 않는다.
-      if (!await raw.read(row.source_ref)) continue;
+      if (!await raw.held(row.source_ref, expiresAt)) continue;
       said.push({ jobId: row.job_id, messageId: row.message_id, createdAt });
     }
     return { said, dropped };
   }
 
-  // 말마다 감독이 낸 답 글과 그 Discord 쪽.
+  // 말마다 감독이 낸 답 글과 그 Discord 쪽. 시작 글도 고른다: 관리자가 본 말이고, 빼면 맡긴 일이 돌고 있는 부탁이 답을 확인하지 못한 것으로 적힌다.
   async #replies(said: readonly Said[]): Promise<Map<string, Reply[]>> {
     const rows = (await this.ports.db.query<{ job_id: string; input_job_id: string; outcome: string | null; state: string | null; external_id: string | null;
       delivery_key: string | null; bare: boolean }>(
       'SELECT o.job_id, o.input_job_id, o.outcome, p.state, p.external_id, p.delivery_key, p.shown_digest IS NOT NULL AS bare'
       + ' FROM front_output_jobs o LEFT JOIN front_reply_pages p ON p.job_id = o.job_id'
-      + " WHERE o.action = 'reply_candidate' AND o.purpose = 'answer' AND o.input_job_id = ANY($1::text[])"
+      + " WHERE o.action = 'reply_candidate' AND o.input_job_id = ANY($1::text[])"
       + ' ORDER BY o.received_at, o.job_id, p.page_index', [said.map(row => row.jobId)])).rows;
     const jobs = new Map<string, Reply>();
     const byInput = new Map<string, Reply[]>();
