@@ -17,7 +17,8 @@ import { messagePages } from '../src/format.js';
 import { recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
-import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES } from '../src/front-replies.js';
+import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES, REFUSALS } from '../src/front-replies.js';
+import { frontReplyMetrics, REPLY_REFUSAL_REASONS } from '../src/front-reply-metrics.js';
 import { parseReplyContent, REPLY_MAX_BYTES } from '../src/front-reply-content.js';
 import { noticeRefusal, REPLY_NOTICES, REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { ADMIT_LEASE_RESERVE_MS, FrontReplySender, REPLY_SENDER_PERIODS, REPLY_SWEEP_MS, replyMarker } from '../src/front-reply-sender.js';
@@ -1320,6 +1321,84 @@ test('거절 안내와 죽는 자리: 거절 커밋 앞이면 거절도 안내�
   }
 });
 
+// ---- 지표
+
+// 지표 본문을 계열마다의 값으로 읽는다. 같은 계열이 둘이면 실패한다.
+async function replyMetrics(s: Setup, sources: Parameters<typeof frontReplyMetrics>[2] = { sender: s.sender, ledger: s.ledger }): Promise<Map<string, number>> {
+  const series = new Map<string, number>();
+  for (const line of (await frontReplyMetrics(s.d, s.clock.t, sources)).trimEnd().split('\n')) {
+    const m = line.match(/^(homelab_bot_front_repl[a-z_]+(?:\{[a-z]+="[a-z_]+"(?:,[a-z]+="[a-z_]+")*\})?) ([0-9.]+)$/);
+    assert.ok(m, line);
+    assert.equal(series.has(m[1]!), false, line);
+    series.set(m[1]!, Number(m[2]));
+  }
+  return series;
+}
+// 열린 답의 상태마다의 수, 가장 오래 기다린 나이, 0이 아닌 끝난 답의 수.
+async function replyView(s: Setup) {
+  const m = await replyMetrics(s);
+  const results = [...m].flatMap(([key, n]) => { const label = key.match(/^homelab_bot_front_reply_results_total\{result="([a-z]+)",reason="([a-z_]+)"\}$/); return label && n ? [[`${label[1]}/${label[2]}`, n]] : []; });
+  return { open: ['pending', 'deferred', 'sending', 'unknown'].map(state => m.get(`homelab_bot_front_replies{state="${state}"}`)),
+    oldest: m.get('homelab_bot_front_reply_oldest_seconds'), results: Object.fromEntries(results) as Record<string, number> };
+}
+// 답 하나가 접수 → 미룸 → 보내는 중 → 결과 모름 → 확정으로 가고, 다음 답은 감독이 내용을 잃어 거절되고, 그다음은 받자마자 거절된다.
+async function replyMetricWalk(database?: Database): Promise<void> {
+  const s = await setup({ database });
+  // 답 글이 아닌 출력은 열려 있어도, 거절돼도 세지 않는다.
+  const publisher = new FrontReplies({ db: s.d, now: () => s.clock.t, log: () => {}, publish: true });
+  const publication = { ...replyEffect(s.queued.jobId, s.digest).body, purpose: undefined, kind: 'pull_request', run_id: randomUUID() };
+  assert.deepEqual(await publisher.receive({ job_id: publication.job_id, action: 'publication_candidate', request_digest: 'b'.repeat(64) }, publication), { state: 'pending' });
+  const card = replyEffect(s.queued.jobId, s.digest);
+  assert.deepEqual(await s.ledger.receive({ ...card.job, action: 'approval_card_request' }, card.body), { state: 'confirmed', result: { outcome: 'refused' } });
+
+  assert.deepEqual(await replyView(s), { open: [1, 0, 0, 0], oldest: 0, results: {} });
+  s.link.mode = 'silent';
+  await s.sender.step();
+  assert.deepEqual(await replyView(s), { open: [0, 1, 0, 0], oldest: 0, results: {} });
+  s.clock.t += 5_000;
+  assert.deepEqual(await replyView(s), { open: [1, 0, 0, 0], oldest: 5, results: {} });
+
+  s.link.mode = 'answer';
+  s.discord.next = 'lose';
+  const wire = s.discord.wire.bind(s.discord);
+  let during: Awaited<ReturnType<typeof replyView>> | undefined;
+  s.discord.wire = async (method, path, body) => { during ??= await replyView(s); return wire(method, path, body); };
+  await s.sender.step();
+  assert.deepEqual(during, { open: [0, 0, 1, 0], oldest: 5, results: {} });
+  // 결과 모름 쪽이 있는 답은 다음 시도도 앞날로 미뤄진다. 그래도 미룸이 아니라 결과 모름이다.
+  assert.equal(Number((await job(s)).next) > s.clock.t, true);
+  assert.deepEqual(await replyView(s), { open: [0, 0, 0, 1], oldest: 5, results: {} });
+  await s.sender.sweep();
+  assert.deepEqual(await replyView(s), { open: [0, 0, 0, 0], oldest: 0, results: { 'posted/none': 1 } });
+
+  const lost = await another(s, b04('둘째 답'));
+  s.link.mode = 'unavailable';
+  await s.sender.step();
+  assert.equal((await job(lost)).refusal, 'candidate_unavailable');
+  assert.deepEqual(await replyView(s), { open: [0, 0, 0, 0], oldest: 0, results: { 'posted/none': 1, 'refused/candidate_unavailable': 1 } });
+
+  // 같은 답을 다시 받아도 한 번이다.
+  const stray = replyEffect(randomUUID(), s.digest);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await s.ledger.receive(stray.job, stray.body), { state: 'confirmed', result: { outcome: 'refused' } });
+  assert.deepEqual((await replyView(s)).results, { 'posted/none': 1, 'refused/candidate_unavailable': 1, 'refused/unknown_input': 1 });
+}
+
+test('지표: 답 하나가 접수 → 미룸 → 보내는 중 → 결과 모름 → 확정으로 갈 때 열린 답은 늘 한 상태로만 세고, 내용을 잃은 답과 받자마자 거절한 답은 그 까닭으로 센다', async () => {
+  await replyMetricWalk();
+});
+
+test('지표: 거절 까닭은 발송기의 코드 표와 출력 장부의 낱말을 모두 담고, 목록에 없는 낱말은 other 하나로 모여 라벨이 늘지 않는다', async () => {
+  // 장부의 out_of_scope는 답 글이 아닌 출력에만 쓴다.
+  assert.deepEqual([...Object.keys(REPLY_NOTICES), ...REFUSALS].filter(code => code !== 'out_of_scope' && !REPLY_REFUSAL_REASONS.includes(code)), []);
+  const s = await setup();
+  const before = [...(await replyMetrics(s)).keys()];
+  const refused = new Map([['fixture_new_reason', 2], ['fixture"} 1', 1], ['denied', 1]]);
+  const m = await replyMetrics(s, { sender: { results: () => ({ posted: 0, refused }) }, ledger: { refusals: () => new Map([['fixture_other_reason', 4], ['denied', 1]]) } });
+  assert.deepEqual([...m.keys()], before);
+  const of = (reason: string) => m.get(`homelab_bot_front_reply_results_total{result="refused",reason="${reason}"}`);
+  assert.deepEqual([of('other'), of('denied')], [7, 2]);
+});
+
 // ---- 링크 루프백(실제 TLS)
 
 const POLICY = 'policy-7';
@@ -1508,6 +1587,10 @@ test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바
     await none.sender.step();
     assert.deepEqual([(await job(none)).refusal, (await pageRows(none)).length, none.link.fetches.length], ['reply_malformed', 0, 1]);
   });
+});
+
+test('실제 PostgreSQL: 지표의 상태마다의 수가 답의 진행(접수 → 미룸 → 보내는 중 → 결과 모름 → 확정·거절)을 따른다', realPg, async () => {
+  await withRealPg(database => replyMetricWalk(database));
 });
 
 test('실제 PostgreSQL: 전송 뒤 sending에 남은 쪽이 기한·lease 뒤 발송 루프에서 먼저 만나도 표식 대조를 거친다(있으면 posted, 없으면 front_reply_unresolved)', realPg, async () => {

@@ -707,7 +707,7 @@ test('꺼짐(env 없음·명시적 off): 출력 장부를 만들지 않아 034 �
     assert.deepEqual(seen.filter(sql => /front_output_jobs|front_reply_pages/.test(sql)), [], JSON.stringify(off));
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d.db, table), 0);
     assert.deepEqual(calls, { connect: 0, timers: 0 });
-    assert.doesNotMatch(metrics, /olive_link_output/);
+    assert.doesNotMatch(metrics, /olive_link_output|homelab_bot_front_repl/);
     assert.equal(logs.filter(l => l.event.startsWith('olive_link_output')).length, 0);
   }
   const pki = makePki();
@@ -722,6 +722,8 @@ test('꺼짐(env 없음·명시적 off): 출력 장부를 만들지 않아 034 �
   assert.ok(seen.some(sql => /front_reply_pages/.test(sql)));
   assert.match(metrics, /homelab_bot_olive_reply_posted_total 0\n/);
   assert.match(metrics, /homelab_bot_olive_link_output_lookup_total\{result="unknown"\} 0\n/);
+  assert.match(metrics, /homelab_bot_front_replies\{state="pending"\} 0\n/);
+  assert.match(metrics, /homelab_bot_front_reply_results_total\{result="refused",reason="candidate_unavailable"\} 0\n/);
 });
 
 test('경보 스위치의 조립: diagnose에서만 심각 경보가 자동 진단의 자리를 쓰고 보내기 박자가 036 표를 읽는다. post는 그 표를 읽지도 쓰지도 않는다', async () => {

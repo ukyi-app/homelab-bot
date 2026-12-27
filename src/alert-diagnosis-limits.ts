@@ -14,6 +14,8 @@ export const ALERT_DIAGNOSIS = Object.freeze({
   // 자리를 쓴 뒤 이 시간 안에 접수대가 받지 않으면 버린다. 정지나 연결 끊김이 풀린 뒤 지난 경보의 진단이 도는 것을 막는다.
   // 접수대가 받은 입력에는 링크가 같은 시한을 다시 센다(olive-link-input.ts).
   sendWithinMs: ALERT_INPUT_SEND_MS,
+  // 감독이 받은 진단이 대기열에서 기다려도 되는 시간. 경보가 처음 울린 때(alert_diagnoses.started_at)부터 센다.
+  waitWithinMs: 6 * 60 * 60_000,
 });
 
 // 한국 날짜 번호. 자리는 한국 시각 0시에 새로 열린다.
