@@ -15,6 +15,8 @@ import { createServer } from 'node:http';
 import { GatewayBudget, Health } from '../src/health.js';
 import { AlertIngress } from '../src/alerts.js';
 import { receivers } from '../src/http.js';
+import { frontReplyMetrics } from '../src/front-reply-metrics.js';
+import type { Database } from '../src/database.js';
 import { DiscordProtocol, buttonAllowed, discordHttpApi, parseButton } from '../src/discord-protocol.js';
 import { changeChoiceId, changeDirectId } from '../src/change-question.js';
 import { HttpWorker, workerServer } from '../src/worker-http.js';
@@ -383,6 +385,37 @@ test('OPS-02 실제 로컬 HTTP 수신기는 Gateway 단절 중에도 경보를 
     assert.equal(f.rest.threads.length, 1); assert.equal(f.rest.messages.length, 1);
     assert.equal((await rows('jobs')).length, 0);
   } finally { servers.app.close(); servers.alerts.close(); await Promise.all([once(servers.app, 'close'), once(servers.alerts, 'close')]); }
+});
+test('OPS-02 지표 질의 하나가 실패하면 503으로 끝나고, 같은 서버가 다음 수집에 200으로 답한다', async () => {
+  const health = new Health(f.store, async () => {});
+  // 수집의 마지막 질의만 실패시킨다. 앞 질의는 모두 성공한 뒤다.
+  let failing = true;
+  const last: Pick<Database, 'query'> = { query: async (text, values) => {
+    if (failing) throw new Error('statement timeout');
+    return database.db.query(text, values);
+  } };
+  health.watchOliveLink(() => frontReplyMetrics(last, f.now(), { sender: { results: () => ({ posted: 0, refused: new Map() }) }, ledger: undefined }));
+  const servers = receivers(health, new AlertIngress(f.store, f.gate));
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => { rejections.push(reason); };
+  process.on('unhandledRejection', onRejection);
+  servers.app.listen(0, '127.0.0.1'); await once(servers.app, 'listening');
+  try {
+    const endpoint = `http://127.0.0.1:${(servers.app.address() as AddressInfo).port}/metrics`;
+    // 응답을 끝내지 못한 서버는 요청을 붙잡는다. 시간 제한을 두어 상태 단언에서 실패하게 한다.
+    const scrape = () => fetch(endpoint, { signal: AbortSignal.timeout(5000) })
+      .then(async response => ({ status: response.status as number | string, text: await response.text() }), (error: Error) => ({ status: error.name, text: '' }));
+    assert.deepEqual(await scrape(), { status: 503, text: '' });
+    failing = false;
+    const next = await scrape();
+    assert.equal(next.status, 200);
+    assert.match(next.text, /^homelab_bot_gateway_connected 0\n/);
+    assert.match(next.text, /homelab_bot_front_replies\{state="pending"\} 0\n/);
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off('unhandledRejection', onRejection);
+    servers.app.close(); servers.app.closeAllConnections(); await once(servers.app, 'close');
+  }
 });
 test('R07 동일 경보 폭주는 사건 하나·모델 0회', async () => {
   const alerts = new AlertIngress(f.store, f.gate);
