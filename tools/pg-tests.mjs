@@ -21,7 +21,10 @@ const files = readers.sort().map(name => resolve('dist/test', name.replace(/\.ts
 const passed = new Map(files.map(file => [file, 0]));
 const failed = [], idle = [];
 const finished = new Set();
-// 시험이 없는 파일은 파일 이름을 단 통과 하나로 온다. 시험으로 세지 않는다.
+const pending = new Map(files.map(file => [file, 0]));
+// 시험 파일이 다른 시험 파일을 표준 출력을 물려 실행하면 그 이벤트도 여기로 온다. file은 시험이 적힌 파일, entryFile은 부모가 띄운 파일이라 둘이 같아야 그 파일이 스스로 보낸 것이다.
+// 부모가 만드는 이벤트에는 entryFile이 없다. 도우미 파일에 적힌 시험도 file이 달라 통과로 세지 않는다.
+const isOwn = ({ file, entryFile }) => file !== undefined && file === entryFile;
 const isFile = ({ name }) => files.includes(resolve(name));
 execFileSync('node_modules/.bin/tsc', { stdio: 'inherit' });
 // 시험마다의 시한은 파일 프로세스에 줘야 걸린다. 멈춘 시험이 남긴 타이머로 끝나지 않는 파일은 전체 시한이 끊는다.
@@ -36,20 +39,24 @@ stream.on('test:fail', data => {
   if (isFile(data)) console.error(`pg-tests: 파일 실패: ${basename(data.name)} (종료 코드 ${exitCode ?? '없음'}, 신호 ${signal ?? '없음'})`);
 });
 stream.on('test:pass', data => {
+  // 건너뜀은 실패처럼 어디서 왔든 센다. isOwn으로 거르면 도우미 파일에 적힌 시험의 건너뜀을 놓친다.
   if (data.skip !== undefined || data.todo !== undefined) idle.push(data.name);
-  else if (data.details.type !== 'suite' && !isFile(data)) passed.set(data.file, (passed.get(data.file) ?? 0) + 1);
+  else if (data.details.type !== 'suite' && isOwn(data)) passed.set(data.file, passed.get(data.file) + 1);
 });
 // 파일이 도중에 종료 코드 0으로 끝나면 남은 시험은 실패로도 건너뜀으로도 오지 않는다. 끝까지 돈 파일만 자기 요약을 보낸다.
-// 부모가 내는 전체 요약에는 file이 없다.
-stream.on('test:summary', ({ file, success }) => { if (file !== undefined && success) finished.add(file); });
+stream.on('test:summary', data => { if (isOwn(data) && data.success) finished.add(data.file); });
+// 자기 자신을 다시 실행한 파일의 요약은 isOwn으로 가를 수 없어, 시작하고 끝나지 않은 시험이 남았는지도 본다.
+// 다시 실행한 직후 이벤트를 내보낼 틈 없이 종료 코드 0으로 끝나면 원래 실행의 이벤트가 오지 않아 잡지 못한다.
+stream.on('test:enqueue', data => { if (isOwn(data)) pending.set(data.file, pending.get(data.file) + 1); });
+stream.on('test:complete', data => { if (isOwn(data)) pending.set(data.file, pending.get(data.file) - 1); });
 stream.on('end', () => {
   const empty = files.filter(file => !passed.get(file)).map(file => basename(file));
-  const unfinished = files.filter(file => !finished.has(file)).map(file => basename(file));
+  const unfinished = files.filter(file => !finished.has(file) || pending.get(file) !== 0).map(file => basename(file));
   const total = [...passed.values()].reduce((sum, n) => sum + n, 0);
   console.log(`pg-tests: 파일 ${files.length}, 통과 ${total}, 실패 ${failed.length}, 건너뜀 ${idle.length}, 통과한 시험이 없는 파일 ${empty.length}, 성공으로 끝맺지 않은 파일 ${unfinished.length}`);
   for (const name of idle) console.error(`pg-tests: 건너뜀: ${name}`);
   for (const name of empty) console.error(`pg-tests: 통과한 시험이 없음: ${name}`);
-  for (const name of unfinished) console.error(`pg-tests: 성공으로 끝맺은 요약이 없음: ${name}`);
+  for (const name of unfinished) console.error(`pg-tests: 성공으로 끝맺은 요약이 없거나 끝나지 않은 시험이 있음: ${name}`);
   if (failed.length || idle.length || empty.length || unfinished.length) process.exitCode = 1;
 });
 stream.compose(spec).pipe(process.stdout);
