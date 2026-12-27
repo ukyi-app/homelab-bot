@@ -4,10 +4,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { PGlite } from '@electric-sql/pglite';
 import { DiscordRejected, DiscordUnauthorized, RateLimited } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
+import type pg from 'pg';
+import { Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
-import { inputByMessage, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
+import { inputByMessage, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
@@ -18,6 +20,9 @@ import type { ReplyChannel } from '../src/front-reply-sender.js';
 import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { digestOf } from '../src/olive-control-canonical.js';
 import { ReactionSync } from '../src/reactions.js';
+import { InputFollower } from '../src/olive-link-input.js';
+import { Store } from '../src/store.js';
+import { REFUSED_NOTICE_ATTEMPTS, REFUSED_NOTICE_WITHIN_MS, REFUSED_TEXT } from '../src/front-refused-notice.js';
 import { fixture, localDatabase } from './helpers.js';
 
 // 현관의 반응: 접수는 👀, 답의 마지막 쪽이 확정되면 👀를 지우고 ✅. 단언은 Discord로 나간 요청의 차례와 대상으로 한다.
@@ -118,6 +123,28 @@ async function setup() {
       await settleJob(db, 'front_input_jobs', (await inputByMessage(db, message.id))!.jobId, 'queued', f.now());
       return message.id;
     },
+    // 감독이 아직 답하지 않은 부탁 하나.
+    async open(text = '배포 하나 봐 줘'): Promise<string> {
+      const message = say(text);
+      assert.equal((await front.receive(message)).outcome, 'submitted');
+      return message.id;
+    },
+    // 새 연결의 링크가 열린 입력을 한 바퀴 싣고, 감독은 모두 이 결과로 답한다. 부를 때마다 다시 이은 것과 같다.
+    async link(outcome = 'refused', store: Store = f.store): Promise<void> {
+      const follower = new InputFollower({ db, store, log, now: f.now, resendMinMs: 0, resendMaxMs: 0 }, { closed: () => false, agreed: () => true,
+        request: async () => ({ status: { state: 'confirmed', result: { outcome } } }) });
+      follower.kick();
+      await follower.settled();
+    },
+    // 정지했다 풀려 세대가 바뀌었다. 앞 세대에 받아 아직 싣지 못한 부탁은 다음 바퀴에 lapsed다.
+    async restart(): Promise<void> {
+      for (const phase of ['stop_prepared', 'stopped', 'release_prepared', 'released']) {
+        await db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,$1,'cli',$2)", [phase, f.now()]);
+      }
+    },
+    outcome: async (message: string) => (await inputByMessage(db, message))!.outcome,
+    // 게시와 반응 정리를 안내의 끝을 다시 볼 만큼 되풀이한다.
+    async settleAll(): Promise<void> { for (let i = 0; i < 4; i++) { await h.publish(); await h.react(h.boot()); f.advance(NOTICE_LOOK_MS); } await h.publish(); },
     // 감독이 답 글 하나를 냈다. 보내지는 않는다.
     async offer(message: string, text: string): Promise<void> {
       const bytes = Buffer.from(JSON.stringify({ v: 1, text }));
@@ -207,12 +234,12 @@ test('답하지 못한 끝(막힌 답, 실패 안내, 취소, 감독의 거절, 
   await h.publish();
   await h.react();
   assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`, post(FRONT_TEXT.cancelled, cancel.id), `DELETE 👀 ${id}`], '취소 말에는 반응이 없다');
-  const refused = h.say('다른 것도 봐 줘');
-  await h.front.receive(refused);
+  const refused = await h.open('다른 것도 봐 줘');
   await h.react();
-  await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, refused.id))!.jobId, 'refused', h.f.now());
+  await h.link('refused');
+  await h.publish();
   await h.react();
-  assert.deepEqual(h.api.take(), [`PUT 👀 ${refused.id}`, `DELETE 👀 ${refused.id}`]);
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${refused}`, post(REFUSED_TEXT, refused), `DELETE 👀 ${refused}`]);
 });
 
 test('진단의 시작 글 뒤에는 👀를 두고, 조사 메모가 올라가면 ✅로 바꾼다. 메모가 막히거나 오지 않으면 👀만 지운다', async () => {
@@ -319,10 +346,9 @@ test('접수를 알리지 못한 채 끝나면 접수 글을 한 번 낸다. 답
   const failed = '지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.';
   const told = (id: string) => [post(FRONT_TEXT.accepted, id)];
   type Harness = Awaited<ReturnType<typeof setup>>;
-  const refuse = async (h: Harness, id: string) => settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, id))!.jobId, 'refused', h.f.now());
   // queued: 감독이 먼저 큐에 넣었는가. 반응 루프는 끝난 뒤에야 처음 돈다.
   const cases: [string, boolean, (h: Harness, id: string) => Promise<unknown>, (id: string) => string[]][] = [
-    ['감독이 바로 거절', false, refuse, told],
+    ['감독이 바로 거절', false, h => h.link('refused'), id => [post(REFUSED_TEXT, id)]],
     ['만료', true, async h => { h.f.advance(168 * 3_600_000); }, told],
     ['막힌 답의 안내', true, (h, id) => h.reply(id, '담당자는 someone@example.com 이에요'), id => [post(REPLY_NOTICE_TEXT.secret, id)]],
     ['올리브의 실패 안내', true, (h, id) => h.reply(id, failed), id => [post(failed, id)]],
@@ -359,6 +385,254 @@ test('접수를 알리지 못한 채 끝나면 접수 글을 한 번 낸다. 답
   await h.react();
   await h.publish();
   assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`, `DELETE 👀 ${id}`, post(FRONT_TEXT.accepted, id)]);
+});
+
+test('감독이 거절했거나 보내지 못하고 끝난 부탁에는 안내가 한 번만 나간다. 다시 이어지거나 다시 뜨거나 같은 말이 다시 와도 되풀이하지 않는다', async () => {
+  for (const end of ['refused', 'lapsed'] as const) {
+    const h = await setup();
+    const message = h.say('배포 하나 봐 줘');
+    await h.front.receive(message);
+    await h.react();
+    if (end === 'lapsed') await h.restart();
+    // 두 연결이 같은 행을 겹쳐 끝낸다.
+    await Promise.all([h.link(), h.link()]);
+    assert.equal(await h.outcome(message.id), end);
+    await h.settleAll();
+    await h.link();
+    await h.front.receive(message);
+    await h.settleAll();
+    assert.deepEqual(h.api.take(), [`PUT 👀 ${message.id}`, post(REFUSED_TEXT, message.id), `DELETE 👀 ${message.id}`], end);
+    assert.deepEqual([await h.outbox(), await h.rows()], [[REFUSED_TEXT], []], end);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('이 안내가 생기기 전에 거절로 끝난 행에는 링크가 다시 이어지고 봇이 다시 떠도 안내가 나가지 않는다', async () => {
+  const h = await setup();
+  const ids = [await h.open(), await h.open()];
+  await h.react();
+  for (const [i, id] of ids.entries()) await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, id))!.jobId, i ? 'lapsed' : 'refused', h.f.now());
+  await h.link();
+  await h.settleAll();
+  assert.deepEqual(h.api.take(), [...ids.map(id => `PUT 👀 ${id}`), ...ids.map(id => `DELETE 👀 ${id}`)]);
+  assert.deepEqual(await h.outbox(), []);
+});
+
+test('취소했거나 거둔 사람의 부탁, 경보가 맡긴 진단, 받은 지 오래된 부탁에는 거절 안내를 내지 않는다', async () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const cases: [string, (h: Harness) => Promise<unknown>, string, boolean][] = [
+    ['취소', async h => { await h.front.receive(h.say('취소')); await h.link(); }, 'lapsed', false],
+    ['거둔 사람', async h => { await h.db.query('INSERT INTO denied_actors(actor_id, created_at) VALUES ($1, $2)', [OWNER, h.f.now()]); await h.link(); }, 'refused', false],
+    ['시한 직전의 거절', async h => { h.f.advance(REFUSED_NOTICE_WITHIN_MS - 1); await h.link(); }, 'refused', true],
+    ['늦은 거절', async h => { h.f.advance(REFUSED_NOTICE_WITHIN_MS); await h.link(); }, 'refused', false],
+    ['늦은 lapsed', async h => { await h.restart(); h.f.advance(REFUSED_NOTICE_WITHIN_MS); await h.link(); }, 'lapsed', false],
+  ];
+  for (const [name, end, outcome, noticed] of cases) {
+    const h = await setup();
+    const id = await h.open();
+    await h.react();
+    await end(h);
+    assert.equal(await h.outcome(id), outcome, name);
+    assert.equal((await h.outbox()).includes(REFUSED_TEXT), noticed, name);
+    await opened.pop()!.pg.close();
+  }
+  const h = await setup();
+  await insertInput(h.db, { messageId: '6999', scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, source: 'alert' }, h.f.now());
+  await h.link();
+  assert.equal(await h.outcome('6999'), 'refused');
+  assert.deepEqual(await h.outbox(), []);
+});
+
+test('거절 안내가 나가는 부탁에는 접수 글이 함께 나가지 않는다. 안내가 막힐 때만 접수를 알린 적 없는 부탁에 접수 글을 한 번 낸다', async () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const refusing = (status: 400 | 403 | 404) => (call: string) => { if (call.startsWith('PUT')) throw new DiscordRejected(status); };
+  const unknown = (call: string) => { if (call.startsWith('PUT')) throw new Error('fixture_reset'); };
+  // before: 감독의 거절 앞에 반응 루프가 한 일. eyes: 그때까지 닿은 요청과, 끝에서 지울 👀.
+  const cases: [string, (h: Harness) => Promise<unknown>, (id: string) => string[], (id: string) => string[], boolean][] = [
+    ['👀 전에 거절', async () => {}, () => [], () => [], true],
+    ['👀가 거절돼 접수 글이 발송을 기다림', async h => { h.api.before = refusing(403); await h.react(); }, id => [`PUT 👀 ${id}`], () => [], true],
+    ['붙었는지 모르는 👀로 접수 글이 발송을 기다림', async h => { h.api.before = unknown; for (let i = 0; i < 3; i++) { await h.react(); h.f.advance(5_000); } },
+      id => [`PUT 👀 ${id}`, `PUT 👀 ${id}`, `PUT 👀 ${id}`], id => [`DELETE 👀 ${id}`], true],
+    ['👀가 붙음', h => h.react(), id => [`PUT 👀 ${id}`], id => [`DELETE 👀 ${id}`], false],
+  ];
+  for (const [name, before, reached, cleared, untold] of cases) for (const blocked of ['', '정지', '429']) {
+    const h = await setup();
+    const id = await h.open();
+    await before(h);
+    h.api.before = () => {};
+    await h.link();
+    if (blocked === '정지') await h.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stop_prepared','cli',$1)", [h.f.now()]);
+    if (blocked === '429') h.api.before = call => { if (call.startsWith(`POST ${REFUSED_TEXT.slice(0, 10)}`)) throw new RateLimited(1_000, false, 'fixture'); };
+    await h.settleAll();
+    const notices = Array.from({ length: { '': 1, 정지: 0, 429: 3 }[blocked]! }, () => post(REFUSED_TEXT, id));
+    const label = `${name} ${blocked}`;
+    assert.deepEqual(h.api.take().sort(), [...reached(id), ...notices, ...cleared(id), ...(blocked && untold ? [post(FRONT_TEXT.accepted, id)] : [])].sort(), label);
+    assert.deepEqual(await h.rows(), [], label);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('접수의 확정보다 답 글이 먼저 와 있던 부탁이 거절되면 답 글은 나가지 않고 거절 안내만 한 번 나간다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  await h.react();
+  await h.reply(id, MEMO);
+  await h.link();
+  h.f.advance(60_000);
+  await h.send();
+  await h.settleAll();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`, post(REFUSED_TEXT, id), `DELETE 👀 ${id}`]);
+});
+
+test('이미 나간 접수 글은 두고 거절 안내를 그 뒤에 낸다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  h.api.before = call => { if (call.startsWith('PUT')) throw new DiscordRejected(403); };
+  await h.react();
+  await h.publish();
+  await h.link();
+  await h.settleAll();
+  assert.deepEqual(h.api.take(), [`PUT 👀 ${id}`, post(FRONT_TEXT.accepted, id), post(REFUSED_TEXT, id)]);
+});
+
+test('안내를 넣지 못하면 거절도 적지 않고, 다음 바퀴가 둘을 함께 적는다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  const broken: Database = { query: h.db.query.bind(h.db), transaction: fn => h.db.transaction(tx => fn({ transaction: tx.transaction,
+    query: (sql, params) => sql.startsWith('INSERT INTO outbox') ? Promise.reject(new Error('fixture_died')) : tx.query(sql, params) })) };
+  await h.link('refused', new Store(broken, h.f.now));
+  assert.deepEqual([await h.outcome(id), await h.outbox()], [null, []]);
+  await h.link();
+  assert.deepEqual([await h.outcome(id), await h.outbox()], ['refused', [REFUSED_TEXT]]);
+});
+
+test('한 부탁의 안내를 넣지 못해도 뒤의 부탁과 경보 진단은 같은 바퀴에 감독으로 간다. 계속 못 넣으면 안내 없이 끝을 적는다', async () => {
+  for (const recovers of [true, false]) {
+    const h = await setup();
+    const id = await h.open();
+    await h.react();
+    h.f.advance(1);
+    const next = await h.open('하나 더 봐 줘');
+    h.f.advance(1);
+    await insertInput(h.db, { messageId: '6998', scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'c'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, source: 'alert' }, h.f.now());
+    const { jobId } = (await inputByMessage(h.db, id))!;
+    let broken = true;
+    const store = new Store({ query: h.db.query, transaction: fn => h.db.transaction(tx => fn({ transaction: tx.transaction,
+      query: (sql, params) => broken && sql.startsWith('INSERT INTO outbox') ? Promise.reject(new Error('fixture_died')) : tx.query(sql, params) })) }, h.f.now);
+    const asked: string[] = [];
+    const follower = new InputFollower({ db: h.db, store, log: (event, fields) => { h.logs.push({ event, fields }); }, now: h.f.now, resendMinMs: 1_000, resendMaxMs: 60_000 }, { closed: () => false, agreed: () => true,
+      request: async (action, body) => { asked.push(action); return { status: { state: 'confirmed', result: { outcome: body.job_id === jobId ? 'refused' : 'queued' } } }; } });
+    const drive = async () => { follower.poll(); await follower.settled(); };
+    await drive();
+    assert.deepEqual([await h.outcome(id), await h.outcome(next), await h.outcome('6998')], [null, 'queued', 'queued']);
+    assert.deepEqual([asked.splice(0), await h.outbox()], [['input_submit', 'input_submit', 'input_submit'], []]);
+    await drive();
+    assert.equal(asked.length, 0, '물러선 동안에는 묻지 않는다');
+    for (let i = 1; i < (recovers ? 2 : REFUSED_NOTICE_ATTEMPTS); i++) { h.f.advance(60_000); await drive(); assert.equal(await h.outcome(id), null); }
+    broken = !recovers;
+    h.f.advance(60_000);
+    await drive();
+    assert.deepEqual([await h.outcome(id), await h.outbox()], ['refused', recovers ? [REFUSED_TEXT] : []]);
+    assert.equal(asked.includes('input_submit'), false, '이미 실은 부탁은 묻기만 한다');
+    assert.deepEqual(h.logs.filter(row => row.event === 'olive_link_input_settled').map(row => row.fields).at(-1),
+      { action: 'input_submit', outcome: 'refused', ...(recovers ? {} : { notice: 'skipped' }) });
+    h.api.take();
+    await h.settleAll();
+    assert.deepEqual(h.api.take().filter(call => call.endsWith(id)), [...(recovers ? [post(REFUSED_TEXT, id)] : []), `DELETE 👀 ${id}`]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('보내지 못했다고 판정한 뒤 다른 연결이 실은 부탁은 닫지 않고, 다음에 물어 감독의 답을 적는다', async () => {
+  for (const already of [false, true]) {
+    const h = await setup();
+    const id = await h.open();
+    const { jobId } = (await inputByMessage(h.db, id))!;
+    if (already) await raiseSent(h.db, 'front_input_jobs', jobId, h.f.now() - 60_000);
+    await h.restart();
+    // 이 연결이 열린 행을 읽은 바로 뒤에 다른 연결이 봉투의 시한을 적고 싣는다.
+    let read = false;
+    const db: Database = { transaction: h.db.transaction, query: async (sql, params) => {
+      const rows = await h.db.query(sql, params);
+      if (!read && sql.includes('FROM front_input_jobs')) { read = true; await raiseSent(h.db, 'front_input_jobs', jobId, h.f.now() + 30_000); }
+      return rows as never;
+    } };
+    let status: Record<string, unknown> = { state: 'unknown' };
+    const asked: string[] = [];
+    const follower = new InputFollower({ db, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 }, { closed: () => false, agreed: () => true,
+      request: async action => { asked.push(action); return { status }; } });
+    const drive = async () => { follower.poll(); await follower.settled(); };
+    await drive();
+    assert.deepEqual([asked.splice(0), await h.outcome(id), await h.outbox()], [already ? ['job_lookup'] : [], null, []]);
+    status = { state: 'confirmed', result: { outcome: 'queued' } };
+    await drive();
+    assert.deepEqual([asked, await h.outcome(id), await h.outbox()], [['job_lookup'], 'queued', []]);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('반응 행을 읽은 뒤 거절이 접수 글을 거뒀으면 옛 표시로 행을 지우지 않는다. 안내가 막히면 접수 글을 한 번 낸다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  h.api.before = call => { if (call.startsWith('PUT')) throw new RateLimited(60_000, false, 'fixture'); };
+  await h.react();
+  h.api.before = () => {};
+  assert.deepEqual(await h.outbox(), [FRONT_TEXT.accepted]);
+  let once = true;
+  const between: Database = { transaction: h.db.transaction, query: async (sql, params) => {
+    const rows = await h.db.query(sql, params);
+    if (once && sql.startsWith('SELECT key, value')) { once = false; await h.link(); }
+    return rows as never;
+  } };
+  await h.react(h.boot(between));
+  assert.deepEqual(await h.outbox(), [REFUSED_TEXT]);
+  await h.db.query("INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES (1,'stop_prepared','cli',$1)", [h.f.now()]);
+  await h.settleAll();
+  assert.deepEqual([h.api.take(), await h.rows()], [[`PUT 👀 ${id}`, post(FRONT_TEXT.accepted, id)], []]);
+});
+
+test('취소가 대상을 고르는 사이 감독이 거절해도 취소의 접수와 거절 안내가 함께 남지 않는다', async () => {
+  const h = await setup();
+  const id = await h.open();
+  let refusing: Promise<void> | undefined;
+  // 거절은 취소가 대상을 읽은 바로 뒤에 온다. 취소의 트랜잭션 안이면 그 트랜잭션이 끝날 때까지 기다린다.
+  const hooked = (run: Database['query'], inside: boolean): Database['query'] => async (sql, params) => {
+    const rows = await run(sql, params);
+    if (!refusing && sql.includes('ORDER BY created_at DESC')) { refusing = h.link(); if (!inside) await refusing; }
+    return rows as never;
+  };
+  const db: Database = { query: hooked(h.db.query, false), transaction: fn => h.db.transaction(tx => fn({ query: hooked(tx.query, true), transaction: tx.transaction })) };
+  const desk = new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  assert.equal(await desk.cancel({ messageId: '6997', channelId: CHAT.channel, actorId: OWNER }), 'recorded');
+  await refusing;
+  assert.notEqual(await h.outcome(id), null);
+  assert.deepEqual(await h.outbox(), []);
+  // 거절이 먼저 끝났으면 취소할 것이 없다.
+  h.f.advance(1);
+  await h.open('하나 더 봐 줘');
+  await h.link();
+  assert.equal(await desk.cancel({ messageId: '6996', channelId: CHAT.channel, actorId: OWNER }), 'none');
+  assert.deepEqual(await h.outbox(), [REFUSED_TEXT]);
+});
+
+test('취소의 트랜잭션만 트랜잭션 밖 질의와 같은 시한으로 입력 행을 기다린다', async () => {
+  const h = await setup();
+  await h.open();
+  const { pg: lite } = opened.at(-1)!;
+  const query = (sql: string, params?: unknown[]) => lite.query(sql, params);
+  // 시한을 거는 쪽(Postgres)은 실물이고 연결만 PGlite다.
+  const real = new Postgres({ query, connect: async () => ({ query, on: () => {}, removeListener: () => {}, release: () => {} }) } as unknown as pg.Pool);
+  const limits = async (db: Pick<Database, 'query'>) =>
+    (await db.query("SELECT current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock")).rows[0];
+  let waiting: unknown;
+  const db: Database = { query: (sql, params) => real.query(sql, params), transaction: fn => real.transaction(tx => fn({ transaction: tx.transaction, query: async (sql, params) => {
+    if (sql.includes('ORDER BY created_at DESC')) waiting = await limits(tx);
+    return tx.query(sql, params) as never;
+  } })) };
+  const desk = new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  assert.equal(await desk.cancel({ messageId: '6995', channelId: CHAT.channel, actorId: OWNER }), 'recorded');
+  assert.deepEqual(waiting, await limits(real));
+  assert.deepEqual(await real.transaction(limits), { statement: '1500ms', lock: '1s' });
 });
 
 test('👀가 미뤄진 사이 실패 안내가 나갔으면 접수 글을 뒤늦게 붙이지 않는다', async () => {
