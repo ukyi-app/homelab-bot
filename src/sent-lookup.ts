@@ -16,7 +16,8 @@ export const SENT_LOOKUP = Object.freeze({
   // nonce 기록의 상한. 결과 모름 행의 찾기 간격은 길어야 15분이라 한 시간이면 돌아온 nonce를 읽을 기회가 있다.
   entries: 1_000,
   keepMs: 3_600_000,
-  // ID를 안 뒤 nonce를 이만큼 기다린다. 그래도 없으면 까닭을 가르고 author로 한 번 찾아본다.
+  // ID를 안 뒤 이만큼 기다렸다가 한 번 센다. nonce가 이미 맞았어도 기다린다: 같은 nonce의 둘째 글이 늦게 올 수 있다.
+  // 그때까지 nonce가 없으면 까닭을 가르고 author로 한 번 찾아본다.
   waitMs: 60_000,
   // 그 확인이 쌍둥이나 조회 실패에 막히면 이만큼까지 다시 본다. 쌍둥이는 대개 잠시 보내는 중인 행이라 곧 풀린다.
   retryMs: 300_000,
@@ -25,7 +26,7 @@ export const SENT_LOOKUP = Object.freeze({
   // author 찾기가 쓰는 GET의 상한(미끄럼 창). 한 번의 찾기는 많아야 OWN_POST_PAGES번이다.
   requests: 30,
   requestWindowMs: 600_000,
-  // 한 박자에 확인할 글 수.
+  // 한 박자에 author로 확인할 글 수. nonce가 온 글은 조회가 없어 세지 않는다.
   perStep: 5,
 });
 export const SENT_LOOKUP_TICK_MS = 5_000;
@@ -42,7 +43,8 @@ type AuthorResult = 'unused' | 'unchecked' | 'failed' | 'same' | 'different' | U
 
 interface Watch { post: Post; id: string; by: 'response' | 'ref'; due: number; until: number }
 // session은 이 프로세스가 그 글을 보내기 시작한 때의 Gateway 세션 번호다. 없으면 이 프로세스가 보낸 기억이 없다.
-interface Entry { at: number; session?: number; seen?: { id: string; channel: string } | 'twice'; watch?: Watch }
+interface Entry { at: number; session?: number; seen?: Seen; watch?: Watch }
+type Seen = { id: string; channel: string } | 'twice';
 interface Target { channel: string; replyTo: string | null; digest: string | null; createdAt: number; endedAt: number; previous: string | null }
 
 export interface SentLookupPorts {
@@ -64,9 +66,10 @@ const timeOf = (id: string) => Number(BigInt(id) >> 22n) + DISCORD_EPOCH;
 export const shownDigest = (text: string) => createHash('sha256').update(shownContent(text).trim(), 'utf8').digest('hex');
 
 // 받은 글이 될 수 있는 본문: 그대로, 그리고 표식을 뗀 것. 표식처럼 보이는 줄로 끝나는 글도 있어 둘 다 견준다.
+// 공백뿐인 쪽은 Discord가 앞을 다듬어 ref 줄이 글의 첫 줄이 된다.
 function bodies(content: string): { text: string; ref: string | null }[] {
   const plain = { text: content, ref: null };
-  const tail = /(?:\n-# ref:([0-9a-f]{24})|\[ref:([0-9a-f]{24})\])$/.exec(content);
+  const tail = /(?:(?:^|\n)-# ref:([0-9a-f]{24})|\[ref:([0-9a-f]{24})\])$/.exec(content);
   if (tail) return [plain, { text: content.slice(0, tail.index), ref: tail[1] ?? tail[2]! }];
   let value: unknown;
   try { value = JSON.parse(content); } catch { return [plain]; }
@@ -116,15 +119,12 @@ export class SentLookup {
     if (typeof nonce !== 'string' || !NONCE.test(nonce) || !DISCORD_ID.test(id)) return;
     const entry = this.#entry(nonce);
     entry.seen = entry.seen === undefined || (entry.seen !== 'twice' && entry.seen.id === id) ? { id, channel } : 'twice';
-    if (entry.watch) this.#compare(nonce, entry, entry.watch);
   }
 
-  // 그 글의 메시지 ID를 POST 응답이나 ref로 알았다. 이것을 정답으로 두고 nonce가 같은 글을 짚는지 견준다.
+  // 그 글의 메시지 ID를 POST 응답이나 ref로 알았다. 이것을 정답으로 두고, 기다리는 기한이 되면 nonce가 같은 글을 짚는지 견준다.
   placed(post: Post, id: string, by: Watch['by']): void {
-    const entry = this.#entry(post.nonce);
     const due = this.ports.now() + SENT_LOOKUP.waitMs;
-    entry.watch = { post, id, by, due, until: due };
-    if (entry.seen) this.#compare(post.nonce, entry, entry.watch);
+    this.#entry(post.nonce).watch = { post, id, by, due, until: due };
   }
 
   // ref로 못 찾은 결과 모름 글을 찾는다. 확정은 부른 쪽이 claimable을 같은 트랜잭션에서 다시 본 뒤에 한다. 429는 그대로 던진다.
@@ -144,11 +144,19 @@ export class SentLookup {
   }
 
   // 확정하는 트랜잭션 안의 재확인. 찾은 뒤 그 글이 다른 행의 것으로 적혔거나 같은 글의 다른 행이 아직 ID를 모르면 확정하지 않는다.
+  // 찾은 뒤 온 이벤트가 다른 글을 짚어도 확정하지 않는다.
   async claimable(tx: Pick<Database, 'query'>, post: Post, found: Found): Promise<boolean> {
     if ((await this.#recorded(tx, post.ref, [found.id])).size) return false;
-    if (found.by === 'nonce') return true;
-    const target = await this.#target(tx, post.ref);
-    return target.digest !== null && !await this.#rivals(tx, post.ref, target);
+    if (found.by === 'author') {
+      const target = await this.#target(tx, post.ref);
+      if (target.digest === null || await this.#rivals(tx, post.ref, target)) return false;
+    }
+    // 이벤트는 위 조회를 기다리는 사이에도 온다. 그래서 nonce 기록은 마지막에 읽는다.
+    const seen = this.#entries.get(post.nonce)?.seen;
+    if (seen === undefined) return found.by === 'author';
+    const reason = conflict(seen, found.id, post.channel);
+    if (reason) this.#undecided(post, reason);
+    return reason === null;
   }
   filled(post: Post, found: Found): void {
     this.#entries.delete(post.nonce);
@@ -156,20 +164,21 @@ export class SentLookup {
     this.ports.log('sent_lookup_filled', { kind: post.kind, by: found.by });
   }
 
-  // 정리 박자. 기다려도 nonce가 돌아오지 않은 글만 author로 한 번 찾아 정답과 견준다.
+  // 정리 박자. 기한이 된 글을 센다. 기다려도 nonce가 돌아오지 않은 글만 author로 한 번 찾아 정답과 견준다.
   async step(): Promise<void> {
     const now = this.ports.now();
     this.#prune(now);
-    const due = [...this.#entries].filter(([, entry]) => entry.watch && entry.watch.due <= now).slice(0, SENT_LOOKUP.perStep);
+    const due = [...this.#entries].filter(([, entry]) => entry.watch && entry.watch.due <= now);
+    let asked = 0;
     for (const [nonce, entry] of due) {
       const watch = entry.watch;
-      if (!watch) continue;
+      if (!watch || (!entry.seen && asked++ >= SENT_LOOKUP.perStep)) continue;
       const reason = this.#missing(entry);
-      const author = await this.#check(watch);
-      // 찾는 사이 nonce가 왔으면 그쪽이 이미 적었다.
+      const author = entry.seen ? 'unchecked' : await this.#check(watch);
+      // 찾는 사이 상한에 밀려 이미 적혔거나 ID를 새로 받았다.
       if (entry.watch !== watch) continue;
-      if (author === 'later') { watch.due = this.ports.now() + SENT_LOOKUP.waitMs; continue; }
-      this.#settle(nonce, watch, 'missing', reason, author);
+      if (author === 'later' && !entry.seen) { watch.due = this.ports.now() + SENT_LOOKUP.waitMs; continue; }
+      this.#settle(nonce, entry, reason, author === 'later' ? 'unchecked' : author);
     }
   }
 
@@ -182,8 +191,8 @@ export class SentLookup {
       for (const [nonce, entry] of [...this.#entries]) {
         const watch = entry.watch;
         if (!watch) continue;
-        const author = over ? 'unchecked' : await Promise.race([this.#check(watch), cut]);
-        if (entry.watch === watch) this.#settle(nonce, watch, 'missing', 'restarted', author === 'later' ? 'unchecked' : author);
+        const author = over || entry.seen ? 'unchecked' : await Promise.race([this.#check(watch), cut]);
+        if (entry.watch === watch) this.#settle(nonce, entry, 'restarted', author === 'later' ? 'unchecked' : author);
       }
     } finally { clearTimeout(timer); }
   }
@@ -206,25 +215,25 @@ export class SentLookup {
     for (const row of this.#entries) if (now - row[1].at >= SENT_LOOKUP.keepMs) this.#drop(row, this.#missing(row[1]));
   }
   #drop([nonce, entry]: [string, Entry], reason: NonceReason): void {
-    if (entry.watch) this.#settle(nonce, entry.watch, 'missing', reason, 'unchecked');
-    this.#entries.delete(nonce);
+    this.#settle(nonce, entry, reason, 'unchecked');
   }
   #missing(entry: Entry): NonceReason {
     if (entry.session === undefined) return this.ports.now() - this.#startedAt < SENT_LOOKUP.keepMs ? 'restarted' : 'expired';
     if (entry.session !== this.#session) return 'new_session';
     return this.ports.online() ? 'timeout' : 'offline';
   }
-  #compare(nonce: string, { seen }: Entry, watch: Watch): void {
-    if (seen !== 'twice' && seen!.id === watch.id) { this.#settle(nonce, watch, 'same', null, 'unused'); return; }
-    this.#settle(nonce, watch, 'different', seen === 'twice' ? 'two_messages' : seen!.channel === watch.post.channel ? 'other_message' : 'other_channel', 'unused');
-  }
-  #settle(nonce: string, watch: Watch, result: 'same' | 'different' | 'missing', reason: NonceReason | null, author: AuthorResult): void {
-    const { kind } = watch.post;
-    const entry = this.#entries.get(nonce);
-    if (entry) delete entry.watch;
+  // 기록을 버리고, ID를 아는 글이면 한 번 센다. missing과 found는 nonce가 오지 않은 글에만 쓴다.
+  #settle(nonce: string, entry: Entry, missing: NonceReason, found: AuthorResult): void {
+    const { seen, watch } = entry;
     this.#entries.delete(nonce);
-    bump(this.#counts.posts, `kind="${kind}",by="${watch.by}",nonce="${result}",reason="${reason ?? 'none'}",author="${author}"`);
-    this.ports.log('sent_lookup_post', { kind, by: watch.by, nonce: result, reason: reason ?? 'none', author });
+    delete entry.watch;
+    if (!watch) return;
+    const { post: { kind, channel }, id, by } = watch;
+    const reason = (seen ? conflict(seen, id, channel) : missing) ?? 'none';
+    const result = !seen ? 'missing' : reason === 'none' ? 'same' : 'different';
+    const author = seen ? 'unused' : found;
+    bump(this.#counts.posts, `kind="${kind}",by="${by}",nonce="${result}",reason="${reason}",author="${author}"`);
+    this.ports.log('sent_lookup_post', { kind, by, nonce: result, reason, author });
   }
   #undecided(post: Post, reason: Undecided | NonceReason): void {
     bump(this.#counts.undecided, `kind="${post.kind}",reason="${reason}"`);
@@ -246,7 +255,8 @@ export class SentLookup {
   }
   #again(watch: Watch): boolean { return this.ports.now() < watch.until + SENT_LOOKUP.retryMs; }
 
-  // filling: 결과 모름 글을 메우는 찾기다. 다른 표식이 달린 글은 다른 행의 것이 분명하므로 뺀다. 견줄 때는 표식을 보지 않는다: ref를 뺀 뒤의 판정을 재는 것이라서다.
+  // filling: 결과 모름 글을 메우는 찾기다. 다른 표식이 달린 글은 다른 행의 것이므로 통째로 뺀다: 그 글을 표식까지 그대로 옮긴 답이면
+  // 본문은 같다. 우연히 표식처럼 끝나는 글은 모름으로 남는다. 견줄 때는 표식을 보지 않는다: ref를 뺀 뒤의 판정을 재는 것이라서다.
   async #author(post: Post, target: Target, until: number, filling: boolean): Promise<Verdict> {
     if (target.digest === null) return 'no_digest';
     if (await this.#rivals(this.ports.db, post.ref, target)) return 'rival';
@@ -255,8 +265,11 @@ export class SentLookup {
     let refused = false;
     const { complete, posts } = await discord.ownPosts(target.channel, startOf(target), idAt(until), () => { const ok = this.#take(); refused ||= !ok; return ok; });
     if (!complete) return refused ? 'budget' : 'incomplete';
-    const matched = posts.filter(one => repliesTo(one, target.replyTo)
-      && bodies(one.content).some(body => (!filling || body.ref === null || body.ref === post.nonce) && shownDigest(body.text) === target.digest));
+    const matched = posts.filter(one => {
+      const texts = bodies(one.content);
+      if (filling && texts.some(({ ref }) => ref !== null && ref !== post.nonce)) return false;
+      return repliesTo(one, target.replyTo) && texts.some(({ text }) => shownDigest(text) === target.digest);
+    });
     if (!matched.length) return 'none';
     const taken = await this.#recorded(this.ports.db, post.ref, matched.map(one => one.id));
     const left = matched.filter(one => !taken.has(one.id));
@@ -290,4 +303,6 @@ export class SentLookup {
 const startOf = (target: Target) => target.previous !== null && DISCORD_ID.test(target.previous) ? target.previous : idAt(target.createdAt - SENT_LOOKUP.skewMs);
 // 답장을 걸었어도 원래 말이 먼저 지워졌으면 답장 칸이 없는 글로 올라간다(fail_if_not_exists=false).
 const repliesTo = (post: OwnPost, wanted: string | null) => post.repliesTo === null || post.repliesTo === wanted;
+// nonce로 온 글이 id의 글과 어긋나는 까닭. 같은 글이면 null이다.
+const conflict = (seen: Seen, id: string, channel: string) => seen === 'twice' ? 'two_messages' : seen.id === id ? null : seen.channel === channel ? 'other_message' : 'other_channel';
 const bump = (counts: Map<string, number>, key: string) => { counts.set(key, (counts.get(key) ?? 0) + 1); };

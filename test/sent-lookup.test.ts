@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { ConfigError, loadPublisherConfig } from '../src/config.js';
+import pg from 'pg';
+import { ConfigError, databasePoolConfig, loadPublisherConfig } from '../src/config.js';
 import type { Scope } from '../src/contracts.js';
-import { migrate, MIGRATIONS, migrationVersion } from '../src/database.js';
+import { migrate, MIGRATIONS, migrationVersion, Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
@@ -13,6 +14,7 @@ import { inputByMessage, insertInput, raiseExecutionGeneration, settleJob } from
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
+import { runMigrations } from '../src/migrate-main.js';
 import { digestOf } from '../src/olive-control-canonical.js';
 import { SENT_LOOKUP, SentLookup } from '../src/sent-lookup.js';
 import { Store } from '../src/store.js';
@@ -28,9 +30,31 @@ const OTHER = '900000000000000002';
 const CHAT: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null };
 const EPOCH = 1_420_070_400_000;
 const MIN = 60_000;
-const opened: PGlite[] = [];
+const opened: { close(): Promise<void> }[] = [];
 // PGlite 하나가 수백 MB를 쥔다. 시험마다 닫는다.
-afterEach(async () => { for (const pg of opened.splice(0)) await pg.close(); });
+afterEach(async () => { for (const db of opened.splice(0)) await db.close(); });
+
+// PGlite는 연결이 하나라 두 트랜잭션이 겹치지 않는다. 겹치는 일은 실제 PostgreSQL(18)로 본다. HOMELAB_TEST_PG_SOCKET이 없으면 건너뛴다.
+const socket = process.env.HOMELAB_TEST_PG_SOCKET;
+const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
+async function postgres(): Promise<Database> {
+  const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `sentlookup_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  const pool = new pg.Pool(databasePoolConfig(`postgresql://postgres@localhost/${name}?host=${encodeURIComponent(socket!)}`, { max: 5 }));
+  opened.push({ close: async () => {
+    await pool.end();
+    for (let attempt = 0; ; attempt++) {
+      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
+        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+    await admin.end();
+  } });
+  await runMigrations(pool);
+  return new Postgres(pool);
+}
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
 interface Posted { id: string; channel_id: string; author: { id: string; bot?: true }; content: string; type: number; nonce?: string;
@@ -52,6 +76,8 @@ class FakeDiscord {
   bare = false;
   emit: (message: Posted) => Promise<void> = async () => {};
   hold: (() => Promise<void>) | undefined;
+  // GET의 답을 붙잡는다. 글을 다 읽은 뒤에 부른다.
+  holdGet: ((kind: 'new' | 'ref') => Promise<void>) | undefined;
   readonly #late: Posted[] = [];
   #seq = 0n;
   constructor(private readonly now: () => number) {}
@@ -77,6 +103,7 @@ class FakeDiscord {
       const rows = this.posts.filter(row => row.channel_id === channel && (!before || BigInt(row.id) < BigInt(before)) && (!after || BigInt(row.id) > BigInt(after)))
         .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? 1 : -1);
       const limit = Number(target.searchParams.get('limit'));
+      await this.holdGet?.(after ? 'new' : 'ref');
       return Response.json(after ? rows.slice(-limit) : rows.slice(0, limit));
     }
     const fate = this.fate;
@@ -99,10 +126,16 @@ class FakeDiscord {
   }, this.now);
 }
 
-async function setup(options: { lookup?: boolean } = {}) {
-  const local = await localDatabase();
-  opened.push(local.pg);
-  const { db } = local;
+async function setup(options: { lookup?: boolean; db?: Database } = {}) {
+  let db = options.db;
+  if (!db) {
+    const local = await localDatabase();
+    opened.push(local.pg);
+    db = local.db;
+  }
+  return harness(db, options);
+}
+async function harness(db: Database, options: { lookup?: boolean }) {
   const f = await fixture(db);
   await raiseExecutionGeneration(db, 3, f.now());
   const sqls: string[] = [];
@@ -213,7 +246,10 @@ test('보통 게시를 센다: nonce가 응답보다 먼저 오든 나중에 오
     await h.say('reply', '답장이에요', { replyTo: id });
     await h.publish();
     await h.discord.flush();
-    h.f.advance(2 * MIN);
+    h.f.advance(SENT_LOOKUP.waitMs - 1);
+    await h.lookup.step();
+    assert.deepEqual(h.seen('sent_lookup_post'), [], '둘째 글이 늦게 올 수 있어 기한까지 기다린다');
+    h.f.advance(1);
     await h.lookup.step();
     assert.deepEqual(ordered(h.seen('sent_lookup_post')), ordered(['reply_first', 'reply_next', 'outbox_plain', 'outbox_reply'].map(kind => same(kind))), events);
     assert.deepEqual(h.discord.gets(), []);
@@ -254,6 +290,12 @@ test('nonce가 돌아오지 않은 글: 까닭을 가르고, 그 글만 조회 �
 
 test('봇이 다시 뜸: 멈추는 봇은 기다리던 글을 지금 확인해 적고, 새 봇이 ref로 찾은 글도 restarted로 센다', async () => {
   const h = await setup();
+  await h.say('zero', '영');
+  await h.publish();
+  await h.lookup.close(1_000);
+  assert.deepEqual(h.seen('sent_lookup_post'), [same('outbox_plain')], 'nonce가 이미 온 글은 온 대로 적는다');
+  assert.deepEqual(h.discord.gets(), []);
+  h.logs.splice(0);
   h.discord.events = 'never';
   await h.say('one', '하나');
   await h.publish();
@@ -285,8 +327,23 @@ test('두 방법이 다른 글을 짚으면 ref와 응답을 따르고 different
   };
   await h.say('two', '둘');
   await h.publish();
+  h.f.advance(SENT_LOOKUP.waitMs);
+  await h.lookup.step();
   assert.deepEqual(h.seen('sent_lookup_post').map(row => [row!.nonce, row!.reason]), [['different', 'other_message'], ['different', 'two_messages']]);
   assert.deepEqual((await h.outbox()).map(row => row.external_id), h.discord.posts.map(row => row.id));
+});
+
+test('같은 nonce의 둘째 글이 응답 뒤에 늦게 와도 어긋남으로 한 번만 센다', async () => {
+  const h = await setup();
+  await h.say('one', '하나');
+  await h.publish();
+  const own = h.discord.posts[0]!;
+  h.f.advance(SENT_LOOKUP.waitMs - 1);
+  await h.lookup.step();
+  await h.discord.emit({ ...own, id: String(BigInt(own.id) + 5n) });
+  for (let i = 0; i < 2; i++) { h.f.advance(SENT_LOOKUP.waitMs); await h.lookup.step(); }
+  assert.deepEqual(h.seen('sent_lookup_post'), [{ kind: 'outbox_plain', by: 'response', nonce: 'different', reason: 'two_messages', author: 'unused' }]);
+  assert.equal((await h.outbox())[0]!.external_id, own.id);
 });
 
 // ---- 응답을 잃음
@@ -344,9 +401,10 @@ test('응답을 잃고 ref로도 못 찾음: nonce가 왔으면 바로 그 글�
   }
 });
 
-test('글이 같은 둘: 쌍둥이가 아직 보내는 중이거나 결과를 모르면 가로채지 않고 모름이다. 쌍둥이의 ID가 적힌 뒤에는 자기 글만 가져간다', async () => {
+for (const [where, open, off] of [['PGlite', undefined, false], ['실제 PostgreSQL', postgres, skip]] as const) {
+test(`글이 같은 둘(${where}): 쌍둥이가 아직 보내는 중이거나 결과를 모르면 가로채지 않고 모름이다. 쌍둥이의 ID가 적힌 뒤에는 자기 글만 가져간다`, { skip: off }, async () => {
   for (const mine of ['lost', 'never'] as const) {
-    const h = await setup();
+    const h = await setup({ db: await open?.() });
     h.discord.bare = true;
     h.discord.events = 'never';
     h.discord.fate = mine;
@@ -373,6 +431,7 @@ test('글이 같은 둘: 쌍둥이가 아직 보내는 중이거나 결과를 �
     assert.deepEqual([a!.state, a!.external_id], mine === 'lost' ? ['sent', h.discord.posts[0]!.id] : ['unknown', null], mine);
   }
 });
+}
 
 test('글이 같은 둘 모두 응답을 잃으면 둘 다 모름으로 남는다. 답장 대상이 달라도 원래 말이 지워졌을 수 있어 가르지 않는다', async () => {
   const h = await setup();
@@ -390,9 +449,10 @@ test('글이 같은 둘 모두 응답을 잃으면 둘 다 모름으로 남는�
   assert.deepEqual(h.seen('sent_lookup_undecided').map(row => row!.reason), ['rival', 'rival']);
 });
 
-test('확정 직전에 상태가 바뀌면 확정하지 않는다: 찾은 글이 다른 행의 것이 됐거나 같은 글을 보내는 행이 생겼다', async () => {
+for (const [where, open, off] of [['PGlite', undefined, false], ['실제 PostgreSQL', postgres, skip]] as const) {
+test(`확정 직전에 상태가 바뀌면 확정하지 않는다(${where}): 찾은 글이 다른 행의 것이 됐거나 같은 글을 보내는 행이 생겼다`, { skip: off }, async () => {
   for (const change of ['taken', 'rival'] as const) {
-    const h = await setup();
+    const h = await setup({ db: await open?.() });
     h.discord.bare = true;
     h.discord.events = 'never';
     await h.say('b', '같은 알림');
@@ -404,15 +464,141 @@ test('확정 직전에 상태가 바뀌면 확정하지 않는다: 찾은 글이
     await h.publish();
     const found = h.discord.posts.at(-1)!;
     const claimable = h.lookup.claimable.bind(h.lookup);
-    // 찾기와 확정 사이에 다른 행이 바뀐다.
+    // 찾기와 확정 사이에 다른 행이 바뀐다. 실제 PostgreSQL에서는 확정하는 트랜잭션이 열린 뒤 다른 연결이 커밋한다.
     h.lookup.claimable = async (tx, ...rest) => {
-      await tx.query("UPDATE outbox SET external_id = $1, state = $2 WHERE idempotency_key = 'b'", change === 'taken' ? [found.id, 'sent'] : [null, 'sending']);
+      await (open ? h.db : tx).query("UPDATE outbox SET external_id = $1, state = $2 WHERE idempotency_key = 'b'", change === 'taken' ? [found.id, 'sent'] : [null, 'sending']);
       return claimable(tx, ...rest);
     };
     await h.later();
     assert.equal((await h.outbox()).find(row => row.key === 'a')!.external_id, null, change);
     assert.deepEqual(h.seen('sent_lookup_filled'), []);
     assert.ok(other.id !== found.id);
+  }
+});
+}
+
+test('확정 직전에 nonce 기록이 바뀌면 확정하지 않는다: 찾은 뒤 같은 nonce의 다른 글이 왔다', async () => {
+  for (const by of ['nonce', 'author'] as const) {
+    const h = await setup();
+    h.discord.bare = true;
+    h.discord.events = by === 'nonce' ? 'before' : 'never';
+    h.discord.fate = 'lost';
+    const job = await h.offer(await h.ask(), '답이에요');
+    await h.send();
+    h.discord.fate = 'lost';
+    await h.say('plain', '알림이에요');
+    await h.publish();
+    const find = h.lookup.find.bind(h.lookup);
+    h.lookup.find = async post => {
+      const found = await find(post);
+      const own = h.discord.posts.find(row => row.nonce === post.nonce)!;
+      if (found) await h.discord.emit({ ...own, id: String(BigInt(own.id) + 5n) });
+      return found;
+    };
+    await h.later();
+    assert.deepEqual([(await h.pages(job))[0]!, (await h.outbox())[0]!].map(row => [row.state, row.external_id]), Array(2).fill(['unknown', null]), by);
+    assert.deepEqual(h.seen('sent_lookup_filled'), []);
+    const reason = by === 'nonce' ? 'two_messages' : 'other_message';
+    assert.deepEqual(h.seen('sent_lookup_undecided'), [{ kind: 'outbox_plain', reason }, { kind: 'reply_first', reason }]);
+  }
+});
+
+// 기한이 지난 답을 발송 루프와 정리 박자가 함께 마지막으로 찾는다. GET은 둘이 모일 때까지 붙잡는다.
+for (const [where, open, off] of [['PGlite', undefined, false], ['실제 PostgreSQL', postgres, skip]] as const) {
+test(`기한 직전에 결과를 모르게 된 쪽을 두 루프가 함께 찾아도 한 번만 확정하고 한 번만 센다(${where})`, { skip: off }, async () => {
+  for (const by of ['ref', 'author'] as const) {
+    let contended = false;
+    let first = true;
+    const real = await open?.();
+    // 먼저 쪽을 바꾼 트랜잭션은 다른 연결이 그 행의 잠금을 기다릴 때까지 커밋하지 않는다.
+    const db: Database | undefined = real && { query: (sql, p) => real.query(sql, p), transaction: (fn, deadline) => real.transaction(tx => fn({ transaction: tx.transaction,
+      query: async <T>(sql: string, p?: unknown[]) => {
+        const result = await tx.query<T>(sql, p);
+        if (first && sql.startsWith("UPDATE front_reply_pages SET state = 'sent', external_id = $3 WHERE")) {
+          first = false;
+          for (let i = 0; i < 40 && !contended; i++) {
+            contended = (await real.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows.length > 0;
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+        }
+        return result;
+      } }), deadline) };
+    const h = await setup({ db });
+    h.discord.bare = by === 'author';
+    h.discord.events = by === 'author' ? 'never' : 'before';
+    const job = await h.offer(await h.ask(), '답이에요');
+    const deadline = Number((await h.db.query<{ at: string }>('SELECT deadline_at::text AS at FROM front_output_jobs')).rows[0]!.at);
+    h.f.advance(deadline - h.f.now() - 10_000);
+    h.discord.fate = 'lost';
+    await h.send();
+    assert.equal((await h.pages(job))[0]!.state, 'unknown');
+    h.f.advance(2 * MIN);
+    let waiting: (() => void)[] = [];
+    h.discord.holdGet = () => new Promise(resolve => {
+      waiting.push(resolve);
+      if (waiting.length === 2) { for (const go of waiting) go(); waiting = []; }
+    });
+    h.discord.take();
+    await Promise.all([h.bot.sender.step(), h.bot.sender.sweep()]);
+    h.discord.holdGet = undefined;
+    assert.deepEqual(h.discord.gets(), by === 'ref' ? ['ref', 'ref'] : ['ref', 'ref', 'new', 'new'], '둘 다 찾았다');
+    if (real) assert.equal(contended, true, '두 트랜잭션이 같은 쪽에서 겹쳤다');
+    h.f.advance(SENT_LOOKUP.waitMs);
+    await h.lookup.step();
+    assert.deepEqual([(await h.pages(job))[0]!.state, (await h.pages(job))[0]!.external_id], ['sent', h.discord.posts[0]!.id]);
+    assert.match(h.bot.sender.metrics(), /^homelab_bot_olive_reply_reconciled_total 1$/m);
+    assert.deepEqual(h.seen('sent_lookup_post'), by === 'ref' ? [same('reply_first', 'ref')] : []);
+    assert.deepEqual(h.seen('sent_lookup_filled'), by === 'ref' ? [] : [{ kind: 'reply_first', by: 'author' }]);
+  }
+});
+}
+
+test('발송함 글을 ref로 찾는 사이 다른 대조가 이미 확정하고 셌으면 다시 세지 않는다', async () => {
+  const h = await setup();
+  h.discord.fate = 'lost';
+  await h.say('plain', '알림이에요');
+  await h.publish();
+  const held: (() => void)[] = [];
+  h.discord.holdGet = () => new Promise(resolve => { held.push(resolve); });
+  const [one, two] = [h.bot.publisher.reconcile(), h.bot.publisher.reconcile()];
+  await waitFor(() => held.length === 2);
+  h.discord.holdGet = undefined;
+  held[0]!();
+  await Promise.race([one, two]);
+  for (const late of [held[1]!, () => {}]) {
+    h.f.advance(SENT_LOOKUP.waitMs);
+    await h.lookup.step();
+    late();
+    await Promise.all(late === held[1] ? [one, two] : []);
+  }
+  h.f.advance(SENT_LOOKUP.waitMs);
+  await h.lookup.step();
+  assert.deepEqual(h.seen('sent_lookup_post'), [same('outbox_plain', 'ref')]);
+});
+
+test('다른 행의 표식이 달린 글은 본문이 표식까지 같아도 가져가지 않는다: 나가지 않은 답이 접수 글로 확정되지 않는다', async () => {
+  for (const form of ['tail', 'old', 'json'] as const) {
+    const h = await setup();
+    h.discord.events = 'never';
+    const id = await h.ask();
+    h.discord.fate = 'lost';
+    await h.say('ack', form === 'json' ? '{ "a": 1 }' : '부탁을 받았어요.', { replyTo: id });
+    await h.publish();
+    const ack = h.discord.posts[0]!;
+    if (form === 'old') ack.content = ack.content.replace(/\n-# ref:([0-9a-f]{24})$/, '\n\n[ref:$1]');
+    h.f.advance(3_000);
+    h.discord.fate = 'never';
+    const job = await h.offer(id, ack.content);
+    await h.send();
+    h.restart();
+    h.f.advance(90_000);
+    // 두 루프는 따로 돈다. 접수의 ID가 아직 비어 있을 때 답을 먼저 찾는다.
+    await h.bot.sender.sweep();
+    await h.bot.publisher.reconcile();
+    await h.later();
+    assert.deepEqual((await h.outbox()).map(row => [row.state, row.external_id]), [['sent', ack.id]], form);
+    assert.deepEqual((await h.pages(job)).map(row => [row.state, row.external_id]), [['unknown', null]], form);
+    assert.equal(h.discord.take().filter(call => call.method === 'POST').length, 2, '접수와 답을 한 번씩 보낸 뒤로 더 보내지 않는다');
   }
 });
 
@@ -648,46 +834,65 @@ test('스위치: 기본은 꺼짐이고 링크가 꺼지면 읽지 않으며, on
   for (const value of ['', 'true', 'ON']) assert.throws(() => load({ FRONT_SENT_LOOKUP: value }), (error: unknown) => error instanceof ConfigError && error.problems.includes('FRONT_SENT_LOOKUP(invalid)'), value);
 });
 
-test('진입점: 켜면 보낸 글의 nonce가 Gateway로 돌아온 것을 지표와 로그로 세고, 멈출 때 돌아오지 않은 글을 확인해 적는다. 끄면 둘 다 없다', async () => {
+// 진입점을 띄운다. 시계는 앞으로 밀 수 있고, POST마다 ID를 준다. get은 채널의 글 목록 요청에 답한다.
+async function entry(on: boolean, get: () => Response) {
   const { makePki, FRONT_DOOR_NS } = await import('./olive-link-certs.js');
   const pki = makePki();
   const leaf = pki.frontDoor();
   const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem,
     '/v/sign': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
     '/v/sup': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString() };
-  const same = { kind: 'outbox_plain', by: 'response', nonce: 'same', reason: 'none', author: 'unused' };
+  const env = { ...BASE_ENV, ...LINK_ENV, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS, FRONT_SENT_LOOKUP: on ? 'on' : 'off' };
+  const { oliveLink, frontSentLookup } = loadPublisherConfig(env, Date.now());
+  const local = await localDatabase();
+  opened.push(local.pg);
+  const logs: [string, unknown][] = [];
+  const nonces: string[] = [];
+  const reads: string[] = [];
+  const send: typeof fetch = async (url, init) => {
+    const path = String(url).split('https://discord.com/api/v10')[1];
+    if (path === undefined) throw new Error('fixture_offline');
+    if (init!.method !== 'POST') {
+      reads.push(path);
+      return path.includes('/messages?') ? get() : Response.json({ id: path.split('/').at(-1), type: 0, guild_id: 'fixture-guild' });
+    }
+    nonces.push((JSON.parse(init!.body as string) as { nonce: string }).nonce);
+    return Response.json({ id: String(9_000_000 + nonces.length) });
+  };
+  let ahead = 0;
+  const live = await bootLive(local.db, publisherConfig({ oliveLink, frontSentLookup }), new Trace(), { discord: undefined, send, now: () => Date.now() + ahead,
+    log: (event, fields) => { if (event.includes('sent_lookup')) logs.push([event, fields]); },
+    oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } });
+  let seq = 1;
+  const receive = (message: Record<string, unknown>) => live.gw.dispatch(live.gw.latest, ++seq, 'MESSAGE_CREATE', { type: 0, guild_id: 'fixture-guild', ...message });
+  return { live, logs, nonces, receive, advance: (ms: number) => { ahead += ms; },
+    say: (key: string) => new Store(local.db, Date.now).enqueue({ key, actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: key, classification: 'safe_summary' } }),
+    // 사람의 글이 수신에 닿아 채널을 읽었다. 이벤트는 차례대로 처리되므로 앞에 보낸 이벤트도 끝났다.
+    async heard(channel: string): Promise<void> {
+      receive({ id: '9100000', channel_id: channel, author: { id: 'someone' }, content: '안녕' });
+      await waitFor(() => reads.includes('/channels/' + channel));
+    },
+    async close(): Promise<void> { await live.close(); await local.pg.close(); opened.splice(opened.indexOf(local.pg), 1); } };
+}
+
+test('진입점: 켜면 보낸 글의 nonce가 Gateway로 돌아온 것을 지표와 로그로 세고, 멈출 때 돌아오지 않은 글을 확인해 적는다. 끄면 둘 다 없다', async () => {
   for (const on of [false, true]) {
-    const env = { ...BASE_ENV, ...LINK_ENV, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS, FRONT_SENT_LOOKUP: on ? 'on' : 'off' };
-    const { oliveLink, frontSentLookup } = loadPublisherConfig(env, Date.now());
-    const local = await localDatabase();
-    opened.push(local.pg);
-    const logs: [string, unknown][] = [];
-    const nonces: string[] = [];
-    const send: typeof fetch = async (url, init) => {
-      if (!String(url).startsWith('https://discord.com/api/v10')) throw new Error('fixture_offline');
-      if (init!.method !== 'POST') return Response.json([]);
-      nonces.push((JSON.parse(init!.body as string) as { nonce: string }).nonce);
-      return Response.json({ id: String(9_000_000 + nonces.length) });
-    };
-    const live = await bootLive(local.db, publisherConfig({ oliveLink, frontSentLookup }), new Trace(), { discord: undefined, send,
-      log: (event, fields) => { if (event.includes('sent_lookup')) logs.push([event, fields]); },
-      oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } });
-    const say = (key: string) => new Store(local.db, Date.now).enqueue({ key, actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: key, classification: 'safe_summary' } });
+    const e = await entry(on, () => Response.json([]));
     try {
-      await say('first');
-      await waitFor(() => nonces.length === 1);
-      live.gw.dispatch(live.gw.latest, 2, 'MESSAGE_CREATE', { id: '9000001', type: 0, channel_id: CHAT.channel, guild_id: 'fixture-guild', author: { id: 'fixture-bot', bot: true }, content: 'first', nonce: nonces[0] });
-      if (on) await waitFor(() => logs.length === 2);
-      const metrics = (await (await fetch('http://127.0.0.1:' + live.publisher.ports.app + '/metrics')).text()).split('\n').filter(line => line.includes('sent_lookup'));
+      await e.say('first');
+      await waitFor(() => e.nonces.length === 1);
+      e.receive({ id: '9000001', channel_id: CHAT.channel, author: { id: 'fixture-bot', bot: true }, content: 'first', nonce: e.nonces[0] });
+      await e.heard('fixture-other');
+      e.advance(SENT_LOOKUP.waitMs);
+      if (on) await waitFor(() => e.logs.length === 2, 15_000);
+      const metrics = (await (await fetch('http://127.0.0.1:' + e.live.publisher.ports.app + '/metrics')).text()).split('\n').filter(line => line.includes('sent_lookup'));
       assert.deepEqual(metrics, on ? ['homelab_bot_sent_lookup_requests_total 0',
         'homelab_bot_sent_lookup_posts_total{kind="outbox_plain",by="response",nonce="same",reason="none",author="unused"} 1'] : []);
-      await say('last');
-      await waitFor(() => nonces.length === 2);
-    } finally { await live.close(); }
-    assert.deepEqual(logs, on ? [['front_sent_lookup_mode', { mode: 'on' }], ['sent_lookup_post', same],
-      ['sent_lookup_post', { ...same, nonce: 'missing', reason: 'restarted', author: 'none' }]] : []);
-    await local.pg.close();
-    opened.splice(opened.indexOf(local.pg), 1);
+      await e.say('last');
+      await waitFor(() => e.nonces.length === 2);
+    } finally { await e.close(); }
+    assert.deepEqual(e.logs, on ? [['front_sent_lookup_mode', { mode: 'on' }], ['sent_lookup_post', same('outbox_plain')],
+      ['sent_lookup_post', missing('outbox_plain', 'restarted', 'none')]] : []);
   }
 });
 

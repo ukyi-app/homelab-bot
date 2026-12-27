@@ -656,8 +656,7 @@ export class FrontReplySender {
       found = undefined;
     }
     if (found && DISCORD_ID.test(found.id)) {
-      await this.#resolved(jobId, index, found.id);
-      lookup?.placed(post, found.id, 'ref');
+      if (await this.#resolved(jobId, index, found.id)) lookup?.placed(post, found.id, 'ref');
       return 'done';
     }
     if (lookup && filled) {
@@ -673,14 +672,15 @@ export class FrontReplySender {
   #post(jobId: string, index: number, channel: string): Post {
     return { ref: { table: 'reply', jobId, index }, kind: index === 0 ? 'reply_first' : 'reply_next', nonce: replyMarker(jobId, index), channel };
   }
-  // guard는 확정하는 트랜잭션 안에서 본다. 거짓이면 아무것도 바꾸지 않고 false다.
+  // guard는 확정하는 트랜잭션 안에서 본다. 거짓이면 아무것도 바꾸지 않는다. 이 호출이 쪽을 확정했을 때만 true다.
+  // 함정: 발송 루프와 정리 박자가 같은 쪽을 함께 찾을 수 있다. 늦은 쪽은 바꾼 행이 없다.
   async #resolved(jobId: string, index: number, externalId: string, guard?: (tx: Pick<Database, 'query'>) => Promise<boolean>): Promise<boolean> {
     const done = await this.ports.db.transaction(async tx => {
       if (guard && !await guard(tx)) return false;
-      await tx.query("UPDATE front_reply_pages SET state = 'sent', external_id = $3 WHERE job_id = $1 AND page_index = $2 AND state = 'unknown'"
-        + ' AND (external_id IS NULL OR external_id = $3)', [jobId, index, externalId]);
+      const changed = (await tx.query("UPDATE front_reply_pages SET state = 'sent', external_id = $3 WHERE job_id = $1 AND page_index = $2 AND state = 'unknown'"
+        + ' AND (external_id IS NULL OR external_id = $3) RETURNING page_index', [jobId, index, externalId])).rows.length === 1;
       await this.#confirmPosted(tx, jobId);
-      return true;
+      return changed;
     });
     if (done) this.#counts.reconciled++;
     return done;

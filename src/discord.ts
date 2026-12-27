@@ -988,8 +988,8 @@ export class DiscordPublisher {
         }
         const post = this.post(row);
         if (found) {
-          await this.confirm(row, found.id);
-          if (searched && post) this.lookup?.placed(post, found.id, 'ref');
+          const confirmed = await this.confirm(row, found.id);
+          if (confirmed && searched && post) this.lookup?.placed(post, found.id, 'ref');
         }
         // A bounded search miss is not proof of absence; keep unknown, never auto-resend.
         else if (!post || !await this.fill(row, post)) await this.store.deferSearch(row);
