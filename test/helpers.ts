@@ -79,6 +79,7 @@ export async function localDatabase(path?: string): Promise<{ db: Database; pg: 
   if (first) await (image = migrate(pg).then(() => pg.exec('ALTER SYSTEM SET log_startup_progress_interval = 0')).then(() => pg.dumpDataDir('none')));
   else if (path !== undefined) await migrate(pg);
   // PGlite는 준비되기 전에 close()를 부르면 끝나지 않는다. 질의 없이 닫는 시험도 있으므로 복사본도 준비를 기다려 돌려준다.
+  // 생성자는 열기를 기다리지 않는다. 열기 전에 돌려주면 첫 질의가 열기까지 떠안아, 그 질의를 기다리는 쪽의 짧은 시한(링크의 인사 시한 등)이 먼저 지난다.
   else await pg.waitReady;
   const db: Database = {
     query: async <T>(sql: string, params: unknown[] = []) => pg.query<T>(sql, params),
