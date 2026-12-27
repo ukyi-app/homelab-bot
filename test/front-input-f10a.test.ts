@@ -28,6 +28,7 @@ import type { InputChannel } from '../src/olive-link-input.js';
 import { startPublisher } from '../src/main.js';
 import type { LinkTimers } from '../src/olive-link.js';
 import { receivedMark } from '../src/front-reactions.js';
+import { Store } from '../src/store.js';
 import { fixture, localDatabase, thread } from './helpers.js';
 import { Trace, boot as bootLive } from './t20-harness.js';
 import { publisherConfig } from './t20-harness.js';
@@ -336,7 +337,7 @@ test('행 넣기 예외: 커밋된 뒤의 예외면 원문을 남기고, 행이 
       }
       if (mode === 'reread' && thrown) throw new Error('connection_lost');
       return real.query(sql, params);
-    }) as Database['query'] };
+    }) as Database['query'], transaction: real.transaction };
     const store = fakeStore();
     const desk = new FrontOliveDesk(faulty, store.port, () => 1_800_000_000_000, () => {}, manualTimers().timers);
     desk.attach({ agreed: () => true, kickInputs: () => {} });
@@ -400,11 +401,11 @@ function channel(reply: (sent: Sent) => Record<string, unknown> | null) {
 const status = (s: Sent, state: Record<string, unknown>) => ({ in_reply_to: 'x', job_id: s.body.job_id, action: s.action === 'job_lookup' ? s.body.action : s.action,
   request_digest: (s.job as { request_digest: string }).request_digest, status: state });
 const confirmed = (outcome: string) => (s: Sent) => status(s, { state: 'confirmed', result: { outcome } });
-async function follower(d: Pick<Database, 'query'>, reply: (sent: Sent) => Record<string, unknown> | null, now = { t: 1_800_000_000_000 }) {
+async function follower(d: Database, reply: (sent: Sent) => Record<string, unknown> | null, now = { t: 1_800_000_000_000 }) {
   const { sent, ch } = channel(reply);
   const forgets: string[] = [];
   const logs: string[] = [];
-  const f = new InputFollower({ db: d, log: event => { logs.push(event); }, now: () => now.t, resendMinMs: 0, resendMaxMs: 0,
+  const f = new InputFollower({ db: d, store: new Store(d, () => now.t), log: event => { logs.push(event); }, now: () => now.t, resendMinMs: 0, resendMaxMs: 0,
     forget: async ref => { forgets.push(ref); } }, ch);
   const drive = async () => { f.kick(); await f.settled(); };
   return { sent, forgets, logs, drive, now, f };
@@ -591,7 +592,7 @@ test('따라잡기 박자: 열린 행이 없으면 박자(poll)는 표를 읽지
   const counted = { query: (async (sql: string, params?: unknown[]) => {
     if (sql.includes('front_input_jobs') || sql.includes('front_input_cancels')) reads++;
     return d.query(sql, params);
-  }) as Database['query'] };
+  }) as Database['query'], transaction: d.transaction.bind(d) };
   const h = await follower(counted, () => null);
   const tick = async () => { h.f.poll(); await h.f.settled(); };
   await tick();
