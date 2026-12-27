@@ -991,12 +991,18 @@ test('진입점: 새 찾기의 조회가 401을 받아도 수신과 발송은 �
   } finally { await e.close(); }
 });
 
-test('이관 040: 글이 든 표에 빈 칸 하나씩과 인덱스 둘만 더하고 행은 그대로다. 앞 봇의 쓰기가 그대로 되고, 앞 번호가 나중에 와도 적용된다', async () => {
+// 이관 040 앞까지 적용한 DB.
+async function before040() {
   const pg = new PGlite();
   opened.push(pg);
   const db: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
     transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
   for (const name of (await readdir('migrations')).filter(n => n.endsWith('.sql') && migrationVersion(n) < 40).sort()) await pg.exec(await readFile('migrations/' + name, 'utf8'));
+  return { pg, db };
+}
+
+test('이관 040: 글이 든 표에 빈 칸 하나씩과 인덱스 둘만 더하고 행은 그대로다. 앞 봇의 쓰기가 그대로 되고, 앞 번호가 나중에 와도 적용된다', async () => {
+  const { pg, db } = await before040();
   const f = await fixture(db);
   const say = (key: string) => f.store.enqueue({ key, actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: key, classification: 'safe_summary' } });
   await say('before');
@@ -1018,4 +1024,31 @@ test('이관 040: 글이 든 표에 빈 칸 하나씩과 인덱스 둘만 더하
   await db.query('DELETE FROM schema_migrations WHERE version = 38');
   assert.deepEqual(await migrate(db), [38]);
   assert.ok(MIGRATIONS.includes('040_shown_digest.sql'));
+});
+
+test('이관 040: 한 트랜잭션이 쓰기를 막는 표는 하나뿐이고, 어느 트랜잭션 뒤에 멈춰도 40이 적히지 않은 채 다시 돌면 끝난다', async () => {
+  const { pg, db } = await before040();
+  const steps = (await readFile('migrations/040_shown_digest.sql', 'utf8')).split(/(?<=^COMMIT;\n)/m).filter(step => step.trim());
+  const TABLES = ['front_reply_pages', 'outbox'];
+  const INDEXES = ['front_reply_pages_external_id', 'outbox_external_id'];
+  const names = async (sql: string) => (await db.query<{ name: string }>(sql)).rows.map(row => row.name);
+  const recorded = () => names('SELECT version::text AS name FROM schema_migrations WHERE version = 40');
+  for (const step of steps) {
+    await pg.exec(step.replace(/^COMMIT;\n/m, ''));
+    const blocked = await names("SELECT DISTINCT relation::regclass::text AS name FROM pg_locks WHERE relation IN ('outbox'::regclass, 'front_reply_pages'::regclass)"
+      + " AND mode IN ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')");
+    assert.ok(blocked.length <= 1, blocked.join());
+    await pg.exec('COMMIT');
+  }
+  assert.deepEqual(await recorded(), ['40']);
+  for (let done = 0; done < steps.length; done++) {
+    for (const table of TABLES) await pg.exec(`ALTER TABLE ${table} DROP COLUMN IF EXISTS shown_digest`);
+    for (const index of INDEXES) await pg.exec(`DROP INDEX IF EXISTS ${index}`);
+    await pg.exec('DELETE FROM schema_migrations WHERE version = 40');
+    for (const step of steps.slice(0, done)) await pg.exec(step);
+    assert.deepEqual(await recorded(), [], String(done));
+    assert.deepEqual(await migrate(db), [40], String(done));
+    assert.deepEqual(await names("SELECT conrelid::regclass::text AS name FROM pg_constraint WHERE conname LIKE '%shown_digest%' AND convalidated ORDER BY 1"), TABLES, String(done));
+    assert.deepEqual(await names("SELECT indexname AS name FROM pg_indexes WHERE indexname IN ('front_reply_pages_external_id', 'outbox_external_id') ORDER BY 1"), INDEXES, String(done));
+  }
 });
