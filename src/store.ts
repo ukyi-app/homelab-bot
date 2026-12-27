@@ -753,16 +753,17 @@ export class Store {
   // 발송 한 길의 발송함 대조(src/outbound.ts). 이 lease로 발송을 시작했고 아직 외부 ID가 없는 이 행이, 행 자신의 목적지
   // (글·스레드, 채널, 스레드를 여는 원글)로, 같은 목적지에 다른 행이 보낸 적 없는 바이트(digest)를 보낼 때만 true다.
   // 원글에서 여는 스레드는 본문이 제목뿐이라 원글이 다르면 바이트가 같아도 다른 글이다. 그래서 목적지까지 같아야 중복이다.
-  async admitOutbound(row: Pick<Delivery, 'id' | 'lease_token'>, target: OutboundTarget, digest: string): Promise<boolean> {
+  // shown은 ref 줄 없이 찾을 때 견줄 digest(src/sent-lookup.ts)다. 그 찾기가 꺼져 있으면 주지 않고, 칸도 건드리지 않는다.
+  async admitOutbound(row: Pick<Delivery, 'id' | 'lease_token'>, target: OutboundTarget, digest: string, shown?: string): Promise<boolean> {
     if (target.kind !== 'discord-message' && target.kind !== 'discord-thread') return false;
     const kind = target.kind === 'discord-thread' ? 'thread' : 'message';
     const from = target.kind === 'discord-thread' ? target.from ?? '' : '';
-    return (await this.db.query(`UPDATE outbox o SET sent_digest=$3 WHERE o.id=$1 AND o.lease_token=$2 AND o.state='sending'
+    return (await this.db.query(`UPDATE outbox o SET sent_digest=$3${shown === undefined ? '' : ',shown_digest=$8'} WHERE o.id=$1 AND o.lease_token=$2 AND o.state='sending'
       AND o.dispatch_started AND o.external_id IS NULL AND o.lease_until>$7
       AND o.payload->>'kind'=$4 AND o.payload->>'channel'=$5 AND COALESCE(o.payload->>'fromMessage','')=$6
       AND NOT EXISTS (SELECT 1 FROM outbox other WHERE other.sent_digest=$3 AND other.id<>o.id AND other.payload->>'kind'=$4
         AND other.payload->>'channel'=$5 AND COALESCE(other.payload->>'fromMessage','')=$6) RETURNING o.id`,
-    [row.id, row.lease_token, digest, kind, target.channel, from, this.now()])).rows.length === 1;
+    [row.id, row.lease_token, digest, kind, target.channel, from, this.now(), ...(shown === undefined ? [] : [shown])])).rows.length === 1;
   }
   // 고치기의 발송함 대조. 같은 채널에 봇이 보낸 기존 글(sent 메시지)만 고친다.
   async admitEdit(channel: string, message: string): Promise<boolean> {

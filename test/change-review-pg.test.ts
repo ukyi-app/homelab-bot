@@ -12,6 +12,7 @@ import { ReviewRuntime } from '../src/review.js';
 import { Store } from '../src/store.js';
 import { WorkerSigner } from '../src/worker.js';
 import { REPO_ID, fixtureBrief, fixtureManifest, fixtureManifestFiles, fixtureVerification, newRequest, ok, seedConversation } from './change-store-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL(18) 시험. HOMELAB_TEST_PG_SOCKET이 없으면 건너뛴다. 여러 연결에서 제출·claim 경합과 응답 유실 회수를 본다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
@@ -29,13 +30,7 @@ async function database() {
   await seedConversation(db);
   return { raw, db, close: async () => {
     await raw.end();
-    // WITH (FORCE)는 쓰지 않는다. pool.end() 직후 닫히는 중인 연결이 FATAL을 받아 시험 실패로 나타난다.
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

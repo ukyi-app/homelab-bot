@@ -9,6 +9,7 @@ import type { BriefingConfig, ObservationSource } from '../src/briefing.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { Store } from '../src/store.js';
 import { fixture } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL 다중 연결 경합 시험이다. PGlite는 transaction을 직렬화해 이 순서를 만들 수 없다.
 // HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. 실행 방법은 VERIFICATION T20 절에 있다.
@@ -45,13 +46,7 @@ async function setup() {
   const move = (ts: number) => { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(); };
   return { db, f, move, close: async () => {
     await pool.end();
-    // FORCE로 지우면 풀이 닫은 직후 남은 소켓에 종료 오류가 날아와 시험이 흔들린다. 세션이 빠질 때까지 다시 시도한다.
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

@@ -7,6 +7,7 @@ import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { Store } from '../src/store.js';
 import { event, fixture, thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // S4 실제 PostgreSQL: 상태 안내 삽입(outbox 외래 키 → 대화 행 KEY SHARE)이 제어 경로
 // (대화 행 FOR UPDATE → scheduler 행 → job 행)와 반대 순서로 잠그지 않는지 본다. 뒤집히면 교착(40P01)이나 잠금 시간 초과(55P03)다.
@@ -39,12 +40,7 @@ async function setup() {
   const f = await fixture(db);
   return { db, f, close: async () => {
     await pool.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await sleep(100);
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

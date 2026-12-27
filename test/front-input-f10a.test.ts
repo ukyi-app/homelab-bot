@@ -32,6 +32,7 @@ import { Store } from '../src/store.js';
 import { fixture, localDatabase, thread } from './helpers.js';
 import { Trace, boot as bootLive } from './t20-harness.js';
 import { publisherConfig } from './t20-harness.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F10a 현관 말 → 감독 접수: 이관 033의 제약, B-F05 바이트·digest, 말 입구의 입력·취소 갈래와 조건, 링크의 싣기·조회·확정(수신 루프 밖),
 // 실행 세대 영속, 꺼짐(env 없음·명시적 off)과 켜짐 대조군.
@@ -114,7 +115,7 @@ test('이관 033: 032까지 있는 DB에 033만 더하고 세 표는 비어 있�
     for (const file of migrations.filter(n => Number.parseInt(n.slice(0, 3), 10) <= 32)) await pg.exec(await readFile(`migrations/${file}`, 'utf8'));
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
-    assert.deepEqual(await migrate(d), [33, 34, 35, 36, 37, 38, 39]);
+    assert.deepEqual(await migrate(d), [33, 34, 35, 36, 37, 38, 39, 40]);
     for (const table of ['front_input_jobs', 'front_input_cancels', 'front_execution_generation']) {
       assert.equal((await d.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`)).rows[0]!.n, 0, table);
     }
@@ -810,7 +811,7 @@ test('실제 PostgreSQL: 033 이관, 두 연결이 같은 메시지를 동시에
     const a = new Postgres(pool());
     const b = new Postgres(pool());
     const ran = await migrate(a);
-    assert.equal(ran.at(-1), 39);
+    assert.equal(ran.at(-1), 40);
     const version = (await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v;
     assert.match(version, /^18\./);
     const spec = (ref: string) => ({ messageId: '9001', scope: chat, actorId: OWNER, sourceRef: ref, sourceDigest: 'f'.repeat(64), receivedAt: 1000, stopGeneration: 0 });
@@ -833,7 +834,7 @@ test('실제 PostgreSQL: 033 이관, 두 연결이 같은 메시지를 동시에
     await assert.rejects(a.query('UPDATE front_execution_generation SET generation = 2'), /front_execution_generation_raise_only/);
   } finally {
     await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

@@ -10,6 +10,7 @@ import { runMigrations } from '../src/migrate-main.js';
 import { Store } from '../src/store.js';
 import { EXECUTION_LANES, EXECUTION_LANE_CLOSED_REASONS, TASK_CLEANUP_STATES, executionLaneOf } from '../src/task-contracts.js';
 import { localDatabase } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // migrate()는 파일을 매개변수 없는 질의 한 번으로 보낸다. PGlite의 query()는 여러 문장을 못 받아 그때만 exec()로 보낸다.
 function migrationDatabase(engine: PGlite): Database {
@@ -106,7 +107,7 @@ test('T18 B1 013 실제 PostgreSQL: 012까지 적용된 DB를 진입점으로 �
     assert.deepEqual(await runMigrations(pool), []);
   } finally {
     await pool.end();
-    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

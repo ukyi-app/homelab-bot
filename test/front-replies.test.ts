@@ -28,6 +28,7 @@ import { Store } from '../src/store.js';
 import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
 import { publisherConfig } from './t20-harness.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F10b-2a 감독 출력 효과의 장부: 이관 034(두 표, 트리거·CHECK, 평문 칸 0), 받기(기록 뒤 답, 재전달·충돌, 바로 거절과 축소 밖 셋, 접수 확정 모름은 열어 둠),
 // job_lookup 대조, 링크 배선(받기 줄 안 기록, DB에 남은 실행 세대로 검증), 꺼짐 무변화와 켜짐 대조군, 정적 간선.
@@ -95,7 +96,7 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
-    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39]);
+    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39, 40]);
     assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 12);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
@@ -116,7 +117,7 @@ test('이관 034 칸 목록: 두 표의 칸이 정확히 이것뿐이다(답 글
     'execution_generation', 'received_at', 'deadline_at', 'page_count', 'next_attempt_at', 'attempts', 'retry_reason', 'retry_count', 'state', 'outcome', 'refusal',
     'settled_at', 'publish_repo', 'pr_number', 'run_id', 'lease_until', 'pull_started_at', 'head_sha']);
   assert.deepEqual(await columns('front_reply_pages'), ['job_id', 'page_index', 'delivery_key', 'page_digest', 'state', 'attempt', 'lease_token', 'lease_until',
-    'dispatch_started', 'sent_digest', 'external_id', 'available_at', 'reconcile_after', 'pause_reason', 'pause_count', 'created_at']);
+    'dispatch_started', 'sent_digest', 'external_id', 'available_at', 'reconcile_after', 'pause_reason', 'pause_count', 'created_at', 'shown_digest']);
   // 글자를 담을 수 있는 칸은 모두 꼴 CHECK(낱말·16진·숫자·UUID)가 있다: 자유 글이 들어갈 칸이 없다.
   const free = (await d.query<{ t: string; c: string }>("SELECT table_name AS t, column_name AS c FROM information_schema.columns WHERE table_name IN ('front_output_jobs','front_reply_pages')"
     + " AND data_type IN ('text','character varying','jsonb','json','bytea')")).rows.map(r => `${r.t}.${r.c}`).sort();
@@ -771,7 +772,7 @@ async function withRealPg(run: (pool: () => import('pg').Pool) => Promise<void>)
     await run(() => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; });
   } finally {
     await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 }
@@ -780,7 +781,7 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
   await withRealPg(async pool => {
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 39);
+    assert.equal((await migrate(a)).at(-1), 40);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const queued = await input(a);
     const ra = new FrontReplies({ db: a, now: () => NOW + 1_000, log: () => {} });
@@ -804,7 +805,7 @@ test('실제 PostgreSQL: 034 쪽 행 상태 기계(429 꼴 되돌림 포함)·�
   const { Postgres } = await import('../src/database.js');
   await withRealPg(async pool => {
     const a = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 39);
+    assert.equal((await migrate(a)).at(-1), 40);
     await openRefusalRejected(a);
     await pageMachine(a);
     await rateLimitedRetry(a);

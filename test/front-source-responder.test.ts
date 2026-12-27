@@ -22,6 +22,7 @@ import { SOURCE_CHUNK_MAX_BYTES, SOURCE_MAX_BYTES } from '../src/olive-control-l
 import { PolicyGate } from '../src/policy.js';
 import { Store } from '../src/store.js';
 import { fixture, localDatabase, thread } from './helpers.js';
+import { dropDatabase } from './drop-database.js';
 
 // O08 F10b-1 원문 조회 응답기: 발행 기록(033)·접수 확정·취소·권한·대화·정지·만료·보관소 읽기·조각·읽은 뒤 재확인·바이트 지우기.
 // 연결은 채널 흉내다. 실제 TLS 위의 링크 갈래(받기 줄 밖, 동시 처리 상한)는 olive-link-loopback 시험이 본다.
@@ -381,7 +382,7 @@ test('실제 PostgreSQL: 033 행으로 접수 확정이면 조각, 열림이면 
     const pool = () => { const p = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 }); p.on('error', () => {}); pools.push(p); return p; };
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 39);
+    assert.equal((await migrate(a)).at(-1), 40);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const h = await setup({ db: { db: a } });
     const queued = await h.input();
@@ -411,7 +412,7 @@ test('실제 PostgreSQL: 033 행으로 접수 확정이면 조각, 열림이면 
     assert.deepEqual(h.link.sent.at(-1)!.piece, { state: 'unavailable' });
   } finally {
     await Promise.all(pools.map(p => p.end().catch(() => {})));
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await dropDatabase(admin, name);
     await admin.end();
   }
 });

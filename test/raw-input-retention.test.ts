@@ -10,9 +10,10 @@ import { MIGRATIONS, Postgres, migrationVersion } from '../src/database.js';
 import { runMigrations } from '../src/migrate-main.js';
 import { TASK_ANSWER_RETENTION_MS, purgeExpiredTaskAnswers } from '../src/task-bridge.js';
 import { taskQuestionId } from '../src/task-contracts.js';
-import { CONVERSATION, OWNER, driveTo, failure, newRequest, ok, seedConversation } from './change-store-fixture.js';
+import { CONVERSATION, OWNER, driveTo, failure, legacyBranches, newRequest, ok, seedConversation } from './change-store-fixture.js';
 import { fixture, localDatabase } from './helpers.js';
 import { answer, lane, reply, task } from './task-lane-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 사람 입력 원문 두 칸(change_request_inputs.text, codex_questions.answer)의 7일 보존(DECISIONS T27).
 const DAY = 86_400_000;
@@ -211,7 +212,7 @@ async function emptyDatabase() {
   const name = `t27_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await admin.query(`CREATE DATABASE ${name}`);
   const raw = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 4 });
-  return { raw, close: async () => { await raw.end(); await admin.query(`DROP DATABASE ${name}`); await admin.end(); } };
+  return { raw, close: async () => { await raw.end(); await dropDatabase(admin, name); await admin.end(); } };
 }
 
 test('실제 PostgreSQL: 018까지의 DB에 남은 옛 원문도 019 적용 뒤 8일 정리에서 지워지고, 복원 뒤 다시 지워진다', { skip }, async () => {
@@ -222,13 +223,13 @@ test('실제 PostgreSQL: 018까지의 DB에 남은 옛 원문도 019 적용 뒤 
     const db = new Postgres(d.raw);
     await seedConversation(db);
     const clock = { now: 1_800_000_000_000 };
-    const store = new ChangeStore(db, () => clock.now);
+    const store = new ChangeStore(legacyBranches(db), () => clock.now);
     const done = await ended(store);
     const live = await driveTo(store, 'authoring');
     const T = clock.now;
     const answered = await seedQuestion(db, 'pg-done', { jobState: 'succeeded', finishedAt: T, answeredAt: T, session: { state: 'completed' }, text: '실제 PG 답 원문 ✓' });
     const waiting = await seedQuestion(db, 'pg-wait', { jobState: 'waiting_user', finishedAt: T, answeredAt: T, session: { state: 'waiting_answer' } });
-    assert.deepEqual(await runMigrations(d.raw), [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+    assert.deepEqual(await runMigrations(d.raw), [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
 
     assert.equal(await purgeExpiredChangeContent(db, T + 8 * DAY), 1);
     assert.equal(await purgeExpiredTaskAnswers(db, T + 8 * DAY), 1);

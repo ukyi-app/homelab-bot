@@ -12,6 +12,7 @@ import { runMigrations } from '../src/migrate-main.js';
 import { Store } from '../src/store.js';
 import { thread } from './helpers.js';
 import { ENVIRONMENT, atomicityScenario, eventBody, listen, raw, request, seedConversation, sender, shut, signedHeaders } from './external-task-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL(18) 시험. HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. 실행 방법은 VERIFICATION T20 절과 같다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
@@ -33,13 +34,7 @@ async function database(limits: Partial<ReceiverLimits> = {}, now: Clock = Date.
   const count = async (sql: string, params: unknown[] = []) => Number((await db.query<{ n: string }>(`SELECT count(*)::text AS n FROM ${sql}`, params)).rows[0]!.n);
   return { pool, db, store, links, receiver, attach, count, close: async () => {
     await pool.end();
-    // WITH (FORCE)는 쓰지 않는다. pool.end() 직후 닫히는 중인 연결이 FATAL을 받아 다음 시험의 오류로 나타난다.
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }

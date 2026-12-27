@@ -15,9 +15,10 @@ import {
 } from '../src/raw-text-retention.js';
 import { purgeExpiredTaskAnswers } from '../src/task-bridge.js';
 import { taskQuestionId } from '../src/task-contracts.js';
-import { CONVERSATION, OWNER, driveTo, failure, ok, seedConversation } from './change-store-fixture.js';
+import { CONVERSATION, OWNER, driveTo, failure, legacyBranches, ok, seedConversation } from './change-store-fixture.js';
 import { event, fixture, localDatabase, thread } from './helpers.js';
 import { answer, lane, reply, task } from './task-lane-fixture.js';
+import { dropDatabase } from './drop-database.js';
 
 // 정리 경로가 없던 원문 칸 다섯 개의 7일 보존(DECISIONS T31).
 const DAY = 86_400_000;
@@ -424,7 +425,7 @@ async function emptyDatabase() {
   const name = `t31_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await admin.query(`CREATE DATABASE ${name}`);
   const raw = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 4 });
-  return { raw, close: async () => { await raw.end(); await admin.query(`DROP DATABASE ${name}`); await admin.end(); } };
+  return { raw, close: async () => { await raw.end(); await dropDatabase(admin, name); await admin.end(); } };
 }
 
 test('실제 PostgreSQL: 019까지의 DB에 남은 옛 원문도 020 적용 뒤 8일 정리에서 비워지고 진행 중 행은 남는다', { skip }, async () => {
@@ -435,14 +436,14 @@ test('실제 PostgreSQL: 019까지의 DB에 남은 옛 원문도 020 적용 뒤 
     const db = new Postgres(d.raw);
     await seedConversation(db);
     const clock = { now: T };
-    const store = new ChangeStore(db, () => clock.now);
+    const store = new ChangeStore(legacyBranches(db), () => clock.now);
     const done = await ended(store);
     const live = await driveTo(store, 'authoring');
     const finished = await seed(db, 'pg-done', { job: { state: 'succeeded', session: { state: 'completed' }, prompt: '실제 PG 질문 ✓' }, payload: { text: '실제 PG 요청 ✓', kind: 'command' } });
     const waiting = await seed(db, 'pg-wait', { job: { state: 'waiting_user', finishedAt: null, session: { state: 'waiting_answer' } } });
     await outbox(db, 'pg-sent', { state: 'sent', at: T, content: '실제 PG 본문 ✓' });
     await outbox(db, 'pg-unknown', { state: 'unknown', at: T });
-    assert.deepEqual(await runMigrations(d.raw), [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+    assert.deepEqual(await runMigrations(d.raw), [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
 
     assert.equal(await purgeExpiredChangeContentRounds(db, T + 8 * DAY), 1);
     assert.deepEqual(await purgeExpiredRawText(db, T + 8 * DAY), { events: 1, prompts: 1, results: 1, outbox: 1 });

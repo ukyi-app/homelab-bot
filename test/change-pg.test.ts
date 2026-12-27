@@ -14,6 +14,7 @@ import { OWNER, driveTo, git, hex, ok, seedConversation } from './change-store-f
 import { REPO, publishEnv } from './change-github-fake.js';
 import { QUESTION } from './task-worker-harness.js';
 import { until } from './fake-gateway.js';
+import { dropDatabase } from './drop-database.js';
 
 // 실제 PostgreSQL(18) 시험. HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다. GitHub은 가짜다.
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
@@ -30,12 +31,7 @@ async function database() {
   const env = await publishEnv(db);
   return { raw, env, close: async () => {
     await raw.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }
@@ -165,12 +161,7 @@ async function bare() {
   const raw = new pg.Pool({ host: socket, user: 'postgres', database: name, max: CONCURRENCY + 2 });
   return { raw, db: new Postgres(raw), close: async () => {
     await raw.end();
-    for (let attempt = 0; ; attempt++) {
-      try { await admin.query(`DROP DATABASE ${name}`); break; } catch (error) {
-        if (attempt >= 50 || !/being accessed by other users/.test((error as Error).message)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
+    await dropDatabase(admin, name);
     await admin.end();
   } };
 }
@@ -422,7 +413,7 @@ test('T19 B5 호환 실제 PostgreSQL: 016까지 적용된 DB를 018로 올려�
   try {
     for (const file of MIGRATIONS.filter(name => migrationVersion(name) <= 16)) await d.raw.query(await readFile(`migrations/${file}`, 'utf8'));
     await d.raw.query(`INSERT INTO conversations(id,owner_id,scope,channel_id,created_at,active) VALUES ('c','o','{}'::jsonb,'c',1,true)`);
-    assert.deepEqual(await runMigrations(d.raw), [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+    assert.deepEqual(await runMigrations(d.raw), [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
     assert.equal((await d.raw.query(`SELECT 1 FROM conversations WHERE id='c'`)).rows.length, 1);
     assert.deepEqual(await runMigrations(d.raw), []);
     const h = await changeHarness(d.db);
