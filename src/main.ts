@@ -339,7 +339,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     : { state: 'closed', reason: precondition.reason });
   const github = new GitHubIngress(config.githubWebhookSecret, store, reviewPolicy, review?.queue ?? new ReviewQueue(store, closedReader),
     review?.reader ?? closedReader);
-  const servers = receivers(health, new AlertIngress(store, gate, config.alertThreads === true, log, config.alertDiagnose === true), { github: githubWebhook(github) });
+  const servers = receivers(health, new AlertIngress(store, gate, config.alertThreads === true, log, config.alertDiagnose === true), { github: githubWebhook(github) }, log);
   // 객체는 만들기만 한다(I/O 없음). 수신 판정은 요청마다 복원 울타리·서명·현재 owner 권한을 본다.
   const external = config.externalTask ? (() => {
     const { environment, restoreEpoch } = config.externalTask;
@@ -835,7 +835,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
-    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
+    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, kickInputs: () => oliveLink.kickInputs(), now, log });
     loop('front_reactions', () => reactions.step(), false);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.

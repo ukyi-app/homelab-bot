@@ -9,11 +9,11 @@ import { Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
-import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
+import { inputByMessage, insertCancel, insertInput, openCancels, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
+import { CANCEL_FAILED_TEXT, CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -22,6 +22,7 @@ import { digestOf } from '../src/olive-control-canonical.js';
 import { ReactionSync } from '../src/reactions.js';
 import { recordForget } from '../src/front-forgets.js';
 import { InputFollower } from '../src/olive-link-input.js';
+import { purgeExpiredOutboxContent } from '../src/raw-text-retention.js';
 import { Store } from '../src/store.js';
 import { REFUSED_NOTICE_ATTEMPTS, REFUSED_NOTICE_WITHIN_MS, REFUSED_TEXT } from '../src/front-refused-notice.js';
 import { fixture, localDatabase } from './helpers.js';
@@ -118,15 +119,17 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
+  // 반응 루프가 링크를 깨우는 자리. 링크를 붙인 시험만 바꾼다.
+  const link = { wake: (): void => {} };
   const boot = (over: Database = db) => {
     const own = connect();
-    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log });
+    return new FrontReactions({ db: over, store: f.store, discord: () => own, kickInputs: () => { link.wake(); }, now: f.now, log });
   };
   const reactions = boot();
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
     ({ id: String(ids++), actor: OWNER, scope: CHAT, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
   const h = {
-    db, f, api, logs, kicks, front, sender, reactions, boot, say, kinds,
+    db, f, api, logs, kicks, woken: link, front, sender, reactions, boot, say, kinds,
     // 부탁 하나를 받고 감독이 큐에 넣었다고 적는다.
     async ask(text = '배포 하나 봐 줘'): Promise<string> {
       const message = say(text);
@@ -318,7 +321,7 @@ test('ref를 끈 봇은 접수 글, 취소 답, 거절 안내, 답에 ref 없이
   await h.open('다른 것도 봐 줘');
   await h.link('refused');
   await h.publish();
-  assert.deepEqual(h.api.posted.map(row => row.content), [FRONT_TEXT.accepted, MEMO, FRONT_TEXT.cancelled, REFUSED_TEXT]);
+  assert.deepEqual(h.api.posted.map(row => row.content), [FRONT_TEXT.accepted, MEMO, CANCELLED_TEXT, REFUSED_TEXT]);
 });
 
 test('결과를 모르는 실패는 세 번까지 다시 하고 글로 한 번 대신하며, 붙었을 수 있는 👀는 끝에서 지운다', async () => {
@@ -1233,7 +1236,9 @@ test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, �
 // ---- 취소를 알리는 반응. 기대값은 [부탁의 반응, "취소" 말의 반응, "취소" 말에 온 글]이다.
 
 const CANCELLED = ['🚫', '✅', []];
-const SAID = ['', '', [FRONT_TEXT.cancelled]];
+// ✅를 대신한 글과, 답이 이미 나간 부탁이라 낸 글.
+const SAID = ['', '', [CANCELLED_TEXT]];
+const SAID_LATE = ['', '', [FRONT_TEXT.cancelledAfterAnswer]];
 
 test('답이 나가지 않은 부탁의 취소는 글 없이 부탁에 🚫, 취소 말에 ✅로 알리고 👀를 지운다', async () => {
   const cases: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>][] = [
@@ -1266,7 +1271,33 @@ test('답이 나가지 않은 부탁의 취소는 글 없이 부탁에 🚫, 취
   assert.deepEqual(await h.screen(id, cancel), CANCELLED);
 });
 
-test('거둘 부탁이 없거나, 답이 이미 나갔거나, 이미 거둔 부탁이면 지금의 글로 알리고 새 반응을 달지 않는다', async () => {
+test('"취소"는 도는 진단에도, 답이 이미 나간 부탁에도 감독으로 input_cancel 하나를 보낸다', async () => {
+  const cases: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>, [string, string, number]][] = [
+    ['진단이 도는 중', (h, id) => h.reply(id, START), ['🚫', '✅', 0]],
+    ['답이 이미 나감', (h, id) => h.reply(id, MEMO), ['✅', '', 1]],
+  ];
+  for (const [name, before, shown] of cases) {
+    const h = await setup();
+    const id = await h.ask();
+    await h.react();
+    await before(h, id);
+    await h.react();
+    const sent: string[] = [];
+    const follower = new InputFollower({ db: h.db, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 }, { closed: () => false, agreed: () => true,
+      request: async (action, body) => { sent.push(`${action} ${String(body.input_job_id)}`); return { status: { state: 'confirmed', result: { outcome: 'cancelled' } } }; } });
+    const kicks = h.kicks.length;
+    const cancel = await h.cancel();
+    assert.equal(h.kicks.length, kicks + 1, name);
+    for (let i = 0; i < 2; i++) { follower.kick(); await follower.settled(); }
+    assert.deepEqual(sent, [`input_cancel ${(await inputByMessage(h.db, id))!.jobId}`], name);
+    await h.settleAll();
+    const [asked, word, texts] = await h.screen(id, cancel);
+    assert.deepEqual([asked, word, texts!.length], shown, name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('거둘 부탁이 없거나, 답이 이미 나갔거나, 이미 거둔 부탁이면 까닭에 맞는 글로 알리고 새 반응을 달지 않는다', async () => {
   const h = await setup();
   const none = await h.cancel();
   await h.settleAll();
@@ -1278,7 +1309,7 @@ test('거둘 부탁이 없거나, 답이 이미 나갔거나, 이미 거둔 부�
   await h.react();
   const late = await h.cancel();
   await h.settleAll();
-  assert.deepEqual(await h.screen(done, late), ['✅', '', [FRONT_TEXT.cancelled]]);
+  assert.deepEqual(await h.screen(done, late), ['✅', '', [FRONT_TEXT.cancelledAfterAnswer]]);
   // 답은 확정됐는데 ✅는 아직이다.
   h.f.advance(1);
   const settled = await h.ask();
@@ -1286,13 +1317,13 @@ test('거둘 부탁이 없거나, 답이 이미 나갔거나, 이미 거둔 부�
   await h.reply(settled, MEMO);
   const early = await h.cancel();
   await h.settleAll();
-  assert.deepEqual(await h.screen(settled, early), SAID);
+  assert.deepEqual(await h.screen(settled, early), SAID_LATE);
   // 두 번 거뒀다. 첫 취소의 반응은 그대로다.
   h.f.advance(1);
   const twice = await h.ask();
   const [first, second] = [await h.cancel(), await h.cancel()];
   await h.settleAll();
-  assert.deepEqual([await h.screen(twice, first), await h.screen(twice, second)], [CANCELLED, ['🚫', '', [FRONT_TEXT.cancelled]]]);
+  assert.deepEqual([await h.screen(twice, first), await h.screen(twice, second)], [CANCELLED, ['🚫', '', [FRONT_TEXT.alreadyCancelled]]]);
   assert.deepEqual(await h.cancelRows(), []);
 });
 
@@ -1304,7 +1335,84 @@ test('앞의 답이 나가고 두 번째 답이 열려 있어도 답이 나간 �
   await h.offer(id, '둘째 답이에요.');
   const cancel = await h.cancel();
   await h.settleAll();
-  assert.deepEqual(await h.screen(id, cancel), SAID);
+  assert.deepEqual(await h.screen(id, cancel), SAID_LATE);
+});
+
+test('부탁, 취소, 취소: 둘째 취소는 이미 취소한 부탁이라고 한 번만 답하고 아무것도 더 적지 않는다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  await h.react();
+  const first = await h.cancel();
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, first), CANCELLED);
+  const kicks = h.kicks.length;
+  h.f.advance(1);
+  const second = h.say('취소');
+  for (let i = 0; i < 2; i++) {
+    await h.front.receive(second);
+    await h.settleAll();
+  }
+  assert.deepEqual(await h.screen(id, second.id), ['🚫', '', ['제 기록으로는 마지막 부탁이 이미 취소됐어요.']]);
+  assert.deepEqual([(await openCancels(h.db))!.map(row => row.messageId), h.kicks.length], [[first], kicks]);
+});
+
+test('안녕, 답, 취소, 취소: 첫 취소는 감독으로 보내고 적었다고 답한다. 둘째는 이미 취소한 부탁이라고 답한다', async () => {
+  const h = await setup();
+  const id = await h.ask('안녕');
+  await h.react();
+  await h.reply(id, '안녕하세요. 무엇을 도와드릴까요?');
+  await h.settleAll();
+  const kicks = h.kicks.length;
+  const first = await h.cancel();
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, first), ['✅', '', ['제 기록으로는 마지막 부탁에 답이나 안내를 이미 보냈어요. 남은 일이 있으면 멈추도록 취소를 적었어요.']]);
+  assert.deepEqual([(await openCancels(h.db))!.map(row => row.messageId), h.kicks.length], [[first], kicks + 1]);
+  h.f.advance(1);
+  const second = await h.cancel();
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, second), ['✅', '', ['제 기록으로는 마지막 부탁이 이미 취소됐어요.']]);
+  assert.equal((await openCancels(h.db))!.length, 1);
+});
+
+test('답이 하나 나간 뒤에 일이 남았으면 취소를 감독으로 보내고, 취소할 것이 없다고 하지 않는다', async () => {
+  const cases: [string, (h: Awaited<ReturnType<typeof setup>>, id: string) => Promise<unknown>][] = [
+    // 낱말로 알아보지 못한 시작 알림이라 현관의 표에는 답이 나간 부탁과 같게 남는다.
+    ['맡긴 진단이 도는 중', (h, id) => h.reply(id, '살펴보고 알려 드릴게요.')],
+    ['시작 알림과 답 뒤', async (h, id) => { await h.reply(id, '확인해 볼게요.', 'start'); await h.reply(id, MEMO); }],
+    ['실패 안내 뒤', (h, id) => h.reply(id, '지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.')],
+    ['다음 답이 도착함', async (h, id) => { await h.reply(id, MEMO); await h.offer(id, '둘째 답이에요.'); }],
+  ];
+  for (const [name, before] of cases) {
+    const h = await setup();
+    const id = await h.ask();
+    await h.react();
+    await before(h, id);
+    const cancel = await h.cancel();
+    await h.settleAll();
+    assert.deepEqual((await h.screen(id, cancel))[2], ['제 기록으로는 마지막 부탁에 답이나 안내를 이미 보냈어요. 남은 일이 있으면 멈추도록 취소를 적었어요.'], name);
+    assert.deepEqual((await openCancels(h.db))!.map(row => row.messageId), [cancel], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('이미 있는 취소를 감독이 확정했거나 봇이 경보 진단을 버리며 적었어도 이미 취소한 부탁이라고 답한다', async () => {
+  const h = await setup();
+  for (const outcome of ['cancelled', 'not_found'] as const) {
+    h.f.advance(1);
+    const id = await h.ask();
+    await h.cancel();
+    await settleJob(h.db, 'front_input_cancels', (await openCancels(h.db))![0]!.jobId, outcome, h.f.now());
+    const again = await h.cancel();
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, again), ['🚫', '', ['제 기록으로는 마지막 부탁이 이미 취소됐어요.']], outcome);
+  }
+  h.f.advance(1);
+  await insertInput(h.db, { messageId: '6991', scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, source: 'alert' }, h.f.now());
+  const { jobId } = (await inputByMessage(h.db, '6991'))!;
+  await insertCancel(h.db, { inputJobId: jobId, messageId: `alert-stale-${jobId}` }, h.f.now());
+  const dropped = await h.cancel();
+  await h.settleAll();
+  assert.deepEqual(await h.screen('6991', dropped), ['', '', ['제 기록으로는 마지막 부탁이 이미 취소됐어요.']]);
 });
 
 test('취소 말에 ✅를 달지 못하면 지금의 글을 한 번만 내고, 부탁에는 🚫 없이 👀만 지운다. 붙었을 수 있는 ✅도 지운다', async () => {
@@ -1329,7 +1437,7 @@ test('취소 말에 ✅를 달지 못하면 지금의 글을 한 번만 내고, 
     h.f.advance(60_000);
     await h.settleAll();
     assert.deepEqual(await h.screen(id, cancel), SAID, name);
-    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [FRONT_TEXT.cancelled], name);
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [CANCELLED_TEXT], name);
     assert.equal(h.api.take().includes(`PUT 🚫 ${id}`), false, name);
     assert.deepEqual([await h.rows(), await h.cancelRows()], [[], []], name);
     assert.match(h.reactions.metrics(), new RegExp(`homelab_bot_front_ack_fallback_total\\{reason="${reason}"\\} 1\n`), name);
@@ -1407,9 +1515,9 @@ test('답이 나간 부탁의 취소를 적은 직후 봇이 죽어도 글이 �
   // 접수대가 글을 넣기 전에 죽었다.
   const desk = new FrontOliveDesk(h.db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
   assert.equal(await desk.cancel({ messageId: '6985', channelId: CHAT.channel, actorId: OWNER }), 'recorded');
-  assert.deepEqual(await h.outbox().then(rows => rows.includes(FRONT_TEXT.cancelled)), false);
+  assert.deepEqual(await h.outbox().then(rows => rows.includes(FRONT_TEXT.cancelledAfterAnswer)), false);
   await h.settleAll();
-  assert.deepEqual([await h.screen(id, '6985'), await h.cancelRows()], [['✅', '', [FRONT_TEXT.cancelled]], []]);
+  assert.deepEqual([await h.screen(id, '6985'), await h.cancelRows()], [['✅', '', [FRONT_TEXT.cancelledAfterAnswer]], []]);
   assert.match(h.reactions.metrics(), /homelab_bot_front_ack_fallback_total\{reason="ended"\} 0\n/);
 });
 
@@ -1444,6 +1552,171 @@ test('같은 취소 말의 두 처리가 겹쳐도 글을 더하지 않는다', 
   const early: Database = { transaction: h.db.transaction, query: async (sql, params) => sql.includes('FROM front_input_cancels') ? { rows: [] } : h.db.query(sql, params) as never };
   assert.equal(await desk(early).cancel(message), 'marked');
   assert.equal(await desk(h.db).cancel({ ...message, messageId: '6983' }), 'already');
+});
+
+// 취소 한 번에 연결이 끊기는 때. read: 이 말의 취소를 찾을 때. write: 취소를 넣을 때. unsent: COMMIT이 서버에 닿기 전. lost: 커밋됐는데 응답만 잃음.
+// 오류는 pg가 끊긴 연결에 주는 것이고, 때마다 실제 서버와 드라이버가 이렇게 끝나는지는 front-cancel-failed-pg 시험이 본다. 끊긴 뒤에는 연결이 돌아온다.
+// failed는 접수대가 오류를 받기 직전에 부른다. unsent에서 land를 부르면 그때 비로소 커밋이 보인다: 응답을 잃은 COMMIT을 서버가 늦게 끝낸 것과 같다.
+type CancelFault = 'read' | 'write' | 'unsent' | 'lost';
+function breaking(real: Database, fault: CancelFault | null, failed: (land: () => Promise<unknown>) => unknown = () => {}): Database {
+  const cut = () => { fault = null; return new Error('Connection terminated unexpectedly'); };
+  return {
+    query: async (sql, params) => {
+      if (fault === 'read' && sql.includes('FROM front_input_cancels')) throw cut();
+      return real.query(sql, params);
+    },
+    transaction: async fn => {
+      if (fault === null) return real.transaction(fn);
+      if (fault === 'lost') await real.transaction(fn);
+      else await real.transaction(async tx => {
+        await fn(fault !== 'write' ? tx : { transaction: tx.transaction, query: async (sql, params) => {
+          if (sql.startsWith('INSERT INTO front_input_cancels')) throw new Error('fixture_write_failed');
+          return tx.query(sql, params);
+        } });
+        throw new Error('fixture_unsent');
+      }).catch(() => {});
+      await failed(() => real.transaction(fn));
+      throw cut();
+    },
+  };
+}
+// 끊기는 DB를 쓰는 접수대와 말 입구. 글은 돌아온 DB에 넣는다.
+function brokenFront(h: Awaited<ReturnType<typeof setup>>, db: Database, kickInputs: (again?: boolean) => void = () => {}): FrontIntake {
+  const desk = new FrontOliveDesk(db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
+  desk.attach({ agreed: () => true, kickInputs });
+  return new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {}, desk);
+}
+
+test('취소를 적다가 실패하면 까닭을 글 하나로 알리고, 적혔는데 응답만 잃었으면 글 없이 표시한다. 다시 보낸 취소는 적힌다', async () => {
+  for (const [fault, texts] of [['read', [CANCEL_FAILED_TEXT.unwritten]], ['write', [CANCEL_FAILED_TEXT.unwritten]], ['unsent', [CANCEL_FAILED_TEXT.unsure]], ['lost', []]] as const) {
+    const h = await setup();
+    const id = await h.ask();
+    const message = h.say('취소');
+    assert.equal((await brokenFront(h, breaking(h.db, fault)).receive(message)).outcome, 'cancel', fault);
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, message.id), texts.length ? ['👀', '', texts] : CANCELLED, fault);
+    // 같은 말이 다시 와도 화면은 그대로다.
+    await h.front.receive(message);
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, message.id), texts.length ? ['👀', '', texts] : CANCELLED, fault);
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), texts, fault);
+    h.f.advance(1);
+    const next = await h.ask();
+    const again = await h.cancel();
+    await h.settleAll();
+    assert.deepEqual(await h.screen(next, again), CANCELLED, fault);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('취소를 적지 못했다는 글은 429 세 번이면 닫히고, 그동안 만든 같은 채널의 조회 답과 보통 글은 만든 차례로 뒤따른다', async () => {
+  const h = await setup();
+  await h.ask();
+  const message = h.say('취소');
+  await brokenFront(h, breaking(h.db, 'write')).receive(message);
+  h.f.advance(1);
+  const asked = h.say('지금 뭐 하고 있어?');
+  assert.equal((await h.front.receive(asked)).outcome, 'lookup');
+  h.f.advance(1);
+  await h.f.store.enqueue({ key: 'fixture-later', actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: '뒤의 글', classification: 'safe_summary', replyTo: '6971' } });
+  h.api.before = call => { if (call === post(CANCEL_FAILED_TEXT.unwritten, message.id)) throw new RateLimited(20_000, false, 'fixture'); };
+  for (let i = 0; i < 10; i++) { await h.publish(); h.f.advance(20_000); }
+  assert.deepEqual(h.api.take().map(call => call.split(' -> ')[1]), [message.id, message.id, message.id, asked.id, '6971']);
+  assert.deepEqual((await h.db.query('SELECT state FROM outbox WHERE idempotency_key = $1', [`front:${message.id}`])).rows, [{ state: 'blocked' }]);
+});
+
+test('글로만 답한 취소가 같은 ID로 다시 와도 그 뒤에 받은 부탁을 거두지 않는다. 새로 보낸 취소는 적는다', async () => {
+  const cases: [string, string, (h: Awaited<ReturnType<typeof setup>>, message: EventInput) => Promise<unknown>][] = [
+    ['적지 못함', CANCEL_FAILED_TEXT.unwritten, async (h, message) => { await h.ask(); await brokenFront(h, breaking(h.db, 'write')).receive(message); }],
+    ['거둘 부탁이 없음', FRONT_TEXT.nothingToCancel, (h, message) => h.front.receive(message)],
+    ['이미 거둠', FRONT_TEXT.alreadyCancelled, async (h, message) => { await h.ask(); await h.cancel(); await h.front.receive(message); }],
+  ];
+  // 본문은 7일 뒤 비워진다. 그 뒤에 다시 와도 같다.
+  for (const [name, text, tell] of cases) for (const purged of [false, true]) {
+    const label = `${name}, 본문 비움 ${purged}`;
+    const h = await setup();
+    const message = h.say('취소');
+    await tell(h, message);
+    await h.settleAll();
+    if (purged) {
+      h.f.advance(8 * 24 * 3_600_000);
+      assert.equal(await purgeExpiredOutboxContent(h.db, h.f.now()), 1, label);
+    }
+    h.f.advance(1);
+    const next = await h.ask();
+    const cancels = async () => (await h.db.query('SELECT message_id FROM front_input_cancels WHERE input_job_id = $1', [(await inputByMessage(h.db, next))!.jobId])).rows;
+    await h.reply(next, '첫 답이에요.');
+    await h.front.receive(message);
+    await h.settleAll();
+    assert.deepEqual(await cancels(), [], label);
+    await h.reply(next, '둘째 답이에요.');
+    assert.deepEqual(h.api.posted.map(row => row.content.split('\n')[0]), [text, '첫 답이에요.', '둘째 답이에요.'], label);
+    const again = await h.cancel();
+    assert.deepEqual(await cancels(), [{ message_id: again }], label);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('취소를 적지 못한 사이 같은 대화에 접수된 자동 진단은 거두지 않는다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  const message = h.say('취소');
+  await brokenFront(h, breaking(h.db, 'write', async () => {
+    h.f.advance(1);
+    await insertInput(h.db, { messageId: '6970', scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, source: 'alert' }, h.f.now());
+  })).receive(message);
+  await h.settleAll();
+  assert.ok(await inputByMessage(h.db, '6970'));
+  assert.deepEqual((await h.db.query('SELECT input_job_id FROM front_input_cancels')).rows, []);
+  assert.deepEqual(await h.screen(id, message.id), ['👀', '', [CANCEL_FAILED_TEXT.unwritten]]);
+});
+
+test('COMMIT의 응답을 잃은 취소가 링크가 두 번 훑은 뒤에야 보여도 감독에 한 번 실린다', async () => {
+  for (const visible of ['글을 정하기 전', '글이 나간 뒤']) {
+    const h = await setup();
+    const id = await h.ask();
+    const sent: string[] = [];
+    const follower = new InputFollower({ db: h.db, store: h.f.store, log: () => {}, now: h.f.now, resendMinMs: 0, resendMaxMs: 0 }, { closed: () => false, agreed: () => true,
+      request: async (action, body) => { sent.push(`${action} ${String(body.input_job_id)}`); return { status: { state: 'confirmed', result: { outcome: 'cancelled' } } }; } });
+    h.woken.wake = () => { follower.kick(); };
+    const scan = async () => { follower.kick(); await follower.settled(); };
+    let land!: () => Promise<unknown>;
+    const message = h.say('취소');
+    await brokenFront(h, breaking(h.db, 'unsent', async commit => {
+      await scan();
+      await scan();
+      land = commit;
+      if (visible === '글을 정하기 전') await land();
+    }), again => { follower.kick(again); }).receive(message);
+    if (visible === '글이 나간 뒤') { await h.settleAll(); await land(); }
+    // ✅ 요청이 닿았을 때 이미 실린 수. Discord가 느려도 취소는 기다리지 않는다.
+    const before: number[] = [];
+    h.api.before = async call => { if (call.startsWith('PUT ✅')) { await follower.settled(); before.push(sent.length); } };
+    // 링크의 박자만으로는 이 취소를 찾지 못한다.
+    for (let i = 0; i < 3; i++) { follower.poll(); await follower.settled(); }
+    assert.deepEqual(sent, [], visible);
+    await h.settleAll();
+    for (let i = 0; i < 3; i++) { follower.poll(); await follower.settled(); }
+    assert.deepEqual([sent, before], [[`input_cancel ${(await inputByMessage(h.db, id))!.jobId}`], [1]], visible);
+    assert.deepEqual(await h.screen(id, message.id), ['🚫', '✅', visible === '글이 나간 뒤' ? [CANCEL_FAILED_TEXT.unsure] : []], visible);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('글을 넣을 때까지도 DB가 안 되면 실패를 그대로 알리고 아무것도 남기지 않는다. 돌아온 뒤 다시 보낸 취소는 적힌다', async () => {
+  const h = await setup();
+  const id = await h.ask();
+  const cut = async () => { throw new Error('Connection terminated unexpectedly'); };
+  const down: Database = { query: cut, transaction: cut };
+  const front = new FrontIntake(new Store(down, h.f.now), h.f.gate, h.f.reader, undefined, () => {},
+    new FrontOliveDesk(down, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} }));
+  const message = h.say('취소');
+  await assert.rejects(front.receive(message), /Connection terminated unexpectedly/);
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, message.id), ['👀', '', []]);
+  const again = await h.cancel();
+  await h.settleAll();
+  assert.deepEqual(await h.screen(id, again), CANCELLED);
 });
 
 test('채널 한정 429가 두 취소에 번갈아 이어져도 다른 말의 접수와 취소를 밀어내지 않는다', async () => {
@@ -1487,7 +1760,7 @@ test('답과 취소가 겹치면 먼저 확정된 쪽대로 알린다', async ()
   let late = '';
   h.api.before = async call => { if (call === `PUT ✅ ${second}`) late = await h.cancel(); };
   await h.settleAll();
-  assert.deepEqual(await h.screen(second, late), ['✅', '', [FRONT_TEXT.cancelled]]);
+  assert.deepEqual(await h.screen(second, late), ['✅', '', [FRONT_TEXT.cancelledAfterAnswer]]);
 });
 
 test('권한이 거둬진 사람의 취소에는 반응도 글도 없고, 경보가 맡긴 진단의 취소에는 취소 말의 ✅만 단다', async () => {

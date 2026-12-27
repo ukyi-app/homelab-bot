@@ -19,8 +19,15 @@ import type { Store } from './store.js';
 export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answered: '✅', withdrawn: '🚫' });
 // 👀를 달지 못할 때 대신 내는 접수 글.
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
-// 취소 말에 ✅를 달지 못할 때와 답이 이미 나간 부탁을 취소할 때 내는 글.
-export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
+// 취소 말에 ✅를 달지 못할 때 대신 내는 글. 두 글이 기록에 대해서만 말하는 까닭은 front-intake.ts의 alreadyCancelled 옆에 있다.
+export const CANCELLED_TEXT = '제 기록의 마지막 부탁에 취소를 적었어요.';
+// 답이 이미 나간 부탁을 취소할 때 내는 글. 실패 안내만 나간 부탁에도 내므로 답했다고 하지 않는다. 맡긴 일이 남았는지 현관은 모르므로, 남았을 때와 끝났을 때에 모두 맞는 말만 한다.
+export const CANCELLED_AFTER_ANSWER_TEXT = '제 기록으로는 마지막 부탁에 답이나 안내를 이미 보냈어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
+// 취소를 적다가 실패했을 때 말 입구가 내는 글(front-intake.ts). unsure는 COMMIT의 결과를 모르고 취소 행도 보이지 않는다는 뜻이다.
+export const CANCEL_FAILED_TEXT = Object.freeze({
+  unwritten: '취소를 적지 못했어요. 잠시 뒤 다시 보내 주세요.',
+  unsure: '취소가 됐는지 확인하지 못했어요. 잠시 뒤 다시 보내 주세요.',
+});
 
 // 행은 controls에 둔다. 함정: 머리를 `reaction:`으로 시작하면 옛 대화 경로의 동기화(reactions.ts)가 자기 행으로 읽는다.
 const KEY = 'front-reaction:';
@@ -91,6 +98,10 @@ export async function takeBackAck(tx: Pick<Database, 'query'>, message: { id: st
   if (!taken) return;
   const mark = receivedMark(message, now);
   await tx.query("INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = controls.value - 'told'", [mark.key, JSON.stringify(mark.value)]);
+}
+// 이 말에 답한 글이 이미 발송함에 있는가. 본문은 기한이 지나면 비워지므로(raw-text-retention.ts) 행이 있는지만 본다.
+export async function noticeEnqueued(db: Pick<Database, 'query'>, message: string): Promise<boolean> {
+  return (await db.query('SELECT 1 FROM outbox WHERE idempotency_key = $1', [ACK_KEY + message])).rows.length > 0;
 }
 // 보통 답이 아닌 답 글을 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다.
 export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind): Promise<void> {
@@ -213,6 +224,8 @@ export interface FrontReactionPorts {
   store: Pick<Store, 'enqueue' | 'discordPauseUntil' | 'recordRateLimit'>;
   // 첫 READY 뒤에만 있다. 함정: 답 발송·수신과 전송(discordHttpApi)을 나눠 써야 한다. 함께 쓰면 반응이 받은 401 하나로 답 발송과 수신까지 멈춘다.
   discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
+  // 링크가 입력·취소 표를 다시 읽게 한다. 기다리지 않는다.
+  kickInputs: () => void;
   now: () => number;
   log: Log;
 }
@@ -332,6 +345,8 @@ export class FrontReactions {
   async #cancelled(rest: Rest, key: string, row: CancelRow): Promise<boolean> {
     const lease = await this.#claim(key, row, row.step === 'ack' ? { maybe: true } : {});
     if (lease === null) return false;
+    // 접수대가 COMMIT의 응답을 잃었으면 링크는 이 취소가 있는 줄 모른다. 행이 보이면 함께 적힌 취소도 보이므로 첫 걸음에서 알린다.
+    if (row.step === 'ack' || row.step === 'text') this.ports.kickInputs();
     const held: Held<CancelRow> = { key, message: key.slice(CANCEL_KEY.length), row, lease };
     try {
       if (row.step === 'retract') {
@@ -355,13 +370,13 @@ export class FrontReactions {
     this.#count('add_cancelled', 'ok');
     await this.#write(held, { step: 'target', attempt: 0, next: 0 });
   }
-  // 취소 글을 낸다. 행의 끝과 글을 한 트랜잭션에 적고 키가 접수대의 글과 같아 다시 떠도 한 번만 나간다. reason은 ✅를 대신할 때의 까닭이다.
+  // 취소 글을 낸다. 행의 끝과 글을 한 트랜잭션에 적고 키가 접수대의 글과 같아 다시 떠도 한 번만 나간다. reason은 ✅를 대신할 때의 까닭이고, null이면 답이 이미 나간 부탁이다.
   async #tellCancelled(held: Held<CancelRow>, reason: FallbackReason | null, maybe: boolean): Promise<void> {
     const told = await this.ports.db.transaction(async tx => {
       const input = await inputById(tx, held.row.input);
       if (!input) throw new Error('front_input_jobs_malformed');
       if (!await (maybe ? this.#write(held, { step: 'retract', attempt: 0, next: 0 }, tx) : this.#drop(held, tx))) return false;
-      await this.#enqueue(tx, held.message, input, CANCELLED_TEXT);
+      await this.#enqueue(tx, held.message, input, reason ? CANCELLED_TEXT : CANCELLED_AFTER_ANSWER_TEXT);
       return true;
     });
     if (told && reason) this.#fellBack(reason);

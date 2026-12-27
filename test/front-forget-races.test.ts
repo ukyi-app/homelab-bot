@@ -193,8 +193,8 @@ async function whileCancelling<T>(end: End, start: () => Promise<T>, outlast = f
     return written;
   }, deadline) }, null, f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} });
   const cancelled = desk.cancel({ messageId: nextId(), channelId: thread.channel, actorId: f.policy.owner });
-  if (end === 'COMMIT') assert.equal(await cancelled, 'marked');
-  else await assert.rejects(cancelled, error => error === undone);
+  // 접수대는 되돌린 취소를 던지지 않고 결과로 알린다.
+  assert.equal(await cancelled, end === 'COMMIT' ? 'marked' : 'unsure');
   return { order, result: await work };
 }
 // 거둠을 보고 내보내는 세 자리. go는 한 번 내보내 보고 그 뒤의 모습을 준다. held는 취소를 기다리다 시한에 걸린 뒤의 모습이다.

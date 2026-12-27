@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
-import { waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
+import { cancelByMessage, waitingInputs } from './front-input-jobs.js';
+import { ACCEPTED_TEXT, CANCEL_FAILED_TEXT, CANCELLED_AFTER_ANSWER_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -28,9 +28,13 @@ export const FRONT_TEXT = Object.freeze({
   // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다. 보통은 👀로 알리고 이 글은 대신할 때만 나간다.
   accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
-  cancelled: CANCELLED_TEXT,
-  nothingToCancel: '취소할 부탁이 없어요.',
+  cancelledAfterAnswer: CANCELLED_AFTER_ANSWER_TEXT,
+  // 새 부탁의 저장이 늦게 확정되면 취소는 그보다 앞의 부탁을 본다. 그래서 두 글은 기록에 대해서만 말한다.
+  alreadyCancelled: '제 기록으로는 마지막 부탁이 이미 취소됐어요.',
+  nothingToCancel: '제 기록으로는 취소할 부탁이 없어요.',
 });
+// 글로 답하는 취소의 결과마다의 글. recorded에 "취소할 것이 없다"고 하지 않는다: 답이 나갔어도 맡긴 일이 남아 있을 수 있고, 그 일이 끝났는지 현관은 모른다.
+const CANCEL_TEXT = { none: FRONT_TEXT.nothingToCancel, already: FRONT_TEXT.alreadyCancelled, recorded: FRONT_TEXT.cancelledAfterAnswer } as const;
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 
 // 진행 중인 그 대화의 부탁을 거두는 말(discord.md §2: "취소"·"멈춰"·"아니"). 인용 밖 요청 글 전체가 이 낱말일 때만 맞는다:
@@ -159,9 +163,19 @@ export class FrontIntake {
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
     const cancel = !action && this.olive && cancelRequest(request)
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
+    if (cancel === 'unwritten' || cancel === 'unsure') {
+      // 취소가 없는 것을 글과 같은 트랜잭션에서 본다. COMMIT의 응답만 잃은 취소는 반응 루프가 표시로 알리므로 글까지 넣으면 둘 다 보인다.
+      await this.store.db.transaction(async tx => {
+        const written = await cancelByMessage(tx, input.id);
+        if (written === null) throw new Error('front_input_cancels_malformed');
+        if (!written) await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
+          payload: { kind: 'message', channel: input.scope.channel, content: CANCEL_FAILED_TEXT[cancel], classification: 'safe_summary', replyTo: input.id } }, tx);
+      });
+      return { outcome: 'cancel', result: cancel, request, quoted };
+    }
     if (cancel) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
+        payload: { kind: 'message', channel: input.scope.channel, content: CANCEL_TEXT[cancel],
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }

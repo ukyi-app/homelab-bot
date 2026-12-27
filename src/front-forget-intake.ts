@@ -18,7 +18,6 @@ export const FORGET_TEXT = Object.freeze({
   ours: `답장하신 글은 제가 쓴 글이라 아무것도 바꾸지 않았어요. 제 답이나 경보 글이 아니라, 직접 쓰신 말을 골라 주세요. ${HOW}`,
   none: `답장하신 글은 이 대화에서 제가 받은 말이 아니라서 잊을 것을 찾지 못했어요. 바꾼 것은 없어요. ${HOW}`,
   already: '이미 잊은 말이에요. 앞으로도 쓰지 않아요.',
-  expired: '보관 기한이 지난 말이에요. 원문은 기한이 되면 저절로 지워져서 새로 잊을 것이 없어요.',
   failed: '지금은 적지 못했어요. 아직 잊은 것이 아니에요. 잠시 뒤 다시 말해 주세요.',
 } satisfies Record<Exclude<ForgetTarget['kind'], 'input'> | ForgetWritten['kind'] | 'done' | 'unpicked' | 'failed', string>);
 // 사본이 든 뒤의 말도 통째로 지워지고 되돌릴 수 없으므로 수를 말한다.

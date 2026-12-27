@@ -7,7 +7,7 @@ import type { ContextPiece, ContextSource } from './front-context.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
 import type { InputJob, InputSource } from './front-input-jobs.js';
 import { FrontRawBytesError, frontRawRequest } from './front-raw-bytes.js';
-import { markCancelled, receivedMark } from './front-reactions.js';
+import { markCancelled, noticeEnqueued, receivedMark } from './front-reactions.js';
 import { FRONT_RAW_PURGE_EVERY_MS, FrontRawError, FrontRawStore } from './front-raw-store.js';
 import type { FrontRawSettings } from './front-raw-config.js';
 import type { FrontRawPurge, FrontRawStored } from './front-raw-store.js';
@@ -15,6 +15,7 @@ import type { FrontRawBytesVersion } from './front-raw-bytes.js';
 import type { Scope } from './contracts.js';
 import { useConnectionTimeouts } from './database.js';
 import type { Database } from './database.js';
+import { errorInfo } from './log.js';
 import type { Log } from './log.js';
 
 // 보관소에서 접수대가 쓰는 면. 시험이 장애를 주입할 때만 바꾼다.
@@ -42,8 +43,10 @@ const INPUT_FAULTS: ReadonlySet<string> = new Set(['too_large', 'empty', 'expire
 export type SubmitResult = 'accepted' | 'unavailable';
 // 새 부탁을 지금 받을 수 있는가. disconnected: 링크가 인사를 마치고 정책까지 맞은 연결이 없다. unprepared: 원문 보관소가 없거나 준비되지 않았다.
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
-// marked: 적었고 글을 내지 않는다. 알리는 것은 반응 루프의 일이다(front-reactions.ts). recorded: 적었지만 답이 이미 나가 글로 알린다.
-export type CancelResult = 'marked' | 'recorded' | 'already' | 'none';
+// marked: 글을 더 내지 않는다. 적은 취소를 알리는 것은 반응 루프의 일이고(front-reactions.ts), 이미 글로 답한 말이면 할 일이 없다. recorded: 적었지만 답이 이미 나가 글로 알린다.
+// already: 마지막 부탁의 취소가 이미 있어 적지 않았다. none: 거둘 부탁이 없다.
+// unwritten: 적지 못했다. unsure: COMMIT을 보냈지만 결과를 모른다. 글을 낼지는 부른 쪽이 취소 행을 보고 정한다.
+export type CancelResult = 'marked' | 'recorded' | 'already' | 'none' | 'unwritten' | 'unsure';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
 
 type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
@@ -195,11 +198,26 @@ export class FrontOliveDesk {
 
   // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다
   // (행은 지속 기록되고 링크가 인사를 마치면 싣는다). 가리키는 입력의 규칙은 cancelTarget(front-input-jobs.ts).
+  // 실패해도 다시 적지 않는다: 부를 때마다 마지막 입력을 새로 골라, 그사이 접수된 자동 진단을 거둘 수 있다.
+  // COMMIT의 응답만 잃은 취소는 반응 루프가 함께 적힌 행을 볼 때 링크를 깨워 싣는다(front-reactions.ts).
   async cancel(message: DeskMessage): Promise<CancelResult> {
+    const sent = { commit: false };
+    try { return await this.#cancel(message, sent); }
+    catch (error) {
+      const result = sent.commit ? 'unsure' : 'unwritten';
+      this.log('front_cancel_failed', { result, ...errorInfo(error) });
+      return result;
+    }
+  }
+
+  async #cancel(message: DeskMessage, sent: { commit: boolean }): Promise<CancelResult> {
     const existing = await cancelByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_cancels_malformed');
     // 같은 말이 다시 왔다. 그 말을 적은 처리가 알릴 것을 이미 정했으므로 글을 더하지 않는다.
     if (existing) return 'marked';
+    // 취소 행 없이 글로만 답한 말(적지 못함, 거둘 부탁이 없음, 이미 거둠)이 다시 온 것도 같다. 적으면 마지막 부탁을 새로 골라, 그 글 뒤에 받은 부탁을 거둔다.
+    // 글의 커밋과 겹쳐 온 말은 여기서 가려지지 않는다.
+    if (await noticeEnqueued(this.db, message.messageId)) return 'marked';
     const { result, inserted } = await this.db.transaction(async (tx): Promise<{ result: CancelResult; inserted?: true }> => {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);
@@ -211,7 +229,9 @@ export class FrontOliveDesk {
       const now = this.now();
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
       if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : 'already' };
-      return { result: await markCancelled(tx, { id: message.messageId, channel: message.channelId }, target.input, now) ? 'marked' : 'recorded', inserted: true };
+      const marked = await markCancelled(tx, { id: message.messageId, channel: message.channelId }, target.input, now);
+      sent.commit = true;
+      return { result: marked ? 'marked' : 'recorded', inserted: true };
     });
     if (inserted) {
       this.#counts.cancels++;

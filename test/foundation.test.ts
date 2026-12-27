@@ -417,6 +417,57 @@ test('OPS-02 지표 질의 하나가 실패하면 503으로 끝나고, 같은 �
     servers.app.close(); servers.app.closeAllConnections(); await once(servers.app, 'close');
   }
 });
+test('OPS-02 지표 수집 실패는 시작과 회복만 로그에 남고, 오류의 글은 싣지 않는다', async () => {
+  const health = new Health(f.store, async () => {});
+  const outcomes = [false, false, true, false];
+  health.watchOliveLink(async () => {
+    if (outcomes.shift()) return '';
+    // 짧은 소문자 글은 우리 오류 코드와 꼴이 같다. DB가 보낸 글이면 이것도 싣지 않아야 한다.
+    throw Object.assign(new Error(outcomes.length ? 'canceling statement: SELECT MARKER-query' : 'marker_value'), { code: '57014', detail: 'MARKER-value' });
+  });
+  const logs: [string, Record<string, unknown> | undefined][] = [];
+  const servers = receivers(health, new AlertIngress(f.store, f.gate), {}, (name, detail) => { logs.push([name, detail]); });
+  servers.app.listen(0, '127.0.0.1'); await once(servers.app, 'listening');
+  try {
+    const endpoint = `http://127.0.0.1:${(servers.app.address() as AddressInfo).port}/metrics`;
+    const statuses: number[] = [];
+    while (outcomes.length) {
+      const response = await fetch(endpoint, { signal: AbortSignal.timeout(5000) });
+      await response.text(); statuses.push(response.status);
+    }
+    assert.deepEqual(statuses, [503, 503, 200, 503]);
+    assert.deepEqual(logs, [
+      ['metrics_failed', { error: 'Error', code: '57014' }],
+      ['metrics_recovered', { failures: 2 }],
+      ['metrics_failed', { error: 'Error', code: '57014' }],
+    ]);
+    assert.doesNotMatch(JSON.stringify(logs), /MARKER/i);
+  } finally { servers.app.close(); servers.app.closeAllConnections(); await once(servers.app, 'close'); }
+});
+test('OPS-02 로그가 던져도 지표 요청은 503과 200으로 끝나고 잡히지 않은 거절이 없다', async () => {
+  const health = new Health(f.store, async () => {});
+  const outcomes = [false, true, true];
+  health.watchOliveLink(async () => { if (outcomes.shift()) return ''; throw new Error('statement timeout'); });
+  const events: string[] = [];
+  const servers = receivers(health, new AlertIngress(f.store, f.gate), {}, name => { events.push(name); throw new Error('log_failed'); });
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => { rejections.push(reason); };
+  process.on('unhandledRejection', onRejection);
+  servers.app.listen(0, '127.0.0.1'); await once(servers.app, 'listening');
+  try {
+    const endpoint = `http://127.0.0.1:${(servers.app.address() as AddressInfo).port}/metrics`;
+    const statuses: (number | string)[] = [];
+    while (outcomes.length) statuses.push(await fetch(endpoint, { signal: AbortSignal.timeout(5000) })
+      .then(async response => { await response.text(); return response.status; }, (error: Error) => error.name));
+    assert.deepEqual(statuses, [503, 200, 200]);
+    // 회복은 한 번만 센다. 던진 로그 때문에 수가 남으면 다음 성공이 또 회복으로 적힌다.
+    assert.deepEqual(events, ['metrics_failed', 'metrics_recovered']);
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off('unhandledRejection', onRejection);
+    servers.app.close(); servers.app.closeAllConnections(); await once(servers.app, 'close');
+  }
+});
 test('R07 동일 경보 폭주는 사건 하나·모델 0회', async () => {
   const alerts = new AlertIngress(f.store, f.gate);
   const input = { groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'fixture-fingerprint', labels: { service: service.id, severity: 'critical' } }] };

@@ -9,13 +9,14 @@ import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { Denied, SYSTEM_INSTRUCTIONS, WorkerRejected } from '../src/contracts.js';
 import type { Job } from '../src/contracts.js';
+import { changeReviewRoutes } from '../src/change-review.js';
 import { HttpReviewWorker, reviewWorkerServer } from '../src/review-http.js';
 import { REVIEW_INSTRUCTIONS, ReviewTaskSchema, ReviewWorker } from '../src/review-input.js';
 import type { ArchiveFetcher, ReviewTask } from '../src/review-input.js';
 import { RUN_PREFIX } from '../src/run-control.js';
 import { ExecutionSlot, SerialWorker, WorkerSigner, WorkerVerifier, archiveContract } from '../src/worker.js';
 import type { CancelRequest, WorkerRequest, WorkerResult } from '../src/worker.js';
-import { HttpWorker } from '../src/worker-http.js';
+import { HttpWorker, workerServer } from '../src/worker-http.js';
 import { startWorker, workerConfig } from '../src/worker-main.js';
 import { SpawnLauncher } from './spawn-launcher.js';
 
@@ -707,3 +708,31 @@ test('T17 단독 조립 호환: 실행 제어 없는 ReviewWorker·SerialWorker�
     assert.equal((await anonymous(url, '/v1/execute')).status, 404);
   } finally { server.close(); }
 });
+
+for (const [name, path, input, serve] of [
+  ['대화', '/v1/execute', () => chatRequest(job()), (reply: () => Promise<never>) => workerServer({ execute: reply, cancel: reply })],
+  ['PR 리뷰', '/v1/review', () => reviewTask(job()), (reply: () => Promise<never>) => reviewWorkerServer({ review: reply, cancel: reply })],
+  ['변경 자체 리뷰', '/v1/change-review/cancel', () => cancelBody(job()), (reply: () => Promise<never>) =>
+    workerServer({ execute: reply, cancel: reply }, undefined, undefined, changeReviewRoutes({ review: reply, cancel: reply, lookup: reply, ack: reply }))],
+] as const) {
+  test(`${name} 서버: 결과를 JSON으로 만들지 못하면 500 unknown으로 답하고, 같은 서버가 다음 요청에 답한다`, async () => {
+    const replies: unknown[] = [{ stopped: 1n }, { stopped: true }];
+    const server = serve(async () => replies.shift() as never);
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => { rejections.push(reason); };
+    process.on('unhandledRejection', onRejection);
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    try {
+      // 응답을 끝내지 못한 서버는 요청을 붙잡는다. 시간 제한을 두어 상태 단언에서 실패하게 한다.
+      const post = () => fetch(`${urlOf({ server })}${path}`, { method: 'POST', body: JSON.stringify(input()), signal: AbortSignal.timeout(5000),
+        headers: { 'content-type': 'application/json', authorization: 'Capability fixture' } })
+        .then(async response => ({ status: response.status as number | string, body: await response.json() as unknown }), (error: Error) => ({ status: error.name, body: null }));
+      assert.deepEqual(await post(), { status: 500, body: { status: 'unknown', stopped: false } });
+      assert.deepEqual(await post(), { status: 200, body: { stopped: true } });
+      assert.deepEqual(rejections, []);
+    } finally {
+      process.off('unhandledRejection', onRejection);
+      server.close(); server.closeAllConnections(); await once(server, 'close');
+    }
+  });
+}
