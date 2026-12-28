@@ -21,7 +21,8 @@ export const WORDS_TICK_MS = 60_000;
 
 // blank는 표식 줄만 보이는 글이고, unsure는 답인지 시작 글인지 모르는 글이다. 이 둘은 여기서만 쓰고 반응은 replyKind만 본다.
 export type WordKind = ReplyKind | 'blank' | 'unsure';
-const BLANK = /^[\s\p{Default_Ignorable_Code_Point}]*$/u;
+// U+0085와 U+2800(점자 빈칸)은 빈 자리로 보이지만 \s에도 앞의 속성에도 들지 않는다.
+const BLANK = /^[\s\p{Default_Ignorable_Code_Point}\u0085\u2800]*$/u;
 // 시작이나 진행, 앞으로 할 일을 말하는 낱말. 짧은 진짜 답에도 들 수 있지만 그때는 unknown이 될 뿐이다.
 const PROGRESS = /시작|착수|조사|진단|점검|분석|맡(?:겼|았)|잠시|잠깐|기다려|기다리|끝나면|끝나는 대로|길면|곧\s|(?:확인해|알아|살펴)\s*볼|게요|(?:하|보|드리)겠|는\s*중|(?:확인|검토|수집|처리|준비)\s*(?:중|하고 있)|(?:보|찾|모으|읽)고 있/;
 // 서비스가 다시 떴다는 결과는 시작 알림이 아니다.

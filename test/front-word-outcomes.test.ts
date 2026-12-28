@@ -178,6 +178,7 @@ test('지표의 갈래: 공백뿐인 글과 시작 글일 수 있는 짧은 글�
     ['재시작한 뒤 배포를 시작했어요.', 'unsure', 'answer'],
     [' \n ', 'blank', 'answer'],
     ['\u200b\n\u3164', 'blank', 'answer'],
+    ['\u0085\u2800', 'blank', 'answer'],
     [long, 'answer', 'answer'],
     ['지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.', 'failed', 'failed'],
     ['네, 지금은 모두 정상이에요.', 'answer', 'answer'],
