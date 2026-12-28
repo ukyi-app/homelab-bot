@@ -28,7 +28,7 @@ import { PolicyGate } from '../src/policy.js';
 import type { Policy } from '../src/policy.js';
 import { reviewMarker } from '../src/review.js';
 import type { ReviewPolicy } from '../src/review.js';
-import { commitStop, prepareStop } from '../src/stop-ledger.js';
+import { STOP_LOCK_WAIT_MS, commitStop, prepareStop } from '../src/stop-ledger.js';
 import { STOP_GATED_KEY, Store } from '../src/store.js';
 import { FAKE_APP_KEY, REPO } from './change-github-fake.js';
 import { nextMessageId, sha256 } from './front-publication-harness.js';
@@ -872,4 +872,19 @@ test('실제 PostgreSQL: 두 봇이 함께 골라도 리뷰는 하나이고, 허
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
     await admin.end();
   }
+});
+
+test('쓰기 직전의 허가가 정지 원장을 쥐는 시한은 정지 명령이 기다리는 시간보다 짧다', async () => {
+  const local = await localDatabase();
+  opened.push(local);
+  const holds: number[] = [];
+  const database: Database = { query: local.db.query, transaction: (fn, deadline) => local.db.transaction(tx => fn({ transaction: tx.transaction, query: (sql, params) => {
+    if (/^LOCK TABLE front_stop_ledger/.test(sql)) holds.push(deadline ? deadline.expiresAt - performance.now() : Infinity);
+    return tx.query(sql, params);
+  } }), deadline) };
+  const s = await setup({ database });
+  await s.ask();
+  await s.step();
+  assert.ok(holds.length > 0);
+  assert.ok(Math.max(...holds) < STOP_LOCK_WAIT_MS, String(holds));
 });

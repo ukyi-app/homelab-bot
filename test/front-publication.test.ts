@@ -14,7 +14,7 @@ import { FrontPublisher, PUBLICATION_REFUSALS, PUBLICATION_TEXT, PULL_SETTLE_MS,
 import type { PublicationRefusal } from '../src/front-publication.js';
 import { FrontReplies, PUBLICATION_WINDOW_MS } from '../src/front-replies.js';
 import { CANDIDATE_CHUNK_MAX_BYTES } from '../src/olive-control-limits.js';
-import { commitStop, prepareStop } from '../src/stop-ledger.js';
+import { STOP_LOCK_WAIT_MS, commitStop, prepareStop } from '../src/stop-ledger.js';
 import { FakeGitHub, FAKE_APP_KEY, REPO } from './change-github-fake.js';
 import type { FaultMode } from './change-github-fake.js';
 import { localDatabase } from './helpers.js';
@@ -767,4 +767,19 @@ test('실제 PostgreSQL: PR 요청의 허가가 입력을 잠근 동안 온 취�
     await dropDatabase(admin, name);
     await admin.end();
   }
+});
+
+test('쓰기 직전의 허가가 정지 원장을 쥐는 시한은 정지 명령이 기다리는 시간보다 짧다', async () => {
+  const local = await localDatabase();
+  opened.push(local);
+  const holds: number[] = [];
+  const database: Database = { query: local.db.query, transaction: (fn, deadline) => local.db.transaction(tx => fn({ transaction: tx.transaction, query: (sql, params) => {
+    if (/^LOCK TABLE front_stop_ledger/.test(sql)) holds.push(deadline ? deadline.expiresAt - performance.now() : Infinity);
+    return tx.query(sql, params);
+  } }), deadline) };
+  const s = await setup({ database });
+  await s.ask(bundleOf(s.base, CHANGES));
+  await s.step();
+  assert.ok(holds.length > 0);
+  assert.ok(Math.max(...holds) < STOP_LOCK_WAIT_MS, String(holds));
 });
