@@ -194,19 +194,29 @@ test('가짜 비밀: 조회 결과 행에 심은 토큰 꼴·내부 UUID·내부
   assert.ok(bytes.includes('상태: degraded'));
 });
 
-test('가짜 비밀: 요약에 실린 값(표시명)이 비밀 꼴·내부 표식이면 공통 공개 검사가 발송 직전에 막는다', async () => {
+const labelled = (label: string) => TEMPLATES.map(t => t.id === 'homelab-bot-deployment' ? { ...t, label } : t);
+test('가짜 비밀: 요약에 실린 값(표시명)이 비밀 꼴·내부 표식이면 그 답 대신 고정 글이 나간다', async () => {
   (f.policy as { review?: unknown }).review = { internalMarkers: [MARKER] };
   for (const label of [TOKEN, MARKER, `배포 ${MARKER}`]) {
     await database.pg.exec('TRUNCATE outbox,audit RESTART IDENTITY CASCADE');
     f.rest.wires.length = 0;
-    const tainted = TEMPLATES.map(t => t.id === 'homelab-bot-deployment' ? { ...t, label } : t);
-    const intake = new FrontIntake(f.store, f.gate, reader(tainted));
+    const intake = new FrontIntake(f.store, f.gate, reader(labelled(label)), undefined, () => {});
     assert.equal((await intake.receive(say('올리브 배포 상태'))).outcome, 'lookup');
     assert.equal(await f.publisher.deliver(), true);
-    assert.equal(f.rest.wires.length, 0, label);
-    assert.deepEqual((await outbox()).map(row => row.state), ['blocked'], label);
-    assert.equal(Number((await database.db.query<{ count: string }>("SELECT count(*) FROM audit WHERE kind='delivery_public_check_blocked'")).rows[0]!.count), 1, label);
+    assert.equal(f.rest.wires.length, 1, label);
+    assert.ok(!f.rest.wires[0]!.bytes.includes(label), label);
+    assert.deepEqual((await outbox()).map(row => [row.state, row.payload.content]), [['sent', FRONT_TEXT.withheld]], label);
   }
+});
+
+test('가짜 비밀: 답을 넣은 뒤에 정책에 더해진 표식은 공통 공개 검사가 발송 직전에 막는다', async () => {
+  const intake = new FrontIntake(f.store, f.gate, reader(labelled(`배포 ${MARKER}`)));
+  await intake.receive(say('올리브 배포 상태'));
+  (f.policy as { review?: unknown }).review = { internalMarkers: [MARKER] };
+  assert.equal(await f.publisher.deliver(), true);
+  assert.equal(f.rest.wires.length, 0);
+  assert.deepEqual((await outbox()).map(row => row.state), ['blocked']);
+  assert.equal(Number((await database.db.query<{ count: string }>("SELECT count(*) FROM audit WHERE kind='delivery_public_check_blocked'")).rows[0]!.count), 1);
 });
 
 test('같은 메시지가 다시 와도(Gateway 재전송) 답은 하나다', async () => {
