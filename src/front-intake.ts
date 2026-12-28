@@ -16,6 +16,7 @@ import { REREAD_TEXT, rereadNotice, rereadRequest } from './front-reread.js';
 import { discordScan } from './public-check.js';
 import type { FrontApprovals } from './front-approval.js';
 import type { ForgetHeard, FrontForgetIntake } from './front-forget-intake.js';
+import type { FrontRemember, RememberHeard } from './front-remember.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -45,6 +46,11 @@ export const cancelRequest = (request: string): boolean => CANCEL.test(request.t
 // 답장으로 고른 말을 잊어 달라는 말. 취소와 같이 인용 밖 요청 글 전체가 이 꼴일 때만 맞는다: 지우면 되돌릴 수 없어, 문장 속의 "잊어"는 보통 말이다.
 const FORGET = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:좀\s*)?잊어(?:\s*(?:줘(?:요)?|주세요|버려(?:요)?))?[\s.!~]*$/u;
 export const forgetRequest = (request: string): boolean => FORGET.test(request.trim());
+
+// 지식 저장소에 올려 달라는 말. 쌍점 뒤가 올릴 문장이다. 글의 맨 앞에서만 맞는다: 쌍점이 없거나 문장 속에 나온 "기억해 둬"는 이 대화에만 하는 보통 말이다.
+// 문장이 비어도 맞는다: 보통 말로 넘기면 올린 줄 안다.
+const REMEMBER = /^기억해\s*(?:둬요?|두세요|둬\s*주세요)\s*[:：]([\s\S]*)$/u;
+export const rememberRequest = (request: string): string | undefined => REMEMBER.exec(request.trim())?.[1]!.trim();
 
 // Discord에서 받지 않는 관리 요청(D-09·D-21·D-28): 비상 정지 걸기·풀기, 계정 전환·등록·삭제, 권한 변경, 자동 진단 끄기.
 // 명시어 뒤에 동작 낱말이 올 때만 맞는다("비상 정지 상태 알려줘"는 아니다). 놓친 말은 보통 부탁으로 올리브에 가고, 관리하는 일은 올리브의
@@ -120,6 +126,8 @@ export type FrontOutcome =
   | { outcome: 'cancel'; result: Awaited<ReturnType<FrontOliveDesk['cancel']>>; request: string; quoted: string[] }
   // 잊어 달라는 말로 끝났다. 적고 답하는 것은 front-forget-intake.ts가 뒤에서 하고, result는 거절되지 않는다.
   | { outcome: 'forget'; result: Promise<ForgetHeard>; request: string; quoted: string[] }
+  // 지식 저장소에 올려 달라는 말로 끝났다. 올리고 답하는 것은 front-remember.ts가 뒤에서 하고, result는 거절되지 않는다. 문장은 PR에만 두므로 여기에도 싣지 않는다.
+  | { outcome: 'remember'; result: Promise<RememberHeard> }
   // 다시 읽어 달라는 말을 올리브에 넘기지 않고 끝냈다. repeated는 이미 다룬 글이 다시 온 것이라 읽지도 답하지도 않았다. 읽어서 넘겼으면 submitted다.
   | { outcome: 'reread'; result: RereadEnd; request: string; quoted: string[] }
   // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
@@ -136,11 +144,13 @@ export class FrontIntake {
   // approvals: 확인 카드에 대한 말을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "올려"는 보통 말이다.
   // forgets: "잊어 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "잊어 줘"는 보통 말이다.
   // rereads: "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
+  // remembers: "기억해 둬: 문장"을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
     private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
-    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread' | 'owe'>) {
+    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread' | 'owe'>,
+    private readonly remembers?: Pick<FrontRemember, 'receive'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -163,6 +173,10 @@ export class FrontIntake {
     const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
     if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
+    // 관리 요청보다 먼저다: 문장 속의 "계정 전환"은 시키는 말이 아니라 올릴 글이다. 정지는 올리는 쪽이 쓰기마다 다시 본다.
+    // 기다리지 않는다: Gateway 이벤트는 모든 채널이 한 줄이라, GitHub을 기다리면 다른 채널의 접수가 막힌다.
+    const sentence = this.remembers && rememberRequest(request);
+    if (this.remembers && sentence !== undefined) return { outcome: 'remember', result: this.remembers.receive(input, { sentence, quoted: quoted.length > 0 }, policy.revision) };
     const action = adminRequest(request);
     // 취소 갈래는 정지 안내보다 먼저다: 감독은 접수가 닫혀도(정지 중) 취소를 받는다(v2 input_cancel). 관리 요청 거절은 그보다 앞이다.
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.

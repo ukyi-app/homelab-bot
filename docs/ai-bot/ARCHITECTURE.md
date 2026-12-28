@@ -2287,7 +2287,7 @@ bwrap은 `--unshare-all --die-with-parent --new-session --cap-drop ALL --clearen
 
 | 상황 | 동작 |
 |---|---|
-| `CHANGE_PR_ENABLED` 없음·`false` | 변경 기능의 writer 객체·명령·루프·GitHub 호출·변경 행이 모두 없다. `FRONT_PUBLICATION` 도 꺼져 있으면 App 키를 읽지도 않아 새 Secret 없이 뜬다 |
+| `CHANGE_PR_ENABLED` 없음·`false` | 변경 기능의 writer 객체·명령·루프·GitHub 호출·변경 행이 모두 없다. `FRONT_PUBLICATION` 과 `FRONT_REMEMBER` 도 꺼져 있으면 App 키를 읽지도 않아 새 Secret 없이 뜬다 |
 | `CHANGE_PR_ENABLED` 없음·`false`, `FRONT_PUBLICATION=on` | 위와 같고, 올리브의 후보로 초안 PR을 만드는 게시기만 같은 App 키로 만든다. 키가 없거나 틀리면 기동 오류 |
 | `CHANGE_PR_ENABLED`가 그 밖의 값, 키가 있는데 형식이 틀림, `change` 절이 틀림 | 기동 오류. 값 없이 키 이름·필드 경로만 남긴다 |
 | 켰는데 키 부족·`change` 절 없음·작업 레인 닫힘·리뷰 닫힘·작업 정책과 경로 뜻이 다름 | 명령은 등록하고 `/change`·`/change-publish`가 사유를 안내한다. writer·루프는 없다. 조회·취소는 된다. 대화·작업·리뷰는 그대로다 |
@@ -2631,3 +2631,27 @@ flowchart TD
 - **묶음은 메모리에만 둔다.** 마지막으로 쓴 뒤 60초가 지나거나, `main` 이 움직이거나, 읽기가 실패하면 버린다. 이관과 표는 없다.
 - **실패의 까닭은 정한 이름으로만 남는다.** 감독에게는 `read_failed` 만 가고, 봇의 기록에 `cause` 한 칸이 더해진다. 이름의 목록은 `src/repository-knowledge.ts` 의 `KNOWLEDGE_FAILURE_CAUSES` 다. GitHub의 오류 글, 경로, 커밋, 저장소 번호의 실제 값은 남기지 않는다.
 - **계약의 짝:** 묶음의 바이트 모양, 까닭의 이름, 상한은 olive 저장소의 `src/contract/v2.md` "지식 글 조회"와 함께 지킨다. 표본 재생(`test/olive-control-v2.test.ts`)과 `test/repository-knowledge.test.ts` 가 갈라짐을 잡는다.
+
+## 관리자의 말을 지식 저장소에 올리는 길 (2026-12-28)
+
+관리자가 `기억해 둬: 문장` 이라고 하면 봇이 그 문장을 비공개 지식 저장소의 PR 하나로 올린다. 기본은 꺼짐(`FRONT_REMEMBER`)이고, 꺼진 동안 그 말은 보통 말이다. 말의 꼴과 켜고 끄는 법은 [README](../../README.md)의 "기억해 둬"에 있다.
+
+```text
+관리자 "기억해 둬: 문장"
+  → src/front-intake.ts    관리 요청의 거절보다 먼저 가른다. 기다리지 않고 넘긴다
+  → src/front-remember.ts  정지 원장 → 꼴과 공개 검사 → 저장소 확인 → main의 파일 목록 → 같은 문장의 PR 찾기
+      → src/github-writer.ts  blob → tree → commit → ref → PR(쓰기마다 정지와 권한을 다시 본다)
+  → PR 번호의 표식과 답을 한 트랜잭션에
+관리자가 PR을 병합 → 위 "병합된 지식 글을 감독에 주는 길"
+```
+
+- **쓰는 곳은 코드가 정한다.** 저장소 이름은 읽는 길과 같은 상수(`KNOWLEDGE_REPOSITORY`)이고 번호와 비공개를 말마다 확인한다. 설정이나 정책이나 말로 바꿀 수 없다.
+- **병합하는 길이 없다.** 보낼 수 있는 요청은 `src/github-writer.ts` 의 `WRITER_ROUTES` 와 `src/github-app.ts` 의 `APP_ROUTES` 가 전부이고, 병합, 자동 병합, `main` 에 쓰기가 거기에 없다. `test/front-remember.test.ts` 가 목록 전체를 대조한다. 쓰기 토큰의 권한 자체는 contents 쓰기라, 코드 밖의 막이는 저장소의 규칙이 맡는다.
+- **문장은 PR의 변경 내용에만 있다.** 답, 로그, DB, PR 제목과 본문, 커밋 글, 브랜치 이름에는 고정 글과 해시만 있다. GitHub의 오류 글은 읽지 않는다. 이 말은 감독 입력이 되지 않으므로 원문 보관소와 앞말에도 없다.
+- **파일의 모양은 두 저장소가 함께 지킨다.** `lessons/remembered/<문장 SHA-256의 앞 12자>.md` 이고, 표본은 `test/fixtures/olive-knowledge-remembered/` 다. 지식 저장소의 검사가 이름과 문장을 대조한다. 색인은 고치지 않는다: 함께 열린 PR끼리 충돌한다.
+- **같은 문장의 열린 PR은 하나다.** 브랜치 이름을 문장의 해시와 차수로 정한다. 열린 PR이 있으면 그 번호를 답하고, 닫힌 PR의 브랜치는 다시 쓰지 않고 다음 차수로 간다. PR 없이 남은 브랜치는 이 문장의 파일 하나만 더한 것일 때만 이어서 PR을 연다. 말은 하나씩 차례로 처리한다.
+- **파일 수의 여유.** 읽는 쪽은 글이 `KNOWLEDGE_FILES_MAX` 를 넘으면 하나도 읽지 못한다. 그래서 `REMEMBER_FILES_MAX` 에서 멈춘다. 열린 PR은 세지 않으므로, 여유보다 많은 PR을 한꺼번에 병합하면 넘칠 수 있다.
+- **모르면 모른다고 답한다.** 쓰기가 하나라도 GitHub에 닿았을 수 있으면 "저장된 것은 없어요"라고 하지 않는다. PR 요청의 답을 잃으면 PR을 찾아 보고, 못 찾으면 같은 문장을 다시 보내 달라고 한다.
+- **시한과 종료.** 받은 때부터 12초(`REMEMBER_DEADLINE_MS`)에 GitHub의 일을 끊고, 3초(`REMEMBER_ANSWER_MS`) 안에 답을 적는다. `src/main.ts` 의 종료는 전체 20초 안에서 줄 선 이벤트가 끝난 뒤 이 일을 기다리고, 그 뒤 보낸 글 확인에 3초까지 쓴다. 12 + 3 + 3이 20보다 작아야 올린 PR의 번호를 답하고 닫는다. 멈추기 시작한 뒤에 차례가 온 말은 GitHub을 부르지 않고 실패로 답한다. 기한에 걸려 답을 못 적었으면 같은 문장을 다시 보낼 때 그 PR을 찾는다.
+- **잊어 줘.** 이 말은 입력 행이 없어서, `controls` 의 `front-remember:<글 ID>` 표식으로 알아본다. 표식에는 PR 번호만 있고 지우지 않는다. 답은 GitHub을 부르지 않고 열림과 병합의 두 경우를 함께 말한다. 스위치를 끈 뒤에도 같다.
+- **이관과 표는 없다.**

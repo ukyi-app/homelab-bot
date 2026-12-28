@@ -12,7 +12,7 @@ export type MarkerPolicy = Pick<Policy, 'change' | 'review'>;
 // 걸린 글 대신 싣는 자리 표시. 걸린 글은 한 글자도 싣지 않고 사유 코드도 싣지 않는다.
 export const PUBLIC_WITHHELD = '(밖에 보이면 안 되는 내용이 섞여 있어 싣지 않았어요)';
 // 신원 칸도 공개 메타데이터로 함께 검사되므로 어떤 패턴에도 걸리지 않는 고정값을 둔다(task-output.ts와 같은 값).
-const IDENTITY = { name: 'homelab-bot', email: 'homelab-bot@users.noreply.github.com' };
+export const IDENTITY = { name: 'homelab-bot', email: 'homelab-bot@users.noreply.github.com' };
 
 // 내부 표식은 CHANGE 저장소별 표식과 리뷰 표식을 합친 것이다(task-output.ts의 taskOutputMarkers와 같은 출처).
 // 리뷰 정책에서는 표식 칸만 읽는다. review.ts를 import하면 control-format·store 쪽과 순환 import가 생긴다.
@@ -24,7 +24,7 @@ function readMarkers(policy: MarkerPolicy): string[] | null {
   return review.success ? [...change, ...review.data.internalMarkers] : null;
 }
 // 리뷰 표식을 읽지 못하면 공개 여부를 말할 수 없다. 호출자는 미루고 다시 시도한다(통과시키지 않는다).
-function markers(policy: MarkerPolicy): string[] {
+export function markers(policy: MarkerPolicy): string[] {
   const found = readMarkers(policy);
   if (!found) throw new PolicyUnavailable();
   return found;

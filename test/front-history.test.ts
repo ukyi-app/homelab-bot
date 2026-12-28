@@ -310,7 +310,7 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   assert.match(main, /replies: config\.frontHistory\.replies,/);
   // 잊는 중인 채널에서는 앞말을 읽지 않는다.
   assert.match(main, /new FrontHistory\(\{[^}]*raw: channel => forget\?\.intake\.busy\(channel\) \? null : desk\.source\(\),/);
-  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined\)/);
+  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember\)/);
   // 답의 갈래는 발송기가 적고 앞말이 읽는다. 둘이 같은 것을 쥐어야 하고, 꺼져 있으면 발송기도 적지 않는다.
   assert.match(main, /new FrontHistory\([^;]*, kinds: replyKinds,/);
   assert.match(main, /new FrontReplySender\([^;]*, kinds: config\.frontHistory \? replyKinds : undefined \}\);/);

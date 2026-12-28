@@ -31,7 +31,8 @@ const SEGMENT = String.raw`(?!\.\.?(?:/|$|\?|&|:))[A-Za-z0-9_.-]+`;
 const REPO = `/repos/${SEGMENT}/${SEGMENT}`;
 const BRANCH = `${SEGMENT}(?:/${SEGMENT})*`;
 const SHA = '[0-9a-f]{40}';
-const ROUTES: readonly RegExp[] = Object.freeze([
+// 이 모듈이 보낼 수 있는 요청의 전부다. 병합, 자동 병합, 기본 브랜치에 쓰는 경로를 더하면 안 된다.
+export const WRITER_ROUTES: readonly string[] = Object.freeze([
   'POST /app/installations/[1-9][0-9]{0,15}/access_tokens',
   `POST ${REPO}/git/blobs`, `POST ${REPO}/git/trees`, `POST ${REPO}/git/commits`, `POST ${REPO}/git/refs`, `POST ${REPO}/pulls`,
   // 갱신은 새 꼴 변경 브랜치 모양만 연다(옛 꼴은 읽기만). 어느 change·generation인지는 도메인 메서드가 ownsBranch로 다시 본다.
@@ -42,7 +43,8 @@ const ROUTES: readonly RegExp[] = Object.freeze([
   `GET ${REPO}/git/trees/${SHA}`, String.raw`GET ${REPO}/git/trees/${SHA}\?recursive=1`,
   String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}(?:&base=${BRANCH})?&per_page=100`, `GET ${REPO}/pulls/[1-9][0-9]{0,9}`,
   String.raw`GET ${REPO}/contents/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\?ref=${SEGMENT}`,
-].map(rule => new RegExp(`^${rule}$`)));
+]);
+const ROUTES: readonly RegExp[] = WRITER_ROUTES.map(rule => new RegExp(`^${rule}$`));
 export function writerRouteAllowed(method: string, path: string): boolean {
   return ROUTES.some(rule => rule.test(`${method} ${path}`));
 }
