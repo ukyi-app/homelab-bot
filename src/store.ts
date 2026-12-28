@@ -59,6 +59,9 @@ export const ALERT_POST_KEY = 'incident-post:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
+// 감독의 답이 경보 스레드보다 먼저 나가는 시간(replyWaits). 감독이 답하지 않는 조회 하나가 10초까지 걸려, 앞의 몇 건이 막혀도 뒤의 답이 나갈 만큼 둔다.
+export const REPLY_FIRST_MS = 60_000;
+const OPENING_PAUSE_KEY = 'alert_thread_after:';
 // 채널 글에서 여는 경보 스레드의 행. 게시자의 opensFromPost(discord.ts)와 같은 조건이어야 한다.
 const OPENS_FROM_POST = "(payload->>'kind'='thread' AND payload ? 'after')";
 // 채널 글이 닫히면 그 글을 기다리던 스레드 행도 같은 문장에서 닫는다. 따로 닫으면 그 사이의 울림이 닫힐 행에 합쳐져 사라진다.
@@ -863,6 +866,21 @@ export class Store {
       AND post.message_key=o.payload->>'after' AND post.page_index=0 AND post.state='sent' AND post.external_id IS NOT NULL
       RETURNING post.external_id AS id,post.available_at AS at`, [row.id, row.lease_token])).rows[0];
     return post && { id: post.id, at: Number(post.at) };
+  }
+  // 경보 스레드를 열거나 읽는 요청이 받은 429의 휴지가 끝나는 때를 적는다. 다른 요청의 429는 적지 않는다: 그것까지 세면 REPLY_FIRST_MS가
+  // 거듭 새로 시작해 스레드가 끝없이 밀릴 수 있다.
+  async recordOpeningPause(channel: string, retryAfterMs: number): Promise<void> {
+    await this.db.query('INSERT INTO controls VALUES ($1,to_jsonb($2::bigint)) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
+      [OPENING_PAUSE_KEY + channel, this.now() + Math.max(1000, retryAfterMs)]);
+  }
+  // 이 채널에 지금 보낼 감독의 답이 있어 경보 스레드가 비켜야 하는가. posted는 채널 글이 나간 때다.
+  // 글이 나간 때와 여는 요청이 건 휴지가 끝난 때 가운데 늦은 쪽부터 REPLY_FIRST_MS 동안만 참이다. 스스로 막힌 답이나 이어지는 답이 있어도 스레드는 그 뒤에 열린다.
+  // 쪽 행(front_reply_pages)은 본문을 받은 뒤에야 생기므로 보지 않는다.
+  async replyWaits(channel: string, posted: number): Promise<boolean> {
+    return (await this.db.query(`SELECT 1 FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id=o.input_job_id
+      WHERE o.state='open' AND o.action='reply_candidate' AND o.next_attempt_at<=$1 AND o.deadline_at>$1 AND i.channel_id=$2
+      AND $1::bigint<GREATEST($3::bigint,(SELECT value::bigint FROM controls WHERE key=$4))+$5::bigint LIMIT 1`,
+    [this.now(), channel, posted, OPENING_PAUSE_KEY + channel, REPLY_FIRST_MS])).rows.length > 0;
   }
   async ackNotice(id: string): Promise<void> {
     const event = (await this.db.query<{ actor_id: string; scope: Scope; conversation_id: string;

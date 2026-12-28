@@ -721,7 +721,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), kinds: replyKinds, limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, config.frontSentLookup === true) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, config.frontSentLookup === true,
+            oliveLink && (() => oliveLink.replyChannel() !== null)) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;

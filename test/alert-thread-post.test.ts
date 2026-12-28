@@ -1,11 +1,16 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { PGlite } from '@electric-sql/pglite';
 import { AlertIngress } from '../src/alerts.js';
-import { DEFAULTS } from '../src/contracts.js';
+import { DEFAULTS, RateLimited } from '../src/contracts.js';
 import { discordHttpApi, DiscordProtocol } from '../src/discord-protocol.js';
 import { deliveryMarker, DiscordPublisher } from '../src/discord.js';
+import { inputByMessage, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
+import { FrontReplies } from '../src/front-replies.js';
+import { FrontReplySender } from '../src/front-reply-sender.js';
+import type { ReplyChannel } from '../src/front-reply-sender.js';
+import { digestOf } from '../src/olive-control-canonical.js';
 import { SENT_LOOKUP, SentLookup } from '../src/sent-lookup.js';
 import type { Delivery } from '../src/store.js';
 import { fixture, localDatabase, service } from './helpers.js';
@@ -143,15 +148,17 @@ async function setup(withoutRef = false, named = true) {
   const discord = new FakeDiscord(f.now);
   const log = () => {};
   const ingress = new AlertIngress(f.store, f.gate, named, log);
+  // 감독 연결. 열려 있어도 답이 없으면 경보 스레드는 기다리지 않는다.
+  const link = { open: true };
   // main.ts와 같은 조립이다: 경보 스레드를 켜면 찾기를 늘 주고, 다른 글에도 쓸지는 ref를 끈 때만 참이다.
   const boot = (off: boolean) => {
     const protocol = new DiscordProtocol(discord.api, BOT, f.now);
     const lookup = off || named ? new SentLookup({ db, discord: () => protocol, store: f.store, online: () => true, now: f.now, log }) : undefined;
-    return { lookup, publisher: new DiscordPublisher(f.store, f.gate, protocol, log, true, false, lookup, off, off) };
+    return { lookup, publisher: new DiscordPublisher(f.store, f.gate, protocol, log, true, false, lookup, off, off, () => link.open) };
   };
   let bot = boot(withoutRef);
   const h = {
-    db, f, discord, ingress, lookup: () => bot.lookup!,
+    db, f, discord, ingress, link, lookup: () => bot.lookup!,
     // 새로 뜬 봇. 죽을 때 쥐고 있던 행은 lease가 지나면 풀린다.
     restart(off = withoutRef) { bot = boot(off); },
     step: () => bot.publisher.deliver(),
@@ -447,6 +454,136 @@ test('여는 때가 지난 스레드 행이 여럿 밀려 있어도 뒤에 온 �
   h.f.advance(1);
   await h.publish();
   assert.ok(h.discord.posts().includes('답 2'));
+});
+
+// 감독의 답과 그것을 보내는 실제 발송기. 게시자와 따로 도는 루프라 둘의 차례는 시험이 정한다.
+async function olive(h: Awaited<ReturnType<typeof setup>>) {
+  const { db, f, link } = h;
+  await raiseExecutionGeneration(db, 3, f.now());
+  const contents = new Map<string, Buffer>();
+  const channel: ReplyChannel = { id: 1, open: () => link.open, execution: () => ({ known: false }), fetch: async (digest, offset) => {
+    const bytes = contents.get(digest);
+    return bytes ? { answered: true, reply: { in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: bytes.length, chunk_b64url: bytes.toString('base64url') } } }
+      : { answered: false, cause: 'timeout' };
+  } };
+  const ledger = new FrontReplies({ db, now: f.now, log: () => {} });
+  const protocol = new DiscordProtocol(h.discord.api, BOT, f.now);
+  const sender = new FrontReplySender({ db, link: { replyChannel: () => link.open ? channel : null }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log: () => {} });
+  let asked = 5000;
+  return {
+    // stuck이면 감독이 본문을 끝내 주지 않는다.
+    async offer(text: string, { at = NOTIFY, stuck = false } = {}) {
+      const messageId = String(asked++);
+      await insertInput(db, { messageId, scope: { kind: 'channel', guild: GUILD, channel: at, parent: null }, actorId: f.policy.owner, sourceRef: 'front-raw/' + randomUUID(),
+        sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0 }, f.now());
+      const { jobId } = (await inputByMessage(db, messageId))!;
+      await settleJob(db, 'front_input_jobs', jobId, 'queued', f.now());
+      const bytes = Buffer.from(JSON.stringify({ v: 1, text }));
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      if (!stuck) contents.set(digest, bytes);
+      const body = { job_id: randomUUID(), input_job_id: jobId, purpose: 'answer', candidate_digest: digest, stop_generation: 0, execution_generation: 3 };
+      assert.deepEqual(await ledger.receive({ job_id: body.job_id, action: 'reply_candidate', request_digest: digestOf(body) }, body), { state: 'pending' });
+    },
+    async send() { while (await sender.step()) { /* 지금 보낼 답이 없을 때까지 */ } },
+  };
+}
+const SECOND = 1000;
+
+test('두 경보의 스레드 만들기가 번갈아 1분짜리 429를 받아도, 그사이 온 발송함의 답과 감독의 답은 첫 휴지가 끝나면 나간다', async () => {
+  const h = await setup();
+  const o = await olive(h);
+  h.discord.retryAfter = 60;
+  h.discord.fates.thread.push(...Array<Fate>(8).fill(429));
+  await h.ingress.receive(group({ key: 'a', namespace: 'a' }));
+  await h.ingress.receive(group({ key: 'b', namespace: 'b' }));
+  await h.publish();
+  h.f.advance(250);
+  await ask(h, '123');
+  await o.offer('감독의 답');
+  await h.publish();
+  await o.send();
+  assert.equal(h.discord.posts().length, 2);
+  // 휴지가 끝난 뒤 게시자가 먼저 돈다.
+  h.f.advance(MINUTE - 150);
+  await h.publish();
+  h.f.advance(250);
+  await o.send();
+  assert.deepEqual([h.discord.posts().slice(2), h.discord.creates.length], [['답 123', '감독의 답'], 1]);
+  // 미룬 스레드도 끝내 열린다.
+  await h.later(20);
+  assert.deepEqual([h.discord.posts().length, h.discord.rooms().map(room => room.length)], [4, [2, 2]]);
+});
+
+test('스레드 여럿이 거듭 1분짜리 429를 받고 감독의 답 하나가 스스로 막혀 있어도, 다른 답은 저마다 휴지 한 번만 기다리고 스레드도 거듭 시도한다', async () => {
+  const h = await setup();
+  const o = await olive(h);
+  h.discord.retryAfter = 60;
+  h.discord.fates.thread.push(...Array<Fate>(100).fill(429));
+  await o.offer('막힌 답', { stuck: true });
+  for (const key of ['a', 'b', 'c', 'd']) await h.ingress.receive(group({ key, namespace: key }));
+  const offered = new Map<string, number>();
+  const waited: number[] = [];
+  for (let second = 0; second < 15 * 60; second++) {
+    if (second % 97 === 30) { offered.set('답 ' + second, second); await o.offer('답 ' + second); }
+    await h.publish();
+    await o.send();
+    for (const text of h.discord.posts()) if (offered.has(text)) { waited.push(second - offered.get(text)!); offered.delete(text); }
+    h.f.advance(SECOND);
+  }
+  assert.equal(waited.length, 9);
+  assert.ok(Math.max(...waited) <= 62, waited.join());
+  assert.ok(h.discord.creates.length >= 7, String(h.discord.creates.length));
+});
+
+for (const [name, answer] of [
+  ['보내는 중인 답이 끝나지 않아도', async () => {}],
+  ['답이 쉬지 않고 이어져도', async (o: Awaited<ReturnType<typeof olive>>, second: number) => { await o.send(); await o.offer('이어지는 답 ' + second); }],
+  ['다른 요청의 429가 휴지를 거듭 걸어도', async (_: unknown, second: number, h: Awaited<ReturnType<typeof setup>>) => {
+    if (second % 40 === 35) await h.f.store.recordRateLimit(new RateLimited(5 * SECOND), NOTIFY);
+  }],
+] as [string, (o: Awaited<ReturnType<typeof olive>>, second: number, h: Awaited<ReturnType<typeof setup>>) => Promise<void>][]) {
+  test('감독의 답에 비키는 데는 끝이 있다: ' + name + ' 스레드는 채널 글이 나가고 1분 남짓이면 열린다', async () => {
+    const h = await setup();
+    const o = await olive(h);
+    await o.offer('기다리는 답');
+    await h.ingress.receive(group());
+    let second = 0;
+    for (; second < 180 && h.discord.creates.length === 0; second++) { await h.publish(); await answer(o, second, h); h.f.advance(SECOND); }
+    assert.ok(second > 60 && second <= 80, String(second));
+    assert.deepEqual(h.discord.rooms(), ONE);
+  });
+}
+
+test('감독 연결이 닫혔거나 답이 다른 채널의 것이면 스레드는 기다리지 않는다', async () => {
+  for (const closed of [true, false]) {
+    const h = await setup();
+    const o = await olive(h);
+    h.link.open = !closed;
+    await o.offer('기다리는 답', { at: closed ? NOTIFY : 'fixture-chat' });
+    await h.receive();
+    assert.deepEqual(h.discord.rooms(), ONE);
+  }
+});
+
+test('24시간 뒤 스레드를 읽는 요청이 429를 받아도, 휴지가 끝나면 감독의 답이 먼저 나가고 그 뒤에 읽는다', async () => {
+  const h = await setup();
+  const o = await olive(h);
+  h.discord.retryAfter = 60;
+  h.discord.fates.thread.push('lost');
+  await h.receive();
+  h.f.advance(DEFAULTS.unknownDeliveryMs);
+  h.discord.getStatus = 429;
+  await h.publish();
+  await o.offer('감독의 답');
+  h.f.advance(MINUTE + SECOND);
+  await h.publish();
+  assert.equal(h.discord.gets.length, 1);
+  await o.send();
+  assert.deepEqual(h.discord.posts(), [FIRED, '감독의 답']);
+  h.discord.getStatus = undefined;
+  h.f.advance(SECOND);
+  await h.publish();
+  assert.deepEqual([h.discord.rooms(), h.discord.creates.length], [ONE, 1]);
 });
 
 for (const off of [false, true]) test('채널 글이 끝내 생기지 않으면 24시간 뒤 두 행이 닫히고, 다음 알림이 새로 연다(' + (off ? 'ref 끔' : 'ref 켬') + ')', async () => {
