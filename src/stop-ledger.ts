@@ -1,4 +1,4 @@
-import { CommitWithdrawn } from './database.js';
+import { CommitWithdrawn, withLockWait } from './database.js';
 import type { Database, TransactionDeadline } from './database.js';
 import { stopRecordReply } from './olive-control-stop.js';
 import type { StopLedgerRead, StopRecordBody } from './olive-control-stop.js';
@@ -18,6 +18,13 @@ export type StopLedgerState =
 
 // 원장 읽기 한 번의 예산. 넘기면 unreadable이다(늦은 읽기를 "기록 없음"으로 보지 않는다).
 export const STOP_LEDGER_READ_MS = 2000;
+// 원장 표의 잠금을 쥐는 트랜잭션의 총시한(시작하려는 때부터). 쥐는 쪽은 자기 시한을 여기서 가져간다: 정지가 기다리는 시간이 이 값들에서 나온다.
+// permit: GitHub에 쓰기 직전의 허가(front-publication.ts, front-review.ts). link: 감독 링크(olive-link-stop.ts의 LINK_LOCK_HOLD_MS).
+export const LEDGER_HOLD_MS = Object.freeze({ permit: 3_000, link: 5_000 });
+// 정지를 거는 단계가 원장 표의 잠금을 기다리는 시간. 먼저 줄 선 것은 자기 총시한 안에 끝나고 뒤에 온 것은 정지 뒤에 서므로, 가장 긴 총시한만
+// 기다리면 차례가 온다. 1초는 서버가 시한을 늦게 받는 몫이다. 걸기 한 번이 두 번 기다리므로(준비, 확정) 두 배가 homelab CLI의 kubectl 요청
+// 시한(20초)보다 짧아야 한다. 함정: 관리 명령의 풀기는 총시한 없이 잠금을 쥔다. 그 연결이 멈추면 정지는 이만큼 기다린 뒤 실패로 답한다.
+export const STOP_LOCK_WAIT_MS = Math.max(...Object.values(LEDGER_HOLD_MS)) + 1_000;
 // bigint는 드라이버마다 문자열·수로 달라 문자열로 받아 직접 본다. 1 이상, JS 안전 정수 이하만 받는다.
 const GENERATION = /^[1-9][0-9]{0,15}$/;
 
@@ -74,9 +81,10 @@ export async function stopRecordAnswer(inReplyTo: string, db: Pick<Database, 'qu
 export type StopStep = { outcome: 'changed' | 'stale' | 'withheld'; ledger: StopLedgerState };
 
 // 트랜잭션 안에서만 부른다. 표를 잠그고 마지막 행을 읽는다: 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
-// 읽지 못하면 던져 트랜잭션을 되돌린다.
-export async function lockStopLedger(s: Store): Promise<Exclude<StopLedgerState, { state: 'unreadable' }>> {
-  await s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+// 읽지 못하면 던져 트랜잭션을 되돌린다. waitMs가 없으면 트랜잭션의 잠금 시한(LOCK_WAIT_MS)만 기다린다.
+export async function lockStopLedger(s: Store, waitMs?: number): Promise<Exclude<StopLedgerState, { state: 'unreadable' }>> {
+  const lock = () => s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+  await (waitMs === undefined ? lock() : withLockWait(s.db, waitMs, lock));
   const now = await readStopLedger(s.db);
   if (now.state === 'unreadable') throw new StopLedgerUnreadable();
   return now;
@@ -84,6 +92,9 @@ export async function lockStopLedger(s: Store): Promise<Exclude<StopLedgerState,
 async function locked(store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>, deadline?: TransactionDeadline): Promise<StopStep> {
   return store.atomic(async s => step(s, await lockStopLedger(s)), deadline);
 }
+// 정지를 거는 단계만 쓴다. 풀기는 기다리지 못하면 실패해도 닫힌 채라 다시 내면 된다.
+const lockedForStop = (store: Store, step: (s: Store, now: StopLedgerState) => Promise<StopStep>): Promise<StopStep> =>
+  store.atomic(async s => step(s, await lockStopLedger(s, STOP_LOCK_WAIT_MS)));
 async function append(s: Store, generation: number, phase: StopPhase, actor: string): Promise<StopStep> {
   await s.db.query('INSERT INTO front_stop_ledger(generation,phase,actor,recorded_at) VALUES ($1,$2,$3,$4)', [generation, phase, actor, s.now()]);
   return { outcome: 'changed', ledger: { state: 'recorded', generation, phase } };
@@ -94,12 +105,12 @@ export class StopLedgerUnreadable extends Error {
 
 // 정지 준비: 지금 세대 + 1(기록이 없으면 1)을 낸다. 접수는 이 행부터 닫힌다. 이미 정지(확정)거나 정지 준비가 있으면 쓰지 않는다.
 // 풀기 준비 중에도 새 정지를 낸다(정지가 이긴다: 감독 쪽에서도 새 정지 준비가 풀기 준비를 덮는다).
-export const prepareStop = (store: Store, actor: string) => locked(store, async (s, now) => {
+export const prepareStop = (store: Store, actor: string) => lockedForStop(store, async (s, now) => {
   if (now.state === 'recorded' && (now.phase === 'stopped' || now.phase === 'stop_prepared')) return { outcome: 'stale', ledger: now };
   return append(s, now.state === 'recorded' ? now.generation + 1 : 1, 'stop_prepared', actor);
 });
 // 정지 확정: 준비된 그 세대만 정지로 적는다.
-export const commitStop = (store: Store, generation: number, actor: string) => locked(store, async (s, now) =>
+export const commitStop = (store: Store, generation: number, actor: string) => lockedForStop(store, async (s, now) =>
   now.state === 'recorded' && now.phase === 'stop_prepared' && now.generation === generation
     ? append(s, generation, 'stopped', actor) : { outcome: 'stale', ledger: now });
 // 풀기 준비: 지금 세대가 정지(확정)일 때만. 세대는 그대로다.

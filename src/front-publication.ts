@@ -31,6 +31,7 @@ import { PublicationStopped, WriterReadError, createGitHubWriter, policyWriterRe
 import type { ChangePreflightPort, GitHubWriterPort } from './github-writer.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
+import { LEDGER_HOLD_MS } from './stop-ledger.js';
 import type { Store } from './store.js';
 
 // 올리브가 PR을 올릴 수 있는 저장소. 번호와 이름이 정책의 변경 저장소와도 같아야 한다. 넓히려면 여기와 정책, 쓰기 App의 설치를 함께 바꾼다.
@@ -42,7 +43,7 @@ const RETRY_COUNT_MAX = 7;
 const LEASE_MS = 120_000;
 const RENEW_MS = 30_000;
 // 쓰기 직전 확인 트랜잭션의 시한. 입력 행과 정지 원장을 잠그므로 짧게 둔다.
-const PERMIT_MS = 3_000;
+const PERMIT_MS = LEDGER_HOLD_MS.permit;
 // PR 요청의 답을 잃은 뒤 "PR이 없다"는 조회를 믿을 때까지. 요청의 시한이 30초라 그 뒤에 GitHub이 처리를 마치고도 남는다.
 export const PULL_SETTLE_MS = 10 * 60_000;
 

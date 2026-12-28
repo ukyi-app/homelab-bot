@@ -31,7 +31,7 @@ import type { PublicScan } from './outbound.js';
 import type { PolicyGate } from './policy.js';
 import { GitHubError, RestrictedGitHub, ReviewPolicySource, reviewMarker, reviewPublicScan } from './review.js';
 import type { GitHubReader, ReviewContext } from './review.js';
-import { intakeOpen, readStopLedger } from './stop-ledger.js';
+import { LEDGER_HOLD_MS, intakeOpen, readStopLedger } from './stop-ledger.js';
 import { REVIEW_POSTED_KEY, REVIEW_SAY_KEY } from './store.js';
 import type { Store } from './store.js';
 
@@ -41,7 +41,7 @@ const RETRY_COUNT_MAX = 7;
 // 한 시도의 선점. GitHub 요청 하나의 시한(30초)과 그 앞의 토큰 발급을 합친 것보다 길어야 한다.
 const LEASE_MS = 120_000;
 // 쓰기 직전 확인 트랜잭션의 시한. 입력 행과 정지 원장을 잠그므로 짧게 둔다.
-const PERMIT_MS = 3_000;
+const PERMIT_MS = LEDGER_HOLD_MS.permit;
 // 리뷰 요청의 답을 잃은 뒤 "리뷰가 없다"는 조회를 믿을 때까지. 요청의 시한이 30초라 그 뒤에 GitHub이 처리를 마치고도 남는다.
 export const REVIEW_SETTLE_MS = 10 * 60_000;
 
