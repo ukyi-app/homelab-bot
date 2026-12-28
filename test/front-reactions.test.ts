@@ -1204,7 +1204,8 @@ test('답 글의 갈래: 시작 알림과 실패 안내만 가르고 결과를 �
   for (const text of [MEMO, '안녕하세요!', '배포 작업이 3시 20분에 시작됐어요.', '조사해 봤는데 재시작은 5분쯤 걸렸어요.', '백업은 매일 시작해요.',
     `조사를 시작했을 때부터 본 것을 모두 적어요. ${'가'.repeat(400)}`]) assert.equal(replyKind(text), 'answer', text);
   for (const text of ['지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.',
-    '지금은 답할 수 없어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.', REPLY_NOTICE_TEXT.secret]) assert.equal(replyKind(text), 'failed', text);
+    '지금은 답할 수 없어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.',
+    '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. 필요하면 다시 부탁해 주세요.', REPLY_NOTICE_TEXT.secret]) assert.equal(replyKind(text), 'failed', text);
 });
 
 test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, 반응 행을 정리한 뒤에도 남는다', async () => {

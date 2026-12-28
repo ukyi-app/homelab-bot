@@ -55,8 +55,8 @@ const STARTED = new RegExp(`${WORK}(?:를|을)?\\s*(?:막|바로|지금|방금)?
 const LONGEST = /길면\s*(?:약\s*)?\d+\s*분/;
 const WORKING = /조사|진단|고치|변경/;
 // 올리브가 답 대신 보내는 고정 글의 앞머리. olive 저장소 src/session/turn-report.ts 의 FAILURE_NOTICES(턴이 오류로 끝남)와
-// src/session/input.ts 의 WAITING_NOTICES·BLOCKED_NOTICE(말을 넣지 않음)다.
-const NOT_ANSWERED = ['지금은 답하지 못했어요.', '지금은 답할 수 없어요.'];
+// src/session/input.ts 의 WAITING_NOTICES·BLOCKED_NOTICE(말을 넣지 않음), 감독이 세션이 바뀌며 끊긴 말에 내는 안내다.
+const NOT_ANSWERED = ['지금은 답하지 못했어요.', '지금은 답할 수 없어요.', '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요.'];
 // 목적 칸(purpose)이 start인 글은 이 판정을 쓰지 않고 시작으로 본다(goalOf). 함정: 목적 칸이 answer여도 답이라고 볼 수 없다. 시작 알림까지 answer로
 // 보내는 감독이 있다. 그 시작 알림은 모델이 쓰므로 본체 지시가 넣으라는 말(시작했다는 것,
 // 길면 몇 분)로 알아본다. 못 알아보면 ✅가 조사가 끝나기 전에 달리고, 답을 시작 알림으로 잘못 보면 ✅ 없이 FOLLOW_UP_MS 뒤 👀만 지워진다.
