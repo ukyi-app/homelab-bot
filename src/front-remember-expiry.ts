@@ -36,7 +36,7 @@ const State = z.object({ seen: z.number().int().nonnegative(), pulls: z.array(z.
 const Pull = z.object({
   number: z.number().int().positive(), state: z.enum(['open', 'closed']), merged_at: z.string().nullable(), created_at: z.string(),
   user: z.object({ login: z.string(), type: z.string() }).nullable(),
-  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ ref: z.string(), repo: z.object({ id: z.number().int() }) }),
+  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ repo: z.object({ id: z.number().int() }) }),
 });
 type Pull = z.infer<typeof Pull>;
 
@@ -55,7 +55,7 @@ export async function knowledgePulls(source: RememberExpiryPorts['source'], send
   const ours = (pull: Pull) => pull.base.repo.id === bound.id && pull.head.repo?.id === bound.id && isWritableChangeBranch(pull.head.ref)
     && pull.user?.type === 'Bot' && pull.user.login === author && Number.isFinite(Date.parse(pull.created_at));
   const get = (suffix: string) => auth.withToken(bound, 'read', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/pulls${suffix}`, token));
-  // 요청 하나로만 읽는다. 쪽을 넘기면 그 사이 닫힌 PR의 자리로 뒤의 PR이 밀려 어느 쪽에도 나오지 않는다. 오래된 것부터라 닫을 것이 먼저 온다.
+  // 요청 하나로만 읽는다. 오래된 것부터라 닫을 것이 먼저 온다. 목록에 없는 PR은 이 차례에 보지 않을 뿐이다. 없다는 것을 브랜치를 지울 근거로 쓰지 않는다(deleteBranch가 GitHub에 묻는다).
   const open = z.array(Pull).parse(await get(`?state=open&sort=created&direction=asc&per_page=${PAGE}`));
   return { bound, get, ours, open, full: open.length >= PAGE };
 }
@@ -70,7 +70,7 @@ export interface RememberExpiryPorts {
   readonly shutdown: AbortSignal;
   readonly runMs?: number;
 }
-interface Run { readonly cut: AbortSignal; readonly until: number; readonly refusals: Set<number>; closed: StopClosed; code?: string; full?: boolean; readonly count: { open: number; closed: number; deleted: number; kept: number; failed: number } }
+interface Run { readonly cut: AbortSignal; readonly until: number; readonly refusals: Set<number>; closed: StopClosed; code?: string; readonly count: { open: number; closed: number; deleted: number; kept: number; failed: number } }
 
 export class FrontRememberExpiry {
   constructor(private readonly ports: RememberExpiryPorts) {}
@@ -85,7 +85,7 @@ export class FrontRememberExpiry {
     const run: Run = { cut: AbortSignal.any([shutdown, AbortSignal.timeout(ms)]), until: performance.now() + ms, refusals: new Set(), closed: undefined, count: { open: 0, closed: 0, deleted: 0, kept: 0, failed: 0 } };
     try { await this.#run(state, run); } catch (error) { run.code = codeOf(error, run.refusals); }
     if (run.cut.aborted) run.code = shutdown.aborted ? 'stopping' : 'timeout';
-    log('front_remember_expiry', { result: run.closed ?? (run.code ? 'failed' : 'done'), ...run.count, ...(run.full ? { list: 'full' } : {}), ...(run.code ? { code: run.code } : {}) });
+    log('front_remember_expiry', { result: run.closed ?? (run.code ? 'failed' : 'done'), ...run.count, ...(run.code ? { code: run.code } : {}) });
   }
 
   // 하루의 차례를 잡는다. 일하기 전에 적으므로 실패해도 다음 날 다시 한다. 처음 켠 때는 적기만 하고 하루 뒤에 시작한다.
@@ -109,8 +109,7 @@ export class FrontRememberExpiry {
       return response;
     };
     // 읽지 못하거나 가를 수 없으면 여기서 던져 아무것도 건드리지 않는다.
-    const { bound, get, ours, open, full } = await knowledgePulls(source, send, now);
-    run.full = full;
+    const { bound, get, ours, open } = await knowledgePulls(source, send, now);
     const read = async (number: number): Promise<Pull | null> => {
       const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
       if (found === null) return null;
@@ -120,8 +119,6 @@ export class FrontRememberExpiry {
       return pull;
     };
 
-    // 열린 PR이 바탕으로 쓰는 브랜치. 지우면 그 PR이 바탕을 잃으므로 누가 언제 연 것이든 센다. 목록을 읽은 뒤에 생긴 것은 모른다.
-    const bases = new Set(open.filter(pull => pull.base.repo.id === bound.id).map(pull => pull.base.ref));
     const pulls = new Map(state.pulls);
     // 한 번에 다 못 하면 오래된 것부터 한다.
     for (const pull of open.filter(ours)) { count.open++; pulls.set(pull.number, Date.parse(pull.created_at)); }
@@ -146,28 +143,22 @@ export class FrontRememberExpiry {
       const pull = await read(number);
       if (!pull || !ours(pull) || pull.merged_at !== null) return true;
       if (now() - Date.parse(pull.created_at) < EXPIRY_AGE_MS) return false;
-      let lost: string | undefined;
+      let lost = false;
       if (pull.state === 'open') {
         const closed = await expiry.closePull({ target, number });
         if (closed.kind === 'confirmed') count.closed++;
         // 답을 잃은 닫기는 됐을 수 있다. deleteBranch가 PR을 다시 읽어 닫혔을 때만 지운다.
-        else if (closed.kind === 'unknown') lost = closed.code;
+        else if (closed.kind === 'unknown') lost = true;
         else return fail(closed.code);
       }
-      // 목록이 가득 찬 날에는 보이지 않는 PR이 이 브랜치를 바탕으로 쓰는지 말할 수 없다. 다 보이는 날에 지운다.
-      if (run.full || bases.has(pull.head.ref)) {
-        // 여기서는 PR을 다시 읽지 않아, 답을 잃은 닫기가 됐는지 모른다.
-        if (lost) return fail(lost);
-        count.kept++;
-        return false;
-      }
       const gone = await expiry.deleteBranch({ target, number, branch: pull.head.ref, sha: pull.head.sha });
+      if (gone.kind !== 'confirmed' && gone.code !== 'head_changed' && gone.code !== 'branch_merged' && gone.code !== 'branch_in_use') return fail(gone.code);
+      // 여기까지 온 답은 모두 PR이 닫힌 것을 다시 읽은 뒤의 것이다.
+      if (lost) count.closed++;
       if (gone.kind === 'confirmed') {
-        if (lost) count.closed++;
         if (gone.value.deleted) count.deleted++;
         return true;
       }
-      if (gone.code !== 'head_changed' && gone.code !== 'branch_merged' && gone.code !== 'branch_in_use') return fail(gone.code);
       count.kept++;
       // 함께 쓰는 열린 PR이 닫히면 지울 수 있다. 나머지 둘은 이 봇이 지울 브랜치가 아니다.
       return gone.code !== 'branch_in_use';

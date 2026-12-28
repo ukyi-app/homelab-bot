@@ -46,6 +46,8 @@ export const WRITER_ROUTES: readonly string[] = Object.freeze([
   `GET ${REPO}/git/ref/heads/${BRANCH}`, `GET ${REPO}/git/commits/${SHA}`, `GET ${REPO}/git/blobs/${SHA}`,
   `GET ${REPO}/git/trees/${SHA}`, String.raw`GET ${REPO}/git/trees/${SHA}\?recursive=1`,
   String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}(?:&base=${BRANCH})?&per_page=100`, `GET ${REPO}/pulls/[1-9][0-9]{0,9}`,
+  // 브랜치를 지우기 직전에, 그 브랜치를 바탕으로 쓰는 열린 PR이 있는지 묻는다. 지우기와 같은 저장소와 같은 꼴의 브랜치에만 연다.
+  String.raw`GET /repos/ukyi-app/olive-knowledge/pulls\?state=open&base=bot/change/c[0-9a-f]{24}&per_page=1`,
   String.raw`GET ${REPO}/contents/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\?ref=${SEGMENT}`,
 ]);
 const ROUTES: readonly RegExp[] = WRITER_ROUTES.map(rule => new RegExp(`^${rule}$`));
@@ -165,8 +167,8 @@ export interface GitHubWriterPort extends ChangeWriterPort {
 export interface PullExpiryPort {
   closePull(input: { target: ChangeTarget; number: number }): Promise<WriterOutcome<{ number: number }>>;
   // 그 PR이 닫혔고 병합되지 않았으며 PR의 머리와 브랜치의 끝이 모두 sha일 때만 지운다. 브랜치가 이미 없으면 deleted가 거짓이다.
-  // 보내지 않은 까닭: pull_changed(PR이 열려 있거나 병합됐거나 머리가 다름), branch_in_use(다른 열린 PR이 씀), branch_merged(다른 병합된 PR의 것), head_changed(브랜치의 끝이 다름).
-  // 함정: GitHub의 지우기에는 조건을 걸 수 없다. 끝을 읽은 뒤 지우기가 닿기 전에 올라온 커밋은 함께 지워진다.
+  // 보내지 않은 까닭: pull_changed(PR이 열려 있거나 병합됐거나 머리가 다름), branch_in_use(다른 열린 PR이 머리나 바탕으로 씀), branch_merged(다른 병합된 PR의 것), head_changed(브랜치의 끝이 다름).
+  // 함정: GitHub의 지우기에는 조건을 걸 수 없다. 끝을 읽은 뒤 지우기가 닿기 전에 올라온 커밋은 함께 지워지고, 그 사이 이 브랜치를 바탕으로 새로 연 PR은 바탕을 잃는다.
   deleteBranch(input: { target: ChangeTarget; number: number; branch: string; sha: string }): Promise<WriterOutcome<{ deleted: boolean }>>;
 }
 // receipts는 받은 책 그대로다. 게시자에 같은 책을 넘기는 자리(change-assembly)가 이 값을 쓴다.
@@ -432,7 +434,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (isDenied(repo)) throw readFailure(repo.denied);
       return repo;
     };
-    const fetchJson = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number): Promise<unknown | null> => {
+    // whole이면 200만 받는다. 빈 답을 "없다"로 읽는 물음은 일부만 온 답(206)을 받으면 안 된다.
+    const fetchJson = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number, whole = false): Promise<unknown | null> => {
       const attempt = async (fresh: boolean): Promise<Exchange> => {
         let token: string | null;
         try { token = await credential(target, repo, fresh); }
@@ -448,6 +451,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (result.kind === 'http' && result.status === 404) return null;
       if (result.kind === 'http') throw readFailure(result.limited ? 'read_rate_limited' : `read_http_${result.status}`);
       if (result.kind !== 'ok') throw readFailure(`read_${result.code}`);
+      if (whole && result.status !== 200) throw readFailure(`read_http_${result.status}`);
       return result.json;
     };
     const parseRead = <S extends z.ZodType>(schema: S, json: unknown): z.infer<S> => {
@@ -604,6 +608,11 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       return snapshot(row);
     },
   };
+  const usedAsBase = async (target: ChangeTarget, branch: string): Promise<boolean> => {
+    const raw = await signed.fetchJson(target, await signed.repoFor(target), `/pulls?state=open&base=${branch}&per_page=1`, LIMIT.pull, true);
+    if (raw === null) throw readFailure('read_http_404');
+    return signed.parseRead(z.array(z.unknown()), raw).length > 0;
+  };
   const only = (...fixed: string[]): PublicScan => texts => texts.length === fixed.length && texts.every((text, index) => text === fixed[index]) ? null : 'unscanned';
   const expiry: PullExpiryPort = {
     async closePull({ target, number }) {
@@ -627,6 +636,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
           const head = await signed.readBranchHead({ target, branch });
           if (!head) return { kind: 'confirmed', value: { deleted: false } };
           if (head.sha !== sha) return notSent('head_changed');
+          // 지우면 이 브랜치를 바탕으로 쓰는 PR이 바탕을 잃는다. 누가 언제 연 것이든 남긴다.
+          if (await usedAsBase(target, branch)) return notSent('branch_in_use');
         } catch (error) {
           if (error instanceof WriterReadError) return notSent(error.message);
           throw error;
