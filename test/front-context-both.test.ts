@@ -53,9 +53,9 @@ class FakeDiscord implements DiscordApi {
   }
   async request(method: string, path: string, body?: unknown): Promise<unknown> {
     const url = new URL(path, 'https://discord.test');
-    const [, channel, kind] = /^\/channels\/([^/]+)\/(messages|threads)$/.exec(url.pathname) ?? [];
+    const [, channel, from, kind] = /^\/channels\/([^/]+)\/(?:messages\/([^/]+)\/)?(messages|threads)$/.exec(url.pathname) ?? [];
     assert.ok(channel, method + ' ' + path);
-    if (method === 'POST' && kind === 'threads') { const id = this.#id(); this.threads.push(id); return { id }; }
+    if (method === 'POST' && kind === 'threads') { const id = from ?? this.#id(); this.threads.push(id); return { id }; }
     if (method === 'POST') return this.post(channel, BOT, (wireBody(body) as { content: string }).content);
     assert.equal(method, 'GET');
     this.reads++;
@@ -158,8 +158,9 @@ test('경보 스레드에서 "봐 줘": 두 조각이 표본과 글자까지 같
   const want = sample('alert_and_messages');
   const second = await h.say(want.request + '\n> ' + want.quoted.at(-1));
   assert.deepEqual(second.quoted, want.quoted);
-  // 전제: 스레드의 첫 글은 봇의 울림 글이고, 두 말 사이에 봇의 풀림 글이 있다.
+  // 전제: 채널 글 뒤에 열린 스레드의 첫 글은 봇의 울림 글이고, 두 말 사이에 봇의 풀림 글이 있다.
   assert.deepEqual(h.discord.posts.map(p => [p.channel_id === h.thread, p.author.id, p.content.split('\n')[0]]), [
+    [false, BOT, 'KubePodNotReady 경보가 울렸어요. (심각, 네임스페이스 example)'],
     [true, BOT, 'KubePodNotReady 경보가 울렸어요. (심각, 네임스페이스 example)'], [true, OWNER, '봐 줘'],
     [true, BOT, 'KubePodNotReady 경보가 풀렸어요. (심각, 네임스페이스 example)'], [true, BOT, '메모리 상한에 걸려 다시 시작됐어요.'],
     [true, OWNER, want.request]]);

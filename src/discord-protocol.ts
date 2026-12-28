@@ -173,6 +173,15 @@ export class DiscordProtocol implements DiscordRest {
       before = messages[messages.length - 1]!.id;
     }
   }
+  async openedFrom(channel: string, message: string): Promise<string | undefined> {
+    const absent = (error: unknown): undefined => { if (!(error instanceof DiscordRejected) || error.status !== 404) throw error; };
+    const source = await this.api.request('GET', `/channels/${part(channel)}/messages/${part(message)}`).then(raw => SourceSchema.parse(raw), absent);
+    if (source && source.id !== message) throw new Denied();
+    if (source) return source.thread?.id;
+    // 글을 지워도 거기서 연 스레드는 남고, 그 ID는 글의 ID와 같다.
+    const thread = await this.channel(message).catch(absent);
+    return thread?.parent_id === channel ? message : undefined;
+  }
   // after 뒤부터 until까지 이 봇이 올린 글. webhook 글, 고친 글, 시스템 글, 전달 글은 뺀다. take는 요청마다 먼저 부르고 거짓이면 멈춘다.
   // after를 주면 Discord는 그 뒤의 가장 가까운 글부터 한 쪽을 준다. 쪽 안의 차례에는 기대지 않는다.
   async ownPosts(channel: string, after: string, until: string, take: () => boolean): Promise<OwnPosts> {

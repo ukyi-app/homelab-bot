@@ -29,13 +29,16 @@ export interface Delivery {
     replyTo?: string;
     // owner 호출. 작업 질문, 작업 완료·실패, 변경 미리보기, 변경 실패 넷만 켠다. 게시자는 첫 쪽에서 owner 한 사람만 부른다.
     ownerCall?: true;
-    // kind=thread: 이 owner 메시지에서 스레드를 연다. 없으면 표식 이름의 독립 스레드다('/' 명령·경보).
+    // kind=thread: 이 메시지에서 스레드를 연다. owner의 멘션이거나, after가 가리키는 채널 글이다(게시자가 그 글이 나간 뒤 적는다, openFrom).
+    // fromMessage도 after도 없으면 표식 이름의 독립 스레드다('/' 명령, 채널 글 없이 여는 경보).
     fromMessage?: string;
     // 버튼 한 줄. 여러 쪽으로 나뉘는 글이면 마지막 쪽에만 남는다. id는 discord-protocol BUTTONS 표의 custom_id 모양이어야 한다.
     buttons?: OutboxButton[];
     // 선행 글의 message_key. 그 글의 모든 쪽이 끝(sent·blocked·failed)나기 전에는 이 글을 집지 않는다(claimDelivery).
     // 같은 message_key의 쪽 순서만으로는 다른 글 사이의 순서가 지켜지지 않는다(앞 글의 뒤 쪽이 늦어지면 뒤 글이 먼저 나간다).
-    after?: string };
+    after?: string;
+    // 이름 경보가 스레드 안에 쓰는 글에만 있다. true(울림)면 스레드가 지워져 404로 막힐 때 새 채널 글과 새 스레드로 한 번 다시 보낸다(alerts.ts resendFiring).
+    resend?: boolean };
   state: string; external_id: string | null; lease_token: string; attempt: number;
   // 발송 한 길이 이 행으로 보낸 최종 payload의 sha256(admitOutbound).
   sent_digest?: string | null;
@@ -51,9 +54,20 @@ export const REVIEW_POSTED_KEY = `${REVIEW_SAY_KEY}posted:`;
 export const APPROVAL_CARD_KEY = 'approval-card:';
 // "잊어 줘"의 끝 알림(front-forget-intake.ts)의 키 머리. 뒤에 그 글의 ID가 붙는다.
 export const FORGET_DONE_KEY = 'front-forget-done:';
+// 이름 경보의 채널 글(alerts.ts)의 키 머리. 뒤에 그 글에서 열 스레드 행의 키가 붙는다. 게시자는 이 글에 ref 줄을 달지 않는다.
+export const ALERT_POST_KEY = 'incident-post:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
+// 채널 글에서 여는 경보 스레드의 행. 게시자의 opensFromPost(discord.ts)와 같은 조건이어야 한다.
+const OPENS_FROM_POST = "(payload->>'kind'='thread' AND payload ? 'after')";
+// 이름 경보가 만든 행은 휴지가 끝나고도 이만큼 뒤에 집는다(claimDelivery). 그동안은 답만 나가, 답이 경보 때문에 기다리는 휴지가 거듭되지 않는다.
+// 감독의 답은 다른 루프(front-reply-sender.ts)가 본문을 받아 보낸다. 조회 시한 10초인 앞의 답 하나가 막혀도 다음 답의 조회와 전송(시한 5초)이 끝날 만큼이다.
+const PAUSE_TAIL = `CASE WHEN starts_with(message_key,'${ALERT_POST_KEY}') OR ${OPENS_FROM_POST} OR payload ? 'resend' THEN 30000 ELSE 0 END`;
+// 채널 글이 닫히면 그 글을 기다리던 스레드 행도 같은 문장에서 닫는다. 따로 닫으면 그 사이의 울림이 닫힐 행에 합쳐져 사라진다.
+// 경보 글을 닫을 수 있는 UPDATE는 changed(message_key, state)로 감싸 이 문장을 뒤에 붙인다.
+const CLOSE_WAITING = `UPDATE outbox waiting SET state='blocked' FROM changed WHERE changed.state='blocked' AND waiting.state='pending'
+  AND waiting.payload->>'kind'='thread' AND waiting.payload->>'after'=changed.message_key`;
 const json = (value: unknown) => JSON.stringify(value);
 // 👀를 달아 둔 일반 메시지에만 반응 행(reactions.ts의 controls `reaction:<event id>`)이 있다. 명령·history 복구에는 없다.
 async function hasReaction(tx: Database, event: string): Promise<boolean> {
@@ -388,11 +402,14 @@ export class Store {
   }
   async retireUnknownDeliveries(): Promise<void> {
     await this.db.transaction(async tx => {
+      // 채널 글에서 여는 스레드 행은 상한과 기한으로 닫기 전에 다시 여는 길로 돌린다. 발송 중에 임대가 끝난 행(expire)과 앞 이미지가 남긴 행이 unknown으로 여기 온다.
+      await tx.query(`UPDATE outbox SET state='pending',dispatch_started=false,available_at=$1,pause_reason=NULL,pause_count=0
+        WHERE state='unknown' AND external_id IS NULL AND ${OPENS_FROM_POST}`, [this.now()]);
       const rows = (await tx.query<{ id: string; available_at: string }>(
         "SELECT id,available_at FROM outbox WHERE state='unknown' AND external_id IS NULL ORDER BY available_at DESC,id FOR UPDATE")).rows;
       for (const [index, row] of rows.entries()) {
         if (index < DEFAULTS.maxUnknownDeliveries && this.now() - Number(row.available_at) < DEFAULTS.unknownDeliveryMs) continue;
-        await tx.query("UPDATE outbox SET state='blocked' WHERE id=$1", [row.id]);
+        await tx.query(`WITH changed AS (UPDATE outbox SET state='blocked' WHERE id=$1 RETURNING message_key,state) ${CLOSE_WAITING}`, [row.id]);
         await tx.query("INSERT INTO audit(kind,subject,detail,created_at) VALUES ('delivery_unresolved_retired',$1,$2,$3)",
           [row.id, json({ reason: index >= DEFAULTS.maxUnknownDeliveries ? 'unknown_capacity' : 'unknown_deadline', resend: false }), this.now()]);
       }
@@ -706,15 +723,14 @@ export class Store {
   }
   // dailyNotes가 거짓이면 켜진 예약의 하루 글을 고르지 않는다. 그 글을 보낼지 막을지는 예약을 켠 봇이 정한다.
   // 꺼진 예약의 사본은 고른다. 게시자가 막아 끝내지 않으면(DiscordPublisher.scheduled) 대기 행으로 남는다.
+  // 채널 글에서 여는 스레드 행은 보통 글 뒤에 집고, 자기들끼리는 다시 할 수 있는 때(미룬 적이 없으면 넣은 때)의 차례다.
+  // 여는 요청은 429를 받아도 횟수로 닫히지 않으므로, 앞에 두면 만들기만 거듭 막힐 때 뒤에 온 경보의 채널 글이 끝내 나가지 못한다.
   async claimDelivery(dailyNotes = true): Promise<Delivery | undefined> {
     return this.db.transaction(async tx => {
       // 실행기는 WHERE 조건 순서를 보장하지 않아 key 비교 전에 다른 키의 boolean(scheduler 등)을 bigint로 바꾸다 22023이 난다.
       // CASE 안에서만 형 변환하면 숫자가 아닌 값은 평가되지 않는다.
       const row = (await tx.query<Delivery>(`SELECT o.* FROM outbox o WHERE o.state='pending' AND o.available_at<=$1
-        AND NOT EXISTS (SELECT 1 FROM controls WHERE key='discord_global_after'
-          AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1 ELSE false END)
-        AND NOT EXISTS (SELECT 1 FROM controls WHERE key='discord_channel_after:' || (o.payload->>'channel')
-          AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1 ELSE false END)
+        AND NOT EXISTS (SELECT 1 FROM controls WHERE key IN ('discord_global_after','discord_channel_after:' || (o.payload->>'channel')) AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1::bigint-${PAUSE_TAIL} ELSE false END)
         AND (o.page_index=0 OR EXISTS (SELECT 1 FROM outbox predecessor WHERE predecessor.message_key=o.message_key
           AND predecessor.page_index=o.page_index-1 AND predecessor.state='sent'))
         AND NOT EXISTS (SELECT 1 FROM outbox previous WHERE previous.message_key=o.message_key
@@ -723,7 +739,7 @@ export class Store {
           AND dep.state IN ('pending','sending','unknown'))
         AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM briefing_copies c JOIN schedules s ON s.id=c.schedule_id AND s.enabled
           WHERE c.message_key=o.message_key))
-        ORDER BY o.created_at,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
+        ORDER BY ${OPENS_FROM_POST},CASE WHEN ${OPENS_FROM_POST} THEN o.available_at ELSE o.created_at END,o.message_key,o.page_index FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [this.now(), dailyNotes])).rows[0];
       if (!row) return;
       return (await tx.query<Delivery>(`UPDATE outbox SET state='sending',attempt=attempt+1,dispatch_started=false,
         lease_until=$2,lease_token=$3 WHERE id=$1 RETURNING *`, [row.id, this.now() + DEFAULTS.leaseMs, randomUUID()])).rows[0];
@@ -766,11 +782,12 @@ export class Store {
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.gap) THEN 'gap'
         ELSE 'ok' END AS reason
       FROM outbox o CROSS JOIN LATERAL (SELECT (o.scope->>'kind') || ':' || COALESCE(o.scope->>'guild','direct') || ':' || (o.scope->>'channel') AS id) s
-      WHERE o.id=$1)
-    UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
+      WHERE o.id=$1),
+    changed AS (UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
       state=CASE WHEN gate.reason IN ('revoked','stopped','withdrawn','conversation') THEN 'blocked' ELSE o.state END
     FROM gate WHERE o.id=gate.id AND o.lease_token=$2 AND o.state='sending' AND o.lease_until>$3
-    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY])).rows[0];
+    RETURNING gate.reason,o.message_key,o.state), closed AS (${CLOSE_WAITING})
+    SELECT reason FROM changed`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY])).rows[0];
     if (!result) return 'lost';
     return result.reason === 'ok' ? 'dispatched' : result.reason === 'gap' ? 'gap' : 'blocked';
   }
@@ -795,9 +812,9 @@ export class Store {
       AND payload->>'kind'='message' AND state='sent' LIMIT 1`, [channel, message])).rows.length === 1;
   }
   async deliveryState(row: Delivery, state: string, externalId: string | null = null, delay = 0): Promise<void> {
-    await this.db.query(`UPDATE outbox SET state=$3,external_id=COALESCE($4,external_id),available_at=$5,pause_reason=NULL,pause_count=0,
+    await this.db.query(`WITH changed AS (UPDATE outbox SET state=$3,external_id=COALESCE($4,external_id),available_at=$5,pause_reason=NULL,pause_count=0,
       dispatch_started=CASE WHEN $3='pending' THEN false ELSE dispatch_started END
-      WHERE id=$1 AND lease_token=$2 AND state IN ('sending','unknown')`,
+      WHERE id=$1 AND lease_token=$2 AND state IN ('sending','unknown') RETURNING message_key,state) ${CLOSE_WAITING}`,
       [row.id, row.lease_token, state, externalId, this.now() + delay]);
   }
   async deferConfirmation(row: Delivery): Promise<void> {
@@ -835,6 +852,15 @@ export class Store {
       [row.id, row.lease_token, reason, count, store.now() + delay]);
       if (previous.pause_reason !== reason) await store.audit('delivery_paused', row.id, { reason });
     });
+  }
+  // after가 가리키는 채널 글의 ID를 스레드 행에 적고, 그 글이 나간 것을 확인한 때(at)와 함께 돌려준다. at은 deliveryState가 sent로 바꾸며 적은 시각이다.
+  // 그 글이 나가지 않았거나 lease를 잃었으면 undefined다. 보내기 전에 적는다: 발송함 대조(admitOutbound)가 이 ID로 목적지를 본다.
+  async openFrom(row: Pick<Delivery, 'id' | 'lease_token'>): Promise<{ id: string; at: number } | undefined> {
+    const post = (await this.db.query<{ id: string; at: string }>(`UPDATE outbox o SET payload=jsonb_set(o.payload,'{fromMessage}',to_jsonb(post.external_id))
+      FROM outbox post WHERE o.id=$1 AND o.lease_token=$2 AND o.state='sending' AND o.payload->>'kind'='thread'
+      AND post.message_key=o.payload->>'after' AND post.page_index=0 AND post.state='sent' AND post.external_id IS NOT NULL
+      RETURNING post.external_id AS id,post.available_at AS at`, [row.id, row.lease_token])).rows[0];
+    return post && { id: post.id, at: Number(post.at) };
   }
   async ackNotice(id: string): Promise<void> {
     const event = (await this.db.query<{ actor_id: string; scope: Scope; conversation_id: string;

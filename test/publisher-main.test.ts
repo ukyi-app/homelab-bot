@@ -43,6 +43,8 @@ class FakeRest implements DiscordApi {
   failChannelReads = new Map<string, number>();
   // 스레드 history 응답. 기본은 빈 페이지.
   history: (channel: string, after: string) => Promise<unknown[]> = async () => [];
+  // 다음 채널 글은 올라가고 응답만 잃는다.
+  loseNextPost = false;
   globalCommands: unknown[] = [{ name: 'task', type: 1, description: '이전 등록' }];
   private next = 0;
   async request(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<unknown> {
@@ -62,7 +64,16 @@ class FakeRest implements DiscordApi {
       this.channels.set(id, { id, type: 11, guild_id: GUILD, parent_id: decodeURIComponent(m[1]!) });
       return { id };
     }
-    if (method === 'POST' && /^\/channels\/[^/]+\/messages$/.test(path)) return { id: `fixture-message-${++this.next}` };
+    // 글에서 연 스레드의 ID는 그 글의 ID다.
+    if (method === 'POST' && (m = path.match(/^\/channels\/([^/]+)\/messages\/([^/]+)\/threads$/))) {
+      const id = decodeURIComponent(m[2]!);
+      this.channels.set(id, { id, type: 11, guild_id: GUILD, parent_id: decodeURIComponent(m[1]!) });
+      return { id };
+    }
+    if (method === 'POST' && /^\/channels\/[^/]+\/messages$/.test(path)) {
+      if (this.loseNextPost) { this.loseNextPost = false; throw new Error('discord_request_failed'); }
+      return { id: `fixture-message-${++this.next}` };
+    }
     if (method === 'GET' && (m = path.match(/^\/channels\/([^/]+)\/messages\?(.*)$/))) {
       return this.history(decodeURIComponent(m[1]!), new URLSearchParams(m[2]).get('after') ?? '0');
     }
@@ -132,7 +143,7 @@ afterEach(async () => { await publisher?.stop(); publisher = undefined; await gw
 
 const SECRET = 'fixture-webhook-secret-value';
 async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; ports?: { app: number; alerts: number }; db?: Database;
-  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number; alertThreads?: boolean; frontApproval?: true } = {}) {
+  now?: () => number; modelResumeTickMs?: number; stopTimeoutMs?: number; alertThreads?: boolean; frontApproval?: true; reconcileEveryMs?: number } = {}) {
   const config: PublisherConfig = {
     databaseUrl: 'postgresql://unused', discordToken: 'fixture-discord-token',
     policy: loadRuntimePolicy(JSON.stringify({ revision: 'fixture-v1', owner: OWNER, guild: GUILD, conversationChannel: CHAT,
@@ -145,6 +156,7 @@ async function boot(options: { heartbeatEveryMs?: number; gateway?: boolean; por
   publisher = await startPublisher(config, { db: options.db ?? database.db, now: options.now, discord: rest, gatewayUrl: options.gateway === false ? () => new Promise(() => {}) : async () => ({ url: gw.url }),
     allowGatewayUrl: url => url.hostname === '127.0.0.1', serviceAccount: { tokenFile: join(serviceAccountDir, 'token'), caFile: null },
     ports: options.ports ?? { app: 0, alerts: 0 }, idleMs: 20, identifySpacingMs: 250, recoveryBackoff: () => 200, registerDelaysMs: [0, 20, 20], heartbeatEveryMs: options.heartbeatEveryMs ?? 60_000, stopTimeoutMs: options.stopTimeoutMs ?? 3000, log: () => {},
+    ...(options.reconcileEveryMs !== undefined ? { reconcileEveryMs: options.reconcileEveryMs } : {}),
     ...(options.modelResumeTickMs !== undefined ? { modelResumeTickMs: options.modelResumeTickMs } : {}) });
   return publisher;
 }
@@ -217,15 +229,33 @@ test('경보 스레드 진입점: 켜면 8081로 온 이름만 있는 경보가 
   await ready();
   await post(on);
   const posts = (path: RegExp) => rest.calls.filter(c => c.method === 'POST' && path.test(c.path));
-  await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 1);
+  const inThread = /^\/channels\/fixture-message-\d+\/messages$/;
+  await until(() => posts(inThread).length === 1);
+  const [posted] = posts(new RegExp(`^/channels/${NOTIFY}/messages$`));
+  assert.equal((posted!.body as { content: string }).content, 'AdGuardDown 경보가 울렸어요. (심각)');
   const [thread] = posts(/\/threads$/);
-  assert.equal(thread!.path, `/channels/${NOTIFY}/threads`);
-  assert.match((thread!.body as { name: string }).name, /^AdGuardDown, 심각 homelab-/);
-  const [summary] = posts(/\/fixture-new-thread-\d+\/messages$/);
+  assert.match(thread!.path, new RegExp(`^/channels/${NOTIFY}/messages/fixture-message-\\d+/threads$`));
+  assert.equal((thread!.body as { name: string }).name, 'AdGuardDown, 심각');
+  const [summary] = posts(inThread);
   assert.match((summary!.body as { content: string }).content, /^AdGuardDown 경보가 울렸어요\. \(심각\)\n-# ref:/);
   gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', { id: '9101', type: 0, channel_id: summary!.path.split('/')[2], guild_id: GUILD, author: { id: OWNER }, content: '봐 줘', mentions: [] });
-  await until(() => posts(/\/fixture-new-thread-\d+\/messages$/).length === 2);
+  await until(() => posts(inThread).length === 2);
   assert.equal((posts(/\/messages$/).at(-1)!.body as { message_reference?: { message_id: string } }).message_reference?.message_id, '9101');
+});
+
+test('경보 스레드 진입점: 찾기 스위치가 없는 봇도 응답을 잃은 경보의 채널 글을 자기 글의 이벤트에 실린 nonce로 찾아 그 글에서 스레드를 연다', async () => {
+  gw.options.userId = BOT;
+  const on = await boot({ alertThreads: true, reconcileEveryMs: 50 });
+  await ready();
+  rest.loseNextPost = true;
+  const body = JSON.stringify({ groupKey: 'fixture-group', status: 'firing', alerts: [{ fingerprint: 'f1', labels: { alertname: 'AdGuardDown', severity: 'critical' } }] });
+  assert.equal((await fetch(`http://127.0.0.1:${on.ports.alerts}/alerts`, { method: 'POST', body })).status, 202);
+  const posts = () => rest.calls.filter(c => c.method === 'POST' && c.path === `/channels/${NOTIFY}/messages`);
+  await until(() => posts().length === 1);
+  gw.dispatch(gw.latest, 2, 'MESSAGE_CREATE', { id: '9201', type: 0, channel_id: NOTIFY, guild_id: GUILD, author: { id: BOT, bot: true }, content: 'AdGuardDown 경보가 울렸어요. (심각)',
+    nonce: (posts()[0]!.body as { nonce: string }).nonce, mentions: [] });
+  await until(() => rest.calls.some(c => c.method === 'POST' && c.path === `/channels/${NOTIFY}/messages/9201/threads`));
+  assert.equal(posts().length, 1);
 });
 
 test('확인 카드 진입점: 끈 봇은 남은 카드를 닫은 뒤에만 Discord에 붙고 실패하면 다시 한다. 남은 카드가 없으면 질의 한 번 뒤 붙는다. 켠 봇은 카드를 그대로 둔다', async () => {

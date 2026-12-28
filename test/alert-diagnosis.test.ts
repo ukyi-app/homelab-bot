@@ -84,13 +84,15 @@ async function parts(db: Database, options: { diagnose?: boolean; start?: number
     'SELECT korea_day, seq, state, reason FROM alert_diagnoses ORDER BY started_at, seq');
   const names = async () => (await rows<{ name: string; nth: number }>('SELECT name, nth FROM alert_diagnosis_names ORDER BY korea_day, name, nth')).map(r => `${r.name}/${r.nth}`);
   const results = () => logs.filter(l => l.event === 'alert_diagnosis').map(l => l.fields!.result);
-  const lines = () => f.rest.messages.map(m => m.body.content.split('\n-# ref:')[0]!);
+  // 스레드 안의 글만. 스레드를 여는 채널 글에는 진단도 안내도 달리지 않는다.
+  const inThreads = () => f.rest.messages.filter(m => m.channel !== NOTIFY);
+  const lines = () => inThreads().map(m => m.body.content.split('\n-# ref:')[0]!);
   // 진단하지 않은 까닭의 안내만. 몇 번째 스레드에 나갔는지와 함께.
   const notices = () => f.rest.messages.flatMap(m => {
     const reason = Object.entries(ALERT_DIAGNOSIS_NOTICE).find(([, text]) => text === m.body.content.split('\n-# ref:')[0])?.[0];
     return reason ? [`${f.rest.threads.findIndex(t => t.id === m.channel)}:${reason}`] : [];
   });
-  return { notices, db, f, logs, link, puts, bot, rows, inputs, seats, names, results, lines };
+  return { notices, inThreads, db, f, logs, link, puts, bot, rows, inputs, seats, names, results, lines };
 }
 async function setup(options: { diagnose?: boolean; start?: number; version?: FrontRawBytesVersion } = {}) {
   const { db, pg } = await localDatabase();
@@ -114,7 +116,7 @@ test('심각 경보가 울리면 그 경보 글에 달릴 감독 입력 하나�
   const h = await setup();
   await h.alert('AdGuardDown', { namespace: 'dns' });
   const [thread] = h.f.rest.threads;
-  const [post] = h.f.rest.messages;
+  const [post] = h.inThreads();
   assert.equal(post!.channel, thread!.id);
   assert.deepEqual(await h.inputs(), [{ source: 'alert', message_id: post!.id, channel_id: thread!.id, actor_id: 'fixture-owner' }]);
   assert.deepEqual(h.puts.map(p => JSON.parse(p)), [{ v: 1, request: ALERT_DIAGNOSIS_REQUEST,
@@ -193,7 +195,7 @@ test('경고가 심각으로 바뀌면 새 울림이고, 심각인 채 관리자
   const gone = h.f.rest.threads[0]!.id;
   const send = h.f.rest.sendMessage.bind(h.f.rest);
   h.f.rest.sendMessage = async (channel, body) => { if (channel === gone) throw new DiscordRejected(404); return send(channel, body); };
-  // 심각이 이어지면서 줄만 바뀐 글이 지워진 스레드로 가다 막히고, 그다음 되풀이가 새 스레드를 연다.
+  // 심각이 이어지면서 줄만 바뀐 글이 지워진 스레드로 가다 막혀 새 스레드로 나가고, 그다음 되풀이는 거기서 끝난다.
   const both = { alerts: [{ severity: 'critical', status: 'firing' }, { severity: 'warning', status: 'firing' }] };
   await h.alert('NodeFilesystemAlmostFull', both);
   await h.alert('NodeFilesystemAlmostFull', both);
@@ -209,7 +211,7 @@ test('보내기 전에 풀려도 진단은 나가고, 울린 그 글에 달린�
   assert.equal((await h.inputs()).length, 0);
   h.link.agreed = true;
   await h.now().pump();
-  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.f.rest.messages[0]!.id]);
+  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.inThreads()[0]!.id]);
   assert.deepEqual(h.lines(), ['AdGuardDown 경보가 울렸어요. (심각)', 'AdGuardDown 경보가 풀렸어요. (심각)']);
 });
 
@@ -325,7 +327,7 @@ test('정지 중에는 보내지 않고, 5분 안에 풀리면 풀린 세대로 
   await commitRelease(store, 1, 'cli');
   h.f.advance(MINUTE);
   await h.now().pump();
-  assert.equal((await inputByMessage(h.db, h.f.rest.messages[0]!.id))!.stopGeneration, 1);
+  assert.equal((await inputByMessage(h.db, h.inThreads()[0]!.id))!.stopGeneration, 1);
 });
 
 test('어디서 죽어도 입력은 하나다: 자리를 쓴 뒤, 글에 고정한 뒤, 입력을 넣고 표시하기 전에 다시 떠도 하루 자리와 입력이 늘지 않는다', async () => {
@@ -339,7 +341,7 @@ test('어디서 죽어도 입력은 하나다: 자리를 쓴 뒤, 글에 고정�
   h.link.agreed = false;
   await h.now().pump();
   const pinned = (await h.rows<{ message_id: string }>('SELECT message_id FROM alert_diagnoses'))[0]!.message_id;
-  assert.equal(pinned, h.f.rest.messages[0]!.id);
+  assert.equal(pinned, h.inThreads()[0]!.id);
   await h.restart();
   await h.alert('AdGuardDown', { status: 'resolved' });
   h.link.agreed = true;
@@ -421,7 +423,7 @@ test('묶음이 울림인 채 심각 경보만 풀렸다가 다시 울리면 새
   await h.alert('NodeFilesystemAlmostFull', both);
   const mixed = 'NodeFilesystemAlmostFull 경보가 울렸어요. (심각)\nNodeFilesystemAlmostFull 경보가 울렸어요. (경고)';
   assert.deepEqual(h.lines(), ['NodeFilesystemAlmostFull 경보가 울렸어요. (심각)', mixed, ALERT_DIAGNOSIS_ANCHOR]);
-  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.f.rest.messages[0]!.id, h.f.rest.messages[2]!.id]);
+  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.inThreads()[0]!.id, h.inThreads()[2]!.id]);
   // 같은 일이 한 번 더 있어도 앞 진단이 쓴 글에 겹치지 않는다.
   h.f.advance(HOUR);
   await h.alert('NodeFilesystemAlmostFull', warningOnly);
@@ -513,7 +515,7 @@ test('글에 고정했지만 접수대가 받지 않은 진단에는 뒤에 온 
   await h.now().pump();
   assert.deepEqual([h.results(), (await h.seats()).length], [['started', 'joined'], 1]);
   assert.match(h.puts[0]!, /AdGuardDown.*CloudflaredTunnelDown/s);
-  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.f.rest.messages[0]!.id]);
+  assert.deepEqual((await h.inputs()).map(row => row.message_id), [h.inThreads()[0]!.id]);
 });
 
 test('접수대에 건네는 중이거나 건넨 뒤 결과를 모르면 싣지 않는다: 적힌 경보와 보낸 본문이 같고, 다시 보내도 본문이 같다', async () => {

@@ -156,6 +156,7 @@ export class MockDiscord implements DiscordRest {
     return kind === 'message' ? this.messages.find(m => m.channel === channel && m.body.content.includes(marker))
       : this.threads.find(t => t.channel === channel && t.body.name.includes(marker));
   }
+  async openedFrom(channel: string, message: string) { return this.threads.find(t => t.channel === channel && t.from === message)?.id; }
   async history() { return this.pages.shift() ?? []; }
   reactions: { op: 'add' | 'remove'; channel: string; message: string; emoji: string }[] = [];
   async addReaction(channel: string, message: string, emoji: string) { this.reactions.push({ op: 'add', channel, message, emoji }); }

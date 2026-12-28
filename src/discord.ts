@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { DEFAULTS, Denied, DiscordRejected, DiscordUnauthorized, HistoryGap, PolicyUnavailable, RateLimited, ScopeSchema } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { controlText, taskLaneClosedText } from './control-format.js';
+import { lockAlertAdmission } from './alert-diagnosis.js';
 import { alertThreadName, storedAlert } from './alert-threads.js';
+import { resendFiring, resentOpening } from './alerts.js';
 import { errorInfo, jsonLog } from './log.js';
 import type { Log } from './log.js';
 import { CHANGE_TEXT, PUBLISH_TEXT } from './change-commands.js';
@@ -28,7 +30,7 @@ import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { APPROVAL_CARD_KEY, LaneClosed } from './store.js';
+import { ALERT_POST_KEY, APPROVAL_CARD_KEY, LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -53,6 +55,8 @@ export interface DiscordRest {
   wire(method: 'POST' | 'PATCH', path: string, body: OutboundBytes): Promise<unknown>;
   // kind=thread이고 from이 있으면 그 메시지에 이미 달린 스레드로 대조한다. 없으면 표식 이름으로 찾는다.
   findDelivery(channel: string, marker: string, kind: 'message' | 'thread', from?: string): Promise<{ id: string } | undefined>;
+  // 이 글에서 연 스레드의 ID. 글이 지워졌으면 같은 ID의 스레드를 부모 채널까지 본다. undefined는 없음을 확인한 것이고, 읽지 못하면 던진다.
+  openedFrom(channel: string, message: string): Promise<string | undefined>;
   history(channel: string, after: string | null, limit: 100): Promise<EventInput[]>;
   // 봇 자신의 반응만 더하고 지운다(경로 @me). 반응 상태는 src/reactions.ts가 정한다.
   addReaction(channel: string, message: string, emoji: string): Promise<void>;
@@ -763,6 +767,11 @@ export function threadTitle(text: string): string {
 }
 // 게시 루프 한 바퀴가 반응 동기화를 기다리는 상한. 반응 REST가 멈춰도 다음 답 게시는 이만큼만 늦는다.
 export const REACTION_WAIT_MS = 1000;
+// 채널 글에서 여는 경보 스레드의 행. 글 하나에는 스레드를 하나만 열 수 있어 같은 글에서 다시 열어도 둘이 되지 않는다.
+// 그래서 이 행은 결과를 몰라도 unknown으로 두지 않고 pending으로 돌려 다시 연다. 같은 조건의 SQL이 store.ts의 OPENS_FROM_POST다.
+const opensFromPost = (row: Pick<Delivery, 'payload'>): boolean => row.payload.kind === 'thread' && row.payload.after !== undefined;
+// 이름 경보의 채널 글. 경보의 이름, 심각도, 네임스페이스, 건수만 보여야 해서 설정과 상관없이 ref 줄을 달지 않는다.
+const alertPost = (row: Pick<Delivery, 'idempotency_key'>): boolean => row.idempotency_key.startsWith(ALERT_POST_KEY);
 export class DiscordPublisher {
   private readonly reactions: ReactionSync;
   constructor(private readonly store: Store, private readonly gate: PolicyGate, private readonly rest: DiscordRest, private readonly log: Log = jsonLog,
@@ -772,7 +781,9 @@ export class DiscordPublisher {
     // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
     private readonly lookup?: SentLookup,
     // 새 글에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 글을 찾을 길이 없다.
-    private readonly withoutRef = false) {
+    private readonly withoutRef = false,
+    // lookup을 모든 글에 쓰는가(FRONT_SENT_LOOKUP). 거짓이면 ref 줄이 없는 이름 경보의 채널 글에만 쓴다.
+    private readonly lookupAll = true) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -846,6 +857,16 @@ export class DiscordPublisher {
       if (pause > this.store.now()) { await this.store.pauseDelivery(row, 'discord_global_pause'); return true; }
       const marker = deliveryMarker(row);
       if (row.payload.kind === 'message' && row.payload.content.length > 1900) throw new Denied();
+      if (opensFromPost(row)) {
+        const post = await this.store.openFrom(row);
+        // 채널 글이 나가지 않았는데 스레드만 따로 열지 않는다. 닫으면 다음 알림이 글과 스레드를 새로 연다.
+        if (!post) throw new Denied();
+        row = { ...row, payload: { ...row.payload, fromMessage: post.id } };
+        if (this.store.now() - post.at >= DEFAULTS.unknownDeliveryMs) {
+          await this.settleOpening(row, 'delivery_unresolved_retired', { reason: 'unknown_deadline', resend: false });
+          return true;
+        }
+      }
       // 최종 본문을 바이트로 굳혀 검사하고 정책 판·목적지에 묶는다. 이 뒤로는 그 바이트만 나간다(src/outbound.ts).
       const target: OutboundTarget = row.payload.kind === 'thread'
         ? { kind: 'discord-thread', channel: row.payload.channel, ...(row.payload.fromMessage ? { from: row.payload.fromMessage } : {}) }
@@ -877,6 +898,11 @@ export class DiscordPublisher {
       if (remoteId !== null) await this.store.deliveryState(row, 'unknown', remoteId);
       else if (error instanceof PolicyUnavailable || error instanceof DiscordUnauthorized || error instanceof HistoryGap) {
         await this.store.pauseDelivery(row, error.message);
+      // 첫 만들기가 403이면 생긴 스레드가 없으므로 아래의 거절로 닫는다. 앞서 보낸 적이 있으면(sent_digest) 응답만 잃은 스레드가 있을 수 있다.
+      } else if (wired && opensFromPost(row) && !(error instanceof DiscordRejected && error.status === 403 && !row.sent_digest)) {
+        // 400은 그 글에 스레드가 이미 있을 때, 404는 글이 지워졌을 때도 온다. 둘 다 스레드가 이미 열려 있을 수 있다.
+        if (error instanceof DiscordRejected) await this.settleOpening(row, 'discord_delivery_rejected', { status: error.status });
+        else await this.reopen(row, error);
       } else if (error instanceof OutboundRefused && error.reason === 'policy_changed') await this.store.pauseDelivery(row, 'policy_changed');
       else if (error instanceof OutboundRefused && error.reason === 'public_check') await this.store.atomic(async store => {
         await store.deliveryState(row, 'blocked');
@@ -885,8 +911,12 @@ export class DiscordPublisher {
         await store.audit('delivery_public_check_blocked', row.id, { attempt: row.attempt });
       });
       else if (error instanceof DiscordRejected) await this.store.atomic(async store => {
+        const resend = error.status === 404 && row.payload.resend;
+        // confirm과 같은 잠금 차례다: 경보 수신의 잠금이 먼저고 발송함의 행이 나중이다.
+        if (resend) await lockAlertAdmission(store.db);
         await store.deliveryState(row, 'blocked');
         await store.audit('discord_delivery_rejected', row.id, { status: error.status });
+        if (resend) await resendFiring(store, row);
       });
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
@@ -899,6 +929,25 @@ export class DiscordPublisher {
       else await this.store.deliveryState(row, 'unknown');
     }
     return true;
+  }
+  // 채널 글에서 연 스레드가 있으면 그것으로 확정하고, 없으면 닫는다. 읽지 못한 것은 없음이 아니므로 닫지 않고 다시 연다.
+  private async settleOpening(row: Delivery, kind: string, detail: Record<string, unknown>): Promise<void> {
+    let thread: string | undefined;
+    try { thread = await this.rest.openedFrom(row.payload.channel, row.payload.fromMessage!); }
+    catch (error) { return this.reopen(row, error); }
+    if (thread === undefined) return this.store.atomic(async store => {
+      await store.deliveryState(row, 'blocked');
+      await store.audit(kind, row.id, detail);
+    });
+    // ID를 아는 스레드를 적지 못한 것은 대조가 그 ID로 다시 적는다.
+    try { await this.confirm(row, thread); } catch { await this.store.deliveryState(row, 'unknown', thread); }
+  }
+  private async reopen(row: Delivery, error: unknown): Promise<void> {
+    if (error instanceof RateLimited) {
+      await this.store.recordRateLimit(error, row.payload.channel);
+      await this.store.audit('discord_rate_limit', row.id, { attempt: row.attempt, retryAfterMs: error.retryAfterMs, global: error.global, bucket: error.bucket });
+    }
+    await this.store.pauseDelivery(row, 'thread_reopen');
   }
   // 봇이 이미 보낸 글을 고친다(카드 상태 표시 등). 같은 채널에 보낸 글(outbox의 sent 메시지)에만 가고, 본문은 발송 한 길의 검사를 지난다.
   async edit(input: { owner: string; scope: Scope; message: string; content: string }): Promise<void> {
@@ -933,9 +982,9 @@ export class DiscordPublisher {
       await store.audit('delivery_blocked_colleague_off', row.id, { attempt: row.attempt });
     });
   }
-  // 새 찾기가 다루는 글. 스레드는 이름의 표식으로 찾으므로 넣지 않는다. 새 찾기가 꺼져 있으면 없다.
+  // 새 찾기가 다루는 글. 스레드는 연 메시지의 ID나 이름의 표식으로 찾으므로 넣지 않는다. 새 찾기가 꺼져 있으면 없다.
   private post(row: Delivery): Post | undefined {
-    if (!this.lookup || row.payload.kind !== 'message') return undefined;
+    if (!this.lookup || row.payload.kind !== 'message' || !(this.lookupAll || alertPost(row))) return undefined;
     return { ref: { table: 'outbox', id: row.id }, kind: row.page_index === 0 && row.payload.replyTo ? 'outbox_reply' : 'outbox_plain',
       nonce: deliveryMarker(row), channel: row.payload.channel };
   }
@@ -945,7 +994,7 @@ export class DiscordPublisher {
   }
   // ref 없이 저장한 글 그대로 보낼 글인가. 다시 직렬화해도 글자가 같은 JSON은 {ref,data}로 감싸지 않는다(그 칸도 관리자에게 보인다).
   private bare(row: Delivery): boolean {
-    return this.withoutRef && row.payload.kind === 'message' && !needsRef(this.bareContent(row));
+    return (this.withoutRef || alertPost(row)) && row.payload.kind === 'message' && !needsRef(this.bareContent(row));
   }
   // 답장·owner 호출은 첫 쪽에만 건다. 뒤 쪽까지 걸면 한 답에 알림·답장 줄이 쪽 수만큼 붙는다.
   // 답장 대상이 지워졌으면(fail_if_not_exists=false) Discord가 일반 글로 게시해 답이 막히지 않는다.
@@ -967,12 +1016,13 @@ export class DiscordPublisher {
     return row.payload.fromMessage ? { name, auto_archive_duration: 1440 } : { name, type: 11, auto_archive_duration: 1440 };
   }
   // 메시지에서 여는 스레드는 owner 원문으로 제목을 짓는다. 원문은 outbox에 두지 않고 게시 때 events에서 읽는다
-  // (outbox 본문 보존 정리가 이 칸을 모른다). '/' 스레드는 표식 이름이고, 이름을 실은 경보 스레드는 표식 이름을 끝에 둔다.
-  // 대조는 그 표식으로 한다.
+  // (outbox 본문 보존 정리가 이 칸을 모른다). 경보 글에서 여는 스레드는 경보의 이름이고 표식이 없다.
+  // 메시지 없이 여는 스레드는 표식 이름이다. 경보 행이면 표식 이름을 끝에 둔다. 대조는 그 표식으로 한다.
   private async threadName(row: Delivery, marker: string): Promise<string> {
-    if (!row.payload.fromMessage) {
+    const posted = opensFromPost(row);
+    if (posted || !row.payload.fromMessage) {
       const event = (await this.store.db.query<{ alert: unknown }>("SELECT payload->'alert' AS alert FROM events WHERE id=$1", [row.payload.content])).rows[0];
-      return alertThreadName(storedAlert(event?.alert), `homelab-${marker}`);
+      return alertThreadName(storedAlert(event?.alert), posted ? undefined : `homelab-${marker}`);
     }
     const event = (await this.store.db.query<{ text: string | null }>("SELECT payload->>'text' AS text FROM events WHERE id=$1", [row.payload.content])).rows[0];
     return threadTitle(event?.text ?? '');
@@ -1051,14 +1101,15 @@ export class DiscordPublisher {
           ON CONFLICT DO NOTHING`, [id, row.owner_id, JSON.stringify(scope), externalId, store.now()]);
         await store.ownedConversation(scope, row.owner_id, true);
         await store.db.query('UPDATE events SET conversation_id=$2,scope=$3 WHERE id=$1', [row.payload.content, id, JSON.stringify(scope)]);
-        const event = (await store.db.query<{ payload: { command?: string; urgent?: boolean; group?: string; text: string } }>(
+        const event = (await store.db.query<{ payload: { command?: string; urgent?: boolean; group?: string; text: string; alert?: unknown } }>(
           'SELECT payload FROM events WHERE id=$1', [row.payload.content])).rows[0]!;
         if (event.payload.command === 'alert') {
           const key = `incident-summary:${row.id}`;
           await store.db.query('UPDATE incidents SET conversation_id=$2,delivery_key=$3 WHERE group_key=$1', [event.payload.group, id, key]);
           await store.db.query('UPDATE events SET accepted=true WHERE id=$1', [row.payload.content]);
           await store.enqueue({ key, actor: row.owner_id, scope, conversation: id, revision: row.policy_revision, services: current.service_ids,
-            payload: { kind: 'message', channel: externalId, content: event.payload.text, classification: 'safe_summary' } });
+            payload: { kind: 'message', channel: externalId, content: event.payload.text, classification: 'safe_summary',
+              ...(event.payload.alert ? { resend: storedAlert(event.payload.alert)?.status === 'firing' && !resentOpening(row.idempotency_key) } : {}) } });
         } else {
           // 스레드를 만드는 사이 작업 레인이 닫혔다. 이미 만든 스레드에 이유를 남긴다. 던지면 이 전달이 unknown으로 남아 되풀이된다.
           try {

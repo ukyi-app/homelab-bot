@@ -737,7 +737,8 @@ test('경보 스위치의 조립: diagnose에서만 심각 경보가 자동 진�
     const { d, seen } = await boot(publisherConfig({ oliveLink, alertThreads: true, alertDiagnose }), files, async publisher => {
       assert.equal((await fetch(`http://127.0.0.1:${publisher.ports.alerts}/alerts`, { method: 'POST', body: alert })).status, 202);
     });
-    assert.equal(await count(d.db, 'outbox'), 1);
+    // 채널 글과 거기서 여는 스레드.
+    assert.equal(await count(d.db, 'outbox'), 2);
     assert.equal(await count(d.db, 'alert_diagnoses'), alertDiagnose ? 1 : 0);
     assert.equal(seen.some(sql => /alert_diagnos/.test(sql)), alertDiagnose);
     // 자리를 쓰는 쪽은 'reserved' 행을 고르지 않는다. 이 질의는 보내기 박자의 것이다.

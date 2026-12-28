@@ -415,7 +415,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // 현관 반응만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로, 함께 쓰면 반응의 401 하나가 답 발송과 수신을 멈춘다.
   const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now);
   // 보낸 글을 ref 줄 없이 찾는 조회만의 전송. 나누는 까닭은 반응과 같다. 429의 멈춤은 store에 적어 함께 쓴다.
-  const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
+  // 이름 경보의 채널 글에는 ref 줄이 없어, 경보 스레드를 켜면 그 글을 찾는 데만 쓴다.
+  const lookupApi = config.frontSentLookup || config.alertThreads ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
   // 앞말 조회만의 전송. 나누는 까닭은 반응과 같다. 전체 429는 store에 적어 함께 쓴다.
   const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
@@ -720,7 +721,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), kinds: replyKinds, limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, config.frontSentLookup === true) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -829,13 +830,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   };
   // 기다리지 않는다. 닫기를 다시 하는 동안에도 경보·webhook 수신과 /readyz는 열려 있다.
   loops.push(connect());
+  if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
-    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef, kinds: config.frontHistory ? replyKinds : undefined });
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: config.frontSentLookup && sentLookup, withoutRef: config.frontPostWithoutRef, kinds: config.frontHistory ? replyKinds : undefined });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
-    if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
     const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.

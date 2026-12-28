@@ -95,7 +95,8 @@ const refParams = (ref: PostRef) => ref.table === 'outbox' ? [ref.id, null, null
 const OTHER_OUTBOX = 'o.id IS DISTINCT FROM $1::text';
 const OTHER_PAGE = '(p.job_id, p.page_index) IS DISTINCT FROM ($2::text, $3::integer)';
 const REPLY_INPUT = ' JOIN front_output_jobs j ON j.job_id = p.job_id JOIN front_input_jobs i ON i.job_id = j.input_job_id';
-const RECORDED = `SELECT o.external_id AS id FROM outbox o WHERE o.external_id = ANY($4::text[]) AND ${OTHER_OUTBOX}`
+// 글에서 연 스레드의 행에는 그 글과 같은 ID가 적힌다. 글의 임자가 아니므로 message 행만 본다.
+const RECORDED = `SELECT o.external_id AS id FROM outbox o WHERE o.external_id = ANY($4::text[]) AND ${OTHER_OUTBOX} AND o.payload->>'kind' = 'message'`
   + ` UNION SELECT p.external_id FROM front_reply_pages p WHERE p.external_id = ANY($4::text[]) AND ${OTHER_PAGE}`;
 // 같은 글을 보내기 시작했는데 메시지 ID를 모르는 다른 행. 그 글이 이미 올라와 있으면 이 행의 글과 가를 수 없다.
 // digest가 빈 행은 글이 같은지 알 수 없어 같다고 본다. 끝난 행(blocked)도 글은 올라와 있을 수 있다. 다만 결과를 모르게 된 때(available_at)가
