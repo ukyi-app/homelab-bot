@@ -27,43 +27,16 @@ const BLANK = /^[\s\p{Default_Ignorable_Code_Point}\u0085\u2800]*$/u;
 const PROGRESS = /시작|착수|조사|진단|점검|분석|맡(?:겼|았)|잠시|잠깐|기다려|기다리|끝나면|끝나는 대로|길면|곧\s|(?:확인해|알아|살펴)\s*볼|게요|(?:하|보|드리)겠|는\s*중|(?:확인|검토|수집|처리|준비)\s*(?:중|하고\s*있)|(?:보|찾|모으|읽)고\s*있/;
 // 서비스가 다시 떴다는 결과는 시작 알림이 아니다.
 const RESTARTED = /재시작|다시\s*시작(?:됐|되|된|돼)/g;
-// 말이 끝나는 자리. 뒤에 말이 이어지는 꼴("끝났는지", "마쳤다고", "하겠습니다만")은 끝냈다는 말도 다짐도 아니어서, 아래의 둘은 이 자리에서만 지운다.
-const END = String.raw`(?=[.!~…]+(?:\s|$)|[ \t]*(?:\n|$))`;
-// 받침이 ㅆ인 글자. "읽어요"(지금 하는 일)와 "걸렸어요", "있어요"(알아낸 것)를 가른다.
-const SSANG_SIOT = Array.from({ length: 19 * 21 }, (_, i) => String.fromCharCode(0xac00 + i * 28 + 20)).join('');
-// 이미 끝낸 조사와 확인. 뒤에 올 결과를 말하지 않는다. "해 보니"는 알아낸 것을 그 문장에서 말할 때만 든다("더 필요해요"는 아니다).
-const DONE = new RegExp(String.raw`(?:조사|진단|점검|분석|확인)(?:을|를|은|는|이|가|도)?\s*(?:모두|다|방금|이미)?\s*(?:${[
-  String.raw`(?:했|하였|해\s*(?:봤|보았)|마쳤|끝냈|끝났|완료(?:했|됐|되었))(?:습니다|어요|다)${END}`,
-  String.raw`해\s*(?:봤는데|보았는데|보니)(?=[^.!?\n]*(?:[${SSANG_SIOT}없](?:습니다|어요)|[에예]요|입니다)${END})`,
-].join('|')})`, 'g');
-// 말한 자리에서 끝나는 다짐. 여기 없는 다짐은 unknown이 될 뿐이므로, 결과를 가져올 수 있는 동사는 넣지 않는다.
-// "답하겠"과 "그렇게 하겠"은 조사한 뒤의 일일 수도 있어, 문장이 말투나 다음번만 다짐할 때만 든다. 앞의 "네"는 기다릴 결과를 말하지 않는다.
-const HEAD = String.raw`(?:^|[.!?\n])\s*(?:(?:[네예]|알겠습니다)[,\s]\s*)?`;
-const PLEDGE = new RegExp(String.raw`(?:${[
-  String.raw`(?:기억|참고)\s*(?:하겠습니다|할게요?)`,
-  String.raw`(?:적어|기억해)\s*(?:두겠습니다|둘게요?)`,
-  String.raw`(?<=${HEAD}(?:(?:앞으로는?|다음에도),?\s*)?)그렇게\s*(?:하겠습니다|할게요?)`,
-  String.raw`(?<=${HEAD}(?:(?:앞으로는?|짧게),?\s*)+)답\s*(?:하겠습니다|할게요?)`,
-].join('|')})${END}`, 'g');
-// 다짐과 함께 있으면 먼저 할 일이 남았다는 말. "확인하고 적어 두겠습니다"는 결과가 더 온다. 동사는 끝이 없어 앞일을 잇는 말끝("읽고", "나오면", "찾는 대로")으로 본다.
-const BEFORE_PLEDGE = /확인|살펴|알아|찾아|보고|되면|나중|이따|(?:[고면]|[아어해]서)(?![가-힣])|는\s*대로|[은한]\s*다음|\s(?:뒤|후)(?:에)?\s/;
-// PROGRESS가 모르는 앞일("가져오겠습니다"). 끝낸 일이나 다짐이 있는 글에서만 본다: 지운 낱말이 이런 글을 모름으로 붙들고 있었을 수 있다.
-const LATER = /(?<![알르])겠|께요|이어서/;
-// 다짐의 말끝. 지우지 않은 다짐도 위의 둘을 보게 한다: PROGRESS는 "두겠"과 "할게"를 모른다.
-const PROMISE = /[하두]겠|[할둘]게/;
-function mayBeStart(text: string): boolean {
-  const plain = text.replace(RESTARTED, '');
-  const rest = plain.replace(DONE, '').replace(PLEDGE, '');
-  const promised = PROMISE.test(plain);
-  // "확인"은 PROGRESS에 없어, 지우지 않은 "확인했는데"는 여기서 따로 본다.
-  return PROGRESS.test(rest) || (promised && BEFORE_PLEDGE.test(rest)) || ((promised || rest !== plain || plain.includes('확인')) && LATER.test(rest));
-}
+// 말한 자리에서 끝나는 다짐 한 문장. 앞에 할 일("로그를 읽고", "결과를 받는 즉시")이 끼면 결과가 더 올 수 있어, "기억" 앞에는 조사로 끝나는 낱말만 받는다.
+// "찾는 대로"의 "대로"는 "로"로 끝나도 할 일이다. 낱말 안의 마침 부호는 빈칸 없이 붙은 앞 문장일 수 있어 받지 않는다.
+const PLEDGE = /^\s*(?:(?:네|예|알겠습니다)[,\s]\s*)?(?:(?:(?!\S*대로\s)[^\s.!?~…]*[은는을를이가로의도]\s+)*기억|(?:(?:앞으로는?|다음에도)\s+)?그렇게 )(?:하겠습니다|할게요)[.!~…]*\s*$/;
 // 시작 알림까지 목적 answer로 보내는 감독의 글은 낱말로만 가를 수 있고, replyKind가 놓친 시작 글은 answer로 온다.
 export function wordKind(text: string): WordKind {
   if (BLANK.test(text)) return 'blank';
   const kind = replyKind(text);
   if (kind !== 'answer' || Array.from(text.trim()).length > START_MAX_CHARS) return kind;
-  return mayBeStart(text) ? 'unsure' : 'answer';
+  const rest = text.split(/(?<=[.!~…])\s+|\n/).filter(sentence => !PLEDGE.test(sentence)).join('\n');
+  return PROGRESS.test(rest.replace(RESTARTED, '')) ? 'unsure' : 'answer';
 }
 
 // 답 글마다의 갈래. 반응 행의 kinds는 반응을 정리하면 사라지므로 하루 뒤에 볼 것을 따로 둔다. 아래의 세기가 지운다.
