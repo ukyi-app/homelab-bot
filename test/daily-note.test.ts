@@ -1,16 +1,17 @@
 import { after, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ALERT_THREAD_NAMES } from '../src/alert-threads.js';
+import { accountQuery, accountSource } from '../src/briefing-accounts.js';
 import { ALERT_LABELS, alertSource, alertsQuery } from '../src/briefing-alerts.js';
 import { PULL_REPOSITORIES, pullSources } from '../src/briefing-pulls.js';
 import { BRIEFING, BriefingScheduler, NOTHING_TO_TELL } from '../src/briefing.js';
 import type { BriefingConfig, BriefingSources, Observation } from '../src/briefing.js';
-import { alertPart, checkedPart, dailyNote, deliveryPart, pullPart } from '../src/daily-note.js';
-import type { NightAlerts, OpenPull } from '../src/daily-note.js';
+import { accountPart, alertPart, checkedPart, dailyNote, deliveryPart, pullPart } from '../src/daily-note.js';
+import type { AccountNote, NightAlerts, OpenPull } from '../src/daily-note.js';
 import { DiscordRejected } from '../src/contracts.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { PAGE_SIZE } from '../src/format.js';
-import { assembledRisk } from '../src/public-check.js';
+import { assembledRisk, freeTextRisk } from '../src/public-check.js';
 import { grafanaSeries } from '../src/read-transports.js';
 import type { Series } from '../src/read-transports.js';
 import { fixture, localDatabase } from './helpers.js';
@@ -19,6 +20,9 @@ const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 const SLOT = Date.UTC(2027, 0, 15, 23, 50); // 2027-01-16 08:50 KST
 const ZONE = 'Asia/Seoul';
 const kst = (hour: number, minute: number, day = 16) => Date.UTC(2027, 0, day, hour - 9, minute);
+const PICKED = '계정은 수동 선택 중이에요. `homelab olive account list --apply` 로 볼 수 있어요.';
+const EXPIRING = '만료가 30일 안인 구독 토큰이 있어요. 새 토큰으로 바꿔 주세요.';
+const UNKNOWN = '구독 토큰의 만료는 확인하지 못했어요.';
 const quietNight: NightAlerts = { named: [], others: { count: 0, ringing: 0 } };
 
 let database: Awaited<ReturnType<typeof localDatabase>>;
@@ -31,8 +35,8 @@ beforeEach(async () => {
 after(async () => { await database.pg.close(); });
 
 // 원본이 모두 정상인 하루. 시험마다 바꿀 것만 덮어쓴다.
-type World = { pulls: Record<string, OpenPull[] | Error>; night: NightAlerts | Error; observed: Record<string, Omit<Observation, 'observedAt'> | Error>; reads: number };
-const fine = (): World => ({ pulls: { homelab: [], 'homelab-bot': [] }, night: quietNight,
+type World = { pulls: Record<string, OpenPull[] | Error>; night: NightAlerts | Error; accounts: AccountNote | Error; observed: Record<string, Omit<Observation, 'observedAt'> | Error>; reads: number };
+const fine = (): World => ({ pulls: { homelab: [], 'homelab-bot': [] }, night: quietNight, accounts: { picked: false, expiring: false, unknown: false },
   observed: { backup: { status: 'ok', summary: '' }, certificate: { status: 'ok', summary: '' },
     disk: { status: 'ok', summary: '' }, scheduled_job: { status: 'ok', summary: '' } }, reads: 0 });
 function sourcesOf(world: World): BriefingSources {
@@ -41,6 +45,7 @@ function sourcesOf(world: World): BriefingSources {
     ({ id: kind, kind, label, read: async () => ({ observedAt: f.now(), ...give(world.observed[kind]!) }) });
   return { pulls: Object.keys(world.pulls).map(repository => ({ repository, read: async () => give(world.pulls[repository]!) })),
     alerts: { read: async () => give(world.night) },
+    accounts: { read: async () => give(world.accounts) },
     observations: [observed('backup', '백업'), observed('certificate', '인증서'), observed('disk', '디스크'), observed('scheduled_job', '예약 작업')] };
 }
 const at = (ts: number) => { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(); };
@@ -205,13 +210,15 @@ test('하루 글: 길어도 한 통이고, 이모지를 반으로 자르지 않�
   world.pulls['homelab-bot'] = [{ number: 1, title: `${'a'.repeat(59)}😀${'z'.repeat(25)}`, openedAt: SLOT - 41 * DAY }];
   world.night = { named: Array.from({ length: 6 }, () => ({ label: ALERT_LABELS.AdGuardTailnetQueriesMissing!, since: kst(2, 0), until: kst(3, 0) })), others: { count: 1, ringing: 1 } };
   world.observed.backup = { status: 'problem', summary: '가'.repeat(300), alsoUnsure: true };
+  world.accounts = { picked: true, expiring: true, unknown: true };
   world.observed.disk = { status: 'problem', summary: Array(3).fill('두 번째 디스크가 89% 찼고, 이 속도면 하루쯤 뒤에 여유가 10% 아래로 내려가요.').join(' ') };
   const scheduler = await start(world);
   at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
   const [content, ...rest] = await notes();
   assert.equal(rest.length, 0);
   assert.ok(content!.length <= PAGE_SIZE && !/\p{Cs}/u.test(content!), String(content!.length));
-  assert.ok(content!.startsWith('**봐 주실 PR이 7개, 확인해 주실 것이 3개 있어요. 확인하지 못한 것도 1개 있어요.**'), content);
+  assert.ok(content!.startsWith('**봐 주실 PR이 7개, 확인해 주실 것이 4개 있어요. 확인하지 못한 것도 2개 있어요.**'), content);
+  assert.ok(content!.includes(`\n\n→ 계정: ${PICKED} ${EXPIRING} ${UNKNOWN}\n\n`), content);
   assert.ok(content!.endsWith('→ 글 배달: 1월 16일 글은 보내지 못했어요.'), content);
 });
 
@@ -239,6 +246,120 @@ test('하루 글: 읽거나 발송을 기다리는 동안 12시간이 지나면 
   at(SLOT + DAY + BRIEFING.skipAfterMs + 1);
   while (await f.publisher.deliver());
   assert.equal(f.rest.messages.length, 0);
+});
+
+// --- 계정 안내 ---
+test('계정 안내: 나머지가 모두 정상인 날에도 세 값의 조합마다 정한 글과 셈으로 나가고, 셋 다 0이면 줄도 글도 없음', async () => {
+  const FINE = '→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.';
+  const NONE = '**오늘은 하실 일이 없어요.**', TODO = '**확인해 주실 것이 1개 있어요.**';
+  const UNREAD = '**확인된 할 일은 없지만, 확인하지 못한 것이 1개 있어요.**', BOTH = '**확인해 주실 것이 1개 있어요. 확인하지 못한 것도 1개 있어요.**';
+  const cases: [picked: boolean, expiring: boolean, unknown: boolean, head: string | null, line: string][] = [
+    [false, false, false, null, ''],
+    [true, false, false, NONE, PICKED],
+    [false, true, false, TODO, EXPIRING],
+    [false, false, true, UNREAD, UNKNOWN],
+    [true, true, false, TODO, `${PICKED} ${EXPIRING}`],
+    [true, false, true, UNREAD, `${PICKED} ${UNKNOWN}`],
+    [false, true, true, BOTH, `${EXPIRING} ${UNKNOWN}`],
+    [true, true, true, BOTH, `${PICKED} ${EXPIRING} ${UNKNOWN}`],
+  ];
+  const world = fine();
+  const scheduler = await start(world);
+  for (const [index, [picked, expiring, unknown, head, line]] of cases.entries()) {
+    world.accounts = { picked, expiring, unknown };
+    at(SLOT + index * DAY);
+    const sent = (await notes()).length;
+    assert.equal(await scheduler.tick(), head === null ? 'quiet' : 'enqueued');
+    assert.deepEqual((await notes()).slice(sent), head === null ? [] : [`${head}\n\n${FINE}\n\n→ 계정: ${line}`]);
+    while (await f.publisher.deliver());
+  }
+});
+
+test('계정 안내: 읽기가 실패하거나 원본이 없으면 계정만 확인하지 못했다고 적고 나머지 글은 그대로 나감', async () => {
+  const world = fine();
+  world.pulls.homelab = [{ number: 7, title: '고침', openedAt: SLOT - DAY }];
+  world.accounts = new Error('read_http_403');
+  const expected = '**봐 주실 PR이 1개 있어요. 확인하지 못한 것도 1개 있어요.**\n\n→ 기다리는 PR: homelab #7(고침), 어제부터 열려 있어요.\n\n'
+    + '→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.\n\n→ 계정: 계정 상태는 확인하지 못했어요.';
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'enqueued');
+  assert.deepEqual(await notes(), [expected]);
+  await database.pg.exec('TRUNCATE outbox,schedules,briefing_runs,briefing_copies RESTART IDENTITY CASCADE');
+  at(SLOT - MINUTE);
+  const unconnected = new BriefingScheduler(f.store, f.gate, { ...sourcesOf(world), accounts: undefined }, { time: '08:50', timezone: ZONE });
+  await unconnected.ensure();
+  at(SLOT); assert.equal(await unconnected.tick(), 'enqueued');
+  assert.deepEqual(await notes(), [expected]);
+});
+
+test('계정 안내: 답이 오지 않는 원본은 다른 원본과 같은 10초에서 끊고 나머지 글은 나감', async t => {
+  const world = fine();
+  const hung = { ...sourcesOf(world), accounts: { read: () => new Promise<never>(() => {}) } };
+  const scheduler = new BriefingScheduler(f.store, f.gate, hung, { time: '08:50', timezone: ZONE });
+  await scheduler.ensure();
+  at(SLOT);
+  const realSetTimeout = setTimeout, waits: number[] = [];
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms?: number) => { waits.push(ms ?? 0); return realSetTimeout(fn, ms === BRIEFING.sourceTimeoutMs ? 50 : ms); });
+  assert.equal(await scheduler.tick(), 'enqueued');
+  // PR 저장소 둘, 경보, 살펴본 것 넷, 계정.
+  assert.equal(waits.filter(ms => ms === BRIEFING.sourceTimeoutMs).length, 8);
+  assert.ok((await notes())[0]!.endsWith('→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.\n\n→ 계정: 계정 상태는 확인하지 못했어요.'));
+});
+
+test('계정 안내: 글은 공개 검사를 지나고, 장부의 별칭·날짜·수가 들어갈 자리가 없음', () => {
+  for (const note of [null, { picked: true, expiring: true, unknown: true }]) {
+    const { text } = accountPart(note);
+    assert.equal(assembledRisk(text!, f.policy), null);
+    assert.equal(freeTextRisk(text!, f.policy), null);
+    // 30일은 알리기 시작하는 기준이라 계정마다 달라지지 않는다.
+    assert.doesNotMatch(text!.replace('30일 안', ''), /\d/);
+  }
+});
+
+const FLAGS = ['picked', 'expiring', 'unknown'] as const;
+type Field = { name: string; type: string; labels?: Record<string, string> };
+const answer = (value: unknown, labels?: Record<string, string>, ts: unknown = SLOT) => ({ schema: { fields: [{ name: 'Time', type: 'time' },
+  { name: 'Value', type: 'number', ...(labels ? { labels } : {}) }] as Field[] }, data: { values: [[ts], [value]] } });
+// 실제 Grafana 읽기(grafanaSeries)를 지나게 한다. 답은 질의마다 results.A에 들어갈 값이다.
+function accountsAt(answers: Partial<Record<(typeof FLAGS)[number], unknown>>, status = 200) {
+  const requests: { url: string; auth: string | null; body: { from: string; to: string; queries: { expr: string; instant: boolean; datasource: { uid: string } }[] } }[] = [];
+  const send: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    requests.push({ url: String(url), auth: new Headers(init?.headers).get('authorization'), body });
+    const flag = FLAGS.find(name => body.queries[0].expr.includes(`account_note_${name}[`))!;
+    return new Response(JSON.stringify({ results: { A: answers[flag] ?? { status: 200, frames: [answer(0)] } } }), { status });
+  };
+  return { requests, source: accountSource({ datasource: 'victoriametrics', series: grafanaSeries({ base: 'http://grafana.fixture', token: 'fixture-token', send }) }) };
+}
+const frames = (...list: unknown[]) => ({ status: 200, frames: list });
+
+test('계정 원본: 지표마다 질의 하나를 /read와 같은 자격으로 보내고, 0과 1을 제 이름의 값으로 읽음', async () => {
+  const { source, requests } = accountsAt({});
+  assert.deepEqual(await source.read(SLOT), { picked: false, expiring: false, unknown: false });
+  assert.deepEqual(requests.map(({ body }) => body.queries.map(q => [q.expr, q.instant, q.datasource.uid])), FLAGS.map(flag =>
+    [[`max(last_over_time(olive_supervisor_account_note_${flag}[5m]))`, true, 'victoriametrics']]));
+  assert.ok(requests.every(({ url, auth, body }) => url === 'http://grafana.fixture/api/ds/query' && auth === 'Bearer fixture-token'
+    && body.to === String(SLOT) && body.from === String(SLOT - 5 * MINUTE)));
+  for (const flag of FLAGS) {
+    assert.deepEqual(await accountsAt({ [flag]: frames(answer(1)) }).source.read(SLOT), { picked: false, expiring: false, unknown: false, [flag]: true });
+  }
+  assert.equal(accountQuery('picked'), 'max(last_over_time(olive_supervisor_account_note_picked[5m]))');
+});
+
+test('계정 원본: 셋 가운데 하나라도 비거나 0·1이 아니거나 계열이 여럿이거나 옛 응답이면 읽지 못함', async () => {
+  const bad: [name: string, answer: unknown][] = [
+    ['프레임 없음', frames()], ['칸 없는 프레임', frames({ schema: { fields: [] }, data: { values: [] } })],
+    ['빈 값', frames({ ...answer(0), data: { values: [[], []] } })], ['null(NaN은 JSON에서 null)', frames(answer(null))],
+    ['문자열 수', frames(answer('1'))], ['문자열 NaN', frames(answer('NaN'))], ['2', frames(answer(2))], ['0.5', frames(answer(0.5))], ['-1', frames(answer(-1))],
+    ['라벨이 붙은 두 계열', frames(answer(0, { pod: 'a' }), answer(0, { pod: 'b' }))],
+    ['창보다 앞선 시각', frames(answer(0, undefined, SLOT - 5 * MINUTE - 1))], ['미래 시각', frames(answer(0, undefined, SLOT + 1))],
+    ['질의 오류', { status: 400, error: 'bad query' }], ['부분 응답', { ...frames(answer(0)), status: 206 }],
+  ];
+  for (const flag of FLAGS) for (const [name, value] of bad) {
+    await assert.rejects(accountsAt({ [flag]: value }).source.read(SLOT), /unexpected_metric|grafana_query_failed/, `${flag} ${name}`);
+  }
+  await assert.rejects(accountsAt({}, 403).source.read(SLOT), /read_http_403/);
+  await assert.rejects(accountsAt({}, 206).source.read(SLOT), /read_incomplete/);
 });
 
 // --- 밤사이 경보 원본 ---
