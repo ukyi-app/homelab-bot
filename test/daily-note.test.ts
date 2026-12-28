@@ -6,14 +6,15 @@ import { ALERT_LABELS, alertSource, alertsQuery } from '../src/briefing-alerts.j
 import { PULL_REPOSITORIES, pullSources } from '../src/briefing-pulls.js';
 import { BRIEFING, BriefingScheduler, NOTHING_TO_TELL } from '../src/briefing.js';
 import type { BriefingConfig, BriefingSources, Observation } from '../src/briefing.js';
-import { accountPart, alertPart, checkedPart, dailyNote, deliveryPart, pullPart } from '../src/daily-note.js';
-import type { AccountNote, NightAlerts, OpenPull } from '../src/daily-note.js';
+import { accountPart, alertPart, checkedPart, dailyNote, deliveryPart, pullPart, rememberedPart } from '../src/daily-note.js';
+import type { AccountNote, NightAlerts, OpenPull, RememberedPull } from '../src/daily-note.js';
 import { DiscordRejected } from '../src/contracts.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { PAGE_SIZE } from '../src/format.js';
 import { assembledRisk, freeTextRisk } from '../src/public-check.js';
 import { grafanaSeries } from '../src/read-transports.js';
 import type { Series } from '../src/read-transports.js';
+import { KNOWLEDGE_REPOSITORY } from '../src/repository-knowledge.js';
 import { fixture, localDatabase } from './helpers.js';
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
@@ -35,7 +36,9 @@ beforeEach(async () => {
 after(async () => { await database.pg.close(); });
 
 // 원본이 모두 정상인 하루. 시험마다 바꿀 것만 덮어쓴다.
-type World = { pulls: Record<string, OpenPull[] | Error>; night: NightAlerts | Error; accounts: AccountNote | Error; observed: Record<string, Omit<Observation, 'observedAt'> | Error>; reads: number };
+type World = { pulls: Record<string, OpenPull[] | Error>; night: NightAlerts | Error; accounts: AccountNote | Error; observed: Record<string, Omit<Observation, 'observedAt'> | Error>; reads: number;
+  // 없으면 스위치가 꺼진 봇이다.
+  remembered?: RememberedPull[] | Error };
 const fine = (): World => ({ pulls: { homelab: [], 'homelab-bot': [] }, night: quietNight, accounts: { picked: false, expiring: false, unknown: false },
   observed: { backup: { status: 'ok', summary: '' }, certificate: { status: 'ok', summary: '' },
     disk: { status: 'ok', summary: '' }, scheduled_job: { status: 'ok', summary: '' } }, reads: 0 });
@@ -46,6 +49,7 @@ function sourcesOf(world: World): BriefingSources {
   return { pulls: Object.keys(world.pulls).map(repository => ({ repository, read: async () => give(world.pulls[repository]!) })),
     alerts: { read: async () => give(world.night) },
     accounts: { read: async () => give(world.accounts) },
+    ...(world.remembered ? { remembered: { read: async () => ({ pulls: give(world.remembered!), more: false }) } } : {}),
     observations: [observed('backup', '백업'), observed('certificate', '인증서'), observed('disk', '디스크'), observed('scheduled_job', '예약 작업')] };
 }
 const at = (ts: number) => { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(); };
@@ -246,6 +250,87 @@ test('하루 글: 읽거나 발송을 기다리는 동안 12시간이 지나면 
   at(SLOT + DAY + BRIEFING.skipAfterMs + 1);
   while (await f.publisher.deliver());
   assert.equal(f.rest.messages.length, 0);
+});
+
+// --- 배운 것("기억해 둬"의 병합을 기다리는 PR) ---
+const FINE_LINE = '→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.';
+// 30일은 봇이 닫는 나이다. 원본(briefing-remembered.ts)이 셈하는 것은 front-remember-expiry.test.ts가 본다.
+const waiting = (number: number, openedAt: number): RememberedPull => ({ number, openedAt, closesAt: openedAt + 30 * DAY });
+
+test('배운 것: 다른 전할 것이 있는 날은 새것이 없어도 맨 앞 줄에 싣고, 첫 줄의 PR 수에 함께 센다', async () => {
+  const world = fine();
+  world.remembered = [waiting(13, SLOT - 5 * DAY), waiting(12, SLOT - 9 * DAY)];
+  world.pulls.homelab = [{ number: 412, title: '이미지 버전을 올림', openedAt: SLOT - 3 * DAY }];
+  world.night = { named: [{ label: '앱 재시작 반복', since: kst(2, 10), until: null }], others: { count: 0, ringing: 0 } };
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'enqueued');
+  assert.deepEqual(await notes(), [['**봐 주실 PR이 3개, 확인해 주실 것이 1개 있어요.**', '→ 배운 것: 병합을 기다리는 PR 2개(#12, #13). 병합하시면 기억해요.',
+    '→ 기다리는 PR: homelab #412(이미지 버전을 올림), 3일 전부터 열려 있어요.', '→ 밤사이: 02:10에 앱 재시작 반복 경보가 울렸고 아직 풀리지 않았어요.', FINE_LINE].join('\n\n')]);
+  // 지식 저장소가 기다리는 PR의 목록에도 들면 같은 PR을 두 번 센다.
+  assert.ok(!PULL_REPOSITORIES.includes(KNOWLEDGE_REPOSITORY));
+});
+
+test('배운 것: 이 줄뿐인 날은 어제의 글 시각부터 새로 생긴 PR이 있을 때만 보내고, 없으면 글이 없다', async () => {
+  const world = fine();
+  world.remembered = [waiting(12, SLOT - DAY - 1000)];
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'quiet');
+  assert.deepEqual([await notes(), await runs()], [[], [{ slot_date: '2027-01-16', state: 'missed', reason: NOTHING_TO_TELL }]]);
+  // 다음 날의 "어제의 글 시각"은 SLOT이다. 그 초에 생긴 것도 새것이다.
+  world.remembered.push(waiting(13, SLOT));
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  assert.deepEqual(await notes(), ['**봐 주실 PR이 2개 있어요.**\n\n→ 배운 것: 병합을 기다리는 PR 2개(#12, #13). 병합하시면 기억해요.\n\n' + FINE_LINE]);
+  while (await f.publisher.deliver());
+  at(SLOT + 2 * DAY); assert.equal(await scheduler.tick(), 'quiet');
+});
+
+test('배운 것: 닫힐 날이 서울 날짜로 이레 안이면 이 줄뿐이어도 보내고 며칠 뒤인지 적는다', async () => {
+  // 1월 16일 글에서 이레 뒤는 1월 23일이다. 서울의 자정 앞뒤는 UTC로는 같은 날이다.
+  const closingAt = (number: number, closesAt: number) => waiting(number, closesAt - 30 * DAY);
+  const world = fine();
+  world.remembered = [closingAt(12, kst(24, 0, 23))];
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'quiet');
+  const line = (...pulls: RememberedPull[]) => { const { text, told } = rememberedPart({ pulls, more: false }, SLOT - DAY, SLOT, ZONE); assert.equal(told, true); return text!.split('병합하시면 기억해요. ')[1]; };
+  assert.equal(line(closingAt(12, kst(23, 59, 23))), '#12는 7일 뒤 닫혀요.');
+  assert.equal(line(closingAt(13, kst(8, 0, 21)), waiting(99, SLOT - 2 * DAY)), '#13은 5일 뒤 닫혀요.');
+  assert.equal(line(closingAt(20, kst(8, 0, 22)), closingAt(12, kst(8, 0, 21)), closingAt(31, kst(8, 0, 23))), '#12는 5일 뒤, 그 밖의 2개도 7일 안에 닫혀요.');
+  // 오늘 닫히거나 30일이 이미 지난 것.
+  for (const closesAt of [kst(23, 0), kst(8, 0, 14)]) assert.equal(line(closingAt(10, closesAt)), '#10은 곧 닫혀요.');
+  world.remembered = [closingAt(12, kst(23, 59, 24))];
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  assert.deepEqual(await notes(), ['**봐 주실 PR이 1개 있어요.**\n\n→ 배운 것: 병합을 기다리는 PR 1개(#12). 병합하시면 기억해요. #12는 7일 뒤 닫혀요.\n\n' + FINE_LINE]);
+});
+
+test('배운 것: 읽지 못한 것만으로는 보내지 않고, 다른 전할 것이 있으면 확인하지 못했다고 적는다. 빈 목록은 줄이 없다', async () => {
+  const world = fine();
+  world.remembered = new Error('read_http_500');
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'quiet');
+  world.pulls.homelab = [{ number: 7, title: '고침', openedAt: SLOT }];
+  const rest = '→ 기다리는 PR: homelab #7(고침), 어제부터 열려 있어요.\n\n' + FINE_LINE;
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  while (await f.publisher.deliver());
+  world.remembered = [];
+  world.pulls.homelab = [{ number: 7, title: '고침', openedAt: SLOT + DAY }];
+  at(SLOT + 2 * DAY); assert.equal(await scheduler.tick(), 'enqueued');
+  assert.deepEqual(await notes(), ['**봐 주실 PR이 1개 있어요. 확인하지 못한 것도 1개 있어요.**\n\n→ 배운 것: 병합을 기다리는 PR은 확인하지 못했어요.\n\n' + rest, '**봐 주실 PR이 1개 있어요.**\n\n' + rest]);
+});
+
+test('배운 것: 다섯 개까지 번호를 적고 나머지는 수로 적으며, 글이 한 통을 넘으면 번호부터 줄이고 수와 닫힐 날은 남긴다', () => {
+  const many = Array.from({ length: 8 }, (_, i) => waiting(101 + i, SLOT - (28 - i) * DAY));
+  const part = (shown?: number, more = false) => rememberedPart({ pulls: many, more }, SLOT - DAY, SLOT, ZONE, shown);
+  const tail = '병합하시면 기억해요. #101은 2일 뒤, 그 밖의 5개도 7일 안에 닫혀요.';
+  assert.deepEqual([part().review, part().text], [8, `→ 배운 것: 병합을 기다리는 PR 8개(#101, #102, #103, #104, #105, 그 밖에 3개). ${tail}`]);
+  assert.equal(assembledRisk(part().text!, f.policy), null);
+  // 목록이 가득 차 더 있을 수 있으면 첫 줄까지 어느 수도 정확한 수로 적지 않는다.
+  assert.equal(dailyNote(shown => [part(shown, true)]), '**봐 주실 PR이 8개 이상 있어요.**\n\n→ 배운 것: 병합을 기다리는 PR 8개 이상(#101, #102, #103, #104, #105, 그 밖에 3개 이상). 병합하시면 기억해요. #101은 2일 뒤, 그 밖의 5개 이상도 7일 안에 닫혀요.');
+  const pulls = Array.from({ length: 7 }, (_, i) => ({ number: i + 1, title: '가'.repeat(80), openedAt: SLOT - DAY }));
+  const fixed = (size: number) => ({ review: 0, check: 0, unread: 0, told: false, text: 'x'.repeat(size) });
+  const note = (size: number) => dailyNote(shown => [part(shown), pullPart([{ repository: 'homelab', pulls }], f.policy, SLOT, ZONE, shown), fixed(size)])!;
+  assert.ok(note(0).includes('#105, 그 밖에 3개)'));
+  assert.ok(note(1400).length <= PAGE_SIZE && note(1400).includes(`PR 8개(#101, #102, 그 밖에 6개). ${tail}`), note(1400));
+  assert.ok(note(1600).length <= PAGE_SIZE && note(1600).includes(`PR 8개. ${tail}`), note(1600));
 });
 
 // --- 계정 안내 ---

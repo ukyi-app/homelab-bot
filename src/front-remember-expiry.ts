@@ -40,6 +40,26 @@ const Pull = z.object({
 });
 type Pull = z.infer<typeof Pull>;
 
+// 지식 저장소의 열린 PR과, 그 가운데 "기억해 둬"로 올린 것(ours)을 가르는 규칙. 30일 정리와 하루 글(briefing-remembered.ts)이 함께 쓴다. 읽기만 하고 요청은 다섯이다.
+// 읽지 못하거나 가를 수 없으면 던진다. 빈 목록은 읽었는데 없다는 뜻이다. full이면 목록에 없는 PR이 더 있을 수 있다.
+export async function knowledgePulls(source: RememberExpiryPorts['source'], send: typeof fetch, now: Clock) {
+  const api = new GitHubApi(send, now);
+  const auth = new GitHubAppAuth(source.app, api, now);
+  const { bind, confirm } = knowledgeRepository(source, api, auth, now);
+  const bound = await bind();
+  await confirm(bound);
+  // 이름을 모르면 어느 PR이 이 봇의 것인지 가를 수 없다.
+  if (!bound.appSlug) throw new WriterReadError('author_unknown');
+  const author = `${bound.appSlug}[bot]`;
+  // 사람의 계정 이름에는 대괄호를 쓸 수 없어 이 이름은 App의 것뿐이다. 읽지 못한 칸이 있으면 봇의 것이 아니라고 본다.
+  const ours = (pull: Pull) => pull.base.repo.id === bound.id && pull.head.repo?.id === bound.id && isWritableChangeBranch(pull.head.ref)
+    && pull.user?.type === 'Bot' && pull.user.login === author && Number.isFinite(Date.parse(pull.created_at));
+  const get = (suffix: string) => auth.withToken(bound, 'read', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/pulls${suffix}`, token));
+  // 요청 하나로만 읽는다. 쪽을 넘기면 그 사이 닫힌 PR의 자리로 뒤의 PR이 밀려 어느 쪽에도 나오지 않는다. 오래된 것부터라 닫을 것이 먼저 온다.
+  const open = z.array(Pull).parse(await get(`?state=open&sort=created&direction=asc&per_page=${PAGE}`));
+  return { bound, get, ours, open, full: open.length >= PAGE };
+}
+
 export interface RememberExpiryPorts {
   readonly db: Pick<Database, 'query' | 'transaction'>;
   readonly source: { app: GitHubAppCredentials; repositoryId: number };
@@ -88,18 +108,9 @@ export class FrontRememberExpiry {
       if (!response.ok) run.refusals.add(Math.floor(response.status / 100));
       return response;
     };
-    const api = new GitHubApi(send, now);
-    const auth = new GitHubAppAuth(source.app, api, now);
-    const { bind, confirm } = knowledgeRepository(source, api, auth, now);
-    const bound = await bind();
-    await confirm(bound);
-    // 이름을 모르면 어느 PR이 이 봇의 것인지 가를 수 없다. 아무것도 건드리지 않는다.
-    if (!bound.appSlug) { run.code = 'author_unknown'; return; }
-    const author = `${bound.appSlug}[bot]`;
-    // 사람의 계정 이름에는 대괄호를 쓸 수 없어 이 이름은 App의 것뿐이다. 읽지 못한 칸이 있으면 봇의 것이 아니라고 본다.
-    const ours = (pull: Pull) => pull.base.repo.id === bound.id && pull.head.repo?.id === bound.id && isWritableChangeBranch(pull.head.ref)
-      && pull.user?.type === 'Bot' && pull.user.login === author && Number.isFinite(Date.parse(pull.created_at));
-    const get = (suffix: string) => auth.withToken(bound, 'read', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/pulls${suffix}`, token));
+    // 읽지 못하거나 가를 수 없으면 여기서 던져 아무것도 건드리지 않는다.
+    const { bound, get, ours, open, full } = await knowledgePulls(source, send, now);
+    run.full = full;
     const read = async (number: number): Promise<Pull | null> => {
       const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
       if (found === null) return null;
@@ -109,10 +120,6 @@ export class FrontRememberExpiry {
       return pull;
     };
 
-    // 요청 하나로만 읽는다. 쪽을 넘기면 그 사이 닫힌 PR의 자리로 뒤의 PR이 밀려 어느 쪽에도 나오지 않는다. 오래된 것부터라 닫을 것이 먼저 온다.
-    const open = z.array(Pull).parse(await get(`?state=open&sort=created&direction=asc&per_page=${PAGE}`));
-    // 한 쪽이 가득 차면 목록에 없는 PR이 더 있을 수 있다.
-    run.full = open.length >= PAGE;
     // 열린 PR이 바탕으로 쓰는 브랜치. 지우면 그 PR이 바탕을 잃으므로 누가 언제 연 것이든 센다. 목록을 읽은 뒤에 생긴 것은 모른다.
     const bases = new Set(open.filter(pull => pull.base.repo.id === bound.id).map(pull => pull.base.ref));
     const pulls = new Map(state.pulls);

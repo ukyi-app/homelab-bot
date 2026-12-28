@@ -1,6 +1,8 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, rm } from 'node:fs/promises';
 import type { PGlite } from '@electric-sql/pglite';
+import { rememberedSource } from '../src/briefing-remembered.js';
 import { Denied } from '../src/contracts.js';
 import type { Database } from '../src/database.js';
 import { EXPIRY_AGE_MS, EXPIRY_BATCH, EXPIRY_TICK_MS, FrontRememberExpiry } from '../src/front-remember-expiry.js';
@@ -12,7 +14,8 @@ import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { Store } from '../src/store.js';
 import { FAKE_APP_KEY, FakeGitHub, REPO } from './change-github-fake.js';
 import { localDatabase } from './helpers.js';
-import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
+import { closeLedgers, initLedger, ledgerAt } from './ledger-fixture.js';
+import { boot, briefingTime, ProbeLedger, publisherConfig, stageBriefing, Trace, waitFor } from './t20-harness.js';
 
 // "기억해 둬"로 올린 PR의 30일 정리. 가짜 GitHub과 PGlite로 본다. 네트워크를 쓰지 않고, 키와 번호와 이름은 꾸며 낸 값이다.
 const opened: { close(): Promise<void> }[] = [];
@@ -524,4 +527,79 @@ test('진입점: 끈 봇은 30일이 지난 PR이 있고 하루가 찼어도 Git
     await new Promise(resolve => setTimeout(resolve, 300));
     assert.deepEqual([ours(e.github), e.trace.events.filter(item => item.name.startsWith('front_remember')), e.pull.state], [[], [], 'open']);
   } finally { await e.live.close(); }
+});
+
+// ---- 하루 글의 "배운 것" 원본
+
+const LISTING = ['GET /installation', 'POST /app/installations/900/access_tokens', 'GET ', 'POST /app/installations/900/access_tokens', 'GET /pulls?state=open&sort=created&direction=asc&per_page=100'];
+const routes = (github: Knowledge) => ours(github).map(item => item.method + ' ' + item.path.replace(R, ''));
+
+test('하루 글의 원본: 읽기 다섯으로 봇의 열린 PR만 번호와 닫힐 때로 돌려주고, 읽지 못하면 빈 목록이 아니라 던진다', async () => {
+  const github = new Knowledge();
+  github.clock = START;
+  const stopping = new AbortController();
+  const source = rememberedSource({ source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, send: github.fetch, now: () => START, shutdown: stopping.signal });
+  assert.deepEqual(await source.read(), { pulls: [], more: false });
+  const mine = [github.plant(29 * DAY, { title: CANARY }), github.plant(DAY)];
+  const human = github.plant(DAY, { user: { id: 1, login: 'fixture-human', type: 'User' } });
+  github.plant(DAY, {}, 'feature/a');
+  github.plant(DAY, { state: 'closed' });
+  github.sent = [];
+  assert.deepEqual(await source.read(), { more: false, pulls: mine.map(pull => ({ number: pull.number, openedAt: Date.parse(pull.created_at), closesAt: Date.parse(pull.created_at) + EXPIRY_AGE_MS })) });
+  assert.deepEqual([routes(github), github.writes], [LISTING, []]);
+
+  // 한 쪽이 가득 차면 더 있을 수 있다고 함께 알리고, 거기에 봇의 것이 없으면 없다고 하지 않는다.
+  const full = (row: Row) => { github.before = route => route.includes('state=open') ? json(Array.from({ length: 100 }, () => row)) : undefined; };
+  full(mine[0]!);
+  const many = await source.read();
+  assert.deepEqual([many.pulls.length, many.more], [100, true]);
+  for (const [change, reason] of [
+    [() => { github.before = route => route.includes('state=open') ? json({}, 500) : undefined; }, /./],
+    [() => { full(human); }, /list_full/],
+    [() => { github.before = () => {}; github.installation = { id: 900 }; }, /author_unknown/],
+  ] as const) { change(); await assert.rejects(source.read(), reason); }
+  github.sent = [];
+  stopping.abort();
+  await assert.rejects(source.read());
+  assert.deepEqual(github.sent, []);
+});
+
+// 어제 회차를 만들어 두어 오늘 글이 바로 나오게 한다. 30일 정리는 하루가 차지 않아 돌지 않으므로 지식 저장소의 요청은 모두 하루 글의 것이다.
+async function noteOf(on: boolean) {
+  await mkdir('.local', { recursive: true });
+  const local = await localDatabase();
+  opened.push(local.pg as PGlite);
+  const github = new Knowledge();
+  github.clock = Date.now();
+  github.plant(40 * DAY, { title: CANARY });
+  const time = briefingTime();
+  await stageBriefing(local.db, publisherConfig(), time, 1);
+  const { dir } = await initLedger('front-remember-note');
+  const trace = new Trace();
+  const live = await boot(local.db, publisherConfig({ memory: { ledgerDir: dir, acceptGeneration: null }, briefing: { time, timezone: 'UTC' }, ...(on ? { frontRemember: { app: { appId: '2', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id } } : {}) }), trace,
+    { ledger: new ProbeLedger(ledgerAt(dir, local.db), trace), observations: [], send: async (input, init) => {
+      if (!/olive-knowledge|\/app\/installations/.test(String(input))) throw new Error('fixture_offline');
+      return github.fetch(input, init);
+    } });
+  try {
+    await waitFor(() => live.rest.sent.length === 1);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const metrics = await (await fetch('http://127.0.0.1:' + live.publisher.ports.app + '/metrics')).text();
+    const rows = (await local.db.query<{ row: string }>("SELECT row_to_json(t)::text AS row FROM controls t UNION ALL SELECT row_to_json(r)::text FROM briefing_runs r UNION ALL SELECT row_to_json(o)::text FROM briefing_observations o UNION ALL SELECT row_to_json(a)::text FROM audit a")).rows.map(item => item.row);
+    return { note: live.rest.sent[0]!.content, github, kept: [metrics, ...rows, ...trace.events.filter(item => item.name !== 'discord_send').map(item => JSON.stringify(item))] };
+  } finally { await live.close(); await closeLedgers(); await rm(dir, { recursive: true, force: true }); }
+}
+
+test('진입점: 켠 봇의 하루 글은 읽기 다섯으로 "배운 것"을 싣고, 끈 봇은 GitHub 요청 없이 그 줄만 빠진 같은 글을 보낸다', async () => {
+  const off = await noteOf(false), on = await noteOf(true);
+  const body = ['→ 기다리는 PR: homelab, homelab-bot 저장소의 PR은 확인하지 못했어요.', '→ 밤사이: 밤사이 경보는 확인하지 못했어요.',
+    '→ 살펴본 것: 백업은 확인하지 못했어요. 인증서는 확인하지 못했어요. 디스크는 확인하지 못했어요. 예약 작업은 확인하지 못했어요.', '→ 계정: 계정 상태는 확인하지 못했어요.'];
+  // 어제 회차는 보내지 못한 날로 적힌다. 날짜는 시험이 도는 날을 따른다.
+  const delivery = off.note.split('\n\n').at(-1)!;
+  assert.match(delivery, /^→ 글 배달: \d+월 \d+일 글은 보내지 못했어요\./);
+  assert.equal(off.note, ['**확인된 할 일은 없지만, 확인하지 못한 것이 8개 있어요.**', ...body, delivery].join('\n\n'));
+  assert.deepEqual(ours(off.github), []);
+  assert.equal(on.note, ['**봐 주실 PR이 1개 있어요. 확인하지 못한 것도 8개 있어요.**', '→ 배운 것: 병합을 기다리는 PR 1개(#41). 병합하시면 기억해요. #41은 곧 닫혀요.', ...body, delivery].join('\n\n'));
+  assert.deepEqual([routes(on.github), on.github.writes], [LISTING, []]);
+  for (const item of on.kept) assert.ok(!item.includes(CANARY) && !item.includes('#41') && !/"(pull|number)":\s*41\b/.test(item), item);
 });

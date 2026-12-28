@@ -13,6 +13,7 @@ import { accountSource } from './briefing-accounts.js';
 import { alertSource } from './briefing-alerts.js';
 import { briefingSources } from './briefing-observations.js';
 import { pullSources } from './briefing-pulls.js';
+import { rememberedSource } from './briefing-remembered.js';
 import { ARGOCD_APPLICATIONS, GRAFANA_DATASOURCES, SERVICES, TEMPLATES } from './catalog.js';
 import { ClaudeTaskBridge } from './claude-task-bridge.js';
 import { assembleChange, assembleChangeReview, changeCommandHandler, changePrecondition, guardedTaskCommands, workerRouteAnswers } from './change-assembly.js';
@@ -374,7 +375,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const metrics = config.grafana.url && config.grafana.token && datasource
       ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
     const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, metrics }, now), pulls: pullSources(send),
-      alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics) };
+      alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics),
+      remembered: config.frontRemember && rememberedSource({ source: config.frontRemember, send, now, shutdown: stop.signal }) };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
