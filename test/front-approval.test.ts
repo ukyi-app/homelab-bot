@@ -806,8 +806,8 @@ test('카드도 있고 진행 중인 부탁도 있으면 "취소"는 카드만 �
   const last = await other.ask();
   assert.equal((await other.say('멈춰', { mention: true })).outcome.outcome, 'cancel');
   assert.deepEqual(await other.cancels(), [last]);
-  // 카드가 아닌 글에 단 "취소"도 부탁의 취소다.
-  await other.say('취소', { mention: true, replyTo: '999', reply: true });
+  // 카드가 아닌 글에 단 "취소"는 카드의 말이 아니다.
+  assert.equal((await other.say('취소', { mention: true, replyTo: '999', reply: true })).outcome.outcome, 'cancel');
   assert.deepEqual(await other.states(), ['waiting']);
   await other.say('올려');
   assert.equal((await other.spend(kept)).spent, true);

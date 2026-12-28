@@ -129,7 +129,7 @@ test('다른 글을 가리키는 물음(누구의 글에든 단 답장, 인용�
   assert.deepEqual(h.desk.submits, Object.keys(pointing).map(() => '지금 뭐 하고 있어?'));
 });
 
-test('답장이라는 표시는 이 물음만 가른다: 취소 낱말·관리 요청·다른 조회·보통 말은 답장이어도 결과, 넘긴 것, 답 글이 같다', async () => {
+test('답장이라는 표시는 이 물음과 취소만 가른다: 취소에는 답장이라는 것만 더 실리고, 관리 요청·다른 조회·보통 말은 답장이어도 결과, 넘긴 것, 답 글이 같다', async () => {
   const seen = [];
   for (const reply of [{}, { reply: true as const }]) {
     const h = await setup();
@@ -145,7 +145,9 @@ test('답장이라는 표시는 이 물음만 가른다: 취소 낱말·관리 �
     assert.equal(rows.length, 4);
     seen.push({ outcomes, calls, rows });
   }
-  assert.deepEqual(seen[1], seen[0]);
+  const [plain, replied] = seen;
+  assert.deepEqual(plain!.calls.map(call => 'reply' in (call as object)), [false, false, false, false]);
+  assert.deepEqual(replied, { ...plain, calls: plain!.calls.map((call, at) => at < 2 ? { ...call as object, reply: { to: null } } : call) });
 });
 
 test('기록의 상태마다의 글: 확인 전, 맡김, 답 도착, 끝남', async () => {

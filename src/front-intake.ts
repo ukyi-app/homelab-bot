@@ -180,8 +180,11 @@ export class FrontIntake {
     const action = adminRequest(request);
     // 취소 갈래는 정지 안내보다 먼저다: 감독은 접수가 닫혀도(정지 중) 취소를 받는다(v2 input_cancel). 관리 요청 거절은 그보다 앞이다.
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
+    // 답장이면 가리킨 부탁만 거둔다. 답장인 것만 알고 가리킨 글을 모를 때도 마지막 부탁으로 넘어가지 않는다.
+    const replied = input.reply === true || input.replyTo !== undefined;
     const cancel = !action && this.olive && cancelRequest(request)
-      ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
+      ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
+        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null } } : {}) }) : undefined;
     if (cancel) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
         payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
