@@ -74,7 +74,7 @@ export function rememberText(ended: Ended): string {
 }
 
 // 이 길로 올린 말의 표식. 이 말은 입력 행이 없어서, "잊어 줘"는 이 표식으로만 알아본다. 문장은 두지 않는다. pull이 null이면 그때 이미 병합된 글이었다.
-export const PLACED_KEY = 'front-remember:';
+const PLACED_KEY = 'front-remember:';
 export async function rememberedPull(db: Pick<Database, 'query'>, messageId: string): Promise<{ pull: number | null } | undefined> {
   const value = (await db.query<{ value: { pull?: unknown } }>('SELECT value FROM controls WHERE key = $1', [PLACED_KEY + messageId])).rows[0]?.value;
   return value && { pull: typeof value.pull === 'number' ? value.pull : null };

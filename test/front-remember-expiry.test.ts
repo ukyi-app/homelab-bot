@@ -53,16 +53,12 @@ class Knowledge extends FakeGitHub {
     if (method === 'GET' && path === R + '/installation') return json(this.installation);
     if (method === 'GET' && path === R) return json(this.repository);
     if (path === R + '/pulls?state=open&sort=created&direction=asc&per_page=100') return json((this.pulls as Row[]).filter(pull => pull.state === 'open').sort((a, b) => a.created_at < b.created_at ? -1 : 1).slice(0, 100));
-    const onto = /\/pulls\?state=open&base=([^&]+)&per_page=1$/.exec(path);
-    if (method === 'GET' && onto) return json(this.pulls.filter(pull => pull.state === 'open' && pull.base.ref === onto[1] && pull.base.repo.id === REPO.id).slice(0, 1));
     const pull = /\/pulls\/(\d+)$/.exec(path);
     if (method === 'PATCH' && pull) {
       const row = this.pulls.find(item => item.number === Number(pull[1]))!;
       if (!row.merged_at) row.state = (JSON.parse(String(init.body)) as { state: 'closed' }).state;
       return json(row);
     }
-    const ref = /\/git\/refs\/(heads\/.+)$/.exec(path);
-    if (method === 'DELETE' && ref) return this.refs.delete(ref[1]!) ? new Response(null, { status: 204 }) : json({ message: 'Reference does not exist' }, 422);
     return undefined;
   }
   // 브랜치와 PR을 함께 만든다. age는 지금까지 지난 시간이다.
@@ -78,7 +74,6 @@ class Knowledge extends FakeGitHub {
   has(pull: Row) { return this.refs.has('heads/' + pull.head.ref); }
 }
 const closing = (pull: Row) => 'PATCH /pulls/' + pull.number;
-const deleting = (pull: Row) => 'DELETE /git/refs/heads/' + pull.head.ref;
 
 async function setup(ports: Partial<RememberExpiryPorts> = {}) {
   const local = await localDatabase();
@@ -102,28 +97,28 @@ async function setup(ports: Partial<RememberExpiryPorts> = {}) {
   pass(DAY);
   // 다음 하루의 차례. 앞 차례의 요청은 지운다.
   const round = async () => { github.sent = []; logs.length = 0; await expiry.step(); const [log] = logs; pass(DAY); return log; };
-  const state = async () => (await local.db.query<{ value: { at: number; seen: number; pulls: [number, number][] } }>("SELECT value FROM controls WHERE key = 'front-remember-expiry'")).rows[0]!.value;
-  const mark = (id: string, pull: number | null) => local.db.query('INSERT INTO controls(key, value) VALUES ($1, $2)', ['front-remember:' + id, JSON.stringify({ pull })]);
+  const state = async () => (await local.db.query<{ value: { at: number; pulls: [number, number][] } }>("SELECT value FROM controls WHERE key = 'front-remember-expiry'")).rows[0]!.value;
+  // 앞 차례가 번호를 남긴 것으로 적는다.
+  const carry = (...pulls: Row[]) => local.db.query("UPDATE controls SET value = value || $1::jsonb WHERE key = 'front-remember-expiry'", [JSON.stringify({ pulls: pulls.map(pull => [pull.number, START - 40 * DAY]) })]);
   const store = new Store(db, () => at);
   const stop = async () => { await prepareStop(store, 'fixture_admin'); await commitStop(store, 1, 'fixture_admin'); };
-  return { db: local.db, github, logs, round, pass, state, mark, stop, store, broken, stopping, step: () => expiry.step(), restart: () => { expiry = make(); } };
+  return { db: local.db, github, logs, round, pass, state, carry, stop, store, broken, stopping, step: () => expiry.step(), restart: () => { expiry = make(); } };
 }
-const done = (count: Partial<Record<'open' | 'closed' | 'deleted' | 'kept' | 'failed', number>> = {}, extra: Record<string, unknown> = {}) =>
-  ({ event: 'front_remember_expiry', result: 'done', open: 0, closed: 0, deleted: 0, kept: 0, failed: 0, ...count, ...extra });
+const done = (count: Partial<Record<'open' | 'closed' | 'failed', number>> = {}, extra: Record<string, unknown> = {}) =>
+  ({ event: 'front_remember_expiry', result: 'done', open: 0, closed: 0, failed: 0, ...count, ...extra });
 
-// ---- 닫기와 지우기
+// ---- 닫기
 
-test('30일이 지난 PR 하나: 닫기 하나와 지우기 하나가 그 차례로 나가고, 요청은 열셋이며 토큰은 모두 그 저장소 하나다', async () => {
+test('30일이 지난 PR 하나: 쓰기는 닫기 하나이고 브랜치는 그대로 남으며, 요청은 여덟이고 토큰은 모두 그 저장소 하나다', async () => {
   const h = await setup();
   const pull = h.github.plant(30 * DAY);
-  assert.deepEqual(await h.round(), done({ open: 1, closed: 1, deleted: 1 }));
+  const refs = [...h.github.refs];
+  assert.deepEqual(await h.round(), done({ open: 1, closed: 1 }));
   const token = 'POST /app/installations/900/access_tokens';
-  assert.deepEqual(h.github.sent.map(item => item.method + ' ' + item.path.replace(R, '')), ['GET /installation', token, 'GET ', token, 'GET /pulls?state=open&sort=created&direction=asc&per_page=100',
-    'GET /pulls/41', token, 'PATCH /pulls/41', token, 'GET /pulls?state=all&head=ukyi-app:' + pull.head.ref + '&per_page=100', 'GET /git/ref/heads/' + pull.head.ref,
-    'GET /pulls?state=open&base=' + pull.head.ref + '&per_page=1', 'DELETE /git/refs/heads/' + pull.head.ref]);
-  assert.deepEqual(h.github.issued.map(item => [item.repositoryIds, item.permissions]), [{ contents: 'read' }, { contents: 'read', pull_requests: 'read' }, { contents: 'read', pull_requests: 'write' }, { contents: 'write' }].map(permissions => [[REPO.id], permissions]));
-  assert.deepEqual(h.github.mutations().map(item => [item.method, item.body]), [['PATCH', { state: 'closed' }], ['DELETE', undefined]]);
-  assert.deepEqual([pull.state, pull.merged_at, h.github.has(pull), (await h.state()).pulls], ['closed', null, false, []]);
+  assert.deepEqual(h.github.sent.map(item => item.method + ' ' + item.path.replace(R, '')), ['GET /installation', token, 'GET ', token, 'GET /pulls?state=open&sort=created&direction=asc&per_page=100', 'GET /pulls/41', token, 'PATCH /pulls/41']);
+  assert.deepEqual(h.github.issued.map(item => [item.repositoryIds, item.permissions]), [{ contents: 'read' }, { contents: 'read', pull_requests: 'read' }, { contents: 'read', pull_requests: 'write' }].map(permissions => [[REPO.id], permissions]));
+  assert.deepEqual(h.github.mutations().map(item => [item.method, item.body]), [['PATCH', { state: 'closed' }]]);
+  assert.deepEqual([pull.state, pull.merged_at, [...h.github.refs], (await h.state()).pulls], ['closed', null, refs, []]);
 });
 
 test('할 일이 없는 날의 요청은 다섯이고 쓰기가 없다', async () => {
@@ -135,7 +130,7 @@ test('할 일이 없는 날의 요청은 다섯이고 쓰기가 없다', async (
   }
 });
 
-test('건드리지 않는다: 30일이 안 된 것, 다른 작성자, 다른 꼴의 브랜치, 다른 저장소의 가지, 병합된 것에는 쓰기가 없다. 곁의 지난 PR 하나는 정리한다', async () => {
+test('건드리지 않는다: 30일이 안 된 것, 다른 작성자, 다른 꼴의 브랜치, 다른 저장소의 가지, 병합된 것에는 쓰기가 없다. 곁의 지난 PR 하나는 닫는다', async () => {
   const h = await setup();
   const { github } = h;
   const old = 40 * DAY;
@@ -148,152 +143,62 @@ test('건드리지 않는다: 30일이 안 된 것, 다른 작성자, 다른 꼴
     github.plant(old, { head: fork }), github.plant(old, { head: { ...fork, repo: null } }), github.plant(old, { created_at: '' }),
     github.plant(old, { state: 'closed', merged_at: '2027-01-01T00:00:00Z' }), github.plant(old, { state: 'closed', user: { id: 1, login: 'fixture-human', type: 'User' } }),
   ];
-  // 표식이 있어도 PR을 읽어 다시 가른다.
-  for (const [index, pull] of spared.entries()) await h.mark(String(index), pull.number);
-  await h.mark('merged-before', null);
   const before = spared.map(pull => [pull.state, github.has(pull)]);
   const due = github.plant(old);
-  assert.deepEqual(await h.round(), done({ open: 3, closed: 1, deleted: 1 }));
-  assert.deepEqual(github.writes, [closing(due), deleting(due)]);
+  assert.deepEqual(await h.round(), done({ open: 3, closed: 1 }));
+  assert.deepEqual(github.writes, [closing(due)]);
   assert.deepEqual(spared.map(pull => [pull.state, github.has(pull)]), before);
 });
 
-test('열려 있다가 병합된 PR은 닫지 않고 브랜치도 지우지 않으며, 다시 찾지 않는다', async () => {
+test('목록을 읽은 뒤에 병합됐거나 관리자가 닫은 PR은 닫지 않고, 다시 찾지 않는다', async () => {
+  for (const change of [{ state: 'closed', merged_at: '2027-01-16T00:00:00Z' }, { state: 'closed' }]) {
+    const h = await setup();
+    const pull = h.github.plant(40 * DAY);
+    h.github.after = route => { if (route.includes('state=open')) Object.assign(pull, change); };
+    assert.deepEqual(await h.round(), done({ open: 1 }));
+    assert.deepEqual([h.github.count(/GET .*\/pulls\/41$/), h.github.writes, (await h.state()).pulls], [1, [], []]);
+    await opened.pop()!.close();
+  }
+});
+
+test('앞 차례가 남긴 번호도 PR을 다시 읽어 가른다: 병합된 것, 닫힌 것, 사람의 것, 없는 것은 닫지 않고 번호를 뺀다', async () => {
   const h = await setup();
-  const pull = h.github.plant(20 * DAY);
-  await h.round();
-  Object.assign(pull, { state: 'closed', merged_at: '2027-01-17T00:00:00Z' });
-  h.pass(15 * DAY);
-  // 목록을 읽은 뒤에 병합된 것도 같다.
-  const late = h.github.plant(40 * DAY);
-  h.github.after = route => { if (route.includes('state=open')) Object.assign(late, { state: 'closed', merged_at: '2027-02-01T00:00:00Z' }); };
-  assert.deepEqual(await h.round(), done({ open: 1 }));
-  assert.deepEqual([h.github.writes, h.github.has(pull), h.github.has(late), (await h.state()).pulls], [[], true, true, []]);
+  const old = 40 * DAY;
+  const gone = h.github.plant(old);
+  await h.carry(h.github.plant(old, { state: 'closed', merged_at: '2027-01-01T00:00:00Z' }), h.github.plant(old, { state: 'closed' }), h.github.plant(old, { user: { id: 1, login: 'fixture-human', type: 'User' } }), gone);
+  h.github.pulls.splice(h.github.pulls.indexOf(gone), 1);
+  assert.deepEqual(await h.round(), done());
+  assert.deepEqual([h.github.count(/GET .*\/pulls\/\d+$/), h.github.writes, (await h.state()).pulls], [4, [], []]);
 });
 
 // ---- 답을 잃거나 실패한 때
 
-test('닫기의 답을 잃음: 닫혔으면 다시 읽어 그 자리에서 지우고, 닿지 않았으면 지우지 않고 다음 날 둘 다 한다', async () => {
-  const applied = await setup();
-  const one = applied.github.plant(30 * DAY);
-  applied.github.after = route => { if (route.startsWith('PATCH')) throw new Error('fixture_lost'); };
-  assert.deepEqual(await applied.round(), done({ open: 1, closed: 1, deleted: 1 }));
-  assert.deepEqual(applied.github.writes, [closing(one), deleting(one)]);
-
-  const missed = await setup();
-  const two = missed.github.plant(30 * DAY);
-  missed.github.before = route => { if (route.startsWith('PATCH')) throw new Error('fixture_lost'); };
-  assert.deepEqual(await missed.round(), done({ open: 1, failed: 1 }, { result: 'failed', code: 'pull_changed' }));
-  assert.deepEqual([missed.github.writes, two.state, missed.github.has(two)], [[], 'open', true]);
-  missed.github.before = () => {};
-  assert.deepEqual(await missed.round(), done({ open: 1, closed: 1, deleted: 1 }));
-  assert.deepEqual(missed.github.writes, [closing(two), deleting(two)]);
-});
-
-test('지우기가 실패함: 다음 날 닫기 없이 지우기만 다시 한다. 답만 잃었으면 다음 날 없는 것을 보고 끝낸다', async () => {
-  const h = await setup();
-  const pull = h.github.plant(30 * DAY);
-  // 봇이 닫은 직후 죽어도 이을 수 있게, 닫기가 나갈 때 번호가 이미 DB에 있다.
-  let kept: unknown;
-  h.github.before = async route => {
-    if (route.startsWith('PATCH')) kept = (await h.state()).pulls;
-    return route.startsWith('DELETE') ? json({}, 500) : undefined;
-  };
-  assert.deepEqual(await h.round(), done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code: 'http_5xx' }));
-  assert.deepEqual([pull.state, h.github.has(pull), kept], ['closed', true, [[41, Date.parse(pull.created_at)]]]);
-  h.github.before = () => {};
-  h.github.after = route => { if (route.startsWith('DELETE')) throw new Error('fixture_lost'); };
-  // 봇이 다시 떠도 DB의 번호로 잇는다.
-  h.restart();
-  assert.deepEqual(await h.round(), done({ failed: 1 }, { result: 'failed', code: 'response_lost' }));
-  assert.deepEqual([h.github.writes, h.github.has(pull)], [[deleting(pull)], false]);
-  assert.deepEqual(await h.round(), done());
-  assert.deepEqual([h.github.writes, (await h.state()).pulls], [[], []]);
-});
-
-test('관리자가 스스로 닫은 PR: 만든 지 30일이 지나야 브랜치를 지운다. 열린 목록에서 본 것과 표식만 있는 것 모두다', async () => {
-  const h = await setup();
-  const seen = h.github.plant(10 * DAY);
-  await h.round();
-  seen.state = 'closed';
-  const unseen = h.github.plant(DAY / 2, { state: 'closed' });
-  await h.mark('1001', unseen.number);
-  await h.mark('1002', unseen.number);
-  await h.round();
-  assert.deepEqual([h.github.writes, (await h.state()).seen], [[], unseen.number]);
-  h.pass(17 * DAY);
-  // 29일째에는 PR을 읽지도 않는다.
-  await h.round();
-  assert.deepEqual([h.github.sent.length, h.github.writes], [5, []]);
-  assert.deepEqual(await h.round(), done({ deleted: 1 }));
-  assert.deepEqual(h.github.writes, [deleting(seen)]);
-  h.pass(10 * DAY);
-  assert.deepEqual(await h.round(), done({ deleted: 1 }));
-  assert.deepEqual(h.github.writes, [deleting(unseen)]);
-});
-
-test('브랜치가 바뀌었거나 다른 PR이 쓰면 지우지 않는다', async () => {
-  const cases: [string, (h: Awaited<ReturnType<typeof setup>>, pull: Row) => void, Record<string, unknown>, boolean][] = [
-    ['다른 커밋으로 옮겨짐', (h, pull) => { h.github.refs.set('heads/' + pull.head.ref, 'b'.repeat(40)); }, done({ open: 1, closed: 1, kept: 1 }), false],
-    ['PR의 머리도 함께 옮겨짐', (h, pull) => { h.github.refs.set('heads/' + pull.head.ref, 'b'.repeat(40)); pull.head = { ...pull.head, sha: 'b'.repeat(40) }; }, done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code: 'pull_changed' }), true],
-    ['다시 열림', (_, pull) => { pull.state = 'open'; }, done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code: 'pull_changed' }), true],
-    ['그 사이 병합됨', (_, pull) => { pull.merged_at = '2027-01-16T00:00:00Z'; }, done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code: 'pull_changed' }), true],
-    ['다른 열린 PR이 씀', (h, pull) => { h.github.plant(DAY, { head: pull.head, user: { id: 1, login: 'fixture-human', type: 'User' } }); }, done({ open: 1, closed: 1, kept: 1 }), true],
-    ['다른 병합된 PR의 것', (h, pull) => { h.github.plant(DAY, { head: pull.head, state: 'closed', merged_at: '2027-01-16T00:00:00Z' }); }, done({ open: 1, closed: 1, kept: 1 }), false],
-  ];
-  for (const [name, change, log, again] of cases) {
+test('닫기의 답을 잃음: 번호를 남기고, 다음 날 다시 읽어 닫혔으면 쓰기 없이 빼고 열려 있으면 다시 닫는다', async () => {
+  for (const [name, applied] of [['닫혔음', true], ['닿지 않음', false]] as const) {
     const h = await setup();
     const pull = h.github.plant(30 * DAY);
-    h.github.after = route => { if (route.startsWith('PATCH')) { h.github.after = () => {}; change(h, pull); } };
-    assert.deepEqual(await h.round(), log, name);
-    assert.deepEqual([h.github.writes, h.github.has(pull), (await h.state()).pulls.length], [[closing(pull)], true, again ? 1 : 0], name);
+    const lose = (route: string) => { if (route.startsWith('PATCH')) throw new Error('fixture_lost'); };
+    if (applied) h.github.after = lose; else h.github.before = lose;
+    assert.deepEqual(await h.round(), done({ open: 1, failed: 1 }, { result: 'failed', code: 'response_lost' }), name);
+    assert.deepEqual([pull.state, (await h.state()).pulls], [applied ? 'closed' : 'open', [[41, Date.parse(pull.created_at)]]], name);
+    h.github.before = h.github.after = () => {};
+    // 봇이 다시 떠도 DB의 번호로 잇는다.
+    h.restart();
+    assert.deepEqual(await h.round(), applied ? done() : done({ open: 1, closed: 1 }), name);
+    assert.deepEqual([h.github.writes, pull.state, h.github.has(pull), (await h.state()).pulls], [applied ? [] : [closing(pull)], 'closed', true, []], name);
     await opened.pop()!.close();
   }
 });
 
-test('다른 열린 PR의 바탕인 브랜치는 닫기만 하고 남기며, 그 PR이 닫힌 다음 차례에 지운다. 작성자와 나이는 보지 않는다', async () => {
-  const human = { user: { id: 1, login: 'fixture-human', type: 'User' } };
-  for (const [name, age, extra] of [['사람의 새 PR', DAY, human], ['사람의 오래된 PR', 40 * DAY, human], ['봇의 새 PR', DAY, {}]] as const) {
-    const h = await setup();
-    const pull = h.github.plant(31 * DAY);
-    const onto = h.github.plant(age, { ...extra, base: { ref: pull.head.ref, repo: { id: REPO.id } } }, name.startsWith('사람') ? 'topic' : undefined);
-    const open = name.startsWith('사람') ? 1 : 2;
-    assert.deepEqual(await h.round(), done({ open, closed: 1, kept: 1 }), name);
-    assert.deepEqual([h.github.writes, pull.state, onto.state, h.github.has(pull)], [[closing(pull)], 'closed', 'open', true], name);
-    // 닫힌 뒤의 차례도 바탕으로 쓰는 동안은 남긴다. 할 일이 없는 날의 다섯에 PR 읽기 하나와 지우기 전의 확인 다섯이 더 나간다.
-    assert.deepEqual(await h.round(), done({ open: open - 1, kept: 1 }), name);
-    assert.deepEqual([h.github.sent.length, h.github.writes], [11, []], name);
-    onto.state = 'closed';
-    assert.deepEqual(await h.round(), done({ deleted: 1 }), name);
-    assert.deepEqual(h.github.writes, [deleting(pull)], name);
-    await opened.pop()!.close();
-  }
-});
-
-test('바탕으로 쓰는 브랜치의 PR에서 닫기의 답을 잃으면 다시 읽어 닫힌 것을 세고, 브랜치는 남긴다', async () => {
+test('번호로 읽은 답이 다른 PR이면 읽지 못한 것으로 보고, 그 번호로는 닫지 않는다', async () => {
   const h = await setup();
-  const pull = h.github.plant(30 * DAY);
-  h.github.plant(DAY, { user: { id: 1, login: 'fixture-human', type: 'User' }, base: { ref: pull.head.ref, repo: { id: REPO.id } } }, 'topic');
-  h.github.after = route => { if (route.startsWith('PATCH')) throw new Error('fixture_lost'); };
-  assert.deepEqual(await h.round(), done({ open: 1, closed: 1, kept: 1 }));
-  assert.deepEqual([h.github.writes, h.github.has(pull), (await h.state()).pulls.length], [[closing(pull)], true, 1]);
-});
-
-test('번호로 읽은 답이 다른 PR이면 읽지 못한 것으로 보고, 그 번호로는 닫지도 지우지도 않는다', async () => {
-  // 표식의 번호를 가를 때와 닫기 직전 모두다. 답은 닫을 때가 된 봇의 PR이다.
-  for (const [name, wrong] of [['표식을 가를 때부터', 1], ['닫기 직전만', 2]] as const) {
-    const h = await setup();
-    const due = h.github.plant(31 * DAY);
-    const other = h.github.plant(DAY, name === '표식을 가를 때부터' ? { user: { id: 1, login: 'fixture-human', type: 'User' } } : { state: 'closed', created_at: new Date(START - 31 * DAY).toISOString() });
-    await h.mark('1001', other.number);
-    let reads = 0;
-    h.github.before = route => route.endsWith('/pulls/' + other.number) && route.startsWith('GET') && ++reads >= wrong ? json({ ...due, state: 'open' }) : undefined;
-    const log = await h.round();
-    assert.deepEqual([h.github.writes.filter(item => item === closing(other) || item === deleting(other)), other.state, h.github.has(other)], [[], wrong === 1 ? 'open' : 'closed', true], name);
-    assert.deepEqual([log?.result, log?.code], ['failed', 'read_response_invalid'], name);
-    assert.equal(reads, wrong, name);
-    await opened.pop()!.close();
-  }
+  const due = h.github.plant(31 * DAY);
+  // 앞 차례가 남긴 번호이고 그 뒤 닫혔다. 답은 닫을 때가 된 봇의 열린 PR이다.
+  const other = h.github.plant(31 * DAY, { state: 'closed' });
+  await h.carry(other);
+  h.github.before = route => route === 'GET ' + R + '/pulls/' + other.number ? json({ ...due, state: 'open' }) : undefined;
+  assert.deepEqual(await h.round(), done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code: 'read_response_invalid' }));
+  assert.deepEqual([h.github.writes, (await h.state()).pulls.map(([number]) => number)], [[closing(due)], [other.number]]);
 });
 
 // ---- 정지, 주기, 상한
@@ -309,23 +214,20 @@ test('정지 중에는 요청이 하나도 없고 차례도 쓰지 않아, 풀�
   assert.deepEqual([h.github.sent, h.logs], [[], []]);
   h.broken.stop = false;
   await h.step();
-  assert.deepEqual(h.github.writes, [closing(pull), deleting(pull)]);
+  assert.deepEqual(h.github.writes, [closing(pull)]);
 });
 
-test('도는 사이 걸린 정지: 읽는 중이면 쓰기가 없고, 닫은 뒤면 지우지 않는다', async () => {
-  for (const how of ['stop', 'unreadable'] as const) for (const [when, writes] of [[/state=open/, 0], [/GET .*\/pulls\/41$/, 0], [/^PATCH/, 1], [/GET .*\/git\/ref\//, 1]] as const) {
+test('도는 사이 걸린 정지: 그 뒤로는 닫지 않는다', async () => {
+  for (const how of ['stop', 'unreadable'] as const) for (const [when, writes] of [[/state=open/, 0], [/GET .*\/pulls\/41$/, 0], [/GET .*\/pulls\/42$/, 1]] as const) {
     const h = await setup();
     const pull = h.github.plant(30 * DAY);
-    h.github.plant(30 * DAY);
+    const next = h.github.plant(30 * DAY);
     h.github.before = async route => {
-      if (!when.test(route) || when.source === '^PATCH') return;
+      if (!when.test(route)) return;
       if (how === 'stop') await prepareStop(h.store, 'fixture_admin'); else h.broken.stop = true;
     };
-    // 닫기가 닿은 뒤에 건다.
-    let after: Promise<unknown> | undefined;
-    if (when.source === '^PATCH') h.github.before = async route => { if (route.includes('state=all')) after = how === 'stop' ? prepareStop(h.store, 'fixture_admin') : Promise.resolve(h.broken.stop = true); await after; };
     const log = await h.round();
-    assert.deepEqual([h.github.writes, log?.result, h.github.has(pull)], [[closing(pull)].slice(0, writes), how === 'stop' ? 'stopped' : 'unreadable', true], how + ' ' + when);
+    assert.deepEqual([h.github.writes, log?.result, next.state], [[closing(pull)].slice(0, writes), how === 'stop' ? 'stopped' : 'unreadable', 'open'], how + ' ' + when);
     await opened.pop()!.close();
   }
 });
@@ -348,15 +250,15 @@ test('주기: 처음 켠 때와 다시 뜬 때는 부르지 않고, 하루가 �
 test('한 번에 정한 수만 하고 나머지는 다음 날 한다. 늘 실패하는 것이 앞을 막지 않는다', async () => {
   const h = await setup();
   const pulls = Array.from({ length: EXPIRY_BATCH + 2 }, () => h.github.plant(31 * DAY));
-  const stuck = new Set(h.github.pulls.map(pull => pull.head.ref));
-  h.github.before = route => route.startsWith('DELETE') && [...stuck].some(ref => route.endsWith(ref)) ? json({}, 403) : undefined;
+  const stuck = new Set(pulls.slice(0, EXPIRY_BATCH).map(pull => closing(pull)));
+  h.github.before = route => stuck.has(route.replace(R, '')) ? json({}, 403) : undefined;
   const first = await h.round();
-  assert.deepEqual([first?.closed, first?.failed, h.github.count(/^PATCH/)], [EXPIRY_BATCH, EXPIRY_BATCH, EXPIRY_BATCH]);
+  assert.deepEqual([first?.closed, first?.failed, h.github.count(/^PATCH/)], [0, EXPIRY_BATCH, EXPIRY_BATCH]);
   const second = await h.round();
-  assert.deepEqual([second?.closed, second?.failed, pulls.filter(pull => pull.state === 'open').length], [2, EXPIRY_BATCH, 0]);
+  assert.deepEqual([second?.closed, second?.failed, pulls.filter(pull => pull.state === 'open').length], [2, EXPIRY_BATCH - 2, EXPIRY_BATCH]);
   stuck.clear();
-  await h.round(); await h.round();
-  assert.deepEqual([pulls.filter(pull => h.github.has(pull)), (await h.state()).pulls], [[], []]);
+  await h.round();
+  assert.deepEqual([pulls.filter(pull => pull.state === 'open'), (await h.state()).pulls], [[], []]);
 });
 
 test('한도에 걸리면 그 날은 멈춘다', async () => {
@@ -367,68 +269,12 @@ test('한도에 걸리면 그 날은 멈춘다', async () => {
   assert.equal(h.github.count(/^PATCH/), 1);
 });
 
-test('목록에 오지 않은 열린 PR이 바탕으로 쓰는 브랜치도 남긴다. 지우기 직전에 묻고, 그 PR이 닫힌 다음 차례에 지운다', async () => {
-  const human = { user: { id: 1, login: 'fixture-human', type: 'User' } };
-  // 한 쪽을 채우지 않은 짧은 목록과, 100개를 채워 뒤가 잘린 목록 모두다.
-  for (const [name, others] of [['짧은 목록', 0], ['가득 찬 목록', 99]] as const) {
-    const h = await setup();
-    const pull = h.github.plant(31 * DAY);
-    const onto = h.github.plant(DAY, { ...human, base: { ref: pull.head.ref, repo: { id: REPO.id } } }, 'topic');
-    for (let n = 0; n < others; n++) h.github.plant(10 * DAY, human, 'topic-' + n);
-    h.github.before = route => route.includes('sort=created') ? json(h.github.pulls.filter(item => item.state === 'open' && item !== onto)) : undefined;
-    assert.deepEqual(await h.round(), done({ open: 1, closed: 1, kept: 1 }), name);
-    assert.deepEqual([h.github.writes, pull.state, h.github.has(pull), (await h.state()).pulls.map(([number]) => number)], [[closing(pull)], 'closed', true, [pull.number]], name);
-    onto.state = 'closed';
-    assert.deepEqual(await h.round(), done({ deleted: 1 }), name);
-    assert.deepEqual([h.github.writes, (await h.state()).pulls], [[deleting(pull)], []], name);
-    await opened.pop()!.close();
-  }
-});
-
-test('목록이 100개로 가득 찬 날에도 바탕으로 쓰는 열린 PR이 없으면 그날 지운다. 다른 저장소가 바탕인 PR은 막지 않는다', async () => {
+test('목록이 100개로 가득 찬 날에도 거기 있는 지난 PR은 닫는다', async () => {
   const h = await setup();
   const pull = h.github.plant(31 * DAY);
-  const human = { user: { id: 1, login: 'fixture-human', type: 'User' } };
-  h.github.plant(DAY, { ...human, base: { ref: pull.head.ref, repo: { id: 9 } } }, 'topic');
-  for (let n = 0; n < 99; n++) h.github.plant(DAY, human, 'topic-' + n);
-  assert.deepEqual(await h.round(), done({ open: 1, closed: 1, deleted: 1 }));
-  assert.deepEqual([h.github.writes, (await h.state()).pulls], [[closing(pull), deleting(pull)], []]);
-});
-
-test('바탕으로 쓰는 PR이 있는지 읽지 못하면 지우지 않고 다음 날 다시 묻는다: 200이 아님, 다음 쪽이 남음, 배열이 아님', async () => {
-  for (const [code, answer] of [['read_http_206', () => json([], 206)], ['read_http_404', () => json({}, 404)], ['read_http_500', () => json([], 500)], ['read_rate_limited', () => json([], 429)],
-    ['pull_list_incomplete', () => new Response('[]', { headers: nextPage })], ['read_response_invalid', () => json({ message: 'x' })], ['read_response_lost', () => { throw new Error('fixture_lost'); }]] as const) {
-    const h = await setup();
-    const pull = h.github.plant(31 * DAY);
-    h.github.before = route => route.includes('&base=') ? answer() : undefined;
-    assert.deepEqual(await h.round(), done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code }));
-    assert.deepEqual([h.github.writes, h.github.has(pull)], [[closing(pull)], true], code);
-    h.github.before = () => {};
-    assert.deepEqual(await h.round(), done({ deleted: 1 }), code);
-    await opened.pop()!.close();
-  }
-});
-
-// GitHub이 다음 쪽이 있을 때 붙이는 표시.
-const nextPage = { link: '<https://api.github.com/repositories/4242/pulls?page=2>; rel="next", <https://api.github.com/repositories/4242/pulls?page=3>; rel="last"' };
-
-test('같은 브랜치를 머리로 쓰는 열린 PR이 덜 온 답에서 빠져도 지우지 않고, 온전한 답을 받은 차례에 가른다: 부분 응답, 다음 쪽이 남음', async () => {
-  const human = { user: { id: 1, login: 'fixture-human', type: 'User' } };
-  for (const [code, init] of [['read_http_206', { status: 206 }], ['pull_list_incomplete', { status: 200, headers: nextPage }]] as const) {
-    const h = await setup();
-    const pull = h.github.plant(31 * DAY);
-    const sharing = h.github.plant(15 * DAY, { ...human, head: pull.head, base: { ref: 'release', repo: { id: REPO.id } } }, 'topic');
-    for (let n = 0; n < 98; n++) h.github.plant(10 * DAY, human, 'topic-' + n);
-    h.github.before = route => route.includes('&head=') ? new Response(JSON.stringify([pull]), init) : undefined;
-    const log = await h.round();
-    assert.deepEqual([h.github.writes, h.github.has(pull), (await h.state()).pulls.map(([number]) => number)], [[closing(pull)], true, [pull.number]], code);
-    assert.deepEqual(log, done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code }));
-    h.github.before = () => {};
-    assert.deepEqual(await h.round(), done({ kept: 1 }), code);
-    sharing.state = 'closed';
-    assert.deepEqual(await h.round(), done({ deleted: 1 }), code);
-    await opened.pop()!.close();
-  }
+  for (let n = 0; n < 100; n++) h.github.plant(DAY, { user: { id: 1, login: 'fixture-human', type: 'User' } }, 'topic-' + n);
+  assert.deepEqual(await h.round(), done({ open: 1, closed: 1 }));
+  assert.deepEqual(h.github.writes, [closing(pull)]);
 });
 
 test('가를 수 없으면 쓰지 않는다: App의 이름을 모름, 저장소가 다르거나 공개임, 토큰이 요청과 다름, 목록의 꼴이 다름', async () => {
@@ -451,32 +297,23 @@ test('가를 수 없으면 쓰지 않는다: App의 이름을 모름, 저장소�
 
 // ---- 허용 목록
 
-test('허용 목록: 지식 저장소의 닫기와 그 꼴의 브랜치 지우기만 열리고, 본문은 정확히 하나다. 다른 저장소면 토큰도 받지 않는다', async () => {
-  const branch = branchOf(1);
-  assert.ok(writerRouteAllowed('PATCH', R + '/pulls/41') && writerRouteAllowed('DELETE', R + '/git/refs/heads/' + branch));
+test('허용 목록: 지식 저장소의 닫기만 열리고 지우기는 없으며, 본문은 정확히 하나다. 다른 저장소면 토큰도 받지 않는다', async () => {
+  assert.ok(writerRouteAllowed('PATCH', R + '/pulls/41'));
   for (const [method, path] of [['PATCH', '/repos/ukyi-app/olive-knowledge2/pulls/41'], ['PATCH', '/repos/ukyi-app/other/pulls/41'], ['PATCH', '/repos/other/olive-knowledge/pulls/41'], ['PATCH', R + '/pulls/0'], ['PATCH', R + '/pulls/41/merge'], ['PATCH', R + '/pulls/41?x=1'], ['PATCH', R + '/issues/41'],
-    ['DELETE', '/repos/ukyi-app/other/git/refs/heads/' + branch], ['DELETE', R + '/git/refs/heads/main'], ['DELETE', R + '/git/refs/heads/' + branch + '/x'], ['DELETE', R + '/git/refs/heads/' + branch.slice(0, -1)], ['DELETE', R + '/git/refs/heads/bot/change/' + 'a'.repeat(32) + '/g1'], ['DELETE', R], ['DELETE', R + '/pulls/41']] as const) assert.equal(writerRouteAllowed(method, path), false, method + ' ' + path);
+    ['DELETE', R + '/git/refs/heads/' + branchOf(1)], ['DELETE', R + '/git/refs/heads/main'], ['DELETE', R], ['DELETE', R + '/pulls/41']] as const) assert.equal(writerRouteAllowed(method, path), false, method + ' ' + path);
   // 목록은 지식 저장소의 첫 쪽만 읽는다.
   const list = '/pulls?state=open&sort=created&direction=asc&per_page=100';
   assert.doesNotThrow(() => assertAllowed('GET', R + list));
   for (const path of [R + list + '&page=2', '/repos/ukyi-app/other' + list, R + '2' + list]) assert.throws(() => assertAllowed('GET', path), Denied, path);
-  // 지우기 직전의 물음은 이 저장소의 그 꼴 브랜치 하나에만, 열린 PR 한 건만 묻는다.
-  const onto = (ref: string, state = 'open', tail = '&per_page=1') => '/pulls?state=' + state + '&base=' + ref + tail;
-  assert.ok(writerRouteAllowed('GET', R + onto(branch)));
-  for (const path of ['/repos/ukyi-app/other' + onto(branch), '/repos/other/olive-knowledge' + onto(branch), R + '2' + onto(branch), R + onto('main'), R + onto(branch.slice(0, -1)), R + onto(branch + '0'), R + onto(branch + '/x'), R + onto('bot/change/' + 'a'.repeat(32) + '/g1'),
-    R + onto(branch, 'all'), R + onto(branch, 'closed'), R + onto(branch, 'open', ''), R + onto(branch, 'open', '&per_page=100'), R + onto(branch, 'open', '&per_page=1&page=2')]) assert.equal(writerRouteAllowed('GET', path), false, path);
   assert.equal(writerBodyAllowed('PATCH', R + '/pulls/41', { state: 'closed' }), true);
   for (const body of [{ state: 'open' }, { state: 'closed', title: 'x' }, { state: 'closed', base: 'main' }, { title: 'x' }, {}, undefined, null, { sha: 'a'.repeat(40), force: false }]) assert.equal(writerBodyAllowed('PATCH', R + '/pulls/41', body), false, JSON.stringify(body));
-  assert.deepEqual([{}, { sha: 'x' }, undefined].map(body => writerBodyAllowed('DELETE', R + '/git/refs/heads/' + branch, body)), [true, false, false]);
 
   const target = { key: { changeId: 'a'.repeat(32), generation: 1 }, repoId: REPO.id };
   const io = (github: FakeGitHub, fullName: string) => createGitHubWriter({ app: { appId: '1', privateKey: FAKE_APP_KEY }, receipts: new PublicReceipts(), send: github.send, now: () => github.clock, authorizeWrite: async () => {},
     repositories: async () => ({ id: REPO.id, fullName, installationId: REPO.installationId, baseBranches: ['main'] }) }).expiry;
   const github = new Knowledge();
   const denied = { kind: 'not_sent', code: 'route_denied' };
-  for (const [name, number, ref] of [['ukyi-app/other', 41, branch], [NAME, 0, 'main'], [NAME, 1.5, branch + '/../../main']] as const) {
-    assert.deepEqual([await io(github, name).closePull({ target, number }), await io(github, name).deleteBranch({ target, number, branch: ref, sha: 'a'.repeat(40) })], [denied, denied], name);
-  }
+  for (const [name, number] of [['ukyi-app/other', 41], [NAME, 0], [NAME, 1.5]] as const) assert.deepEqual(await io(github, name).closePull({ target, number }), denied, name);
   assert.deepEqual(github.sent, []);
 });
 
@@ -515,8 +352,8 @@ test('제목, 본문, 브랜치와 오류의 글은 기록과 DB에 없다. 남�
   const text = { title: CANARY, body: CANARY };
   const first = h.github.plant(30 * DAY, text);
   const all: string[] = [];
-  const rounds = [() => {}, () => { h.github.before = route => /^(PATCH|DELETE)/.test(route) ? json({ message: CANARY }, 422) : undefined; }, () => { h.github.before = () => { throw new Error(CANARY); }; },
-    () => { h.github.before = route => route.includes('/pulls') ? json({ message: CANARY, state: CANARY }) : undefined; }, () => { h.github.before = () => {}; h.github.after = route => { if (/^(PATCH|DELETE)/.test(route)) throw new Error(CANARY); }; }];
+  const rounds = [() => {}, () => { h.github.before = route => /^PATCH/.test(route) ? json({ message: CANARY }, 422) : undefined; }, () => { h.github.before = () => { throw new Error(CANARY); }; },
+    () => { h.github.before = route => route.includes('/pulls') ? json({ message: CANARY, state: CANARY }) : undefined; }, () => { h.github.before = () => {}; h.github.after = route => { if (/^PATCH/.test(route)) throw new Error(CANARY); }; }];
   for (const prepare of rounds) { prepare(); h.github.plant(30 * DAY, text); all.push(JSON.stringify(await h.round())); }
   assert.ok(first.state === 'closed' && h.github.count(/^PATCH/) > 0);
   const rows = (await h.db.query<{ row: string }>('SELECT row_to_json(t)::text AS row FROM controls t')).rows.map(item => item.row);
@@ -532,7 +369,7 @@ async function entry(on: boolean, hold: (...args: Parameters<typeof fetch>) => P
   const github = new Knowledge();
   github.clock = Date.now();
   const pull = github.plant(EXPIRY_AGE_MS + DAY, { title: CANARY });
-  await local.db.query("INSERT INTO controls(key, value) VALUES ('front-remember-expiry', $1)", [JSON.stringify({ at: Date.now() - DAY, seen: 0, pulls: [] })]);
+  await local.db.query("INSERT INTO controls(key, value) VALUES ('front-remember-expiry', $1)", [JSON.stringify({ at: Date.now() - DAY, pulls: [] })]);
   const trace = new Trace();
   const live = await boot(local.db, publisherConfig(on ? { frontRemember: { app: { appId: '2', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id } } : {}), trace, { send: (input, init) => hold(input, init) ?? github.fetch(input, init), stopTimeoutMs: 20_000 });
   return { github, pull, trace, live };
@@ -543,7 +380,7 @@ test('진입점: 켠 봇은 하루가 찬 차례를 돌리고, 기록과 지표�
   const e = await entry(true);
   try {
     await waitFor(() => e.trace.count('front_remember_expiry') === 1);
-    assert.deepEqual([e.github.writes, e.pull.state], [[closing(e.pull), deleting(e.pull)], 'closed']);
+    assert.deepEqual([e.github.writes, e.pull.state], [[closing(e.pull)], 'closed']);
     const metrics = await (await fetch('http://127.0.0.1:' + e.live.publisher.ports.app + '/metrics')).text();
     assert.match(metrics, /^homelab_bot_gateway_connected/m);
     assert.ok(!metrics.includes(CANARY));

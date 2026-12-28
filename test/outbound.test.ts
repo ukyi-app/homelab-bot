@@ -274,14 +274,13 @@ test('모양: allowed_mentions는 parse(빈 배열)·users(한 명)·replied_use
 // 글을 만드는 쓰기(Discord 글·스레드·고치기, GitHub 저장소 쓰기)의 경로·바이트는 outbound.ts만 만들고,
 // 나머지 자리는 그 바이트를 넘기기만 하는 전송 자리이거나 글이 없는 쓰기(리액션·typing·명령 동기화·토큰 발급)다.
 const NEEDLES = ["request('POST'", "request('PUT'", "request('PATCH'", "request('DELETE'", 'request(method', '.wire(',
-  ".call('POST'", 'api.call(', "exchange('POST'", "exchange('PATCH'", "exchange('DELETE'", 'wire.remove(', 'exchange(method', 'exchange(wireMethod',
+  ".call('POST'", 'api.call(', "exchange('POST'", "exchange('PATCH'", 'exchange(method', 'exchange(wireMethod',
   'new OutboundBytes(', 'sendOutbound(', "method: 'POST'", "method: 'PATCH'", 'discord.com/api', 'api.github.com',
   // 표지를 우회하는 꼴과 전송층의 판정 자리.
   'Reflect.construct(', 'OutboundBytes.prototype', 'Object.create(', 'openOutbound(', 'instanceof OutboundBytes'] as const;
 const ALLOWED: Record<string, number> = {
   // 발송 한 길 본체: 경로를 만드는 route(POST 넷·PATCH 하나, 꼴 선언 둘), 바이트를 만드는 자리, 전송 자리 호출, 정의와 머리 주석.
   'outbound.ts: .wire(': 1,
-  'outbound.ts: wire.remove(': 1,
   'outbound.ts: new OutboundBytes(': 1,
   // 표지 판정: 정의 하나, 전송층 셋(discordHttpApi·DiscordProtocol.wire, GitHubApi.call, writer exchange). 원형은 얼린다.
   'outbound.ts: openOutbound(': 1,
@@ -319,9 +318,7 @@ const ALLOWED: Record<string, number> = {
   'github-app.ts: api.call(': 1,
   'github-app.ts: api.github.com': 1,
   "github-writer.ts: exchange('POST'": 1,
-  // 지식 저장소의 오래된 PR의 브랜치 지우기. 글이 없고, 보내기 직전의 확인을 지나려고 발송 한 길로 나간다.
-  "github-writer.ts: exchange('DELETE'": 1,
-  // 그 일이 PR을 읽는 GET. 경로는 github-app.ts의 허용 목록이 정한다.
+  // 지식 저장소의 오래된 PR을 찾아 읽는 GET. 경로는 github-app.ts의 허용 목록이 정한다.
   'front-remember-expiry.ts: api.call(': 1,
   'github-writer.ts: api.github.com': 1,
   'read-transports.ts: api.github.com': 1,
