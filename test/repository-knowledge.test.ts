@@ -314,6 +314,50 @@ test('쥔 묶음도 물을 때마다 저장소를 확인한다: 공개로 바뀌
   assert.equal(h.github.count('/git/blobs/'), blobs + 3);
 });
 
+test('쥔 묶음에서 이어 줄 때도 보내기 직전에 저장소를 확인한다: main을 읽는 사이 공개로, 다른 번호나 이름으로 바뀌면 글을 보내지 않고 버린다', async () => {
+  const cases: [string, Record<string, unknown>, KnowledgeFailureCause][] = [
+    ['공개', { private: false, visibility: 'public' }, 'repository_public'],
+    ['번호', { id: ID + 1 }, 'repository_mismatch'],
+    ['이름', { full_name: 'ukyi-app/renamed' }, 'repository_mismatch'],
+  ];
+  const [repo, ref] = [`GET /repos/${NAME}`, `GET /repos/${NAME}/git/ref/heads/main`];
+  for (const [name, over, cause] of cases) {
+    const h = setup();
+    const first = chunk(await h.ask());
+    const original = h.github.repository;
+    h.github.override = sent => { if (sent.path.includes('/git/ref/')) h.github.repository = { ...original, ...over }; return undefined; };
+    let before = h.github.sent.length;
+    assert.deepEqual(await h.ask(first.commit, 10), refused('read_failed'), name);
+    assert.deepEqual(h.logs.at(-1), failedLog(cause), name);
+    assert.deepEqual(h.github.paths().slice(before), [repo, ref, repo], name);
+    h.github.override = () => undefined;
+    h.github.repository = original;
+    const blobs = h.github.count('/git/blobs/');
+    assert.equal(chunk(await h.ask(first.commit, 10)).bundle_digest, first.bundle_digest, name);
+    assert.equal(h.github.count('/git/blobs/'), blobs + 3, name);
+    before = h.github.sent.length;
+    assert.equal(chunk(await h.ask(first.commit, 10)).bundle_digest, first.bundle_digest, name);
+    assert.deepEqual(h.github.paths().slice(before), [repo, ref, repo], name);
+  }
+});
+
+test('보내기 직전의 확인을 기다리는 사이: 쥐는 시간이 지나도 이어 답하고, main이 움직이면 물은 커밋의 조각을 준 뒤 다음 물음에 changed다', async () => {
+  const h = setup(FILES, { holdMs: 200 });
+  const first = chunk(await h.ask());
+  const rest = Buffer.from(first.chunk_b64url, 'base64url').subarray(10).toString('base64url');
+  const last = h.github.sent.filter(sent => sent.path === `/repos/${NAME}`).length + 2;
+  h.github.override = async (sent, nth) => {
+    if (sent.path === `/repos/${NAME}` && nth === last) {
+      await new Promise(resolve => { setTimeout(resolve, 500); });
+      h.github.push('main', { 'INDEX.md': '새판' });
+    }
+    return undefined as unknown as Response;
+  };
+  assert.deepEqual(await h.ask(first.commit, 10), { ...first, chunk_b64url: rest });
+  assert.equal(h.github.count('/git/blobs/'), 3);
+  assert.deepEqual(await h.ask(first.commit, 10), refused('changed'));
+});
+
 test('묶음을 쥐는 시간: 마지막으로 쓴 뒤 그 시간이 지나면 버리고, 이어 물으면 같은 바이트를 다시 만든다. 조각을 주지 못한 물음이 만든 묶음도 버린다', async () => {
   const h = setup(FILES, { holdMs: 30 });
   const first = chunk(await h.ask());

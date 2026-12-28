@@ -185,17 +185,16 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
     if (held?.commit !== head) drop();
     // 물은 커밋은 견주기만 하고 요청에 싣지 않는다. 실으면 main 밖의 커밋을 달라고 할 수 있다.
     if (commit !== null && commit !== head) return refuse('changed');
-    if (!held) {
-      const built = await build(bound, head, cancel);
-      // 읽는 사이 이름이 다른 저장소로 넘어갔거나 공개로 바뀌었으면 읽은 글을 쓰지 않는다.
-      await confirm(bound);
-      if (!built) return refuse('too_large');
-      held = built;
-    }
+    // 아래 확인을 기다리는 사이 만료 타이머가 held를 비울 수 있어 따로 잡아 둔다.
+    const bundle = held ?? await build(bound, head, cancel);
+    // main이나 글을 읽는 사이 이름이 다른 저장소로 넘어갔거나 공개로 바뀌었으면 쥔 글도 새로 읽은 글도 보내지 않는다.
+    await confirm(bound);
+    if (!bundle) return refuse('too_large');
+    held = bundle;
     clearTimeout(expiry);
     expiry = setTimeout(drop, ports.holdMs ?? KNOWLEDGE_HOLD_MS);
     expiry.unref();
-    const { bytes, digest, files, leftOut } = held;
+    const { bytes, digest, files, leftOut } = bundle;
     // 그 커밋의 묶음에 없는 위치다. 처음부터 다시 묻게 한다.
     if (offset >= bytes.length) return refuse('changed');
     log('olive_link_knowledge', { result: 'chunk', files, left_out: leftOut, bytes: bytes.length });
