@@ -19,6 +19,7 @@ import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
 import { FRONT_DOOR_NS, makePki, SUPERVISOR_DNS, SUPERVISOR_NS } from './olive-link-certs.js';
 import { inputBody, inputByMessage, insertInput, settleJob } from '../src/front-input-jobs.js';
+import { PUBLICATION_REPOSITORIES } from '../src/front-publication.js';
 import { FrontSourceResponder } from '../src/front-source-responder.js';
 import type { SourceReader } from '../src/front-source-responder.js';
 import { FRONT_RAW_RETENTION_MS } from '../src/front-raw-store.js';
@@ -28,7 +29,9 @@ import type { RepositoryPullReader } from '../src/repository-pull.js';
 import type { PinnedPull, RepositoryBase } from '../src/olive-control.js';
 import { PolicyGate } from '../src/policy.js';
 import type { Policy } from '../src/policy.js';
-import { FAKE_APP_KEY, REPO, repositoryPolicy } from './change-github-fake.js';
+import { FAKE_APP_KEY, FakeGitHub, REPO, repositoryPolicy } from './change-github-fake.js';
+import { FakeGateway } from './fake-gateway.js';
+import { BASE_FILES, CHANGES, bundleOf, sha256 } from './front-publication-harness.js';
 import { localDatabase } from './helpers.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
@@ -881,21 +884,22 @@ test('PR 고정 조회: 연결이 닫히면 읽는 쪽에 알리고, 던지거�
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.
-async function bootLinked(switches: Record<string, string>) {
+async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; gateway?: boolean } = {}) {
   const local = await localDatabase();
   const pki = makePki();
   const fake = new FakeSupervisor(pki, pki.supervisor(), Date.now);
-  await fake.start();
   const leaf = pki.frontDoor();
   const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': pem(frontKeys.privateKey, 'pkcs8'), '/v/sup': pem(supervisorKeys.publicKey, 'spki') };
   const config = loadPublisherConfig({ DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
     WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/', WORKER_CONTROL_PRIVATE_KEY: pem(generateKeyPairSync('ed25519').privateKey, 'pkcs8'),
     GITHUB_REVIEW_APP_ID: '1', GITHUB_REVIEW_APP_PRIVATE_KEY: pem(FAKE_APP_KEY, 'pkcs8'), GITHUB_WRITER_APP_ID: '2', GITHUB_WRITER_APP_PRIVATE_KEY: pem(FAKE_APP_KEY, 'pkcs8'),
     RUNTIME_POLICIES: JSON.stringify({ revision: 'r1', owner: '100000000000000001', guild: '100000000000000002', conversationChannel: '100000000000000003', notificationChannel: '100000000000000004', dmEnabled: false, services: ['homelab-bot'],
-      change: { repositories: [repositoryPolicy()] } }),
+      change: { repositories: [repositoryPolicy(options.repository)] } }),
     OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm', OLIVE_LINK_SUPERVISOR_HOST: SUPERVISOR_DNS, OLIVE_LINK_SUPERVISOR_PORT: '8443', OLIVE_LINK_SUPERVISOR_NAMESPACE: SUPERVISOR_NS, OLIVE_LINK_SUPERVISOR_DNS_NAME: SUPERVISOR_DNS,
     OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS, OLIVE_LINK_POLICY_REVISION: POLICY, OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt', OLIVE_LINK_TLS_KEY_FILE: '/t/key',
     OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup', ...switches }, Date.now());
+  // 설정이 거절되면 여기까지 오지 않는다. 먼저 열면 닫을 곳이 없는 서버가 남아 시험 프로세스가 끝나지 않는다.
+  await fake.start();
   const github: string[] = [];
   const send = (async (input: string | URL, init: RequestInit = {}) => {
     const url = new URL(String(input));
@@ -905,10 +909,15 @@ async function bootLinked(switches: Record<string, string>) {
       : { id: REPO.id, full_name: REPO.fullName, default_branch: 'main' }));
   }) as typeof fetch;
   const logs: LogLine[] = [];
-  const publisher = await startPublisher(config, { db: local.db, send, gatewayUrl: () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
+  // 명령 처리기는 첫 READY에서 조립된다. 그것을 보는 시험만 Discord를 붙인다.
+  const gw = options.gateway ? new FakeGateway() : undefined;
+  await gw?.start();
+  const discord = gw && { discord: { request: async () => [] }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
+  const publisher = await startPublisher(config, { db: local.db, send, ...discord, gatewayUrl: gw ? async () => ({ url: gw.url }) : () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
     log: (event, fields = {}) => { logs.push({ event, fields }); },
     oliveLink: { readFile: path => files[path]!, connect: options => tls.connect({ ...options, host: '127.0.0.1', port: fake.port }) } });
-  running.push(async () => { await publisher.stop(); await fake.close(); await local.pg.close(); });
+  running.push(async () => { await publisher.stop(); await gw?.close(); await fake.close(); await local.pg.close(); });
+  if (gw) await waitFor(() => publisher.handlers() !== undefined);
   await waitFor(() => (fake.sides[0]?.frames.length ?? 0) > 0);
   const side = fake.sides[0]!;
   side.replyHandshake();
@@ -920,7 +929,17 @@ async function bootLinked(switches: Record<string, string>) {
     await waitFor(() => answer() !== undefined);
     return bodyOf(answer()!);
   };
-  return { ask, github, logs, db: local.db };
+  return { ask, side, github, logs, db: local.db, handlers: () => publisher.handlers() };
+}
+// 감독이 큐에 넣은 입력에 후보를 낸다. 모르는 입력의 후보는 게시가 켜져 있어도 not_posted라 닫힌 것을 보이지 못한다.
+async function offering(h: Awaited<ReturnType<typeof bootLinked>>) {
+  const at = Date.now();
+  await insertInput(h.db, { messageId: '7401', scope: { kind: 'channel', guild: '100000000000000002', channel: '100000000000000003', parent: null }, actorId: '100000000000000001', sourceRef: `front-raw/${randomUUID()}`,
+    sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at);
+  const input = (await inputByMessage(h.db, '7401'))!;
+  await settleJob(h.db, 'front_input_jobs', input.jobId, 'queued', at);
+  return async (action: string, extra: Record<string, unknown>) =>
+    (await h.ask(action, { job_id: randomUUID(), candidate_digest: 'a'.repeat(64), input_job_id: input.jobId, stop_generation: 0, execution_generation: 1, ...extra })).status;
 }
 const gateOf = (logs: LogLine[], event: string) => logs.filter(l => l.event === event).map(l => l.fields);
 
@@ -939,14 +958,7 @@ test('저장소 기준 조회(진입점): 옛 변경 기능이 꺼져 있어도 
 
 test('FRONT_BASE_LOOKUP만 켠 봇(진입점)은 쓰는 길을 열지 않는다: 게시·리뷰·카드 후보를 받자마자 닫고 GitHub에 요청하지 않으며, 옛 기능의 문도 스위치로 닫혀 있다', async () => {
   const h = await bootLinked({ FRONT_BASE_LOOKUP: 'on' });
-  // 감독이 큐에 넣은 입력이라야 한다. 모르는 입력의 후보는 게시가 켜져 있어도 not_posted라 닫힌 것을 보이지 못한다.
-  const at = Date.now();
-  await insertInput(h.db, { messageId: '7401', scope: { kind: 'channel', guild: '100000000000000002', channel: '100000000000000003', parent: null }, actorId: '100000000000000001', sourceRef: `front-raw/${randomUUID()}`,
-    sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at);
-  const input = (await inputByMessage(h.db, '7401'))!;
-  await settleJob(h.db, 'front_input_jobs', input.jobId, 'queued', at);
-  const offer = async (action: string, extra: Record<string, unknown>) =>
-    (await h.ask(action, { job_id: randomUUID(), candidate_digest: 'a'.repeat(64), input_job_id: input.jobId, stop_generation: 0, execution_generation: 1, ...extra })).status;
+  const offer = await offering(h);
   const closed = (outcome: string) => ({ state: 'confirmed', result: { outcome } });
   for (const kind of ['pull_request', 'pull_request_review', 'knowledge_pull_request']) assert.deepEqual(await offer('publication_candidate', { kind, run_id: randomUUID() }), closed('not_posted'), kind);
   assert.deepEqual(await offer('approval_card_request', {}), closed('refused'));
@@ -955,4 +967,35 @@ test('FRONT_BASE_LOOKUP만 켠 봇(진입점)은 쓰는 길을 열지 않는다:
   assert.deepEqual(h.github, []);
   for (const gate of ['change_gate', 'task_gate', 'review_gate']) assert.deepEqual(gateOf(h.logs, gate), [{ state: 'closed', reason: 'switch_off' }], gate);
   assert.deepEqual(gateOf(h.logs, 'front_review_gate'), []);
+});
+
+test('게시와 옛 변경의 스위치(진입점): 게시만 켠 봇은 쓰기 App으로 후보를 올리러 가고 옛 변경 처리기가 없다. 옛 변경만 켠 봇과 둘 다 끈 봇에는 게시기가 없다', async () => {
+  const [repoId, fullName] = [...PUBLICATION_REPOSITORIES][0]!;
+  const bytes = bundleOf(new FakeGitHub().commitFiles(BASE_FILES), CHANGES, { repository: repoId });
+  const digest = sha256(bytes);
+  for (const [publication, change] of [[true, false], [false, true], [true, true], [false, false]] as const) {
+    const name = JSON.stringify({ publication, change });
+    const h = await bootLinked({ ...(publication ? { FRONT_PUBLICATION: 'on' } : {}), ...(change ? { CHANGE_PR_ENABLED: 'true' } : {}) }, { repository: { repoId, fullName }, gateway: true });
+    assert.equal(h.handlers()!.changes !== undefined, change, name);
+    assert.deepEqual(gateOf(h.logs, 'change_gate'), [{ state: 'closed', reason: change ? 'task_lane_closed' : 'switch_off' }], name);
+    // 게시를 켜도 기준 조회는 자기 스위치대로다.
+    assert.deepEqual((await h.ask('base_lookup', { repository: fullName })).base, { state: 'unavailable', reason: 'not_configured' }, name);
+    const offer = await offering(h);
+    assert.deepEqual(await offer('publication_candidate', { kind: 'pull_request', run_id: randomUUID(), candidate_digest: digest }), publication ? { state: 'pending' } : { state: 'confirmed', result: { outcome: 'not_posted' } }, name);
+    if (publication) {
+      await waitFor(() => h.side.actions().includes('candidate_fetch'));
+      const asked = h.side.frames[h.side.actions().indexOf('candidate_fetch')]!;
+      assert.deepEqual(bodyOf(asked), { candidate_digest: digest, offset: 0 }, name);
+      h.side.send('candidate_chunk', { in_reply_to: (asked.header as { request_id: string }).request_id, candidate_digest: digest, offset: 0, piece: { state: 'chunk', total: bytes.length, chunk_b64url: bytes.toString('base64url') } });
+      await waitFor(() => h.github.length > 0);
+      const [method, path, , jwt] = h.github[0]!.split(' ');
+      assert.deepEqual([method, path], ['POST', `/app/installations/${REPO.installationId}/access_tokens`], name);
+      assert.equal((JSON.parse(Buffer.from(jwt!.split('.')[1]!, 'base64url').toString()) as { iss: string }).iss, '2', '리뷰 App이 아니라 쓰기 App의 자격이다');
+    } else {
+      await settle();
+      assert.deepEqual([h.side.actions().includes('candidate_fetch'), h.github], [false, []], name);
+    }
+    // 한 파일이 열어 둘 수 있는 시험 DB의 수에 한도가 있어 바로 닫는다.
+    await running.pop()!();
+  }
 });

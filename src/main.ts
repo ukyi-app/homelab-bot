@@ -845,7 +845,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     every('front_words', WORDS_TICK_MS, () => words.step());
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
-    const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
+    const writerApp = config.frontPublication ? config.frontWriterApp : undefined;
     const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, forgets: forget !== undefined, approval: approvals }) : undefined;
     if (publications) loop('front_publication', () => publications.step(), false);
     // 올리브의 PR 리뷰를 리뷰 App으로 다는 게시기. 꺼졌거나 조건이 모자라면 만들지 않는다.

@@ -28,7 +28,7 @@ export const REVIEW_APP_KEYS = Object.freeze(['GITHUB_REVIEW_APP_ID', 'GITHUB_RE
 export const TASK_KEYS = Object.freeze(['TASK_LANE_ENABLED', 'TASK_WORKER_URL'] as const);
 // R08 외부 세션 알림(비밀 아님, 차트 env). 없거나 false면 리스너·명령·루프를 만들지 않는다. 작업 레인 스위치와 무관하다.
 export const EXTERNAL_TASK_KEYS = Object.freeze(['EXTERNAL_TASK_EVENTS_ENABLED', 'EXTERNAL_TASK_ENVIRONMENT', 'EXTERNAL_TASK_RESTORE_EPOCH'] as const);
-// 변경 PR(T19). 스위치가 true가 아니면 App 키를 읽지도 않는다. 켰는데 키가 없으면 CHANGE만 닫고, 있는데 틀리면 기동하지 않는다.
+// 변경 PR(T19). 스위치가 true가 아니면 App 키를 읽지도 않는다(같은 키를 쓰는 FRONT_PUBLICATION이 켜졌을 때는 읽는다). 켰는데 키가 없으면 CHANGE만 닫고, 있는데 틀리면 기동하지 않는다.
 export const CHANGE_KEYS = Object.freeze(['CHANGE_PR_ENABLED', 'GITHUB_WRITER_APP_ID', 'GITHUB_WRITER_APP_PRIVATE_KEY'] as const);
 // 원장 PVC 마운트(계약 v1 /var/lib/homelab-bot/ledger)가 들어갈 수 있는 곳. 그 밖 경로는 컨테이너 쓰기 층이라 재시작에 사라진다.
 export const LEDGER_ROOT = '/var/lib/homelab-bot/';
@@ -70,8 +70,10 @@ export interface PublisherConfig {
   frontHistory?: { replies: boolean } | null;
   // 새 입력을 적는 판(front-raw-bytes.ts). 없으면 1이다. 올리브의 감독과 본체가 모두 판 2를 받은 뒤에만 켠다. 링크를 켰을 때만 읽는다.
   frontInputVersion?: 2;
-  // 올리브의 변경 후보로 초안 PR을 만드는 스위치(FRONT_PUBLICATION). 없으면 꺼짐이다. 켜지면 oliveLink와 changePr.writerApp이 있다.
+  // 올리브의 변경 후보로 초안 PR을 만드는 스위치(FRONT_PUBLICATION). 없으면 꺼짐이다. 켜지면 oliveLink와 frontWriterApp이 있다. 옛 변경 기능(changePr)과 상관없다.
   frontPublication?: boolean;
+  // 게시기가 쓰는 쓰기 App. changePr에 넣지 않는다: 그 칸은 있기만 해도 옛 변경 명령의 처리기를 만든다.
+  frontWriterApp?: { appId: string; privateKey: KeyObject };
   // 확인 카드에 대한 말("올려", "취소")을 현관이 받는 스위치. 없으면 꺼짐이고 그 말은 보통 말이다. 링크를 켰을 때만 읽는다.
   frontApproval?: true;
   // 감독의 PR 고정 조회에 답하는 스위치(FRONT_PULL_LOOKUP). 없으면 꺼짐이고 not_configured로 답한다. 링크를 켰을 때만 읽는다.
@@ -147,7 +149,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
   const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
-  const frontPublication = oliveLink ? frontPublicationConfig(env, changePr, problems) : false;
+  const frontWriterApp = oliveLink ? frontPublicationConfig(env, changePr, problems) : undefined;
   const frontApproval = oliveLink ? frontApprovalConfig(env, problems) : undefined;
   const frontPullLookup = oliveLink ? frontPullLookupConfig(env, problems) : undefined;
   const frontBaseLookup = oliveLink ? frontBaseLookupConfig(env, problems) : undefined;
@@ -164,7 +166,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   return { databaseUrl, discordToken, policy, grafana: { url: grafanaUrl, token: grafanaToken },
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
-    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontPublication ? { frontPublication } : {}),
+    colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontWriterApp ? { frontPublication: true, frontWriterApp } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontBaseLookup ? { frontBaseLookup } : {}), ...(frontReview ? { frontReview } : {}),
     ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}) };
 }
@@ -184,12 +186,15 @@ function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig[
   if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
   return raw === '2' ? 2 : undefined;
 }
-// 쓰기 App 키는 CHANGE와 같은 것을 쓴다. 키 없이 켜면 후보를 받기만 하고 하나도 올리지 못하므로 기동을 거절한다.
-function frontPublicationConfig(env: Env, changePr: PublisherConfig['changePr'], problems: string[]): boolean {
+// 쓰기 App 키는 CHANGE와 같은 것을 쓴다. CHANGE가 이미 읽었으면 그 결과를 쓴다: 다시 읽으면 틀린 키가 두 번 적힌다.
+// 키 없이 켜면 후보를 받기만 하고 하나도 올리지 못하므로 기동을 거절한다.
+function frontPublicationConfig(env: Env, changePr: PublisherConfig['changePr'], problems: string[]): PublisherConfig['frontWriterApp'] {
   const raw = env.FRONT_PUBLICATION;
   if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_PUBLICATION(invalid)');
-  if (raw === 'on' && !changePr?.writerApp) problems.push('FRONT_PUBLICATION(on requires CHANGE_PR_ENABLED, GITHUB_WRITER_APP_ID, GITHUB_WRITER_APP_PRIVATE_KEY)');
-  return raw === 'on';
+  if (raw !== 'on') return undefined;
+  const app = changePr ? changePr.writerApp : writerAppConfig(env, problems);
+  if (!app) problems.push('FRONT_PUBLICATION(on requires GITHUB_WRITER_APP_ID, GITHUB_WRITER_APP_PRIVATE_KEY)');
+  return app ?? undefined;
 }
 
 function frontApprovalConfig(env: Env, problems: string[]): PublisherConfig['frontApproval'] {
@@ -252,13 +257,17 @@ function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr
   const raw = env.CHANGE_PR_ENABLED;
   if (raw === undefined || raw === 'false') return null;
   if (raw !== 'true') { problems.push('CHANGE_PR_ENABLED(invalid)'); return null; }
+  return { writerApp: writerAppConfig(env, problems) };
+}
+// 하나라도 없으면 null이고, 둘 다 있는데 틀리면 기동 오류로 적는다. 키가 필요한 스위치가 켜졌을 때만 부른다.
+function writerAppConfig(env: Env, problems: string[]): NonNullable<PublisherConfig['frontWriterApp']> | null {
   const rawId = env.GITHUB_WRITER_APP_ID, rawKey = env.GITHUB_WRITER_APP_PRIVATE_KEY;
-  if (rawId === undefined || rawKey === undefined) return { writerApp: null };
+  if (rawId === undefined || rawKey === undefined) return null;
   const appId = /^[1-9]\d{0,15}$/.test(rawId.trim()) ? rawId.trim() : undefined;
   if (!appId) problems.push('GITHUB_WRITER_APP_ID(invalid)');
   const privateKey = rsaKey(rawKey);
   if (!privateKey) problems.push('GITHUB_WRITER_APP_PRIVATE_KEY(invalid)');
-  return { writerApp: appId && privateKey ? { appId, privateKey } : null };
+  return appId && privateKey ? { appId, privateKey } : null;
 }
 function rsaKey(raw: string): KeyObject | undefined {
   try {
