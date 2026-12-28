@@ -211,7 +211,7 @@ export class BriefingScheduler {
         });
       }
       // 원본을 함께 읽어 작성 시간이 원본 수에 비례해 lease를 넘지 않게 한다.
-      const [pulls, night, checked, accounts, failures] = await Promise.all([this.pulls(), this.night(claim.slot), this.checked(), this.accounts(), this.failures(claim)]);
+      const [pulls, night, checked, accounts, failures] = await Promise.all([this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
       return await this.db.transaction(async tx => {
         // 예약 끄기(ensure)와 줄 세운다. 끄기가 먼저 끝났으면 이 회차의 lease가 이미 지워졌거나 여기서 막는다.
         // 큐 확정이 먼저 끝났으면 끄기가 이 잠금을 기다렸다가 방금 넣은 사본을 막는다.
@@ -269,7 +269,8 @@ export class BriefingScheduler {
     });
     return 'blocked';
   }
-  private expired(slot: number): boolean { return this.store.now() - slot > BRIEFING.skipAfterMs; }
+  private remaining(slot: number): number { return slot + BRIEFING.skipAfterMs - this.store.now(); }
+  private expired(slot: number): boolean { return this.remaining(slot) < 0; }
   private late(claim: Claim): string | null {
     const now = this.store.now(), zone = claim.schedule.timezone;
     return now - claim.slot > BRIEFING.lateMs ? BRIEFING_TEXT.late(claim.time, hourMinute(now, zone)) : null;
@@ -300,9 +301,10 @@ export class BriefingScheduler {
     const { alerts } = this.sources;
     return alerts ? await attempt(() => alerts.read(slot - BRIEFING.nightMs, this.store.now())) ?? null : null;
   }
-  private async accounts(): Promise<AccountNote | null> {
+  // 읽기 한 번의 한도보다 기한이 더 남았을 때만 읽는다. 기다리다 기한을 넘기면 계정 줄이 아니라 그날 글 전체가 빠진다.
+  private async accounts(slot: number): Promise<AccountNote | null> {
     const { accounts } = this.sources;
-    return accounts ? await attempt(() => accounts.read(this.store.now())) ?? null : null;
+    return accounts && this.remaining(slot) > BRIEFING.sourceTimeoutMs ? await attempt(() => accounts.read(this.store.now())) ?? null : null;
   }
   // 정상은 현재 관측이 있을 때만 말한다. 읽지 못했거나 오래된 관측은 마지막으로 읽은 때와 함께 확인하지 못했다고 말한다.
   private async checked(): Promise<Checked[]> {
