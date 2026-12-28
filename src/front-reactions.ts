@@ -94,8 +94,13 @@ export async function takeBackAck(tx: Pick<Database, 'query'>, message: { id: st
   const mark = receivedMark(message, now);
   await tx.query("INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = controls.value - 'told'", [mark.key, JSON.stringify(mark.value)]);
 }
-// 보통 답이 아닌 답 글을 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다.
-export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind): Promise<void> {
+// 답 글마다의 갈래. 위 행의 kinds는 반응을 정리하면 사라지므로, 하루 뒤에 말의 끝을 세는 쪽(front-word-outcomes.ts)이 볼 것을 따로 둔다. 지우는 것도 그쪽이다.
+// 보통 답도 적는다: 적힌 것이 없으면 답인지 실패 안내인지 모른다는 뜻이다.
+export const REPLY_KIND_KEY = 'front-reply-kind:';
+// 답 글의 갈래를 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다. 말의 행에는 보통 답이 아닌 것만 적는다.
+export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind, now: number): Promise<void> {
+  await db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
+    [REPLY_KIND_KEY + jobId, JSON.stringify({ kind, at: now })]);
   if (kind === 'answer') return;
   await db.query("UPDATE controls SET value = value || jsonb_build_object('kinds', COALESCE(value->'kinds', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)) WHERE key = $1",
     [KEY + message, jobId, kind]);
@@ -113,14 +118,14 @@ export class ReplyKinds {
   of(jobId: string): ReplyKind | undefined { return this.#kinds.get(jobId); }
 }
 
-interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
+export interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
 interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.
 // quiet는 👀만 지우고 행은 남긴다: 목적 칸이 start인 글이 나간 부탁은 두 시간 뒤에도, 답 하나가 막힌 뒤에도 답이 더 올 수 있고, 그때 행이 없으면 ✅를 달 자리가 없다.
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
 
 // 답 글의 갈래를 정한다. 목적 칸으로 시작을 알린 부탁의 뒤 글은 낱말로 시작이라고 보지 않는다: 결과에도 "조사를 시작했을 때"가 들어간다.
-function kindsOf(facts: Facts, row: Pick<Row, 'kinds'> | undefined): { announcedAt: number; kindOf: (reply: Reply) => ReplyKind } {
+export function kindsOf(facts: Pick<Facts, 'replies'>, row: Pick<Row, 'kinds'> | undefined): { announcedAt: number; kindOf: (reply: Reply) => ReplyKind } {
   const announcedAt = Math.min(...facts.replies.filter(reply => reply.purpose === 'start' && reply.outcome === 'posted').map(reply => reply.receivedAt));
   return { announcedAt, kindOf: reply => {
     if (reply.purpose === 'start') return 'start';

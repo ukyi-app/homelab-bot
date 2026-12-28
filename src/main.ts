@@ -44,6 +44,7 @@ import { FrontPublisher } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import { FrontReviewer } from './front-review.js';
 import { frontReplyMetrics } from './front-reply-metrics.js';
+import { FrontWordOutcomes, WORDS_TICK_MS } from './front-word-outcomes.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -838,6 +839,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
     const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
+    // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
+    const words = new FrontWordOutcomes({ db: deps.db, now, log });
+    every('front_words', WORDS_TICK_MS, () => words.step());
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
@@ -851,7 +855,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '')
+    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + words.metrics()
       + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();

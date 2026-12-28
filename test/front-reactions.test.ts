@@ -23,6 +23,7 @@ import { ReactionSync } from '../src/reactions.js';
 import { recordForget } from '../src/front-forgets.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
+import { FrontWordOutcomes } from '../src/front-word-outcomes.js';
 import { REFUSED_NOTICE_ATTEMPTS, REFUSED_NOTICE_WITHIN_MS, REFUSED_TEXT } from '../src/front-refused-notice.js';
 import { fixture, localDatabase } from './helpers.js';
 
@@ -1521,4 +1522,75 @@ test('앞 봇이 글로 알린 취소에는 반응을 더하지 않고, 취소 �
   const [row] = (await h.db.query<{ key: string; value: Record<string, unknown> }>("SELECT key, value FROM controls WHERE key LIKE '%cancel%'")).rows;
   assert.doesNotMatch(row!.key, /^(?:front-)?reaction:/);
   assert.deepEqual(Object.keys(row!.value).sort(), ['attempt', 'channel', 'input', 'next', 'since', 'step', 'target']);
+});
+
+test('말의 끝은 반응을 정리한 뒤에도 실제로 나간 글과 거둔 차례대로 세고, 글을 싣지 않는다', async () => {
+  const h = await setup();
+  const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
+  const names = new Map<string, string>();
+  const jobOf = async (id: string) => (await inputByMessage(h.db, id))!.jobId;
+  // 취소는 가장 최근의 부탁을 거두므로 받은 때를 하나씩 띄운다.
+  const ask = async (name: string): Promise<string> => {
+    h.f.advance(1);
+    const id = await h.ask();
+    names.set(await jobOf(id), name);
+    return id;
+  };
+  await h.reply(await ask('답'), MEMO);
+  const followed = await ask('시작 글 뒤의 답');
+  await h.reply(followed, START, 'start');
+  await h.reply(followed, MEMO);
+  await h.reply(await ask('답 뒤의 취소'), MEMO);
+  h.f.advance(1);
+  await h.cancel();
+  await h.reply(await ask('올리브의 실패 안내'), failed);
+  await h.reply(await ask('막힌 답의 안내'), '담당자는 someone@example.com 이에요');
+  const both = await ask('안내와 답이 모두 나감');
+  await h.reply(both, '담당자는 someone@example.com 이에요');
+  await h.publish();
+  await h.reply(both, MEMO);
+  await ask('취소');
+  await h.cancel();
+  // 보내는 사이에 거둔 부탁의 답이 그 뒤에 확정된다.
+  const raced = await ask('취소 뒤의 답');
+  let cancelled = false;
+  h.api.before = async call => { if (call.startsWith('POST') && !cancelled) { cancelled = true; await h.cancel(); h.f.advance(1); } };
+  await h.reply(raced, MEMO);
+  h.api.before = () => {};
+  const forgotten = await ask('잊은 말의 답');
+  await h.reply(forgotten, MEMO);
+  await recordForget(h.db, { inputJobId: await jobOf(forgotten), requestMessageId: '6970' }, h.f.now());
+  await ask('아무것도 없음');
+  await h.reply(await ask('시작 글만(목적 칸)'), START, 'start');
+  await h.reply(await ask('시작 글만(글의 꼴)'), START);
+  h.f.advance(1);
+  const refused = await h.open('다른 것도 봐 줘');
+  names.set(await jobOf(refused), '감독의 거절 안내');
+  await h.link('refused');
+  await h.publish();
+  // 둘째 쪽은 나가지 못한 채 남는다.
+  const partial = await ask('여러 쪽의 일부만');
+  let posts = 0;
+  h.api.before = call => { if (call.startsWith('POST') && ++posts === 2) throw new Error('discord_request_failed'); };
+  await h.reply(partial, `${'가'.repeat(1700)}\n\n${'나'.repeat(1700)}`);
+  h.api.before = () => {};
+  assert.deepEqual((await h.db.query<{ state: string }>('SELECT p.state FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id WHERE o.input_job_id = $1 ORDER BY p.page_index', [await jobOf(partial)])).rows.map(row => row.state), ['sent', 'unknown']);
+
+  h.f.advance(FOLLOW_UP_MS + 300_000);
+  for (let i = 0; i < 5; i++) await h.react(h.boot());
+  assert.equal(JSON.stringify(await h.rows()).includes('failed'), false, '실패 안내였다는 것은 반응 행에 남지 않는다');
+  const logs: [string, unknown][] = [];
+  const count = async () => {
+    const words = new FrontWordOutcomes({ db: h.db, now: h.f.now, log: (event, detail) => { logs.push([event, detail]); } });
+    await words.step();
+    return words.metrics().trimEnd().split('\n');
+  };
+  const line = (result: string, n: number) => `homelab_bot_front_words{result="${result}"} ${n}`;
+  assert.deepEqual(await count(), [line('answered', 4), line('notice', 3), line('cancelled', 2), line('forgotten', 1), line('unanswered', 4), line('unknown', 0)]);
+  assert.deepEqual(logs.map(([event, detail]) => [event, Object.keys(detail as object).join(), names.get((detail as { job: string }).job)]).sort(),
+    ['시작 글만(글의 꼴)', '시작 글만(목적 칸)', '아무것도 없음', '여러 쪽의 일부만'].map(name => ['front_word_unanswered', 'job', name]).sort());
+  // 갈래를 적지 않던 봇이 보낸 답: 발송함의 안내와 거둔 말만 확실하다.
+  await h.db.query("DELETE FROM controls WHERE key LIKE 'front-reply-kind:%'");
+  assert.deepEqual(await count(), [line('answered', 0), line('notice', 2), line('cancelled', 3), line('forgotten', 1), line('unanswered', 3), line('unknown', 5)]);
+  assert.doesNotMatch(JSON.stringify(logs), new RegExp(`${OWNER}|${MEMO.slice(0, 8)}|${refused}`));
 });

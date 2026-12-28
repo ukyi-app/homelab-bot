@@ -275,7 +275,7 @@ export class FrontReplySender {
     // 시작 알림과 실패 안내는 답이 아니다. 보낸 뒤에는 글이 남지 않으므로 보내기 전에 갈래만 적는다.
     const kind = replyKind(content.text);
     this.ports.kinds?.note(job.jobId, kind);
-    await noteReplyKind(db, input.messageId, job.jobId, kind);
+    await noteReplyKind(db, input.messageId, job.jobId, kind, this.ports.now());
     // 공개 검사(글 전체). 모델이 쓴 글이라 대화 답과 같은 기준이다.
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }
