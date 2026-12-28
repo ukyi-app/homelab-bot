@@ -27,6 +27,11 @@ export const SOURCE_MAX_BYTES = 64 * 1024;
 export const SOURCE_CHUNK_MAX_BYTES = 32 * 1024;
 export const SOURCE_MAX_CHUNKS = SOURCE_MAX_BYTES / SOURCE_CHUNK_MAX_BYTES;
 
+// 지식 글 조회(knowledge_fetch·knowledge_chunk)의 경계. 묶음 하나의 전체 바이트와 조각 하나의 바이트다. 위치는 전체 상한 미만이고, 전체를
+// 넘는 묶음은 옮기지 않는다(too_large). 조각 크기는 후보 조각과 같은 근거이고 마지막이 아닌 조각은 이 값을 꽉 채운다.
+export const KNOWLEDGE_MAX_BYTES = 256 * 1024;
+export const KNOWLEDGE_CHUNK_MAX_BYTES = 32 * 1024;
+
 // 관측 조회(observation_lookup·observation_reply)의 받는 쪽 경계. 모두 본문 해석에서 강제한다. 서비스 이름은 Kubernetes 이름 한 칸의
 // 길이, 상태 목록은 현관 조회 템플릿의 행 수 상한과 같다. 입력·경보 묶음 목록이 상한보다 길면 현관이 최근 것부터 싣고 truncated로 알린다.
 // 경보 하나의 서비스 목록은 예외다: 넘치면 이름순 앞 16개를 싣고 truncated를 true로 한다. 잘리기 전 목록을 모르므로 검증기는 이 순서를 가르지 못한다.

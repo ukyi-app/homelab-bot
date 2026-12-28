@@ -25,6 +25,8 @@ import type { SourceReader } from '../src/front-source-responder.js';
 import { FRONT_RAW_RETENTION_MS } from '../src/front-raw-store.js';
 import { repositoryBaseReader } from '../src/repository-base.js';
 import type { RepositoryBaseReader } from '../src/repository-base.js';
+import { repositoryKnowledgeReader } from '../src/repository-knowledge.js';
+import type { RepositoryKnowledgeReader } from '../src/repository-knowledge.js';
 import type { RepositoryPullReader } from '../src/repository-pull.js';
 import type { PinnedPull, RepositoryBase } from '../src/olive-control.js';
 import { PolicyGate } from '../src/policy.js';
@@ -83,9 +85,9 @@ class SupervisorSide {
   send(action: string, body: unknown): string {
     const { requestId, nonce } = freshIds();
     const envelope = seal({ sender: 'supervisor', recipient: 'front-door', action, requestId, nonce, issuedAt: this.fake.now(), body }, supervisorKeys.privateKey);
-    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다. 원문 조각, 저장소 기준, PR 고정은 물은 본문을 되풀이해야 받아진다.
+    // job_status는 기다리는 요청의 작업(job_id, action, request_digest)을 되풀이해야 받아진다. 원문 조각, 저장소 기준, PR 고정, 지식 글은 물은 본문을 되풀이해야 받아진다.
     if (action.endsWith('_lookup')) this.awaiting.set(requestId, { action, job: action === 'job_lookup' ? body as AwaitedRequest['job'] : null });
-    if (action === 'source_fetch' || action === 'base_lookup' || action === 'pull_lookup') this.awaiting.set(requestId, { action, job: null, body });
+    if (action === 'source_fetch' || action === 'base_lookup' || action === 'pull_lookup' || action === 'knowledge_fetch') this.awaiting.set(requestId, { action, job: null, body });
     this.raw(Buffer.from(JSON.stringify(envelope)));
     return requestId;
   }
@@ -123,7 +125,7 @@ type LogLine = { event: string; fields: Record<string, unknown> };
 async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
   timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store;
-  sources?: FrontSourceResponder; bases?: RepositoryBaseReader; pulls?: RepositoryPullReader } = {}) {
+  sources?: FrontSourceResponder; bases?: RepositoryBaseReader; pulls?: RepositoryPullReader; knowledge?: RepositoryKnowledgeReader } = {}) {
   // 시계는 멈춰 둔다. 실제 시계면 바쁜 기계에서 이벤트 루프나 DB가 requestTimeoutMs보다 오래 밀릴 때 링크가 인사 답을 처리하기 전에 연결을 닫는다.
   // 시한을 보는 시험은 now를 넘겨 스스로 민다.
   const started = Date.now();
@@ -141,7 +143,7 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
     db, store: options.store ?? queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
-    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases, pulls: options.pulls });
+    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases, pulls: options.pulls, knowledge: options.knowledge });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
   return { fake, link, logs, now, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
@@ -882,9 +884,105 @@ test('PR 고정 조회: 연결이 닫히면 읽는 쪽에 알리고, 던지거�
   assert.equal(reads, 0);
 });
 
+const FETCH = { commit: null, offset: 0 };
+const PIECE = { state: 'chunk', commit: '3c'.repeat(20), bundle_digest: 'd'.repeat(64), total: 2, chunk_b64url: Buffer.from('{}').toString('base64url') } as const;
+const knowledgeAnswersOf = (side: SupervisorSide) => side.frames.map((frame, i) => ({ frame, i })).filter(({ frame }) => (frame.header as { action: string }).action === 'knowledge_chunk');
+
+test('지식 글 조회: 물은 커밋과 위치를 되풀이해 답하고 감독의 검증기가 받는다. 동시에 하나만 처리하고, 끝나면 다시 받는다', async () => {
+  const waiting: (() => void)[] = [];
+  const h = await harness({ knowledge: () => new Promise(resolve => { waiting.push(() => { resolve(PIECE); }); }) });
+  const side = await agreedSide(h);
+  const id = side.send('knowledge_fetch', FETCH);
+  await waitFor(() => waiting.length === 1);
+  side.send('knowledge_fetch', FETCH);
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_knowledge' && l.fields.result === 'busy'));
+  assert.equal(waiting.length, LINK_LIMITS.knowledgeFetches);
+  waiting[0]!();
+  await waitFor(() => knowledgeAnswersOf(side).length === 1);
+  const { frame, i } = knowledgeAnswersOf(side)[0]!;
+  assert.deepEqual(bodyOf(frame), { in_reply_to: id, asked_commit: null, offset: 0, piece: PIECE });
+  assert.ok(side.check(i).ok);
+  const next = side.send('knowledge_fetch', { commit: PIECE.commit, offset: 1 });
+  await waitFor(() => waiting.length === 2);
+  waiting[1]!();
+  // 끝(2)을 넘는 조각이라 싣기 전의 검사가 막는다. 틀린 조각은 답하지 않은 것이 된다.
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_receive_failed'));
+  assert.equal(knowledgeAnswersOf(side).some(({ frame: answer }) => bodyOf(answer).in_reply_to === next), false);
+});
+
+test('지식 글 조회: 연결이 닫히면 읽는 쪽에 알리고, 읽는 쪽이 없으면 답하지 않으며, 정책이 어긋난 연결의 물음은 읽지 않는다', async () => {
+  let closed: AbortSignal | undefined;
+  const cut = await harness({ knowledge: (_asked, signal) => { closed = signal; return new Promise(() => {}); } });
+  const first = await agreedSide(cut);
+  first.send('knowledge_fetch', FETCH);
+  await waitFor(() => closed !== undefined);
+  assert.equal(closed!.aborted, false);
+  first.socket.destroy();
+  await waitFor(() => closed!.aborted);
+  const without = await harness();
+  const bare = await agreedSide(without);
+  bare.send('knowledge_fetch', FETCH);
+  await waitFor(() => without.logs.some(l => l.event === 'olive_link_unhandled'));
+  assert.equal(without.link.state(), 'agreed');
+  let reads = 0;
+  const mismatch = await harness({ knowledge: async () => { reads++; return PIECE; } });
+  const side = await mismatch.side(0);
+  side.replyHandshake('policy-8');
+  await waitFor(() => mismatch.link.state() === 'policy_mismatch');
+  side.send('knowledge_fetch', FETCH);
+  await waitFor(() => mismatch.logs.some(l => l.event === 'olive_link_rejected' && l.fields.reason === 'policy_mismatch'));
+  assert.equal(reads, 0);
+});
+
+test('지식 글 조회: 물음에 저장소, 브랜치, 경로, 토큰을 넣은 감독의 표본은 계약에서 거절되고 GitHub 요청이 없다. 바른 표본은 읽으러 간다', async () => {
+  const reply = fixture('handshake-reply.json');
+  const awaited = Object.keys(reply.fx.context.awaiting)[0]!;
+  let n = 0;
+  const requests: string[] = [];
+  const h = await harness({ now: () => reply.fx.context.now, from: reply.fx.context.now - 3_600_000, policy: reply.fx.context.own_policy_revision,
+    supervisorPublic: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: reply.fx.keys.supervisor }, format: 'jwk' }),
+    ids: () => ({ requestId: n++ === 0 ? awaited : freshIds().requestId, nonce: freshIds().nonce }),
+    knowledge: repositoryKnowledgeReader({ source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 5150 }, log: () => {},
+      send: (async (url: string) => { requests.push(url); return new Response('{}', { status: 404 }); }) as typeof fetch }) });
+  const side = await h.side(0);
+  side.raw(reply.bytes);
+  await waitFor(() => h.link.state() === 'agreed');
+  const rejected = () => h.logs.filter(l => l.event === 'olive_link_rejected').map(l => l.fields.reason);
+  const names = ['repository', 'branch', 'path', 'token'];
+  for (const [at, name] of names.entries()) {
+    side.raw(fixture(`../reject/knowledge-fetch-${name}-field.json`).bytes);
+    await waitFor(() => rejected().length === at + 1);
+  }
+  assert.deepEqual(rejected(), ['unknown_field', 'unknown_field', 'unknown_field', 'forbidden_field']);
+  assert.deepEqual(requests, []);
+  side.raw(fixture('knowledge-fetch.json').bytes);
+  await waitFor(() => knowledgeAnswersOf(side).length === 1);
+  assert.deepEqual(bodyOf(knowledgeAnswersOf(side)[0]!.frame).piece, { state: 'unavailable', reason: 'read_failed' });
+  assert.equal(requests.length, 1);
+});
+
+// 지식 저장소의 가짜 응답. 글 하나이고, 글과 경로와 오류 글에 표식이 있다.
+const KNOWLEDGE = '/repos/ukyi-app/olive-knowledge';
+function knowledgeGitHub(mark: string, fail: () => boolean) {
+  const text = Buffer.from(`# ${mark}`);
+  const blob = createHash('sha1').update(`blob ${text.length}\0`).update(text).digest('hex');
+  const [head, tree] = ['3c'.repeat(20), '4d'.repeat(20)];
+  const answers: Record<string, unknown> = {
+    [`${KNOWLEDGE}/installation`]: { id: 900 },
+    '/app/installations/900/access_tokens': { token: 'ghs_fixture', expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: { contents: 'read', metadata: 'read' }, repositories: [{ id: 5150, full_name: 'ukyi-app/olive-knowledge' }] },
+    [KNOWLEDGE]: { id: 5150, full_name: 'ukyi-app/olive-knowledge', private: true, visibility: 'private', description: mark },
+    [`${KNOWLEDGE}/git/ref/heads/main`]: { ref: 'refs/heads/main', object: { type: 'commit', sha: head } },
+    [`${KNOWLEDGE}/git/commits/${head}`]: { sha: head, message: mark, tree: { sha: tree } },
+    [`${KNOWLEDGE}/git/trees/${tree}`]: { sha: tree, truncated: false, tree: [{ path: `lessons/${mark}.md`, mode: '100644', type: 'blob', sha: blob, size: text.length }] },
+    [`${KNOWLEDGE}/git/blobs/${blob}`]: { sha: blob, size: text.length, encoding: 'base64', content: text.toString('base64') },
+  };
+  return (pathname: string) => fail() && pathname.includes('/git/ref/') ? new Response(JSON.stringify({ message: mark }), { status: 500 })
+    : pathname in answers ? new Response(JSON.stringify(answers[pathname])) : new Response(JSON.stringify({ message: mark }), { status: 404 });
+}
+
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.
-async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; gateway?: boolean } = {}) {
+async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; gateway?: boolean; github?: (pathname: string) => Response } = {}) {
   const local = await localDatabase();
   const pki = makePki();
   const fake = new FakeSupervisor(pki, pki.supervisor(), Date.now);
@@ -905,6 +1003,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
     const url = new URL(String(input));
     if (url.hostname !== 'api.github.com') return new Response('OK');
     github.push(`${init.method ?? 'GET'} ${url.pathname} ${new Headers(init.headers).get('authorization') ?? '자격 없음'}`);
+    if (options.github) return options.github(url.pathname);
     return new Response(JSON.stringify(url.pathname.includes('/branches/') ? { name: 'main', commit: { sha: '1a'.repeat(20), commit: { tree: { sha: '2b'.repeat(20) } } } }
       : { id: REPO.id, full_name: REPO.fullName, default_branch: 'main' }));
   }) as typeof fetch;
@@ -929,7 +1028,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
     await waitFor(() => answer() !== undefined);
     return bodyOf(answer()!);
   };
-  return { ask, side, github, logs, db: local.db, handlers: () => publisher.handlers() };
+  return { ask, side, github, logs, db: local.db, port: publisher.ports.app, handlers: () => publisher.handlers() };
 }
 // 감독이 큐에 넣은 입력에 후보를 낸다. 모르는 입력의 후보는 게시가 켜져 있어도 not_posted라 닫힌 것을 보이지 못한다.
 async function offering(h: Awaited<ReturnType<typeof bootLinked>>) {
@@ -953,6 +1052,33 @@ test('저장소 기준 조회(진입점): 옛 변경 기능이 꺼져 있어도 
     const off = await bootLinked(switches);
     assert.deepEqual((await off.ask('base_lookup', { repository: REPO.fullName })).base, { state: 'unavailable', reason: 'not_configured' });
     assert.deepEqual(off.github, []);
+  }
+});
+
+test('지식 글 조회(진입점): 켜면 리뷰 App으로 읽어 답하고, 없거나 off면 GitHub 요청 0건에 not_configured다. 글과 경로와 오류 글은 로그, 지표, DB에 없다', async () => {
+  const MARK = 'MARKER-KNOWLEDGE-TEXT';
+  let broken = false;
+  const on = await bootLinked({ FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }, { github: knowledgeGitHub(MARK, () => broken) });
+  const answer = await on.ask('knowledge_fetch', FETCH) as { piece: { chunk_b64url: string } };
+  assert.ok(Buffer.from(answer.piece.chunk_b64url, 'base64url').toString('utf8').includes(MARK), '표식이 든 글을 실제로 읽었다');
+  assert.equal((JSON.parse(Buffer.from(on.github[0]!.split(' ')[3]!.split('.')[1]!, 'base64url').toString()) as { iss: string }).iss, '1', '쓰기 App이 아니라 리뷰 App의 자격이다');
+  broken = true;
+  assert.deepEqual((await on.ask('knowledge_fetch', FETCH)).piece, { state: 'unavailable', reason: 'read_failed' });
+  assert.deepEqual(on.logs.filter(l => l.event === 'olive_link_knowledge').map(l => Object.keys(l.fields)), [['result', 'files', 'left_out', 'bytes'], ['result']]);
+  const metrics = await (await fetch(`http://127.0.0.1:${on.port}/metrics`)).text();
+  assert.match(metrics, /homelab_bot_olive_link_agreed 1/);
+  const tables = (await on.db.query<{ name: string }>("SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")).rows;
+  assert.ok(tables.length > 10);
+  const rows: unknown[] = [];
+  for (const { name } of tables) rows.push((await on.db.query(`SELECT t::text AS row FROM "${name}" t`)).rows);
+  for (const [where, text] of [['로그', JSON.stringify(on.logs)], ['지표', metrics], ['DB', JSON.stringify(rows)]] as const) assert.equal(text.includes(MARK), false, where);
+  // 한 파일이 열어 둘 수 있는 시험 DB의 수에 한도가 있어 바로 닫는다.
+  await running.pop()!();
+  for (const switches of [{}, { FRONT_KNOWLEDGE_LOOKUP: 'off', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }] as Record<string, string>[]) {
+    const off = await bootLinked(switches, { github: knowledgeGitHub(MARK, () => false) });
+    assert.deepEqual((await off.ask('knowledge_fetch', FETCH)).piece, { state: 'unavailable', reason: 'not_configured' });
+    assert.deepEqual(off.github, []);
+    await running.pop()!();
   }
 });
 

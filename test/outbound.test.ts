@@ -324,6 +324,8 @@ const ALLOWED: Record<string, number> = {
   'briefing-pulls.ts: api.github.com': 1,
   // 감독의 저장소 기준 조회와 PR 고정 조회가 함께 쓰는 자격 없는 GET.
   'public-github-read.ts: api.github.com': 1,
+  // 감독의 지식 글 조회: 설치 조회(App JWT)와 읽기 토큰의 GET. 경로는 github-app.ts의 허용 목록이 정한다.
+  'repository-knowledge.ts: api.call(': 2,
   'task-policy.ts: api.github.com': 1,
   // 글이 없는 Discord 쓰기: 👀·반응(@me), typing, '/' 명령 동기화(F5). 기본 URL은 discordHttpApi 한 곳.
   "discord-protocol.ts: request('PUT'": 2,
