@@ -4,11 +4,12 @@
 // 묶음의 바이트 모양과 상한은 olive의 src/contract/v2.md "지식 글 조회"가 정하고 두 저장소가 함께 지킨다.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { GitHubApi, GitHubAppAuth, appJwt } from './github-app.js';
+import { GitHubApi, GitHubAppAuth, GitHubTokenError, appJwt } from './github-app.js';
 import type { BoundRepository, GitHubAppCredentials } from './github-app.js';
 import type { Log } from './log.js';
 import type { KnowledgeFetch, KnowledgePiece, KnowledgeUnavailableReason } from './olive-control-knowledge.js';
 import { KNOWLEDGE_CHUNK_MAX_BYTES, KNOWLEDGE_MAX_BYTES } from './olive-control-limits.js';
+import { GitHubError } from './review.js';
 
 export const KNOWLEDGE_REPOSITORY = 'ukyi-app/olive-knowledge';
 const MAIN_REF = 'refs/heads/main';
@@ -27,6 +28,40 @@ export const KNOWLEDGE_READ_TIMEOUT_MS = 15_000;
 // 지난 뒤에 이어 물어도 main이 그대로면 같은 바이트를 다시 만들어 답하므로 더 오래 쥘 까닭이 없다.
 export const KNOWLEDGE_HOLD_MS = 60_000;
 
+// read_failed의 까닭으로 기록에 남길 수 있는 이름의 전부. 감독에게는 보내지 않는다.
+export const KNOWLEDGE_FAILURE_CAUSES = [
+  // 리뷰 App이 이 저장소에 설치돼 있지 않다.
+  'installation_missing',
+  // 토큰 요청이 422로 거절됐다. 설정한 번호의 저장소가 설치 범위에 없는 것과 App에 contents 읽기가 없는 것을 상태 코드로는 가르지 못한다.
+  'token_refused',
+  'permission_mismatch', 'repository_not_found', 'repository_mismatch', 'repository_public', 'tree_truncated', 'blob_mismatch',
+  'timeout',
+  // 감독과의 연결이 닫혔거나 봇이 멈춘다.
+  'closed',
+  'http_4xx', 'http_5xx', 'unknown',
+] as const;
+export type KnowledgeFailureCause = typeof KNOWLEDGE_FAILURE_CAUSES[number];
+class KnowledgeFailure extends Error {
+  constructor(readonly failure: KnowledgeFailureCause) { super(failure); }
+}
+// 토큰을 받는 단계의 404는 저장소나 설치 조회의 답이 아니다.
+const isMissing = (error: unknown) => error instanceof GitHubError && !(error instanceof GitHubTokenError) && error.status === 404;
+// refusals는 GitHub이 실제로 돌려준 거절의 100의 자리다. GitHubError의 상태만 보면 연결 실패와 읽지 못한 응답도 5xx로 보인다.
+// 오류의 글은 견주기만 하고 옮기지 않는다: 스키마 오류의 글에는 저장소의 내용이 섞일 수 있다.
+function causeOf(error: unknown, refusals: ReadonlySet<number>): KnowledgeFailureCause {
+  if (error instanceof KnowledgeFailure) return error.failure;
+  if (!(error instanceof GitHubError)) return 'unknown';
+  if (error instanceof GitHubTokenError) {
+    // 이 오류의 message는 github-app.ts가 정한 고정 코드다.
+    if (error.message === 'token_permission_mismatch') return 'permission_mismatch';
+    if (error.message === 'token_repository_mismatch') return 'repository_mismatch';
+    if (error.status === 422) return 'token_refused';
+  }
+  const hundreds = Math.floor(error.status / 100);
+  if (!refusals.has(hundreds)) return 'unknown';
+  return hundreds === 4 ? 'http_4xx' : hundreds === 5 ? 'http_5xx' : 'unknown';
+}
+
 export interface RepositoryKnowledgePorts {
   // 스위치(FRONT_KNOWLEDGE_LOOKUP)가 켜졌을 때만 있다. 없으면 GitHub를 읽지 않고 not_configured다.
   source: { app: GitHubAppCredentials; repositoryId: number } | undefined;
@@ -44,8 +79,7 @@ const Installation = z.object({ id: z.number().int().positive() });
 const Repository = z.object({ id: z.number().int().positive(), full_name: z.string(), private: z.boolean(), visibility: z.string().optional() });
 const Ref = z.object({ ref: z.literal(MAIN_REF), object: z.object({ type: z.literal('commit'), sha: Sha }) });
 const Commit = z.object({ sha: Sha, tree: z.object({ sha: Sha }) });
-// truncated가 참인 응답은 글이 빠진 목록이라 받지 않는다.
-const Tree = z.object({ sha: Sha, truncated: z.literal(false),
+const Tree = z.object({ sha: Sha, truncated: z.boolean(),
   tree: z.array(z.object({ path: z.string().min(1), mode: z.string(), type: z.string(), sha: Sha, size: z.number().int().nonnegative().optional() })) });
 const Blob = z.object({ sha: Sha, size: z.number().int().nonnegative(), encoding: z.literal('base64'), content: z.string() });
 type Entry = z.infer<typeof Tree>['tree'][number];
@@ -76,17 +110,21 @@ const unavailable = (reason: KnowledgeUnavailableReason): KnowledgePiece => ({ s
 
 export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): RepositoryKnowledgeReader {
   const { source, log } = ports;
-  // 결과 이름과 수만 남긴다. 실패의 까닭도 싣지 않는다: 오류의 글과 이름에는 저장소의 내용이 섞일 수 있다.
-  const refuse = (reason: KnowledgeUnavailableReason): KnowledgePiece => { log('olive_link_knowledge', { result: reason }); return unavailable(reason); };
+  // 결과 이름과 수, 실패하면 정한 까닭 이름만 남긴다.
+  const refuse = (reason: Exclude<KnowledgeUnavailableReason, 'read_failed'>): KnowledgePiece => { log('olive_link_knowledge', { result: reason }); return unavailable(reason); };
+  const failed = (cause: KnowledgeFailureCause): KnowledgePiece => { log('olive_link_knowledge', { result: 'read_failed', cause }); return unavailable('read_failed'); };
   if (!source) return async () => refuse('not_configured');
 
   const now = ports.now ?? Date.now;
   const send = ports.send ?? fetch;
   // 지금 도는 물음의 신호. 물음은 하나씩만 돌고 자기 요청이 모두 끝나야 자리를 내주므로, 요청이 남의 신호를 쓰는 일이 없다.
   let signal: AbortSignal = AbortSignal.abort();
+  const refusals = new Set<number>();
   const api = new GitHubApi(async (url, init) => {
     signal.throwIfAborted();
-    return send(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+    const response = await send(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+    if (!response.ok) refusals.add(Math.floor(response.status / 100));
+    return response;
   }, now);
   const auth = new GitHubAppAuth(source.app, api, now);
   let bound: BoundRepository | undefined;
@@ -97,20 +135,23 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   const read = async <T>(schema: z.ZodType<T>, repository: BoundRepository, suffix: string): Promise<T> =>
     schema.parse(await auth.withToken(repository, 'contents', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}${suffix}`, token)));
   const bind = async (): Promise<BoundRepository> => {
-    const installation = Installation.parse(await api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/installation`, appJwt(source.app, now())));
-    return { id: source.repositoryId, fullName: KNOWLEDGE_REPOSITORY, installationId: installation.id };
+    const found = await api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/installation`, appJwt(source.app, now()))
+      .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('installation_missing') : error; });
+    return { id: source.repositoryId, fullName: KNOWLEDGE_REPOSITORY, installationId: Installation.parse(found).id };
   };
   // 공개 저장소면 누구나 글과 병합 전 가지를 본다는 뜻이라 관리자가 정한 전제와 다르다.
   const confirm = async (repository: BoundRepository): Promise<void> => {
-    const found = await read(Repository, repository, '');
-    if (found.id !== repository.id || found.full_name !== repository.fullName || !found.private || found.visibility === 'public') throw new Error('repository_mismatch');
+    const found = await read(Repository, repository, '')
+      .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('repository_not_found') : error; });
+    if (found.id !== repository.id || found.full_name !== repository.fullName) throw new KnowledgeFailure('repository_mismatch');
+    if (!found.private || found.visibility === 'public') throw new KnowledgeFailure('repository_public');
   };
   const textFrom = async (repository: BoundRepository, entry: Entry): Promise<Text> => {
     if (entry.size === undefined) throw new Error('tree_invalid');
     if (entry.size > TEXT_MAX_BYTES) return { reason: 'too_large' };
     const blob = await read(Blob, repository, `/git/blobs/${entry.sha}`);
     const bytes = Buffer.from(blob.content, 'base64');
-    if (blob.sha !== entry.sha || blob.size !== entry.size || bytes.length !== entry.size || blobSha(bytes) !== entry.sha) throw new Error('blob_mismatch');
+    if (blob.sha !== entry.sha || blob.size !== entry.size || bytes.length !== entry.size || blobSha(bytes) !== entry.sha) throw new KnowledgeFailure('blob_mismatch');
     return textOf(bytes);
   };
   // 상한을 넘으면 null이다.
@@ -119,6 +160,8 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
     if (commit.sha !== head) throw new Error('commit_mismatch');
     const tree = await read(Tree, repository, `/git/trees/${commit.tree.sha}?recursive=1`);
     if (tree.sha !== commit.tree.sha) throw new Error('tree_mismatch');
+    // 잘린 응답은 글이 빠진 목록이다.
+    if (tree.truncated) throw new KnowledgeFailure('tree_truncated');
     const targets = tree.tree.filter(isTarget);
     if (targets.length > KNOWLEDGE_FILES_MAX) return null;
     const texts: ({ path: string } & Text)[] = [];
@@ -163,13 +206,17 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   let last: Promise<unknown> = Promise.resolve();
   return (asked, closed) => {
     const stop = new AbortController();
-    const limit = AbortSignal.any([closed, stop.signal, AbortSignal.timeout(ports.timeoutMs ?? KNOWLEDGE_READ_TIMEOUT_MS), ...(ports.shutdown ? [ports.shutdown] : [])]);
+    const timeout = AbortSignal.timeout(ports.timeoutMs ?? KNOWLEDGE_READ_TIMEOUT_MS);
+    const limit = AbortSignal.any([closed, stop.signal, timeout, ...(ports.shutdown ? [ports.shutdown] : [])]);
     const run = last.then(async () => {
       signal = limit;
-      try { return await answer(asked, () => { stop.abort(); }); } catch {
+      refusals.clear();
+      try { return await answer(asked, () => { stop.abort(); }); } catch (error) {
         drop();
         bound = undefined;
-        return refuse('read_failed');
+        // 끊긴 요청의 오류는 연결 실패와 같은 모양이라 먼저 끊은 신호로 가른다. stop은 글 하나가 실패해 나머지를 끊은 것이라 그 실패가 까닭이다.
+        if (limit.aborted && limit.reason !== stop.signal.reason) return failed(limit.reason === timeout.reason ? 'timeout' : 'closed');
+        return failed(causeOf(error, refusals));
       }
     });
     last = run;

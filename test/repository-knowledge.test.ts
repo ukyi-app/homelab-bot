@@ -8,8 +8,8 @@ import { Denied } from '../src/contracts.js';
 import { assertAllowed } from '../src/github-app.js';
 import { parseKnowledgeChunk } from '../src/olive-control-knowledge.js';
 import type { KnowledgePiece } from '../src/olive-control-knowledge.js';
-import { repositoryKnowledgeReader } from '../src/repository-knowledge.js';
-import type { RepositoryKnowledgePorts } from '../src/repository-knowledge.js';
+import { KNOWLEDGE_FAILURE_CAUSES, repositoryKnowledgeReader } from '../src/repository-knowledge.js';
+import type { KnowledgeFailureCause, RepositoryKnowledgePorts } from '../src/repository-knowledge.js';
 
 // 네트워크를 쓰지 않는다. 글, 번호, 키는 꾸며 낸 값이다. 응답의 모양은 docs.github.com의 "Get a reference", "Get a commit object", "Get a tree",
 // "Get a blob", "Create an installation access token for an app" 예시를 따른다.
@@ -90,6 +90,7 @@ function setup(files: Files = FILES, over: Partial<RepositoryKnowledgePorts> = {
   const ask = (commit: string | null = null, offset = 0, closed: AbortSignal = new AbortController().signal) => reader({ commit, offset }, closed);
   return { github, head, logs, ask };
 }
+const failedLog = (cause: KnowledgeFailureCause) => ({ event: 'olive_link_knowledge', result: 'read_failed', cause });
 const refused = (reason: string) => ({ state: 'unavailable', reason });
 function chunk(piece: KnowledgePiece) {
   assert.equal(piece.state, 'chunk', JSON.stringify(piece));
@@ -152,6 +153,7 @@ test('토큰: 저장소 하나와 contents 읽기만 요청하고, 더 넓거나
     const wide = setup();
     wide.github.granted = granted;
     assert.deepEqual(await wide.ask(), refused('read_failed'), JSON.stringify(granted));
+    assert.deepEqual(wide.logs, [failedLog('permission_mismatch')], JSON.stringify(granted));
     assert.deepEqual(wide.github.paths(), [`GET /repos/${NAME}/installation`, 'POST /app/installations/900/access_tokens'], JSON.stringify(granted));
   }
 });
@@ -236,7 +238,7 @@ test('묶음의 상한: 대상 64개와 262,144바이트까지이고, 하나라�
   assert.deepEqual(past.logs, [{ event: 'olive_link_knowledge', result: 'too_large' }]);
 });
 
-test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 트리, 다른 커밋과 트리, 글의 이름, 크기, 내용, 오류와 리다이렉트', async () => {
+test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 트리, 다른 커밋과 트리, 글의 이름, 크기, 내용, 오류와 리다이렉트. 기록에는 정한 까닭 이름 하나만 남는다', async () => {
   const LEAK = 'MARKER-ERROR-BODY';
   const change = (part: string, edit: (value: Record<string, unknown>) => unknown) => (h: ReturnType<typeof setup>) => {
     const plain = h.github.send;
@@ -253,32 +255,45 @@ test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 
   const status = (part: string, code: number) => (h: ReturnType<typeof setup>) => {
     h.github.override = sent => sent.path.includes(part) ? new Response(LEAK, { status: code, headers: { location: `https://example.invalid/${LEAK}` } }) : undefined;
   };
-  const cases: [string, (h: ReturnType<typeof setup>) => void][] = [
-    ['저장소 번호가 다름', repository({ id: ID + 1 })],
-    ['저장소 이름이 다름', repository({ full_name: 'ukyi-app/renamed' })],
-    ['공개 저장소', repository({ private: false, visibility: 'public' })],
-    ['공개 범위 칸이 없는 공개 저장소', repository({ private: false, visibility: undefined })],
-    ['두 칸이 어긋남', repository({ visibility: 'public' })],
-    ['읽는 사이 공개로 바뀜', h => { h.github.override = (sent, nth) => sent.path === `/repos/${NAME}` && nth > 1 ? json({ ...h.github.repository, private: false, visibility: 'public' }) : undefined; }],
-    ['다른 가지의 ref', change('/git/ref/', value => ({ ...value, ref: 'refs/heads/main-old' }))],
-    ['커밋이 아닌 ref', change('/git/ref/', value => ({ ...value, object: { ...value.object as object, type: 'tag' } }))],
-    ['다른 커밋', change('/git/commits/', value => ({ ...value, sha: 'e'.repeat(40) }))],
-    ['다른 트리', change('/git/trees/', value => ({ ...value, sha: 'e'.repeat(40) }))],
-    ['잘린 트리', change('/git/trees/', value => ({ ...value, truncated: true }))],
-    ['글의 SHA가 다름', change('/git/blobs/', value => ({ ...value, sha: 'e'.repeat(40) }))],
-    ['글의 크기가 다름', change('/git/blobs/', value => ({ ...value, size: (value.size as number) + 1 }))],
+  const broken = (part: string, respond: () => Response) => (h: ReturnType<typeof setup>) => { h.github.override = sent => sent.path.includes(part) ? respond() : undefined; };
+  // 404와 422는 요청마다 뜻이 다르다. 표에 없는 자리는 상태의 100의 자리만 남는다.
+  const special: Record<string, KnowledgeFailureCause> = { '/installation 404': 'installation_missing', '/access_tokens 422': 'token_refused' };
+  const cases: [string, (h: ReturnType<typeof setup>) => void, KnowledgeFailureCause][] = [
+    ['저장소 번호가 다름', repository({ id: ID + 1 }), 'repository_mismatch'],
+    ['저장소 이름이 다름', repository({ full_name: 'ukyi-app/renamed' }), 'repository_mismatch'],
+    ['공개 저장소', repository({ private: false, visibility: 'public' }), 'repository_public'],
+    ['공개 범위 칸이 없는 공개 저장소', repository({ private: false, visibility: undefined }), 'repository_public'],
+    ['두 칸이 어긋남', repository({ visibility: 'public' }), 'repository_public'],
+    ['읽는 사이 공개로 바뀜', h => { h.github.override = (sent, nth) => sent.path === `/repos/${NAME}` && nth > 1 ? json({ ...h.github.repository, private: false, visibility: 'public' }) : undefined; }, 'repository_public'],
+    ['다른 가지의 ref', change('/git/ref/', value => ({ ...value, ref: 'refs/heads/main-old' })), 'unknown'],
+    ['커밋이 아닌 ref', change('/git/ref/', value => ({ ...value, object: { ...value.object as object, type: 'tag' } })), 'unknown'],
+    ['다른 커밋', change('/git/commits/', value => ({ ...value, sha: 'e'.repeat(40) })), 'unknown'],
+    ['다른 트리', change('/git/trees/', value => ({ ...value, sha: 'e'.repeat(40) })), 'unknown'],
+    ['잘린 트리', change('/git/trees/', value => ({ ...value, truncated: true })), 'tree_truncated'],
+    ['글의 SHA가 다름', change('/git/blobs/', value => ({ ...value, sha: 'e'.repeat(40) })), 'blob_mismatch'],
+    ['글의 크기가 다름', change('/git/blobs/', value => ({ ...value, size: (value.size as number) + 1 })), 'blob_mismatch'],
     // 길이는 그대로 두고 첫 바이트만 바꾼다. 이름과 크기 칸만 견주면 지나간다.
-    ['글의 내용이 다름', change('/git/blobs/', value => { const bytes = Buffer.from(value.content as string, 'base64'); bytes[0]! ^= 1; return { ...value, content: bytes.toString('base64') }; })],
-    ['base64가 아닌 글', change('/git/blobs/', value => ({ ...value, encoding: 'utf-8' }))],
-    ...['/installation', '/access_tokens', '/git/ref/', '/git/commits/', '/git/trees/', '/git/blobs/'].flatMap(part => [301, 403, 404, 429, 500].map(code => [`${part} ${code}`, status(part, code)] as [string, (h: ReturnType<typeof setup>) => void])),
+    ['글의 내용이 다름', change('/git/blobs/', value => { const bytes = Buffer.from(value.content as string, 'base64'); bytes[0]! ^= 1; return { ...value, content: bytes.toString('base64') }; }), 'blob_mismatch'],
+    ['base64가 아닌 글', change('/git/blobs/', value => ({ ...value, encoding: 'utf-8' })), 'unknown'],
+    ...['/installation', '/access_tokens', '/git/ref/', '/git/commits/', '/git/trees/', '/git/blobs/'].flatMap(part => [301, 403, 404, 409, 422, 429, 500, 503].map((code): typeof cases[number] =>
+      [`${part} ${code}`, status(part, code), special[`${part} ${code}`] ?? (code >= 500 ? 'http_5xx' : code >= 400 ? 'http_4xx' : 'unknown')])),
+    ['저장소 조회 404', h => { h.github.override = sent => sent.path === `/repos/${NAME}` ? new Response(LEAK, { status: 404 }) : undefined; }, 'repository_not_found'],
+    ['토큰의 저장소가 다름', change('/access_tokens', value => ({ ...value, repositories: [{ id: ID + 1, full_name: LEAK }] })), 'repository_mismatch'],
+    ['토큰의 권한이 다름', change('/access_tokens', value => ({ ...value, permissions: { contents: 'read', [LEAK]: 'read' } })), 'permission_mismatch'],
+    // GitHub이 거절한 것이 아니다. 5xx로 적으면 GitHub의 장애로 읽힌다.
+    ['연결 실패', broken('/git/ref/', () => { throw new Error(LEAK); }), 'unknown'],
+    ['읽다가 끊긴 응답', broken('/git/ref/', () => new Response(new ReadableStream({ start(controller) { controller.error(new Error(LEAK)); } }))), 'unknown'],
+    ['JSON이 아닌 응답', broken('/git/ref/', () => new Response(LEAK)), 'unknown'],
+    ['꼴이 다른 응답', broken('/git/trees/', () => json({ [LEAK]: LEAK, sha: LEAK, truncated: LEAK, tree: LEAK })), 'unknown'],
   ];
-  for (const [name, spoil] of cases) {
+  for (const [name, spoil, cause] of cases) {
     const h = setup();
     spoil(h);
     assert.deepEqual(await h.ask(), refused('read_failed'), name);
-    // 남는 것은 결과 이름뿐이다.
-    assert.deepEqual(h.logs, [{ event: 'olive_link_knowledge', result: 'read_failed' }], name);
+    assert.deepEqual(h.logs, [failedLog(cause)], name);
   }
+  // 끊김의 두 까닭은 아래 "시한과 끊김"이 고정한다.
+  assert.deepEqual([...new Set([...cases.map(([, , cause]) => cause), 'timeout', 'closed'])].sort(), [...KNOWLEDGE_FAILURE_CAUSES].sort());
   // 번호가 다르거나 공개이면 커밋과 글을 읽기 전에 멈춘다.
   for (const over of [{ id: ID + 1 }, { private: false, visibility: 'public' }]) {
     const h = setup();
@@ -323,6 +338,7 @@ test('시한과 끊김: 시간이 지나거나 연결이 닫히거나 봇이 멈
       await until(() => h.github.count(part) > 0);
       if (by !== 'timeout') cut.abort();
       assert.deepEqual(await answer, refused('read_failed'), `${by} ${part}`);
+      assert.deepEqual(h.logs, [failedLog(by === 'timeout' ? 'timeout' : 'closed')], `${by} ${part}`);
       const sent = h.github.sent.length;
       await new Promise(resolve => { setImmediate(resolve); });
       assert.equal(h.github.sent.length, sent, `${by} ${part}`);
@@ -330,6 +346,7 @@ test('시한과 끊김: 시간이 지나거나 연결이 닫히거나 봇이 멈
   }
   const h = setup();
   assert.deepEqual(await h.ask(null, 0, AbortSignal.abort()), refused('read_failed'));
+  assert.deepEqual(h.logs, [failedLog('closed')]);
   assert.equal(h.github.sent.length, 0);
 });
 
@@ -352,6 +369,8 @@ test('동시에 하나: 앞 물음의 요청이 모두 끝난 뒤에 다음 물�
   many.github.override = sent => { if (!sent.path.includes('/git/blobs/')) return undefined; if (failed) return hang(sent.signal); failed = true; return new Response('x', { status: 500 }); };
   assert.deepEqual(await many.ask(), refused('read_failed'));
   assert.ok(many.github.count('/git/blobs/') <= 8);
+  // 나머지를 끊은 것이 아니라 먼저 실패한 글이 까닭이다.
+  assert.deepEqual(many.logs, [failedLog('http_5xx')]);
 });
 
 test('꺼짐: 물음마다 not_configured이고 GitHub 요청이 없다', async () => {
@@ -387,5 +406,5 @@ test('정적: 읽는 쪽을 만드는 곳은 조립 하나이고, 쓰기 App의 
   const text = (name: string) => readFileSync(src + name, 'utf8');
   assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && text(name).includes("from './repository-knowledge.js'")).sort(), ['main.ts', 'olive-link.ts']);
   assert.match(text('olive-link.ts'), /import type \{ RepositoryKnowledgeReader \} from '\.\/repository-knowledge\.js'/);
-  assert.deepEqual([...text('repository-knowledge.ts').matchAll(/from '(\.[^']+)'/g)].map(match => match[1]).sort(), ['./github-app.js', './github-app.js', './log.js', './olive-control-knowledge.js', './olive-control-limits.js']);
+  assert.deepEqual([...text('repository-knowledge.ts').matchAll(/from '(\.[^']+)'/g)].map(match => match[1]).sort(), ['./github-app.js', './github-app.js', './log.js', './olive-control-knowledge.js', './olive-control-limits.js', './review.js']);
 });

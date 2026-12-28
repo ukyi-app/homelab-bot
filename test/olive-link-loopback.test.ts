@@ -1064,7 +1064,7 @@ test('지식 글 조회(진입점): 켜면 리뷰 App으로 읽어 답하고, �
   assert.equal((JSON.parse(Buffer.from(on.github[0]!.split(' ')[3]!.split('.')[1]!, 'base64url').toString()) as { iss: string }).iss, '1', '쓰기 App이 아니라 리뷰 App의 자격이다');
   broken = true;
   assert.deepEqual((await on.ask('knowledge_fetch', FETCH)).piece, { state: 'unavailable', reason: 'read_failed' });
-  assert.deepEqual(on.logs.filter(l => l.event === 'olive_link_knowledge').map(l => Object.keys(l.fields)), [['result', 'files', 'left_out', 'bytes'], ['result']]);
+  assert.deepEqual(on.logs.filter(l => l.event === 'olive_link_knowledge').map(l => Object.keys(l.fields)), [['result', 'files', 'left_out', 'bytes'], ['result', 'cause']]);
   const metrics = await (await fetch(`http://127.0.0.1:${on.port}/metrics`)).text();
   assert.match(metrics, /homelab_bot_olive_link_agreed 1/);
   const tables = (await on.db.query<{ name: string }>("SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")).rows;
