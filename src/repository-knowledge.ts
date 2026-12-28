@@ -218,7 +218,8 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
         return failed(causeOf(error, refusals));
       }
     });
-    last = run;
+    // 답은 버리고 끝난 때만 이어 준다. 답에는 글이 들어 있어, 그대로 두면 묶음을 버린 뒤에도 다음 물음까지 메모리에 남는다.
+    last = run.then(() => undefined);
     return run;
   };
 }
