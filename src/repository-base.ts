@@ -8,7 +8,7 @@ import type { Policy } from './policy.js';
 import { failureCode, ReadFailure, readPublicJson, readSignal, Sha } from './public-github-read.js';
 
 export interface RepositoryBasePorts {
-  // 변경 기능이 켜졌는가. 조립은 링크를 먼저 만들므로 물을 때마다 부른다.
+  // 옛 변경 기능이 조립됐거나 이 조회의 스위치(FRONT_BASE_LOOKUP)가 켜졌는가. 조립은 링크를 먼저 만들므로 물을 때마다 부른다.
   enabled: () => boolean;
   // 지금 정책. 읽지 못하면 던지고, 그때는 답하지 않는다(감독에는 모름).
   policy: () => Promise<Policy>;

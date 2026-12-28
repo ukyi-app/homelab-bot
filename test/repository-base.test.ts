@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import type { Policy } from '../src/policy.js';
 import { PUBLIC_RESPONSE_LIMIT_BYTES } from '../src/public-github-read.js';
 import { repositoryBaseReader } from '../src/repository-base.js';
@@ -203,10 +205,30 @@ test('닫힌 연결: 돌던 읽기를 끊고 다음 읽기를 시작하지 않�
   assert.equal(h.calls.length, 0);
 });
 
-test('정적: 읽는 쪽을 만드는 곳은 조립 하나이고, 변경 기능과 같은 조건으로 켜진다', () => {
+test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, on과 off 밖의 값이면 기동을 거절한다. 켜도 옛 스위치와 게시 스위치는 꺼진 그대로다', () => {
+  const env = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
+    WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/',
+    WORKER_CONTROL_PRIVATE_KEY: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    RUNTIME_POLICIES: JSON.stringify({ revision: 'r1', owner: '100000000000000001', guild: '100000000000000002', conversationChannel: '100000000000000003', notificationChannel: '100000000000000004', dmEnabled: false, services: ['homelab-bot'] }) };
+  const linked = { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm', OLIVE_LINK_SUPERVISOR_HOST: 'supervisor.olive-system.svc', OLIVE_LINK_SUPERVISOR_PORT: '8443', OLIVE_LINK_SUPERVISOR_NAMESPACE: 'olive-system',
+    OLIVE_LINK_SUPERVISOR_DNS_NAME: 'supervisor.olive-system.svc', OLIVE_LINK_FRONT_DOOR_NAMESPACE: 'homelab-bot', OLIVE_LINK_POLICY_REVISION: 'policy-7', OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt',
+    OLIVE_LINK_TLS_KEY_FILE: '/t/key', OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' };
+  const load = (extra: Record<string, string>) => loadPublisherConfig({ ...env, ...extra }, Date.now());
+  assert.equal(load({ FRONT_BASE_LOOKUP: 'yes' }).frontBaseLookup, undefined);
+  assert.equal('frontBaseLookup' in load({ ...linked }), false);
+  assert.equal('frontBaseLookup' in load({ ...linked, FRONT_BASE_LOOKUP: 'off' }), false);
+  const on = load({ ...linked, FRONT_BASE_LOOKUP: 'on' });
+  assert.deepEqual([on.frontBaseLookup, on.changePr, on.taskLane, on.reviewEnabled, on.frontPublication, on.frontReview, on.frontApproval, on.frontPullLookup],
+    [true, null, null, false, undefined, undefined, undefined, undefined]);
+  for (const value of ['true', 'ON', '']) {
+    assert.throws(() => load({ ...linked, FRONT_BASE_LOOKUP: value }), (error: unknown) => error instanceof ConfigError && error.problems.includes('FRONT_BASE_LOOKUP(invalid)'), value);
+  }
+});
+
+test('정적: 읽는 쪽을 만드는 곳은 조립 하나이고, 옛 변경 기능이 조립됐거나 스위치가 켜졌을 때만 켜진다', () => {
   const src = fileURLToPath(new URL('../../src/', import.meta.url));
   const importers = readdirSync(src).filter(name => name.endsWith('.ts') && readFileSync(src + name, 'utf8').includes("from './repository-base.js'")).sort();
   assert.deepEqual(importers, ['main.ts', 'olive-link.ts']);
   assert.match(readFileSync(`${src}olive-link.ts`, 'utf8'), /import type \{ RepositoryBaseReader \} from '\.\/repository-base\.js'/);
-  assert.match(readFileSync(`${src}main.ts`, 'utf8'), /bases: repositoryBaseReader\(\{ enabled: \(\) => change !== undefined, policy: \(\) => gate\.current\(\)/);
+  assert.match(readFileSync(`${src}main.ts`, 'utf8'), /bases: repositoryBaseReader\(\{ enabled: \(\) => change !== undefined \|\| config\.frontBaseLookup === true, policy: \(\) => gate\.current\(\)/);
 });
