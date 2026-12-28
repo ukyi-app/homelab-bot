@@ -11,7 +11,7 @@ import { PLACED_KEY, codeOf, lockedStop, stopClosed } from './front-remember.js'
 import type { StopClosed } from './front-remember.js';
 import { GitHubApi, GitHubAppAuth } from './github-app.js';
 import type { GitHubAppCredentials } from './github-app.js';
-import { PublicationStopped, createGitHubWriter } from './github-writer.js';
+import { PublicationStopped, WriterReadError, createGitHubWriter } from './github-writer.js';
 import type { Log } from './log.js';
 import { KNOWLEDGE_REPOSITORY, isMissing, knowledgeRepository } from './repository-knowledge.js';
 import { GitHubError } from './review.js';
@@ -37,7 +37,7 @@ const State = z.object({ seen: z.number().int().nonnegative(), pulls: z.array(z.
 const Pull = z.object({
   number: z.number().int().positive(), state: z.enum(['open', 'closed']), merged_at: z.string().nullable(), created_at: z.string(),
   user: z.object({ login: z.string(), type: z.string() }).nullable(),
-  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ repo: z.object({ id: z.number().int() }) }),
+  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ ref: z.string(), repo: z.object({ id: z.number().int() }) }),
 });
 type Pull = z.infer<typeof Pull>;
 
@@ -103,7 +103,11 @@ export class FrontRememberExpiry {
     const get = (suffix: string) => auth.withToken(bound, 'read', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/pulls${suffix}`, token));
     const read = async (number: number): Promise<Pull | null> => {
       const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
-      return found === null ? null : Pull.parse(found);
+      if (found === null) return null;
+      const pull = Pull.parse(found);
+      // 다른 PR의 답으로 가르면 물은 번호의 PR을 닫는다.
+      if (pull.number !== number) throw new WriterReadError('read_response_invalid');
+      return pull;
     };
 
     const open: Pull[] = [];
@@ -114,6 +118,8 @@ export class FrontRememberExpiry {
       open.push(...rows);
       if (rows.length < PAGE) break;
     }
+    // 열린 PR이 바탕으로 쓰는 브랜치. 지우면 그 PR이 바탕을 잃으므로 누가 언제 연 것이든 센다. 목록을 읽은 뒤에 생긴 것은 모른다.
+    const bases = new Set(open.filter(pull => pull.base.repo.id === bound.id).map(pull => pull.base.ref));
     const pulls = new Map(state.pulls);
     // 목록은 최근에 바뀐 것부터라 뒤집는다. 한 번에 다 못 하면 오래된 것부터 한다.
     for (const pull of open.filter(ours).reverse()) { count.open++; pulls.set(pull.number, Date.parse(pull.created_at)); }
@@ -138,13 +144,19 @@ export class FrontRememberExpiry {
       const pull = await read(number);
       if (!pull || !ours(pull) || pull.merged_at !== null) return true;
       if (now() - Date.parse(pull.created_at) < EXPIRY_AGE_MS) return false;
-      let lost = false;
+      let lost: string | undefined;
       if (pull.state === 'open') {
         const closed = await expiry.closePull({ target, number });
         if (closed.kind === 'confirmed') count.closed++;
         // 답을 잃은 닫기는 됐을 수 있다. deleteBranch가 PR을 다시 읽어 닫혔을 때만 지운다.
-        else if (closed.kind === 'unknown') lost = true;
+        else if (closed.kind === 'unknown') lost = closed.code;
         else return fail(closed.code);
+      }
+      if (bases.has(pull.head.ref)) {
+        // 여기서는 PR을 다시 읽지 않아, 답을 잃은 닫기가 됐는지 모른다.
+        if (lost) return fail(lost);
+        count.kept++;
+        return false;
       }
       const gone = await expiry.deleteBranch({ target, number, branch: pull.head.ref, sha: pull.head.sha });
       if (gone.kind === 'confirmed') {

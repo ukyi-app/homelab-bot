@@ -244,6 +244,51 @@ test('브랜치가 바뀌었거나 다른 PR이 쓰면 지우지 않는다', asy
   }
 });
 
+test('다른 열린 PR의 바탕인 브랜치는 닫기만 하고 남기며, 그 PR이 닫힌 다음 차례에 지운다. 작성자와 나이는 보지 않는다', async () => {
+  const human = { user: { id: 1, login: 'fixture-human', type: 'User' } };
+  for (const [name, age, extra] of [['사람의 새 PR', DAY, human], ['사람의 오래된 PR', 40 * DAY, human], ['봇의 새 PR', DAY, {}]] as const) {
+    const h = await setup();
+    const pull = h.github.plant(31 * DAY);
+    const onto = h.github.plant(age, { ...extra, base: { ref: pull.head.ref, repo: { id: REPO.id } } }, name.startsWith('사람') ? 'topic' : undefined);
+    const open = name.startsWith('사람') ? 1 : 2;
+    assert.deepEqual(await h.round(), done({ open, closed: 1, kept: 1 }), name);
+    assert.deepEqual([h.github.writes, pull.state, onto.state, h.github.has(pull)], [[closing(pull)], 'closed', 'open', true], name);
+    // 닫힌 뒤의 차례도 바탕으로 쓰는 동안은 남긴다. PR을 다시 읽는 하나 말고는 할 일이 없는 날과 같다.
+    assert.deepEqual(await h.round(), done({ open: open - 1, kept: 1 }), name);
+    assert.deepEqual([h.github.sent.length, h.github.writes], [6, []], name);
+    onto.state = 'closed';
+    assert.deepEqual(await h.round(), done({ deleted: 1 }), name);
+    assert.deepEqual(h.github.writes, [deleting(pull)], name);
+    await opened.pop()!.close();
+  }
+});
+
+test('바탕으로 쓰는 브랜치의 PR에서 닫기의 답을 잃으면 닫았다고 세지 않고, 다음 차례에 다시 본다', async () => {
+  const h = await setup();
+  const pull = h.github.plant(30 * DAY);
+  h.github.plant(DAY, { user: { id: 1, login: 'fixture-human', type: 'User' }, base: { ref: pull.head.ref, repo: { id: REPO.id } } }, 'topic');
+  h.github.after = route => { if (route.startsWith('PATCH')) throw new Error('fixture_lost'); };
+  assert.deepEqual(await h.round(), done({ open: 1, failed: 1 }, { result: 'failed', code: 'response_lost' }));
+  assert.deepEqual([h.github.writes, h.github.has(pull), (await h.state()).pulls.length], [[closing(pull)], true, 1]);
+});
+
+test('번호로 읽은 답이 다른 PR이면 읽지 못한 것으로 보고, 그 번호로는 닫지도 지우지도 않는다', async () => {
+  // 표식의 번호를 가를 때와 닫기 직전 모두다. 답은 닫을 때가 된 봇의 PR이다.
+  for (const [name, wrong] of [['표식을 가를 때부터', 1], ['닫기 직전만', 2]] as const) {
+    const h = await setup();
+    const due = h.github.plant(31 * DAY);
+    const other = h.github.plant(DAY, name === '표식을 가를 때부터' ? { user: { id: 1, login: 'fixture-human', type: 'User' } } : { state: 'closed', created_at: new Date(START - 31 * DAY).toISOString() });
+    await h.mark('1001', other.number);
+    let reads = 0;
+    h.github.before = route => route.endsWith('/pulls/' + other.number) && route.startsWith('GET') && ++reads >= wrong ? json({ ...due, state: 'open' }) : undefined;
+    const log = await h.round();
+    assert.deepEqual([h.github.writes.filter(item => item === closing(other) || item === deleting(other)), other.state, h.github.has(other)], [[], wrong === 1 ? 'open' : 'closed', true], name);
+    assert.deepEqual([log?.result, log?.code], ['failed', 'read_response_invalid'], name);
+    assert.equal(reads, wrong, name);
+    await opened.pop()!.close();
+  }
+});
+
 // ---- 정지, 주기, 상한
 
 test('정지 중에는 요청이 하나도 없고 차례도 쓰지 않아, 풀리면 하루를 기다리지 않고 한다. 원장을 못 읽어도 같다', async () => {
