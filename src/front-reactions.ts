@@ -49,7 +49,7 @@ export const NOTICE_LOOK_MS = 5_000;
 
 // 답 글의 갈래. start는 조사나 변경을 시작했다는 알림이라 뒤에 답이 더 온다. failed는 답하지 못했다는 안내다.
 export type ReplyKind = 'answer' | 'start' | 'failed';
-const START_MAX_CHARS = 400;
+export const START_MAX_CHARS = 400;
 const WORK = '(?:조사|진단|점검|분석|변경|수정|작업|고치기|고치는 일|살펴보기)';
 const STARTED = new RegExp(`${WORK}(?:를|을)?\\s*(?:막|바로|지금|방금)?\\s*시작(?:했|할게|하겠|합니다|해요)|${WORK}(?:를|을)\\s*맡(?:겼|길게)`);
 const LONGEST = /길면\s*(?:약\s*)?\d+\s*분/;
@@ -94,13 +94,8 @@ export async function takeBackAck(tx: Pick<Database, 'query'>, message: { id: st
   const mark = receivedMark(message, now);
   await tx.query("INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = controls.value - 'told'", [mark.key, JSON.stringify(mark.value)]);
 }
-// 답 글마다의 갈래. 위 행의 kinds는 반응을 정리하면 사라지므로, 하루 뒤에 말의 끝을 세는 쪽(front-word-outcomes.ts)이 볼 것을 따로 둔다. 지우는 것도 그쪽이다.
-// 보통 답도 적는다: 적힌 것이 없으면 답인지 실패 안내인지 모른다는 뜻이다.
-export const REPLY_KIND_KEY = 'front-reply-kind:';
-// 답 글의 갈래를 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다. 말의 행에는 보통 답이 아닌 것만 적는다.
-export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind, now: number): Promise<void> {
-  await db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
-    [REPLY_KIND_KEY + jobId, JSON.stringify({ kind, at: now })]);
+// 보통 답이 아닌 답 글을 적는다. 글은 발송기의 메모리에만 있으므로 보내기 전에 발송기가 부른다.
+export async function noteReplyKind(db: Pick<Database, 'query'>, message: string, jobId: string, kind: ReplyKind): Promise<void> {
   if (kind === 'answer') return;
   await db.query("UPDATE controls SET value = value || jsonb_build_object('kinds', COALESCE(value->'kinds', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)) WHERE key = $1",
     [KEY + message, jobId, kind]);
@@ -125,7 +120,7 @@ interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
 
 // 답 글의 갈래를 정한다. 목적 칸으로 시작을 알린 부탁의 뒤 글은 낱말로 시작이라고 보지 않는다: 결과에도 "조사를 시작했을 때"가 들어간다.
-export function kindsOf(facts: Pick<Facts, 'replies'>, row: Pick<Row, 'kinds'> | undefined): { announcedAt: number; kindOf: (reply: Reply) => ReplyKind } {
+export function kindsOf<K extends string = ReplyKind>(facts: Pick<Facts, 'replies'>, row: { kinds?: Record<string, K> } | undefined): { announcedAt: number; kindOf: (reply: Reply) => K | ReplyKind } {
   const announcedAt = Math.min(...facts.replies.filter(reply => reply.purpose === 'start' && reply.outcome === 'posted').map(reply => reply.receivedAt));
   return { announcedAt, kindOf: reply => {
     if (reply.purpose === 'start') return 'start';

@@ -18,6 +18,7 @@ import { MAX_REPLY_PAGES } from './front-replies.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import type { NoticeStore, ReplyRefusal } from './front-reply-notice.js';
 import { parseReplyContent, REPLY_MAX_BYTES } from './front-reply-content.js';
+import { WordKindNotes } from './front-word-outcomes.js';
 import type { Log } from './log.js';
 import { assembleCandidate } from './olive-control-candidates.js';
 import type { CandidateFetchOutcome } from './olive-control-candidates.js';
@@ -154,11 +155,13 @@ export class FetchBudget {
 export class FrontReplySender {
   readonly #periods: ReplySenderPeriods;
   readonly #budget: FetchBudget;
+  readonly #wordKinds: WordKindNotes;
   readonly #counts = { fetches: 0, posted: 0, pages: 0, refused: new Map<string, number>(), deferred: new Map<string, number>(), unknown: 0, reconciled: 0 };
 
   constructor(private readonly ports: ReplySenderPorts) {
     this.#periods = { ...REPLY_SENDER_PERIODS, ...ports.periods };
     this.#budget = new FetchBudget(this.#periods.fetchWindowMs, this.#periods.fetchBudget);
+    this.#wordKinds = new WordKindNotes(ports);
   }
 
   // 발송 루프 한 바퀴: 연결이 agreed이면 다음 시도 시각이 된 열린 답 글 하나를 다룬다. 다룬 것이 있으면 true.
@@ -275,7 +278,8 @@ export class FrontReplySender {
     // 시작 알림과 실패 안내는 답이 아니다. 보낸 뒤에는 글이 남지 않으므로 보내기 전에 갈래만 적는다.
     const kind = replyKind(content.text);
     this.ports.kinds?.note(job.jobId, kind);
-    await noteReplyKind(db, input.messageId, job.jobId, kind, this.ports.now());
+    await noteReplyKind(db, input.messageId, job.jobId, kind);
+    this.#wordKinds.note(job.jobId, content.text);
     // 공개 검사(글 전체). 모델이 쓴 글이라 대화 답과 같은 기준이다.
     let risk: string | null;
     try { risk = freeTextRisk(content.text, policy); } catch (error) { if (error instanceof PolicyUnavailable) return defer('gate_unreadable'); throw error; }

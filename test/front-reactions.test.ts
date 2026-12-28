@@ -1563,6 +1563,11 @@ test('말의 끝은 반응을 정리한 뒤에도 실제로 나간 글과 거둔
   await ask('아무것도 없음');
   await h.reply(await ask('시작 글만(목적 칸)'), START, 'start');
   await h.reply(await ask('시작 글만(글의 꼴)'), START);
+  await h.reply(await ask('시작 글만(판정이 놓친 꼴)'), '점검을 이제 시작했어요. 길면 5분 걸려요.');
+  await h.reply(await ask('공백만'), ' \n ');
+  const diagnosed = await ask('시작 글 뒤의 긴 메모');
+  await h.reply(diagnosed, '점검을 이제 시작했어요. 길면 5분 걸려요.');
+  await h.reply(diagnosed, '조사해 보니 메모리 상한이 낮아 파드가 밀려났어요. '.repeat(16));
   h.f.advance(1);
   const refused = await h.open('다른 것도 봐 줘');
   names.set(await jobOf(refused), '감독의 거절 안내');
@@ -1586,11 +1591,12 @@ test('말의 끝은 반응을 정리한 뒤에도 실제로 나간 글과 거둔
     return words.metrics().trimEnd().split('\n');
   };
   const line = (result: string, n: number) => `homelab_bot_front_words{result="${result}"} ${n}`;
-  assert.deepEqual(await count(), [line('answered', 4), line('notice', 3), line('cancelled', 2), line('forgotten', 1), line('unanswered', 4), line('unknown', 0)]);
+  assert.deepEqual(await count(), [line('answered', 5), line('notice', 3), line('cancelled', 2), line('forgotten', 1), line('unanswered', 5), line('unknown', 1)]);
   assert.deepEqual(logs.map(([event, detail]) => [event, Object.keys(detail as object).join(), names.get((detail as { job: string }).job)]).sort(),
-    ['시작 글만(글의 꼴)', '시작 글만(목적 칸)', '아무것도 없음', '여러 쪽의 일부만'].map(name => ['front_word_unanswered', 'job', name]).sort());
+    [...['시작 글만(글의 꼴)', '시작 글만(목적 칸)', '아무것도 없음', '여러 쪽의 일부만', '공백만'].map(name => ['front_word_unanswered', 'job', name]),
+      ['front_word_unknown', 'job', '시작 글만(판정이 놓친 꼴)']].sort());
   // 갈래를 적지 않던 봇이 보낸 답: 발송함의 안내와 거둔 말만 확실하다.
   await h.db.query("DELETE FROM controls WHERE key LIKE 'front-reply-kind:%'");
-  assert.deepEqual(await count(), [line('answered', 0), line('notice', 2), line('cancelled', 3), line('forgotten', 1), line('unanswered', 3), line('unknown', 5)]);
+  assert.deepEqual(await count(), [line('answered', 0), line('notice', 2), line('cancelled', 3), line('forgotten', 1), line('unanswered', 3), line('unknown', 8)]);
   assert.doesNotMatch(JSON.stringify(logs), new RegExp(`${OWNER}|${MEMO.slice(0, 8)}|${refused}`));
 });
