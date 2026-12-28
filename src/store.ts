@@ -37,8 +37,8 @@ export interface Delivery {
     // 선행 글의 message_key. 그 글의 모든 쪽이 끝(sent·blocked·failed)나기 전에는 이 글을 집지 않는다(claimDelivery).
     // 같은 message_key의 쪽 순서만으로는 다른 글 사이의 순서가 지켜지지 않는다(앞 글의 뒤 쪽이 늦어지면 뒤 글이 먼저 나간다).
     after?: string;
-    // 경보 스레드 안의 울림. 스레드가 지워져 404로 막히면 새 채널 글과 새 스레드로 한 번 다시 보낸다(alerts.ts resendFiring).
-    resend?: true };
+    // 이름 경보가 스레드 안에 쓰는 글에만 있다. true(울림)면 스레드가 지워져 404로 막힐 때 새 채널 글과 새 스레드로 한 번 다시 보낸다(alerts.ts resendFiring).
+    resend?: boolean };
   state: string; external_id: string | null; lease_token: string; attempt: number;
   // 발송 한 길이 이 행으로 보낸 최종 payload의 sha256(admitOutbound).
   sent_digest?: string | null;
@@ -59,11 +59,11 @@ export const ALERT_POST_KEY = 'incident-post:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
-// 감독의 답이 경보 스레드보다 먼저 나가는 시간(replyWaits). 감독이 답하지 않는 조회 하나가 10초까지 걸려, 앞의 몇 건이 막혀도 뒤의 답이 나갈 만큼 둔다.
-export const REPLY_FIRST_MS = 60_000;
-const OPENING_PAUSE_KEY = 'alert_thread_after:';
 // 채널 글에서 여는 경보 스레드의 행. 게시자의 opensFromPost(discord.ts)와 같은 조건이어야 한다.
 const OPENS_FROM_POST = "(payload->>'kind'='thread' AND payload ? 'after')";
+// 이름 경보가 만든 행은 휴지가 끝나고도 이만큼 뒤에 집는다(claimDelivery). 그동안은 답만 나가, 답이 경보 때문에 기다리는 휴지가 거듭되지 않는다.
+// 감독의 답은 다른 루프(front-reply-sender.ts)가 본문을 받아 보낸다. 조회 시한 10초인 앞의 답 하나가 막혀도 다음 답의 조회와 전송(시한 5초)이 끝날 만큼이다.
+const PAUSE_TAIL = `CASE WHEN starts_with(message_key,'${ALERT_POST_KEY}') OR ${OPENS_FROM_POST} OR payload ? 'resend' THEN 30000 ELSE 0 END`;
 // 채널 글이 닫히면 그 글을 기다리던 스레드 행도 같은 문장에서 닫는다. 따로 닫으면 그 사이의 울림이 닫힐 행에 합쳐져 사라진다.
 // 경보 글을 닫을 수 있는 UPDATE는 changed(message_key, state)로 감싸 이 문장을 뒤에 붙인다.
 const CLOSE_WAITING = `UPDATE outbox waiting SET state='blocked' FROM changed WHERE changed.state='blocked' AND waiting.state='pending'
@@ -724,16 +724,13 @@ export class Store {
   // dailyNotes가 거짓이면 켜진 예약의 하루 글을 고르지 않는다. 그 글을 보낼지 막을지는 예약을 켠 봇이 정한다.
   // 꺼진 예약의 사본은 고른다. 게시자가 막아 끝내지 않으면(DiscordPublisher.scheduled) 대기 행으로 남는다.
   // 채널 글에서 여는 스레드 행은 보통 글 뒤에 집고, 자기들끼리는 다시 할 수 있는 때(미룬 적이 없으면 넣은 때)의 차례다.
-  // 여는 요청이 429를 받을 때마다 채널 전체가 쉬므로, 앞에 두면 먼저 기다리던 답이 그 행의 수만큼 휴지를 더 기다린다.
+  // 여는 요청은 429를 받아도 횟수로 닫히지 않으므로, 앞에 두면 만들기만 거듭 막힐 때 뒤에 온 경보의 채널 글이 끝내 나가지 못한다.
   async claimDelivery(dailyNotes = true): Promise<Delivery | undefined> {
     return this.db.transaction(async tx => {
       // 실행기는 WHERE 조건 순서를 보장하지 않아 key 비교 전에 다른 키의 boolean(scheduler 등)을 bigint로 바꾸다 22023이 난다.
       // CASE 안에서만 형 변환하면 숫자가 아닌 값은 평가되지 않는다.
       const row = (await tx.query<Delivery>(`SELECT o.* FROM outbox o WHERE o.state='pending' AND o.available_at<=$1
-        AND NOT EXISTS (SELECT 1 FROM controls WHERE key='discord_global_after'
-          AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1 ELSE false END)
-        AND NOT EXISTS (SELECT 1 FROM controls WHERE key='discord_channel_after:' || (o.payload->>'channel')
-          AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1 ELSE false END)
+        AND NOT EXISTS (SELECT 1 FROM controls WHERE key IN ('discord_global_after','discord_channel_after:' || (o.payload->>'channel')) AND CASE WHEN jsonb_typeof(value)='number' THEN value::bigint>$1::bigint-${PAUSE_TAIL} ELSE false END)
         AND (o.page_index=0 OR EXISTS (SELECT 1 FROM outbox predecessor WHERE predecessor.message_key=o.message_key
           AND predecessor.page_index=o.page_index-1 AND predecessor.state='sent'))
         AND NOT EXISTS (SELECT 1 FROM outbox previous WHERE previous.message_key=o.message_key
@@ -843,9 +840,7 @@ export class Store {
         store.now() + Math.min(DEFAULTS.reconcileSearchMaxMs, DEFAULTS.retryDelayMs * 2 ** (count - 1))]);
     });
   }
-  // wait는 Discord가 알려 준 제한이 풀릴 때까지다. 미루는 간격을 그 뒤에 더한다: 풀리는 때에 맞추면 먼저 넣은 이 행이 늘 먼저 집혀,
-  // 다시 429를 받을 때마다 같은 채널의 뒤 글이 함께 밀린다.
-  async pauseDelivery(row: Delivery, reason: string, wait = 0): Promise<void> {
+  async pauseDelivery(row: Delivery, reason: string): Promise<void> {
     await this.atomic(async store => {
       const previous = (await store.db.query<{ pause_reason: string | null; pause_count: number }>(
         "SELECT pause_reason,pause_count FROM outbox WHERE id=$1 AND lease_token=$2 AND state='sending' FOR UPDATE", [row.id, row.lease_token])).rows[0];
@@ -854,7 +849,7 @@ export class Store {
       const delay = Math.min(60_000, DEFAULTS.retryDelayMs * 2 ** (count - 1));
       await store.db.query(`UPDATE outbox SET state='pending',attempt=GREATEST(0,attempt-1),
         pause_reason=$3,pause_count=$4,available_at=$5,dispatch_started=false WHERE id=$1 AND lease_token=$2`,
-      [row.id, row.lease_token, reason, count, store.now() + wait + delay]);
+      [row.id, row.lease_token, reason, count, store.now() + delay]);
       if (previous.pause_reason !== reason) await store.audit('delivery_paused', row.id, { reason });
     });
   }
@@ -866,21 +861,6 @@ export class Store {
       AND post.message_key=o.payload->>'after' AND post.page_index=0 AND post.state='sent' AND post.external_id IS NOT NULL
       RETURNING post.external_id AS id,post.available_at AS at`, [row.id, row.lease_token])).rows[0];
     return post && { id: post.id, at: Number(post.at) };
-  }
-  // 경보 스레드를 열거나 읽는 요청이 받은 429의 휴지가 끝나는 때를 적는다. 다른 요청의 429는 적지 않는다: 그것까지 세면 REPLY_FIRST_MS가
-  // 거듭 새로 시작해 스레드가 끝없이 밀릴 수 있다.
-  async recordOpeningPause(channel: string, retryAfterMs: number): Promise<void> {
-    await this.db.query('INSERT INTO controls VALUES ($1,to_jsonb($2::bigint)) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
-      [OPENING_PAUSE_KEY + channel, this.now() + Math.max(1000, retryAfterMs)]);
-  }
-  // 이 채널에 지금 보낼 감독의 답이 있어 경보 스레드가 비켜야 하는가. posted는 채널 글이 나간 때다.
-  // 글이 나간 때와 여는 요청이 건 휴지가 끝난 때 가운데 늦은 쪽부터 REPLY_FIRST_MS 동안만 참이다. 스스로 막힌 답이나 이어지는 답이 있어도 스레드는 그 뒤에 열린다.
-  // 쪽 행(front_reply_pages)은 본문을 받은 뒤에야 생기므로 보지 않는다.
-  async replyWaits(channel: string, posted: number): Promise<boolean> {
-    return (await this.db.query(`SELECT 1 FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id=o.input_job_id
-      WHERE o.state='open' AND o.action='reply_candidate' AND o.next_attempt_at<=$1 AND o.deadline_at>$1 AND i.channel_id=$2
-      AND $1::bigint<GREATEST($3::bigint,(SELECT value::bigint FROM controls WHERE key=$4))+$5::bigint LIMIT 1`,
-    [this.now(), channel, posted, OPENING_PAUSE_KEY + channel, REPLY_FIRST_MS])).rows.length > 0;
   }
   async ackNotice(id: string): Promise<void> {
     const event = (await this.db.query<{ actor_id: string; scope: Scope; conversation_id: string;

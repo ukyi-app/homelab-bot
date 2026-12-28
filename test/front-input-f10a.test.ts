@@ -885,43 +885,6 @@ test('켜짐 진입점: 앞말 조회가 401을 받아도 그 말과 다음 말�
   assert.deepEqual(store.state.puts.map(bytes => (JSON.parse(bytes.toString('utf8')) as { quoted: string[] }).quoted.length), [1, 1]);
 });
 
-test('켜짐 진입점: 같은 채널에 보낼 감독의 답이 있으면 경보 스레드는 그 답이 나간 뒤에 열린다', { timeout: 60_000 }, async () => {
-  const ANSWER = '스레드보다 먼저 나가는 답이에요.';
-  const bytes = Buffer.from(JSON.stringify({ v: 1, text: ANSWER }));
-  const { files, loaded, oliveLink, seen, send: reply, close } = await liveSupervisor({ ALERT_THREADS: 'post' });
-  const d = await db();
-  const now = Date.now();
-  await insertInput(d.db, { messageId: '8501', scope: other, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: now, stopGeneration: 0 }, now);
-  const { jobId } = (await inputByMessage(d.db, '8501'))!;
-  await settleJob(d.db, 'front_input_jobs', jobId, 'queued', now);
-  const posts: string[] = [];
-  const send: typeof fetch = async (url, init) => {
-    const path = String(url).replace('https://discord.com/api/v10', '');
-    if (path.startsWith('http')) throw new Error('fixture_offline');
-    if (init!.method === 'GET') return Response.json(path.includes('/messages') ? [] : { id: path.split('/').at(-1), type: 0, guild_id: 'fixture-guild' });
-    if (init!.method !== 'POST') return new Response(null, { status: 204 });
-    posts.push(path.endsWith('/threads') ? 'thread' : (JSON.parse(init!.body as string) as { content: string }).content.split('\n')[0]!);
-    return Response.json({ id: `90000000000000002${posts.length}` });
-  };
-  const live = await bootLive(d.db, publisherConfig({ oliveLink, frontRaw: loaded.frontRaw, alertThreads: loaded.alertThreads }), new Trace(), { discord: undefined, send,
-    frontRaw: { open: () => fakeStore().port }, oliveLink: { readFile: path => files[path]! } });
-  const fetches = () => seen.filter(({ header }) => header.action === 'candidate_fetch');
-  try {
-    await waitFor(async () => /homelab_bot_olive_link_agreed 1\n/.test(await (await fetch(`http://127.0.0.1:${live.publisher.ports.app}/metrics`)).text()), 10_000);
-    await d.db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,"
-      + "deadline_at,next_attempt_at,state) VALUES ($1,'reply_candidate',repeat('a',64),$2,$3,'answer',0,1,$4,$5,$4,'open')", [randomUUID(), jobId, sha(bytes), now, now + 3_600_000]);
-    await waitFor(() => fetches().length === 1, 10_000);
-    // 감독이 본문을 주기 전에 경보가 온다. 스레드가 비켰거나 먼저 열린 것을 본 뒤에 본문을 준다.
-    const alert = JSON.stringify({ groupKey: 'g', status: 'firing', alerts: [{ fingerprint: 'f', labels: { alertname: 'AdGuardDown', severity: 'critical' } }] });
-    assert.equal((await fetch(`http://127.0.0.1:${live.publisher.ports.alerts}/alerts`, { method: 'POST', body: alert })).status, 202);
-    await waitFor(async () => posts.includes('thread') || (await d.db.query("SELECT 1 FROM outbox WHERE payload->>'kind'='thread' AND pause_count>0")).rows.length > 0, 10_000);
-    const [asked] = fetches();
-    reply('candidate_chunk', { in_reply_to: asked!.header.request_id, ...asked!.body, piece: { state: 'chunk', total: bytes.length, chunk_b64url: bytes.toString('base64url') } });
-    await waitFor(() => posts.includes('thread') && posts.includes(ANSWER), 10_000);
-  } finally { await live.close(); await close(); }
-  assert.deepEqual(posts.slice(0, 3), ['AdGuardDown 경보가 울렸어요. (심각)', ANSWER, 'thread']);
-});
-
 test('켜짐 진입점의 경보 스위치: 6시간 넘게 기다린 경보 입력의 원문을 off와 post는 경보 표를 읽지 않고 내주고, diagnose만 거절하고 감독에 취소를 싣는다', { timeout: 60_000 }, async () => {
   const bytes = Buffer.from(JSON.stringify({ v: 1, request: '진단해 주세요.', quoted: [] }));
   const HOUR = 3_600_000;

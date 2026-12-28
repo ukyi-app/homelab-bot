@@ -40,6 +40,9 @@ class FakeDiscord {
   readonly fates: { post: Fate[]; thread: Fate[] } = { post: [], thread: [] };
   getStatus: number | undefined;
   retryAfter = 1;
+  // 1분 창에 받아 주는 쓰기 수. 넘으면 창이 끝날 때까지 429다. global이면 모든 채널이 한 창을 함께 쓴다.
+  quota: { max: number; global: boolean } | undefined;
+  readonly #windows = new Map<string, { from: number; used: number }>();
   #seq = 0n;
   constructor(private readonly now: () => number) {}
   #id(): string { return String((BigInt(this.now() - 1_420_070_400_000) << 22n) + this.#seq++); }
@@ -52,6 +55,14 @@ class FakeDiscord {
     if (fate === 500) return this.#error(500, 0, 'Internal Server Error');
     if (fate === 429) return Response.json({ message: 'You are being rate limited.', retry_after: this.retryAfter, global: false }, { status: 429 });
     return undefined;
+  }
+  #limited(channel: string): Response | undefined {
+    if (!this.quota) return undefined;
+    const key = this.quota.global ? '' : channel;
+    let window = this.#windows.get(key);
+    if (!window || this.now() - window.from >= MINUTE) this.#windows.set(key, window = { from: this.now(), used: 0 });
+    if (window.used++ < this.quota.max) return undefined;
+    return Response.json({ message: 'You are being rate limited.', retry_after: (window.from + MINUTE - this.now()) / 1000, global: this.quota.global }, { status: 429 });
   }
   open(from: string, name: string, owner = BOT): Thread {
     const row: Thread = { id: from, type: 11, guild_id: GUILD, parent_id: NOTIFY, owner_id: owner, name, thread_metadata: { archived: false } };
@@ -98,6 +109,8 @@ class FakeDiscord {
       if (path.endsWith('/threads/archived/public')) return Response.json({ threads: [], members: [], has_more: true });
     }
     const body = init!.body as string;
+    const limited = this.#limited(channel!);
+    if (limited) return limited;
     if (init!.method === 'POST' && kind === 'messages') {
       if (closed) return this.#error(404, 10003, 'Unknown Channel');
       const fate = this.fates.post.shift();
@@ -148,17 +161,15 @@ async function setup(withoutRef = false, named = true) {
   const discord = new FakeDiscord(f.now);
   const log = () => {};
   const ingress = new AlertIngress(f.store, f.gate, named, log);
-  // 감독 연결. 열려 있어도 답이 없으면 경보 스레드는 기다리지 않는다.
-  const link = { open: true };
   // main.ts와 같은 조립이다: 경보 스레드를 켜면 찾기를 늘 주고, 다른 글에도 쓸지는 ref를 끈 때만 참이다.
   const boot = (off: boolean) => {
     const protocol = new DiscordProtocol(discord.api, BOT, f.now);
     const lookup = off || named ? new SentLookup({ db, discord: () => protocol, store: f.store, online: () => true, now: f.now, log }) : undefined;
-    return { lookup, publisher: new DiscordPublisher(f.store, f.gate, protocol, log, true, false, lookup, off, off, () => link.open) };
+    return { lookup, publisher: new DiscordPublisher(f.store, f.gate, protocol, log, true, false, lookup, off, off) };
   };
   let bot = boot(withoutRef);
   const h = {
-    db, f, discord, ingress, link, lookup: () => bot.lookup!,
+    db, f, discord, ingress, lookup: () => bot.lookup!,
     // 새로 뜬 봇. 죽을 때 쥐고 있던 행은 lease가 지나면 풀린다.
     restart(off = withoutRef) { bot = boot(off); },
     step: () => bot.publisher.deliver(),
@@ -391,11 +402,11 @@ for (const fate of [429, 500, 'never', 'lost'] as const) test('만들기가 거�
   while (h.discord.fates.thread.length) {
     const { at } = (await h.db.query<{ at: string }>("SELECT available_at AS at FROM outbox WHERE payload->>'kind'='thread' AND state='pending'")).rows[0]!;
     waits.push((Number(at) - h.f.now()) / 1000);
-    h.f.advance(Number(at) - h.f.now());
+    // 429의 휴지는 1초이고, 경보의 행은 그 끝에서 30초 뒤에 다시 집는다.
+    h.f.advance(Math.max(Number(at) - h.f.now(), fate === 429 ? 31_000 : 0));
     await h.receive();
   }
-  // 429면 Discord가 알려 준 1초 뒤에 간격을 더한다.
-  assert.deepEqual(waits.map(wait => wait - (fate === 429 ? 1 : 0)), [1, 2, 4, 8, 16, 32, 60]);
+  assert.deepEqual(waits, [1, 2, 4, 8, 16, 32, 60]);
   h.f.advance(2 * MINUTE);
   await h.publish();
   assert.deepEqual([h.discord.posts(), h.discord.rooms(), await h.states()], [[FIRED], ONE, ['message:sent', 'thread:sent']]);
@@ -408,7 +419,7 @@ test('만들기가 거듭 429를 받아도 제한이 풀릴 때마다 뒤에 온
   // 발송함은 먼저 넣은 행부터 집는다.
   h.f.advance(1);
   await h.receive({ key: 'b', namespace: 'b' });
-  h.f.advance(1000);
+  h.f.advance(31_000);
   await h.step();
   assert.deepEqual(h.discord.posts(), [FIRED, 'KubePodNotReady 경보가 울렸어요. (경고, 네임스페이스 b)']);
 });
@@ -458,17 +469,17 @@ test('여는 때가 지난 스레드 행이 여럿 밀려 있어도 뒤에 온 �
 
 // 감독의 답과 그것을 보내는 실제 발송기. 게시자와 따로 도는 루프라 둘의 차례는 시험이 정한다.
 async function olive(h: Awaited<ReturnType<typeof setup>>) {
-  const { db, f, link } = h;
+  const { db, f } = h;
   await raiseExecutionGeneration(db, 3, f.now());
   const contents = new Map<string, Buffer>();
-  const channel: ReplyChannel = { id: 1, open: () => link.open, execution: () => ({ known: false }), fetch: async (digest, offset) => {
+  const channel: ReplyChannel = { id: 1, open: () => true, execution: () => ({ known: false }), fetch: async (digest, offset) => {
     const bytes = contents.get(digest);
     return bytes ? { answered: true, reply: { in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: bytes.length, chunk_b64url: bytes.toString('base64url') } } }
       : { answered: false, cause: 'timeout' };
   } };
   const ledger = new FrontReplies({ db, now: f.now, log: () => {} });
   const protocol = new DiscordProtocol(h.discord.api, BOT, f.now);
-  const sender = new FrontReplySender({ db, link: { replyChannel: () => link.open ? channel : null }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log: () => {} });
+  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log: () => {} });
   let asked = 5000;
   return {
     // stuck이면 감독이 본문을 끝내 주지 않는다.
@@ -535,34 +546,103 @@ test('스레드 여럿이 거듭 1분짜리 429를 받고 감독의 답 하나�
   assert.ok(h.discord.creates.length >= 7, String(h.discord.creates.length));
 });
 
-for (const [name, answer] of [
-  ['보내는 중인 답이 끝나지 않아도', async () => {}],
-  ['답이 쉬지 않고 이어져도', async (o: Awaited<ReturnType<typeof olive>>, second: number) => { await o.send(); await o.offer('이어지는 답 ' + second); }],
-  ['다른 요청의 429가 휴지를 거듭 걸어도', async (_: unknown, second: number, h: Awaited<ReturnType<typeof setup>>) => {
-    if (second % 40 === 35) await h.f.store.recordRateLimit(new RateLimited(5 * SECOND), NOTIFY);
-  }],
-] as [string, (o: Awaited<ReturnType<typeof olive>>, second: number, h: Awaited<ReturnType<typeof setup>>) => Promise<void>][]) {
-  test('감독의 답에 비키는 데는 끝이 있다: ' + name + ' 스레드는 채널 글이 나가고 1분 남짓이면 열린다', async () => {
-    const h = await setup();
-    const o = await olive(h);
-    await o.offer('기다리는 답');
-    await h.ingress.receive(group());
-    let second = 0;
-    for (; second < 180 && h.discord.creates.length === 0; second++) { await h.publish(); await answer(o, second, h); h.f.advance(SECOND); }
-    assert.ok(second > 60 && second <= 80, String(second));
-    assert.deepEqual(h.discord.rooms(), ONE);
-  });
-}
+test('서로 다른 네임스페이스의 경보 13개가 먼저 쌓이고 채널이 1분에 셋만 받아도, 발송함의 답과 감독의 답은 첫 휴지 뒤에 나가고 경보도 모두 나간다', async () => {
+  const h = await setup();
+  const o = await olive(h);
+  h.discord.quota = { max: 3, global: false };
+  const keys = Array.from({ length: 13 }, (_, i) => 'ns-' + i);
+  for (const key of keys) await h.ingress.receive(group({ key, namespace: key }));
+  await h.publish();
+  h.f.advance(250);
+  await ask(h, '123');
+  await o.offer('감독의 답');
+  await h.publish();
+  await o.send();
+  assert.equal(h.discord.posts().length, 3);
+  h.f.advance(MINUTE - 150);
+  await h.publish();
+  h.f.advance(250);
+  await o.send();
+  assert.deepEqual(h.discord.posts().slice(3), ['답 123', '감독의 답']);
+  for (let i = 0; i < 180; i++) { h.f.advance(5 * SECOND); await h.publish(); }
+  const line = (key: string) => FIRED.replace('app', key);
+  assert.deepEqual(h.discord.posts().filter(text => text.includes('경보')).sort(), keys.map(line).sort());
+  assert.deepEqual(h.discord.rooms().map(room => room.slice(1)).sort(), keys.map(key => [line(key)]).sort());
+});
 
-test('감독 연결이 닫혔거나 답이 다른 채널의 것이면 스레드는 기다리지 않는다', async () => {
-  for (const closed of [true, false]) {
-    const h = await setup();
-    const o = await olive(h);
-    h.link.open = !closed;
-    await o.offer('기다리는 답', { at: closed ? NOTIFY : 'fixture-chat' });
-    await h.receive();
-    assert.deepEqual(h.discord.rooms(), ONE);
-  }
+for (const [label, prepare] of [
+  ['여는 스레드', async () => {}],
+  ['열린 스레드로 가는 울림', async (h, all) => { await h.publish(); await all({ severity: 'critical' }); }],
+  ['열린 스레드로 가는 풀림', async (h, all) => { await h.publish(); await all({ status: 'resolved' }); }],
+] as [string, (h: Awaited<ReturnType<typeof setup>>, all: (more: Alert) => Promise<void>) => Promise<void>][]) test('전체 429 뒤에도 다른 채널의 감독 답은 첫 휴지 뒤에 나간다: ' + label, async () => {
+  const h = await setup();
+  const o = await olive(h);
+  const all = async (more: Alert) => { for (const key of ['a', 'b', 'c', 'd', 'e', 'f']) await h.ingress.receive(group({ key, namespace: key, ...more })); };
+  await all({});
+  for (let i = 0; i < 6; i++) await h.step();
+  assert.equal(h.discord.posts().length, 6);
+  await prepare(h, all);
+  h.discord.quota = { max: 2, global: true };
+  await h.publish();
+  h.f.advance(250);
+  await o.offer('다른 채널의 답', { at: 'fixture-chat' });
+  await o.send();
+  const answered = () => h.discord.messages.some(m => m.channel_id === 'fixture-chat');
+  assert.ok(!answered());
+  h.f.advance(MINUTE - 150);
+  await h.publish();
+  h.f.advance(250);
+  await o.send();
+  assert.ok(answered());
+});
+
+// 429를 받은 게시자가 휴지만 적고 멈춘다. 둘이면 서로 다른 행을 잡은 두 게시자가 차례로 적는다.
+for (const pauses of [[120], [120, 1], [1, 120]]) test('휴지를 적은 직후 봇이 다시 떠도 답이 먼저 나간다(적은 휴지 ' + pauses.join('초, ') + '초)', async () => {
+  const h = await setup();
+  const o = await olive(h);
+  for (const key of ['a', 'b', 'c']) await h.ingress.receive(group({ key, namespace: key }));
+  for (let i = 0; i < 3; i++) await h.step();
+  for (const _ of pauses) assert.equal((await h.f.store.claimDelivery())!.payload.kind, 'thread');
+  for (const seconds of pauses) await h.f.store.recordRateLimit(new RateLimited(seconds * SECOND), NOTIFY);
+  h.restart();
+  h.f.advance(DEFAULTS.leaseMs);
+  await h.f.store.expire();
+  await o.offer('감독의 답');
+  await h.publish();
+  await o.send();
+  h.f.advance(120 * SECOND - DEFAULTS.leaseMs + 100);
+  await h.publish();
+  assert.deepEqual([h.discord.posts().length, h.discord.creates], [3, []]);
+  await o.send();
+  assert.equal(h.discord.posts()[3], '감독의 답');
+  h.f.advance(30 * SECOND);
+  await h.publish();
+  assert.deepEqual(h.discord.rooms().map(room => room.length), [2, 2, 2]);
+});
+
+for (const global of [false, true]) test('휴지가 끝나면 다른 글과 service 경보는 바로, 이름 경보는 30초 뒤에 나간다' + (global ? '(전체 휴지)' : ''), async () => {
+  const h = await setup();
+  const plain = new AlertIngress(h.f.store, h.f.gate);
+  await h.ingress.receive(group());
+  await h.f.store.recordRateLimit(new RateLimited(MINUTE, global), NOTIFY);
+  h.f.advance(1);
+  await plain.receive(group({ key: 'service', labels: { service: service.id } }));
+  await ask(h, '123');
+  h.f.advance(MINUTE - 2);
+  await h.publish();
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()], [[], []]);
+  h.f.advance(1);
+  await h.publish();
+  assert.deepEqual([h.discord.posts(), h.discord.rooms().map(room => room.length)], [['답 123'], [2]]);
+  h.f.advance(30 * SECOND - 1);
+  await h.publish();
+  assert.deepEqual(h.discord.posts(), ['답 123']);
+  h.f.advance(1);
+  await h.publish();
+  assert.deepEqual([h.discord.posts(), h.discord.rooms()[1]], [['답 123', FIRED], ONE[0]]);
+  // 끝난 휴지의 기록이 남아 있어도 그 뒤의 경보는 바로 나간다.
+  await h.receive({ key: 'b', namespace: 'b' });
+  assert.deepEqual([h.discord.posts().length, h.discord.rooms()[2]!.length], [3, 2]);
 });
 
 test('24시간 뒤 스레드를 읽는 요청이 429를 받아도, 휴지가 끝나면 감독의 답이 먼저 나가고 그 뒤에 읽는다', async () => {
@@ -581,7 +661,7 @@ test('24시간 뒤 스레드를 읽는 요청이 429를 받아도, 휴지가 끝
   await o.send();
   assert.deepEqual(h.discord.posts(), [FIRED, '감독의 답']);
   h.discord.getStatus = undefined;
-  h.f.advance(SECOND);
+  h.f.advance(30 * SECOND);
   await h.publish();
   assert.deepEqual([h.discord.rooms(), h.discord.creates.length], [ONE, 1]);
 });

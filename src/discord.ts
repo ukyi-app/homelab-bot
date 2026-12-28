@@ -783,9 +783,7 @@ export class DiscordPublisher {
     // 새 글에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 글을 찾을 길이 없다.
     private readonly withoutRef = false,
     // lookup을 모든 글에 쓰는가(FRONT_SENT_LOOKUP). 거짓이면 ref 줄이 없는 이름 경보의 채널 글에만 쓴다.
-    private readonly lookupAll = true,
-    // 감독의 답을 지금 보낼 수 있는가(감독 연결). 거짓이면 경보 스레드가 그 답을 기다리지 않는다.
-    private readonly repliesOpen: () => boolean = () => false) {
+    private readonly lookupAll = true) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -863,8 +861,6 @@ export class DiscordPublisher {
         const post = await this.store.openFrom(row);
         // 채널 글이 나가지 않았는데 스레드만 따로 열지 않는다. 닫으면 다음 알림이 글과 스레드를 새로 연다.
         if (!post) throw new Denied();
-        // 감독의 답은 다른 루프(front-reply-sender.ts)가 보내 발송함의 차례가 닿지 않는다. 아래의 요청이 429를 받으면 그 답도 채널의 휴지만큼 밀린다.
-        if (this.repliesOpen() && await this.store.replyWaits(row.payload.channel, post.at)) { await this.store.pauseDelivery(row, 'reply_first'); return true; }
         row = { ...row, payload: { ...row.payload, fromMessage: post.id } };
         if (this.store.now() - post.at >= DEFAULTS.unknownDeliveryMs) {
           await this.settleOpening(row, 'delivery_unresolved_retired', { reason: 'unknown_deadline', resend: false });
@@ -949,10 +945,9 @@ export class DiscordPublisher {
   private async reopen(row: Delivery, error: unknown): Promise<void> {
     if (error instanceof RateLimited) {
       await this.store.recordRateLimit(error, row.payload.channel);
-      await this.store.recordOpeningPause(row.payload.channel, error.retryAfterMs);
       await this.store.audit('discord_rate_limit', row.id, { attempt: row.attempt, retryAfterMs: error.retryAfterMs, global: error.global, bucket: error.bucket });
     }
-    await this.store.pauseDelivery(row, 'thread_reopen', error instanceof RateLimited ? Math.max(1000, error.retryAfterMs) : 0);
+    await this.store.pauseDelivery(row, 'thread_reopen');
   }
   // 봇이 이미 보낸 글을 고친다(카드 상태 표시 등). 같은 채널에 보낸 글(outbox의 sent 메시지)에만 가고, 본문은 발송 한 길의 검사를 지난다.
   async edit(input: { owner: string; scope: Scope; message: string; content: string }): Promise<void> {
@@ -1114,7 +1109,7 @@ export class DiscordPublisher {
           await store.db.query('UPDATE events SET accepted=true WHERE id=$1', [row.payload.content]);
           await store.enqueue({ key, actor: row.owner_id, scope, conversation: id, revision: row.policy_revision, services: current.service_ids,
             payload: { kind: 'message', channel: externalId, content: event.payload.text, classification: 'safe_summary',
-              ...(storedAlert(event.payload.alert)?.status === 'firing' && !resentOpening(row.idempotency_key) ? { resend: true } : {}) } });
+              ...(event.payload.alert ? { resend: storedAlert(event.payload.alert)?.status === 'firing' && !resentOpening(row.idempotency_key) } : {}) } });
         } else {
           // 스레드를 만드는 사이 작업 레인이 닫혔다. 이미 만든 스레드에 이유를 남긴다. 던지면 이 전달이 unknown으로 남아 되풀이된다.
           try {

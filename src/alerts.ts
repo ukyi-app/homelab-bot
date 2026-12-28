@@ -83,7 +83,7 @@ export class AlertIngress {
           if (owner_id !== p.owner) throw new Denied();
           const anchorKey = `alert-diagnosis:${key}:${old.count + 1}`;
           await this.store.enqueue({ key: anchorKey, actor: p.owner, scope: threadScope, conversation: old.conversation_id!, revision: p.revision, services,
-            payload: { kind: 'message', channel: threadScope.channel, content: ALERT_DIAGNOSIS_ANCHOR, classification: 'safe_summary' } }, tx);
+            payload: { kind: 'message', channel: threadScope.channel, content: ALERT_DIAGNOSIS_ANCHOR, classification: 'safe_summary', resend: false } }, tx);
           return anchorKey;
         });
         return;
@@ -112,7 +112,7 @@ export class AlertIngress {
           WHERE conversation_id=$1 AND payload->>'command'='alert' AND payload->>'group'=$2`, [thread, key, JSON.stringify(record)]);
         await this.store.enqueue({ key: deliveryKey, actor: p.owner, scope: conversation.scope,
           conversation: thread, revision: p.revision, services,
-          payload: { kind: 'message', channel: conversation.scope.channel, content, classification: 'safe_summary', ...(record?.status === 'firing' ? { resend: true } : {}) } }, tx);
+          payload: { kind: 'message', channel: conversation.scope.channel, content, classification: 'safe_summary', ...(record ? { resend: record.status === 'firing' } : {}) } }, tx);
         return;
       }
       if (pendingThread) {
