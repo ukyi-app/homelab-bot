@@ -49,7 +49,7 @@ export const NOTICE_LOOK_MS = 5_000;
 
 // 답 글의 갈래. start는 조사나 변경을 시작했다는 알림이라 뒤에 답이 더 온다. failed는 답하지 못했다는 안내다.
 export type ReplyKind = 'answer' | 'start' | 'failed';
-const START_MAX_CHARS = 400;
+export const START_MAX_CHARS = 400;
 const WORK = '(?:조사|진단|점검|분석|변경|수정|작업|고치기|고치는 일|살펴보기)';
 const STARTED = new RegExp(`${WORK}(?:를|을)?\\s*(?:막|바로|지금|방금)?\\s*시작(?:했|할게|하겠|합니다|해요)|${WORK}(?:를|을)\\s*맡(?:겼|길게)`);
 const LONGEST = /길면\s*(?:약\s*)?\d+\s*분/;
@@ -113,14 +113,14 @@ export class ReplyKinds {
   of(jobId: string): ReplyKind | undefined { return this.#kinds.get(jobId); }
 }
 
-interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
+export interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
 interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.
 // quiet는 👀만 지우고 행은 남긴다: 목적 칸이 start인 글이 나간 부탁은 두 시간 뒤에도, 답 하나가 막힌 뒤에도 답이 더 올 수 있고, 그때 행이 없으면 ✅를 달 자리가 없다.
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
 
 // 답 글의 갈래를 정한다. 목적 칸으로 시작을 알린 부탁의 뒤 글은 낱말로 시작이라고 보지 않는다: 결과에도 "조사를 시작했을 때"가 들어간다.
-function kindsOf(facts: Facts, row: Pick<Row, 'kinds'> | undefined): { announcedAt: number; kindOf: (reply: Reply) => ReplyKind } {
+export function kindsOf<K extends string = ReplyKind>(facts: Pick<Facts, 'replies'>, row: { kinds?: Record<string, K> } | undefined): { announcedAt: number; kindOf: (reply: Reply) => K | ReplyKind } {
   const announcedAt = Math.min(...facts.replies.filter(reply => reply.purpose === 'start' && reply.outcome === 'posted').map(reply => reply.receivedAt));
   return { announcedAt, kindOf: reply => {
     if (reply.purpose === 'start') return 'start';

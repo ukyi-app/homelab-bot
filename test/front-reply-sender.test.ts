@@ -289,6 +289,20 @@ test('보내기: 감독이 B-F04 벡터를 주면 원래 메시지에 답장으�
   assert.match(s.sender.metrics(), /homelab_bot_olive_reply_posted_total 1\n/);
 });
 
+test('보내기: 지표의 갈래를 적는 쓰기가 실패하거나 끝나지 않아도 기한 직전의 답을 미루지 않고 보낸다', async () => {
+  for (const write of [() => Promise.reject(new Error('fixture_broken')), () => new Promise<never>(() => {})]) {
+    const local = await localDatabase();
+    opened.push(local);
+    let tried = 0;
+    const s = await setup({ database: { transaction: (fn, deadline) => local.db.transaction(fn, deadline),
+      query: (sql, params) => { if (!String(params?.[0]).startsWith('front-reply-kind:')) return local.db.query(sql, params); tried++; return write(); } } });
+    s.clock.t = s.queued.expiresAt - 500;
+    assert.equal(await Promise.race([s.sender.step(), settle(3_000).then(() => 'stuck')]), true);
+    const { outcome, retry_reason: retry } = await job(s);
+    assert.deepEqual([outcome, retry, s.discord.messages.length, tried], ['posted', null, 1, 1]);
+  }
+});
+
 test('D-236: 보낸 뒤 DB 모든 표의 모든 행, 모든 질의의 매개변수(실패한 것 포함), 기록에 답 글 글자·base64·바이트가 없다', async () => {
   const text = '평문-표지-QX17 답 글 본문입니다';
   const s = await setup({ bytes: b04(text) });
