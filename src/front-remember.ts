@@ -54,6 +54,8 @@ export const REMEMBER_TEXT = Object.freeze({
   refused: `올리지 않았어요. 인용 없이 \`기억해 둬: 문장\` 으로, ${REMEMBER_MAX_CHARS}자 안에서 다시 보내 주세요.`,
   full: '기억해 둔 글이 많아 더 올리지 않았어요. 여러 글을 하나로 합친 뒤 다시 말해 주세요.',
   failed: '지금은 올리지 못했어요. 저장된 것은 없어요. 잠시 뒤 다시 보내 주세요.',
+  // 이번에는 쓴 것이 없지만, 앞서 이 문장으로 만든 브랜치나 PR을 보았다.
+  leftover: '지금은 PR을 올리지 못했어요. 문장이 든 브랜치가 GitHub에 남아 있을 수 있어요.',
   // 무엇이든 GitHub에 닿았을 수 있으면 이 글이다.
   unknown: '올라갔는지 확인하지 못했어요. 같은 문장을 다시 보내 주세요. 이미 올라갔으면 그 PR을 알려 드려요.',
   stopped: FRONT_TEXT.stopped,
@@ -107,9 +109,9 @@ export interface RememberPorts {
   readonly shutdown: AbortSignal;
   readonly deadlineMs?: number;
 }
-// left: 쓰기가 하나라도 GitHub에 닿았을 수 있다. closed: 쓰기 직전에 본 정지.
+// left: 쓰기가 하나라도 GitHub에 닿았을 수 있다. closed: 쓰기 직전에 본 정지. kept: 이 문장의 이름을 앞서 쓴 브랜치나 PR을 보았다.
 // until: cut이 울리는 때(performance.now()의 값).
-interface Run { readonly cut: AbortSignal; readonly until: number; left: boolean; closed?: StopClosed }
+interface Run { readonly cut: AbortSignal; readonly until: number; left: boolean; closed?: StopClosed; kept?: boolean }
 
 // 정지 원장이 닫혔는가. undefined면 열려 있다.
 export type StopClosed = 'stopped' | 'unreadable' | undefined;
@@ -161,6 +163,7 @@ export class FrontRemember {
     if (ended === null) return 'repeated';
     if (ended.kind === 'failed' && run.left) ended = { ...ended, kind: 'unknown' };
     else if (ended.kind === 'failed' && run.closed) ended = { kind: run.closed };
+    else if (ended.kind === 'failed' && run.kept) ended = { ...ended, kind: 'leftover' };
     if (ended.kind === 'unreadable') this.ports.log('stop_ledger_unreadable');
     this.ports.log('front_remember', { result: ended.kind, ...('code' in ended && ended.code ? { code: ended.code } : {}) });
     await this.#answer(input, revision, ended);
@@ -201,7 +204,6 @@ export class FrontRemember {
     const tree = base && await writer.readTreeLeaves({ target, sha: base.treeSha });
     if (!head || !tree?.complete) return { kind: 'failed', code: 'tree_unreadable' };
     if (tree.leaves.some(leaf => leaf.path === path)) return { kind: 'merged', path };
-    if (tree.leaves.filter(isKnowledgeFile).length >= REMEMBER_FILES_MAX) return { kind: 'full' };
 
     const opened = (pulls: readonly WriterPullSnapshot[]) => pulls.find(pull => pull.state === 'open' && pull.baseBranch === BASE);
     const open = async (branch: string) => opened(await writer.findPulls({ target, headBranch: branch }));
@@ -221,12 +223,13 @@ export class FrontRemember {
       const found = opened(pulls);
       if (found && await holds(found)) return { kind: 'pending', pull: found.number };
       // 고쳐진 PR이면 모른다고 하지 않고 새로 연다: 모름은 다시 보내라는 답이라, 그 PR이 열려 있는 동안 몇 번을 보내도 끝나지 않는다.
-      if (pulls.length) continue;
       // PR 없이 남은 브랜치는 내용을 보지 않고 다음 이름으로 간다. 다른 커밋이 섞였을 수 있어 그 위에 PR을 열지 않는다.
-      if (await writer.readBranchHead({ target, branch: name })) continue;
-      branch = name;
+      if (pulls.length || await writer.readBranchHead({ target, branch: name })) run.kept = true;
+      else branch = name;
     }
     if (!branch) return { kind: 'failed', code: 'branch_rounds_exhausted' };
+    // 같은 문장의 PR을 찾은 뒤에 본다: 이미 올린 문장은 새 파일이 들지 않으므로 상한이어도 그 PR을 알려 준다.
+    if (tree.leaves.filter(isKnowledgeFile).length >= REMEMBER_FILES_MAX) return { kind: 'full' };
 
     const person = { ...IDENTITY, date: new Date(Math.floor(at / 1000) * 1000).toISOString().replace('.000Z', 'Z') };
     const title = `${PULL_TITLE} (${hash.slice(0, 12)})`;
