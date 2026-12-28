@@ -3,6 +3,7 @@
 // 받기는 행을 적고 적힌 상태를 돌려줄 뿐이다. 감독에 내용을 묻거나(candidate_fetch) Discord에 보내지 않는다. 그래서 받은 답 글은 보내는
 // 쪽이 생길 때까지 open(감독에는 pending)에 머문다.
 // 글·조각·입력 원문은 다루지 않는다(D-236): 표에는 digest·ID·상태만 있고, 이 모듈은 outbox·enqueue·게시자를 쓰지 않는다.
+import { createHash } from 'node:crypto';
 import type { Database } from './database.js';
 import { inputById, inputWithdrawn } from './front-input-jobs.js';
 import type { Log } from './log.js';
@@ -20,10 +21,25 @@ export const PUBLICATION_WINDOW_MS = 2 * 3_600_000;
 export const REVIEW_HELD_UNTIL = Number.MAX_SAFE_INTEGER;
 // 034의 page_count·page_index CHECK와 같은 값(시험이 대조한다). 넘는 답 글은 쪽 행을 쓰기 전에 refused로 확정한다.
 export const MAX_REPLY_PAGES = 32;
-// 한 번에 열려 있을 수 있는 기한 안의 답 글 수. 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
+// 한 번에 열려 있을 수 있는 기한 안의 답 글 수(아래 고정 안내는 따로 센다). 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
 // 열린 행이 기한 안의 새 답 글을 밀어내지 않게 둔다. 기한이 지난 열린 행은 보낼 수 없어 세지 않는다(정리되기 전까지 자리를 차지하지 않게).
 // 감독은 입력 하나에 답 글을 몇 개만 내므로 넉넉한 값이다.
 export const MAX_OPEN_REPLIES = 64;
+// 올리브가 답 대신 내는 고정 안내 가운데 계정 막힘과 끊긴 말의 것. 답과 같은 효과로 오지만 위 자리를 쓰면 바로 뒤에 온 일반 답이 거절되므로 자리를 따로 둔다.
+// 장부는 글을 받지 않아 지문으로만 알아본다. 모델이 같은 문장을 답으로 써도 안내로 세고, 풀리는 시각이 든 안내는 지문을 미리 알 수 없어 일반 답으로 센다.
+// 글이 올리브와 같은지는 test/fixtures/olive-fixed-notices의 표본으로 대조한다.
+const FIXED_NOTICES = [
+  '지금은 답할 수 없어요. 모델 로그인에 문제가 있어 관리자 확인이 필요해요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.',
+  '지금은 답할 수 없어요. 모델 계정에 문제가 있어 관리자 확인이 필요해요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.',
+  '지금은 답할 수 없어요. 모델 사용이 제한돼 있어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.',
+  '지금은 답할 수 없어요. 모델을 쓰는 중에 오류가 났어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.',
+  '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. 필요하면 다시 부탁해 주세요.',
+  '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. GitHub에 PR이 생겼는지 먼저 봐 주세요. 필요하면 다시 부탁해 주세요.',
+];
+export const NOTICE_DIGESTS: readonly string[] = FIXED_NOTICES.map(text => createHash('sha256').update(JSON.stringify({ v: 1, text })).digest('hex'));
+// 기한 안의 열린 안내 수. 넘는 안내는 refused로 확정하고, 감독은 확정된 안내를 다시 묻지 않으므로 그 안내는 나가지 않는다. 안내도 일반 답과 한 줄로
+// 하나씩 나가므로, 쌓인 안내가 뒤의 답을 오래 늦추지 않을 만큼만 둔다.
+export const MAX_OPEN_NOTICES = 16;
 
 // 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
 export const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'open_limit', 'out_of_scope'] as const;
@@ -164,9 +180,11 @@ export class FrontReplies {
     if (await inputWithdrawn(tx, input.jobId)) return refuse('input_withdrawn', deadline);
     // 만료 정각부터 지난 것이다(원문 보관소의 가림과 같다).
     if (now >= deadline) return refuse('input_expired', deadline);
-    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open' AND deadline_at > $1", [now])).rows[0]?.n;
+    const notice = NOTICE_DIGESTS.includes(String(body.candidate_digest));
+    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open' AND deadline_at > $1"
+      + ' AND (candidate_digest = ANY($2::text[])) = $3', [now, NOTICE_DIGESTS, notice])).rows[0]?.n;
     if (typeof open !== 'number') throw new Error('output_count_malformed');
-    if (open >= MAX_OPEN_REPLIES) return refuse('open_limit', deadline);
+    if (open >= (notice ? MAX_OPEN_NOTICES : MAX_OPEN_REPLIES)) return refuse('open_limit', deadline);
     return { state: 'open', deadline };
   }
 }

@@ -1,0 +1,57 @@
+[
+  {
+    "name": "WAITING_NOTICES.login",
+    "text": "지금은 답할 수 없어요. 모델 로그인에 문제가 있어 관리자 확인이 필요해요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "b3a182db539051dbef3324ff7174b63488a8313c6b02292a6ea43f50927d87e6"
+  },
+  {
+    "name": "WAITING_NOTICES.account",
+    "text": "지금은 답할 수 없어요. 모델 계정에 문제가 있어 관리자 확인이 필요해요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "bab5220d4ef9c383aaf03b9fb9f3e33bb90ce8d45377bbaabd2da0361ad04eb0"
+  },
+  {
+    "name": "WAITING_NOTICES.limit",
+    "text": "지금은 답할 수 없어요. 모델 사용이 제한돼 있어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "50c973601e238fc27d79e8b2b4deef83777c0160a290a0ff0f625a3c81d08a23"
+  },
+  {
+    "name": "WAITING_NOTICES.error",
+    "text": "지금은 답할 수 없어요. 모델을 쓰는 중에 오류가 났어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "e3232a602b61507a303080370cac3bd69c450af1c683a772b8dee11f4887ce5a"
+  },
+  {
+    "name": "noticeText all_blocked locked",
+    "text": "지금은 답할 수 없어요. 모델 로그인에 문제가 있어 관리자 확인이 필요해요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "b3a182db539051dbef3324ff7174b63488a8313c6b02292a6ea43f50927d87e6"
+  },
+  {
+    "name": "noticeText all_blocked",
+    "text": "지금은 답할 수 없어요. 모델 사용이 제한돼 있어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "50c973601e238fc27d79e8b2b4deef83777c0160a290a0ff0f625a3c81d08a23"
+  },
+  {
+    "name": "noticeText account_waiting",
+    "text": "지금은 답할 수 없어요. 모델 계정에 문제가 있어 관리자 확인이 필요해요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "bab5220d4ef9c383aaf03b9fb9f3e33bb90ce8d45377bbaabd2da0361ad04eb0"
+  },
+  {
+    "name": "interruptedText false",
+    "text": "대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. 필요하면 다시 부탁해 주세요.",
+    "digest": "087aadc3c613265340e1225c25d6e5f4beb1ba644cbc1f53b7938d7e3b370845"
+  },
+  {
+    "name": "interruptedText true",
+    "text": "대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. GitHub에 PR이 생겼는지 먼저 봐 주세요. 필요하면 다시 부탁해 주세요.",
+    "digest": "26cf9e6faa24b4e3d5a73c25f80fab2765c30e37ef9b3fe2dda86cc8185b6e03"
+  },
+  {
+    "name": "noticeText all_blocked opensAt",
+    "text": "지금은 답할 수 없어요. 모델 사용이 제한돼 있어요. 13:00쯤 풀려요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "7e7fe53fac54f9199fb770032315f2e55f3b7844eabd6be12fdd55a9151fca5e"
+  },
+  {
+    "name": "noticeText account_switch_capped opensAt",
+    "text": "지금은 답할 수 없어요. 모델 계정을 바꾼 지 얼마 안 돼 아직 다시 바꾸지 않아요. 13:00부터 다시 바꿀 수 있어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.",
+    "digest": "9773013b7939824fec742e21c03d2638949d42516fdcdd29117a7f30e4738ec4"
+  }
+]

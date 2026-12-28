@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import * as tls from 'node:tls';
@@ -15,7 +15,7 @@ import type { PublisherConfig } from '../src/config.js';
 import { recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertCancel, insertInput, raiseExecutionGeneration, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome } from '../src/front-input-jobs.js';
-import { FrontReplies, MAX_OPEN_REPLIES, MAX_REPLY_PAGES } from '../src/front-replies.js';
+import { FrontReplies, MAX_OPEN_NOTICES, MAX_OPEN_REPLIES, MAX_REPLY_PAGES, NOTICE_DIGESTS } from '../src/front-replies.js';
 import { startPublisher } from '../src/main.js';
 import type { Publisher } from '../src/main.js';
 import { digestOf } from '../src/olive-control-canonical.js';
@@ -433,6 +433,50 @@ test('받기: 열린 답 글 상한은 기한 안의 열린 행만 센다(기한
   assert.equal((await row(d, over.job.job_id))!.refusal, 'open_limit');
 });
 
+// 올리브의 함수를 실행해 얻은 글과 지문. 고치는 차례는 같은 폴더의 SOURCE.md에 있다.
+const NOTICES = new URL('../../test/fixtures/olive-fixed-notices/', import.meta.url);
+const noticeSamples = JSON.parse(readFileSync(new URL('samples.json', NOTICES), 'utf8')) as { name: string; text: string; digest: string }[];
+const timed = noticeSamples.filter(s => s.name.endsWith(' opensAt'));
+const fixed = noticeSamples.filter(s => !timed.includes(s));
+
+test('고정 안내의 지문은 올리브의 표본과 같고, 풀리는 시각이 든 안내는 들어 있지 않다', () => {
+  const listed = [...readFileSync(new URL('SOURCE.md', NOTICES), 'utf8').matchAll(/^([0-9a-f]{64}) {2}(\S+)$/gm)].map(m => [m[2], m[1]]);
+  assert.deepEqual(listed, [['samples.json', createHash('sha256').update(readFileSync(new URL('samples.json', NOTICES))).digest('hex')]]);
+  assert.deepEqual([...NOTICE_DIGESTS].sort(), [...new Set(fixed.map(s => s.digest))].sort());
+  assert.equal(timed.length, 2);
+  for (const { name, digest } of timed) assert.ok(!NOTICE_DIGESTS.includes(digest), name);
+});
+
+// 안내와 일반 답이 서로의 자리를 쓰지 않는다. PGlite와 실제 PostgreSQL에서 같은 시나리오를 돈다.
+async function noticeSlots(d: Database): Promise<void> {
+  const now = NOW + 1_000;
+  const { replies: r } = replies(d, () => now);
+  const { jobId } = await input(d);
+  const notice = (i = 0) => reply(jobId, { candidate_digest: fixed[i % fixed.length]!.digest });
+  const pending = async (x: ReturnType<typeof reply>, name: string) => assert.deepEqual(await r.receive(x.job, x.body), { state: 'pending' }, name);
+  const refused = async (x: ReturnType<typeof reply>, name: string) => {
+    assert.deepEqual(await r.receive(x.job, x.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
+    assert.equal((await row(d, x.job.job_id))!.refusal, 'open_limit', name);
+  };
+  // 기한이 지난 안내는 세지 않는다. 기한 정각도 지난 것이다.
+  for (let i = 0; i < MAX_OPEN_NOTICES; i++) await insertJob(d, { candidate_digest: fixed[0]!.digest, deadline_at: i === 0 ? now : NOW });
+  for (let i = 1; i < MAX_OPEN_REPLIES; i++) await pending(reply(jobId), `일반 답 ${i}`);
+  const first = notice();
+  await pending(first, '일반 답 63개 뒤의 안내');
+  await pending(reply(jobId), '그 안내 뒤의 일반 답');
+  await refused(reply(jobId), '일반 답 64개 뒤의 일반 답');
+  await refused(reply(jobId, { candidate_digest: timed[0]!.digest }), '시각이 든 안내는 일반 답으로 센다');
+  // 모델이 같은 문장을 답으로 써도 지문이 같아 안내로 센다. 받아들인 한계다.
+  for (let i = 1; i < MAX_OPEN_NOTICES; i++) await pending(notice(i), `안내 ${i + 1}`);
+  const over = notice();
+  await refused(over, '상한을 넘은 안내');
+  const before = await count(d, 'front_output_jobs');
+  await pending(first, '열린 안내의 재전달');
+  await refused(over, '거절한 안내의 재전달');
+  assert.equal(await count(d, 'front_output_jobs'), before);
+}
+test('받기: 고정 안내는 일반 답의 상한과 따로 세고, 안내의 상한을 넘으면 거절한다', async () => { await noticeSlots((await db()).db); });
+
 test('job_lookup: job_id·action·request_digest가 모두 같을 때만 적힌 상태, 하나라도 다르거나 행이 없으면 unknown', async () => {
   const { db: d } = await db();
   const { replies: r } = replies(d);
@@ -809,6 +853,15 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
     await assert.rejects(a.query('TRUNCATE front_output_jobs CASCADE'), /front_output_jobs_append_only/);
     await assert.rejects(a.query("UPDATE front_output_jobs SET request_digest = repeat('0',64)"), /front_output_jobs_fixed/);
     await assert.rejects(a.query('UPDATE front_output_jobs SET page_count = 33'), /check/i);
+  });
+});
+
+test('실제 PostgreSQL: 고정 안내는 일반 답의 상한과 따로 센다', realPg, async () => {
+  const { Postgres } = await import('../src/database.js');
+  await withRealPg(async pool => {
+    const d = new Postgres(pool());
+    await migrate(d);
+    await noticeSlots(d);
   });
 });
 
