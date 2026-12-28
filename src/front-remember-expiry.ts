@@ -23,7 +23,6 @@ export const EXPIRY_TICK_MS = 3_600_000;
 // 한 번에 닫거나 지우는 PR의 수.
 export const EXPIRY_BATCH = 10;
 const PAGE = 100;
-const PAGES_MAX = 5;
 const LOOKUPS_MAX = 50;
 const RUN_MS = 120_000;
 const REQUEST_MS = 10_000;
@@ -51,7 +50,7 @@ export interface RememberExpiryPorts {
   readonly shutdown: AbortSignal;
   readonly runMs?: number;
 }
-interface Run { readonly cut: AbortSignal; readonly until: number; readonly refusals: Set<number>; closed: StopClosed; code?: string; readonly count: { open: number; closed: number; deleted: number; kept: number; failed: number } }
+interface Run { readonly cut: AbortSignal; readonly until: number; readonly refusals: Set<number>; closed: StopClosed; code?: string; full?: boolean; readonly count: { open: number; closed: number; deleted: number; kept: number; failed: number } }
 
 export class FrontRememberExpiry {
   constructor(private readonly ports: RememberExpiryPorts) {}
@@ -66,7 +65,7 @@ export class FrontRememberExpiry {
     const run: Run = { cut: AbortSignal.any([shutdown, AbortSignal.timeout(ms)]), until: performance.now() + ms, refusals: new Set(), closed: undefined, count: { open: 0, closed: 0, deleted: 0, kept: 0, failed: 0 } };
     try { await this.#run(state, run); } catch (error) { run.code = codeOf(error, run.refusals); }
     if (run.cut.aborted) run.code = shutdown.aborted ? 'stopping' : 'timeout';
-    log('front_remember_expiry', { result: run.closed ?? (run.code ? 'failed' : 'done'), ...run.count, ...(run.code ? { code: run.code } : {}) });
+    log('front_remember_expiry', { result: run.closed ?? (run.code ? 'failed' : 'done'), ...run.count, ...(run.full ? { list: 'full' } : {}), ...(run.code ? { code: run.code } : {}) });
   }
 
   // 하루의 차례를 잡는다. 일하기 전에 적으므로 실패해도 다음 날 다시 한다. 처음 켠 때는 적기만 하고 하루 뒤에 시작한다.
@@ -110,19 +109,15 @@ export class FrontRememberExpiry {
       return pull;
     };
 
-    const open: Pull[] = [];
-    for (let page = 1; ; page++) {
-      // 끝까지 보지 못한 목록으로는 무엇이 열려 있는지 말할 수 없다.
-      if (page > PAGES_MAX) { run.code = 'list_incomplete'; return; }
-      const rows = z.array(Pull).parse(await get(`?state=open&sort=updated&direction=desc&per_page=${PAGE}&page=${page}`));
-      open.push(...rows);
-      if (rows.length < PAGE) break;
-    }
+    // 요청 하나로만 읽는다. 쪽을 넘기면 그 사이 닫힌 PR의 자리로 뒤의 PR이 밀려 어느 쪽에도 나오지 않는다. 오래된 것부터라 닫을 것이 먼저 온다.
+    const open = z.array(Pull).parse(await get(`?state=open&sort=created&direction=asc&per_page=${PAGE}`));
+    // 한 쪽이 가득 차면 목록에 없는 PR이 더 있을 수 있다.
+    run.full = open.length >= PAGE;
     // 열린 PR이 바탕으로 쓰는 브랜치. 지우면 그 PR이 바탕을 잃으므로 누가 언제 연 것이든 센다. 목록을 읽은 뒤에 생긴 것은 모른다.
     const bases = new Set(open.filter(pull => pull.base.repo.id === bound.id).map(pull => pull.base.ref));
     const pulls = new Map(state.pulls);
-    // 목록은 최근에 바뀐 것부터라 뒤집는다. 한 번에 다 못 하면 오래된 것부터 한다.
-    for (const pull of open.filter(ours).reverse()) { count.open++; pulls.set(pull.number, Date.parse(pull.created_at)); }
+    // 한 번에 다 못 하면 오래된 것부터 한다.
+    for (const pull of open.filter(ours)) { count.open++; pulls.set(pull.number, Date.parse(pull.created_at)); }
     // 하루가 차기 전에 관리자가 닫은 PR은 열린 목록에 한 번도 나오지 않는다. 답과 함께 남긴 표식으로 찾는다.
     const placed = (await db.query<{ pull: number }>("SELECT pull FROM (SELECT DISTINCT (value->>'pull')::int AS pull FROM controls WHERE starts_with(key, $1) AND jsonb_typeof(value->'pull') = 'number' AND value->'pull' > to_jsonb($2::int)) p ORDER BY pull LIMIT $3",
       [PLACED_KEY, state.seen, LOOKUPS_MAX])).rows.map(row => row.pull);
@@ -152,7 +147,8 @@ export class FrontRememberExpiry {
         else if (closed.kind === 'unknown') lost = closed.code;
         else return fail(closed.code);
       }
-      if (bases.has(pull.head.ref)) {
+      // 목록이 가득 찬 날에는 보이지 않는 PR이 이 브랜치를 바탕으로 쓰는지 말할 수 없다. 다 보이는 날에 지운다.
+      if (run.full || bases.has(pull.head.ref)) {
         // 여기서는 PR을 다시 읽지 않아, 답을 잃은 닫기가 됐는지 모른다.
         if (lost) return fail(lost);
         count.kept++;

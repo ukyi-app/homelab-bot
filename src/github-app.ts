@@ -40,6 +40,8 @@ export const APP_ROUTES: readonly string[] = Object.freeze([
   // 지식 글 조회(repository-knowledge.ts). 저장소와 브랜치를 글자 그대로 둔다: 넓히면 다른 저장소의 글이나 병합 전 가지를 읽을 수 있다.
   'GET /repos/ukyi-app/olive-knowledge/git/ref/heads/main',
   `GET /repos/ukyi-app/olive-knowledge/git/blobs/${SHA}`,
+  // "기억해 둬"로 올린 PR 찾기(front-remember-expiry.ts). 오래된 것부터 한 쪽만 읽는다.
+  String.raw`GET /repos/ukyi-app/olive-knowledge/pulls\?state=open&sort=created&direction=asc&per_page=100`,
 ]);
 const ALLOWED = APP_ROUTES.map(rule => new RegExp(`^${rule}$`));
 export function assertAllowed(method: string, path: string): void {
