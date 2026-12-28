@@ -20,7 +20,7 @@ import type { LinkJob, LinkStep } from './front-link-jobs.js';
 import type { Log } from './log.js';
 import type { Job } from './olive-control.js';
 import { stopRecordReply } from './olive-control-stop.js';
-import { authorityRead, commitRelease, lockStopLedger, StopLedgerUnreadable } from './stop-ledger.js';
+import { authorityRead, commitRelease, LEDGER_HOLD_MS, lockStopLedger, StopLedgerUnreadable } from './stop-ledger.js';
 import type { StopLedgerState } from './stop-ledger.js';
 import type { Store } from './store.js';
 
@@ -38,7 +38,7 @@ export const RELEASE_REDELIVER_LIMIT = 3;
 // 다음 주기에 다시 묻는다. 정상 트랜잭션은 잠금 대기(lock_timeout 1초)와 짧은 질의 몇 개라 1초 안팎이다. 같은 잠금을 관리 명령과 다른 연결의
 // 답도 쓰므로, 한 트랜잭션이 감독 시한의 1/5을 넘기면 끊어 그 물음은 보류하고 다음 물음이 시한 안에 답을 받을 여유를 남긴다.
 // 넘으면 서버(transaction_timeout·idle_in_transaction_session_timeout)와 봇(그 DB 연결 버림)이 함께 끊는다.
-export const LINK_LOCK_HOLD_MS = 5_000;
+export const LINK_LOCK_HOLD_MS = LEDGER_HOLD_MS.link;
 // 정지 기록 물음을 받은 때부터 답을 내도 되는 기한(봇 단조 시계). 감독은 물음을 보낸 뒤 25초가 지나면 그 요청 ID를 지우고 늦은 답을 버린다.
 // 전송과 감독 쪽 처리 지연에 5초를 남긴다.
 export const STOP_RECORD_REPLY_MS = 20_000;

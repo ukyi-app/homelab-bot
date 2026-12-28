@@ -9,7 +9,8 @@ import { MIGRATIONS, migrate } from '../src/database.js';
 import type { EventInput } from '../src/contracts.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { Store } from '../src/store.js';
-import { authorityRead, intakeOpen, readStopLedger, stopRecordAnswer } from '../src/stop-ledger.js';
+import { LINK_LOCK_HOLD_MS } from '../src/olive-link-stop.js';
+import { STOP_LOCK_WAIT_MS, authorityRead, intakeOpen, readStopLedger, stopRecordAnswer } from '../src/stop-ledger.js';
 import type { StopLedgerState } from '../src/stop-ledger.js';
 import { fixture, localDatabase } from './helpers.js';
 
@@ -323,6 +324,11 @@ test('관리 olive-stop 겹침: 확정 단계에서 원장이 이미 바뀌었�
     [2, 'stopped'], [2, 'release_prepared'], [3, 'stop_prepared'], [3, 'stopped'], [3, 'release_prepared'], [3, 'released']]);
   const results = (await database.db.query<{ result: string }>("SELECT detail->>'result' AS result FROM audit WHERE kind='admin_command' ORDER BY id")).rows.map(r => r.result);
   assert.deepEqual(results, ['already_stopped', 'stop_pending', 'stopped', 'already_stopped', 'not_stopped']);
+});
+
+test('정지가 원장 잠금을 기다리는 시간은 가장 오래 쥐는 자리보다 길고, 두 번 기다려도 homelab CLI의 kubectl 요청 시한 안이다', () => {
+  assert.ok(LINK_LOCK_HOLD_MS < STOP_LOCK_WAIT_MS);
+  assert.ok(STOP_LOCK_WAIT_MS * 2 < 20_000);
 });
 
 test('걸기·풀기 길은 관리 진입점뿐이다: 원장에 쓰는 SQL은 stop-ledger.ts에만, 단계 쓰기 함수는 admin.ts만 부르고 링크 정지 모듈은 풀기 확정(commitRelease)만 부른다', async () => {

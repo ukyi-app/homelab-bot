@@ -24,8 +24,9 @@ export function remaining(deadline: TransactionDeadline): number {
   if (ms <= 0) throw new DeadlineExceeded();
   return ms;
 }
-// transaction()이 잠금 하나를 기다리는 시한.
+// transaction()이 잠금 하나를 기다리는 시한과 문장 하나의 시한.
 export const LOCK_WAIT_MS = 1_000;
+const STATEMENT_MS = 1_500;
 export interface Database {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
   transaction<T>(fn: (tx: Database) => Promise<T>, deadline?: TransactionDeadline): Promise<T>;
@@ -36,6 +37,16 @@ export interface Database {
 export async function useConnectionTimeouts(tx: Pick<Database, 'query'>): Promise<void> {
   await tx.query('SET LOCAL statement_timeout TO DEFAULT');
   await tx.query('SET LOCAL lock_timeout TO DEFAULT');
+}
+// lock(LOCK TABLE 문장)만 waitMs까지 기다리게 하고, 그 뒤의 문장은 transaction()의 시한으로 돈다. 문장 시한은 잠금을 기다리는 시간도 세므로
+// 함께 늘린다. 서버는 문장을 시작할 때의 값으로 문장 시한을 걸고 도중에 바꿔도 그 문장에는 듣지 않는다. 그래서 늘리기는 잠금보다 앞선 문장이고,
+// 되돌리기는 잠금과 한 문장(DO)이다: 따로 보내면 되돌리는 문장이 잠금을 쥔 채 늘린 시한으로 돈다.
+// DO는 매개변수를 받지 않아 lock이 SQL에 그대로 들어간다. 코드에 적힌 글만 넘긴다. deadline을 준 트랜잭션에는 쓰지 않는다(위와 같은 함정).
+export async function withLockWait(tx: Pick<Database, 'query'>, waitMs: number, lock: string): Promise<void> {
+  const limits = (lockMs: number, statementMs: number) =>
+    `set_config('lock_timeout', '${lockMs}ms', true), set_config('statement_timeout', '${statementMs}ms', true)`;
+  await tx.query(`SELECT ${limits(waitMs, waitMs + STATEMENT_MS)}`);
+  await tx.query(`DO $$ BEGIN ${lock}; PERFORM ${limits(LOCK_WAIT_MS, STATEMENT_MS)}; END $$`);
 }
 // 서버 세션이 닫힌 뒤에 풀의 자리를 비운다. pg-pool의 release(오류)는 닫힘을 기다리지 않고 자리를 비워, 바로 온 대여가 새 연결을 열면
 // 서버의 접속이 잠깐 풀 크기를 넘는다. onError는 부른 쪽이 걸어 둔 error 리스너다. 닫는 중의 오류도 듣는 쪽이 없으면 프로세스가 죽으므로
@@ -81,7 +92,7 @@ export class Postgres implements Database {
       : setTimeout(() => { discarded = true; client.release(new Error('transaction_deadline')); }, discardIn);
     const budget = async () => {
       if (deadline) {
-        await client.query(`SET LOCAL statement_timeout = '${Math.min(1500, remaining(deadline))}ms'`);
+        await client.query(`SET LOCAL statement_timeout = '${Math.min(STATEMENT_MS, remaining(deadline))}ms'`);
         remaining(deadline);
       }
     };
@@ -104,7 +115,7 @@ export class Postgres implements Database {
         // 기다리던 질의를 실패시킨다.
         await client.query(`SET LOCAL idle_in_transaction_session_timeout = '${remaining(deadline)}ms'`);
       }
-      await client.query("SET LOCAL statement_timeout = '1500ms'");
+      await client.query(`SET LOCAL statement_timeout = '${STATEMENT_MS}ms'`);
       await client.query(`SET LOCAL lock_timeout = '${LOCK_WAIT_MS}ms'`);
       const value = await fn(tx);
       await budget();
