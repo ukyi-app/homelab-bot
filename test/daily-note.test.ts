@@ -306,6 +306,34 @@ test('계정 안내: 답이 오지 않는 원본은 다른 원본과 같은 10�
   assert.ok((await notes())[0]!.endsWith('→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.\n\n→ 계정: 계정 상태는 확인하지 못했어요.'));
 });
 
+test('계정 안내: 기한이 10초 이하로 남으면 계정을 조회하지 않고 나머지 글은 나가며, 더 남았으면 조회함', async () => {
+  const UNREAD = '계정 상태는 확인하지 못했어요.';
+  const world = fine();
+  world.accounts = { picked: true, expiring: false, unknown: false };
+  const sources = sourcesOf(world);
+  let calls = 0;
+  // 한도를 다 쓰고 답하는 원본. 기한이 그만큼 남지 않았는데 부르면 글이 기한을 넘긴다.
+  const slow = { ...sources, accounts: { read: (now: number) => { calls++; f.advance(10_000); return sources.accounts!.read(now); } } };
+  const scheduler = new BriefingScheduler(f.store, f.gate, slow, { time: '08:50', timezone: ZONE });
+  await scheduler.ensure();
+  const cases: [left: number, calls: number, line: string | null][] = [
+    [12 * HOUR, 1, PICKED], [11_000, 1, PICKED], [10_000, 0, UNREAD], [9000, 0, UNREAD], [0, 0, UNREAD], [-1, 0, null],
+  ];
+  for (const [index, [left, expected, line]] of cases.entries()) {
+    calls = 0;
+    const sent = (await notes()).length;
+    at(SLOT + index * DAY + 12 * HOUR - left);
+    assert.equal(await scheduler.tick(), line === null ? 'idle' : 'enqueued', `${left}ms`);
+    assert.equal(calls, expected, `${left}ms`);
+    const added = (await notes()).slice(sent);
+    assert.equal(added.length, line === null ? 0 : 1, `${left}ms`);
+    if (line !== null) assert.ok(added[0]!.includes(`→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.\n\n→ 계정: ${line}`), added[0]);
+    while (await f.publisher.deliver());
+    assert.equal(f.rest.messages.length, sent + added.length, `${left}ms`);
+  }
+  assert.deepEqual((await runs()).at(-1), { slot_date: '2027-01-21', state: 'missed', reason: 'too_late' });
+});
+
 test('계정 안내: 글은 공개 검사를 지나고, 장부의 별칭·날짜·수가 들어갈 자리가 없음', () => {
   for (const note of [null, { picked: true, expiring: true, unknown: true }]) {
     const { text } = accountPart(note);
