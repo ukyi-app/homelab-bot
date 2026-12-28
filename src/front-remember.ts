@@ -7,6 +7,7 @@ import { gitTreeSha } from './change-policy.js';
 import { PublicReceipts, publicTraceId, scanPublicPayload } from './change-publication.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Clock, EventInput } from './contracts.js';
+import { LOCK_WAIT_MS } from './database.js';
 import type { Database } from './database.js';
 import { handledSql } from './front-input-jobs.js';
 import { FRONT_TEXT } from './front-intake.js';
@@ -27,8 +28,8 @@ import { localDate } from './zoned-time.js';
 // 넘치면 올린 PR의 번호를 답하지 못한 채 DB가 닫힌다.
 export const REMEMBER_DEADLINE_MS = 12_000;
 export const REMEMBER_ANSWER_MS = 3_000;
-// 쓰기 직전의 허가가 정지 원장의 잠금을 쥐는 가장 긴 시간. 그동안 정지를 거는 명령이 기다린다.
-const PERMIT_MS = 3_000;
+// 쓰기 직전의 허가가 정지 원장의 잠금을 쥐는 가장 긴 시간. 정지를 거는 명령이 그 잠금을 기다리는 시간보다 짧아야 한다: 길면 허가가 느린 동안 정지가 실패한다.
+const PERMIT_MS = LOCK_WAIT_MS - 200;
 const ANSWER_ATTEMPTS = 3;
 const ANSWER_RETRY_MS = 300;
 
@@ -303,7 +304,7 @@ async function put<T>(run: Run, call: () => Promise<WriterOutcome<T>>): Promise<
   if (outcome.kind === 'not_sent' || (outcome.kind === 'rejected' && outcome.status >= 400)) run.left = before;
   return outcome;
 }
-// 그 커밋이 이 문장의 파일 하나만 더한 것인가. undefined는 읽지 못해 모르는 것이다.
+// 그 커밋에서 끝나는 브랜치가 main에 이 문장의 파일 하나만 더한 것인가. undefined는 읽지 못해 모르는 것이다.
 // PR 없이 남은 브랜치가 그러면 이어서 PR만 연다: 앞 PR 요청이 늦게 처리돼도 열린 PR은 하나다.
 // 파일에는 만든 날짜가 들어서, 다시 볼 날이 지나지 않은 날짜마다 견준다.
 async function onlyAdds(writer: GitHubWriterPort, target: ChangeTarget, sha: string, path: string, sentence: string, at: number): Promise<boolean | undefined> {
@@ -315,6 +316,9 @@ async function onlyAdds(writer: GitHubWriterPort, target: ChangeTarget, sha: str
   if (after.leaves.length !== before.leaves.length + 1) return false;
   const known = new Set(before.leaves.map(leaf => `${leaf.mode} ${leaf.blobSha} ${leaf.path}`));
   const added = after.leaves.filter(leaf => !known.has(`${leaf.mode} ${leaf.blobSha} ${leaf.path}`));
-  return added.length === 1 && added[0]!.path === path && added[0]!.mode === MODE
-    && Array.from({ length: RECHECK_DAYS + 1 }, (_, days) => gitBlobSha(rememberedFile(sentence, at - days * DAY_MS).content)).includes(added[0]!.blobSha);
+  if (added.length !== 1 || added[0]!.path !== path || added[0]!.mode !== MODE
+    || !Array.from({ length: RECHECK_DAYS + 1 }, (_, days) => gitBlobSha(rememberedFile(sentence, at - days * DAY_MS).content)).includes(added[0]!.blobSha)) return false;
+  // 부모가 main의 이력에 없으면 그 앞 커밋의 다른 변경도 PR에 실린다.
+  const main = await writer.readDefaultBranch({ target, commit: commit!.parents[0]! });
+  return main.branch === BASE ? main.contains : undefined;
 }

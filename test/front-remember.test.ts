@@ -7,7 +7,7 @@ import pg from 'pg';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
-import { Postgres, migrate } from '../src/database.js';
+import { LOCK_WAIT_MS, Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { FORGET_TEXT, FrontForgetIntake, rememberedText } from '../src/front-forget-intake.js';
@@ -317,23 +317,39 @@ test('권한을 확인하는 사이 정지가 확정되면 그 쓰기는 나가�
   }
 });
 
-test('쓰기 직전의 허가에는 이 말의 남은 시한이 걸리고, 시한이 많이 남아도 정지를 오래 막지 않는다', async () => {
-  for (const [ports, most] of [[{ deadlineMs: 2_500 }, 2_500], [{}, 3_000]] as const) {
-    const h = await setup({ ports });
-    assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
-    assert.equal(h.permits.length, Object.keys(WRITES).length);
-    for (const left of h.permits) assert.ok(left !== undefined && left > 0 && left <= most, String(left));
-  }
+test('쓰기 직전의 허가는 정지 명령이 잠금을 기다리는 시간보다 짧게 끝나고, 이 말의 남은 시한이 더 짧으면 그 안에 끝난다', async () => {
+  const h = await setup();
+  assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
+  assert.equal(h.permits.length, Object.keys(WRITES).length);
+  for (const left of h.permits) assert.ok(left !== undefined && left > 0 && left < LOCK_WAIT_MS, String(left));
+
+  const late = await setup({ ports: { deadlineMs: 2_500 } });
+  let first: number | undefined;
+  // PR을 만들기 바로 앞에서 시한이 500ms 넘게 남지 않게 한다.
+  late.github.before = async route => {
+    first ??= performance.now();
+    if (WRITES.ref.test(route)) while (performance.now() < first + 2_000) await new Promise(resolve => setTimeout(resolve, 10));
+  };
+  await late.say('기억해 둬: ' + SAMPLE);
+  const last = late.permits.at(-1);
+  assert.equal(late.permits.length, Object.keys(WRITES).length);
+  assert.ok(last !== undefined && last > 0 && last <= 500, String(last));
 });
 
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
-test('실제 PostgreSQL: 다른 연결이 적는 중인 정지는 끝나기를 기다려 보고, 원장이 끝내 잠겨 있으면 읽지 못한 것으로 답한다. 둘 다 GitHub 쓰기가 없다', { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+const needsPostgres = { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' };
+async function realDatabase() {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
   const name = `remember_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   await admin.query(`CREATE DATABASE ${name}`);
   const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 6 });
+  // 시한이 지난 연결을 버리는 사이 서버가 보낸 종료 알림은 풀의 오류로 온다. main.ts의 풀처럼 받아 두지 않으면 시험이 가끔 떨어진다.
+  pool.on('error', () => {});
+  return { admin, name, db: new Postgres(pool), close: async () => { await pool.end(); await dropDatabase(admin, name); await admin.end(); } };
+}
+test('실제 PostgreSQL: 다른 연결이 적는 중인 정지는 끝나기를 기다려 보고, 원장이 끝내 잠겨 있으면 읽지 못한 것으로 답한다. 둘 다 GitHub 쓰기가 없다', needsPostgres, async () => {
+  const { admin, name, db, close } = await realDatabase();
   try {
-    const db = new Postgres(pool);
     await migrate(db);
     const waiting = async () => (await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [name])).rows.length > 0;
     // 잠금을 쥔 채 seen이 참이 될 때까지, 길어야 most ms를 둔다.
@@ -359,11 +375,29 @@ test('실제 PostgreSQL: 다른 연결이 적는 중인 정지는 끝나기를 �
       await holder.done;
       assert.deepEqual([ended, await h.answers(input.id), h.github.mutations()], [result, [REMEMBER_TEXT[result]], []]);
     }
-  } finally {
-    await pool.end();
-    await dropDatabase(admin, name);
-    await admin.end();
-  }
+  } finally { await close(); }
+});
+
+test('실제 PostgreSQL: 허가가 원장의 잠금을 쥔 채 DB의 응답이 1.5초 늦어도 다른 연결의 정지 준비는 성공하고, 그 쓰기는 나가지 않는다', needsPostgres, async () => {
+  const { db, close } = await realDatabase();
+  try {
+    await migrate(db);
+    let stopped: Promise<string> | undefined;
+    // 허가의 마지막 조회가 서버에서 끝난 뒤 그 답만 늦춘다. 서버는 다음 명령을 기다리며 잠금을 쥐고 있다.
+    const slow: Database = { query: (sql, params) => db.query(sql, params), transaction: (fn, deadline) => db.transaction(tx => fn({ ...tx, query: async <T>(sql: string, params?: unknown[]) => {
+      const answer = await tx.query<T>(sql, params);
+      if (!stopped && sql.includes('FROM denied_actors')) {
+        stopped = prepareStop(h.f.store, 'fixture_admin').then(step => step.outcome, (error: { code?: string }) => 'failed ' + error.code);
+        await new Promise(resolve => setTimeout(resolve, 1_500));
+      }
+      return answer;
+    } }), deadline) };
+    const h = await setup({ db: slow });
+    const input = h.message('기억해 둬: ' + SAMPLE);
+    const ended = await h.remember.receive(input, { sentence: SAMPLE, quoted: false }, 'fixture-v1');
+    assert.deepEqual([await stopped, h.github.mutations(), ended, await h.answers(input.id)], ['changed', [], 'failed', [REMEMBER_TEXT.failed]]);
+    assert.deepEqual((await db.query('SELECT generation::text, phase FROM front_stop_ledger')).rows, [{ generation: '1', phase: 'stop_prepared' }]);
+  } finally { await close(); }
 });
 
 test('파일 수: 읽는 글이 56개면 쓰지 않고, 55개면 올린다. 읽지 않는 파일은 세지 않는다', async () => {
@@ -463,11 +497,12 @@ test('남은 브랜치에 다른 것이 섞였으면 쓰지 않고 새 브랜치
   assert.deepEqual([h.github.refs.get(stale), added(h.github, 41).map(([path]) => path)], [moved, [PATH]]);
 });
 
-// 브랜치를 main에 files를 더한 커밋으로 옮긴다. 열린 PR의 머리는 GitHub에서처럼 브랜치를 따라간다.
-function rewrite(github: Knowledge, name: string, files: Record<string, string>) {
+// 브랜치를 main에 files를 더한 커밋으로 옮긴다. earlier를 주면 그것을 더한 커밋을 사이에 둔다. 열린 PR의 머리는 GitHub에서처럼 브랜치를 따라간다.
+function rewrite(github: Knowledge, name: string, files: Record<string, string>, earlier?: Record<string, string>) {
   const main = github.refs.get('heads/main')!;
-  const kept = github.leaves(github.commits.get(main)!.tree).map(leaf => [leaf.path, github.blobs.get(leaf.blobSha)!.toString()]);
-  const { sha } = github.commitFiles({ ...Object.fromEntries(kept), ...files }, [main]);
+  const kept = Object.fromEntries(github.leaves(github.commits.get(main)!.tree).map(leaf => [leaf.path, github.blobs.get(leaf.blobSha)!.toString()]));
+  const parent = earlier ? github.commitFiles({ ...kept, ...earlier }, [main]).sha : main;
+  const { sha } = github.commitFiles({ ...kept, ...earlier, ...files }, [parent]);
   github.refs.set('heads/' + name, sha);
   for (const pull of github.open) if (pull.head.ref === name) pull.head.sha = sha;
 }
@@ -501,10 +536,10 @@ test('앞서 열린 PR: 이 문장의 파일 하나만 더한 것일 때만 이�
   const from = h.github.sent.length;
   assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'pending');
   const repo = '/repos/' + NAME;
-  // 앞의 여덟은 새 문장과 같고, 뒤의 넷이 그 PR의 커밋과 부모와 두 트리다.
+  // 앞의 여덟은 새 문장과 같다. 그다음 넷이 그 PR의 커밋과 부모와 두 트리이고, 끝의 둘이 그 부모가 main의 이력인지다.
   assert.deepEqual(h.github.sent.slice(from).map(item => (item.method + ' ' + item.path).replaceAll(/[0-9a-f]{40}/g, 'SHA').replaceAll(name, 'BRANCH')), ['GET ' + repo + '/installation', 'POST /app/installations/900/access_tokens', 'GET ' + repo,
     'POST /app/installations/900/access_tokens', 'GET ' + repo + '/git/ref/heads/main', 'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/trees/SHA?recursive=1', 'GET ' + repo + '/pulls?state=all&head=ukyi-app:BRANCH&per_page=100',
-    'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/trees/SHA?recursive=1', 'GET ' + repo + '/git/trees/SHA?recursive=1']);
+    'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/trees/SHA?recursive=1', 'GET ' + repo + '/git/trees/SHA?recursive=1', 'GET ' + repo, 'GET ' + repo + '/compare/SHA...main?per_page=1']);
 
   const writes = h.github.mutations().length;
   const marks = await h.marks();
@@ -512,17 +547,37 @@ test('앞서 열린 PR: 이 문장의 파일 하나만 더한 것일 때만 이�
   const { tree } = h.github.commits.get(head)!;
   h.github.before = route => route.endsWith('/git/commits/' + head) ? json({}, 502) : undefined;
   const failed = await h.say('기억해 둬: ' + SAMPLE);
+  h.github.before = route => route.includes('/compare/') ? json({}, 502) : undefined;
+  const uncompared = await h.say('기억해 둬: ' + SAMPLE);
   h.github.before = () => {};
   h.github.truncated.add(tree).add(tree + ':flat');
   const cut = await h.say('기억해 둬: ' + SAMPLE);
   h.github.truncated.clear();
-  for (const said of [failed, cut]) assert.deepEqual([said.result, said.answers], ['unknown', [REMEMBER_TEXT.unknown]]);
+  for (const said of [failed, uncompared, cut]) assert.deepEqual([said.result, said.answers], ['unknown', [REMEMBER_TEXT.unknown]]);
   assert.deepEqual([h.github.mutations().length, await h.marks()], [writes, marks]);
 
   rewrite(h.github, name, { [PATH]: '관리자가 고친 글\n' });
   assert.deepEqual((await h.say('기억해 둬: ' + SAMPLE)).answers, [rememberText({ kind: 'opened', pull: 42 })]);
   // 새 PR은 하나만 는다.
   assert.deepEqual([(await h.say('기억해 둬: ' + SAMPLE)).answers, h.github.open.length], [[rememberText({ kind: 'pending', pull: 42 })], 2]);
+});
+
+test('앞선 커밋에 다른 변경이 있으면 머리 커밋이 이 문장의 파일만 더했어도 그 PR을 이미 있다고 하지 않고, 남은 브랜치도 이어 쓰지 않는다. main만 앞서 나간 것은 그대로 알아본다', async () => {
+  for (const left of [false, true]) for (const mixed of [true, false]) {
+    const h = await setup();
+    if (left) h.github.fail(WRITES.pull, 'reset_before_apply');
+    await h.say('기억해 둬: ' + SAMPLE);
+    const name = branchOf(h.github);
+    if (mixed) rewrite(h.github, name, { [PATH]: rememberedFile(SAMPLE, h.f.now()).content.toString() }, { 'lessons/other.md': '다른 글\n' });
+    else h.github.moveBase('main');
+    const said = await h.say('기억해 둬: ' + SAMPLE);
+    const label = (left ? '남은 브랜치' : '열린 PR') + (mixed ? ', 섞임' : ', main만 나아감');
+    const pull = h.github.pulls.at(-1)!;
+    assert.deepEqual([said.answers, pull.head.ref === name], [[rememberText({ kind: mixed || left ? 'opened' : 'pending', pull: pull.number })], !mixed], label);
+    // 새로 연 PR에는 main 위의 커밋 하나, 이 문장의 파일 하나만 있다.
+    if (mixed) assert.deepEqual([h.github.commits.get(pull.head.sha)!.parents, added(h.github, pull.number).map(([path]) => path)], [[h.github.refs.get('heads/main')], [PATH]], label);
+    await opened.pop()!.close();
+  }
 });
 
 test('닫은 PR의 문장은 새 PR로 올리고, 병합한 문장은 이미 있다고 답하며, 병합한 뒤 지운 문장은 다시 올린다', async () => {
