@@ -215,7 +215,7 @@ export class BriefingScheduler {
         });
       }
       // 원본을 함께 읽어 작성 시간이 원본 수에 비례해 lease를 넘지 않게 한다.
-      const [remembered, pulls, night, checked, accounts, failures] = await Promise.all([this.remembered(), this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
+      const [remembered, pulls, night, checked, accounts, failures] = await Promise.all([this.remembered(claim.slot), this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
       return await this.db.transaction(async tx => {
         // 예약 끄기(ensure)와 줄 세운다. 끄기가 먼저 끝났으면 이 회차의 lease가 이미 지워졌거나 여기서 막는다.
         // 큐 확정이 먼저 끝났으면 끄기가 이 잠금을 기다렸다가 방금 넣은 사본을 막는다.
@@ -299,9 +299,13 @@ export class BriefingScheduler {
       return [BRIEFING_TEXT[kind](`${dates.slice(0, 7).join(', ')}${more}`)];
     });
   }
-  private async remembered(): Promise<RememberedReading | null | undefined> {
+  // 읽기 한 번의 한도보다 기한이 더 남았을 때만 읽는다. 기다리다 기한을 넘기면 그 줄이 아니라 그날 글 전체가 빠진다.
+  private async inTime<T>(slot: number, read: () => Promise<T>): Promise<T | null> {
+    return this.remaining(slot) > BRIEFING.sourceTimeoutMs ? await attempt(read) ?? null : null;
+  }
+  private async remembered(slot: number): Promise<RememberedReading | null | undefined> {
     const { remembered } = this.sources;
-    return remembered && (await attempt(() => remembered.read()) ?? null);
+    return remembered && this.inTime(slot, () => remembered.read());
   }
   private pulls(): Promise<PullReading[]> {
     return Promise.all(this.sources.pulls.map(async source => ({ repository: source.repository, pulls: await attempt(() => source.read()) ?? null })));
@@ -310,10 +314,9 @@ export class BriefingScheduler {
     const { alerts } = this.sources;
     return alerts ? await attempt(() => alerts.read(slot - BRIEFING.nightMs, this.store.now())) ?? null : null;
   }
-  // 읽기 한 번의 한도보다 기한이 더 남았을 때만 읽는다. 기다리다 기한을 넘기면 계정 줄이 아니라 그날 글 전체가 빠진다.
   private async accounts(slot: number): Promise<AccountNote | null> {
     const { accounts } = this.sources;
-    return accounts && this.remaining(slot) > BRIEFING.sourceTimeoutMs ? await attempt(() => accounts.read(this.store.now())) ?? null : null;
+    return accounts ? this.inTime(slot, () => accounts.read(this.store.now())) : null;
   }
   // 정상은 현재 관측이 있을 때만 말한다. 읽지 못했거나 오래된 관측은 마지막으로 읽은 때와 함께 확인하지 못했다고 말한다.
   private async checked(): Promise<Checked[]> {

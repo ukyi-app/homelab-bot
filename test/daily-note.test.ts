@@ -419,6 +419,29 @@ test('계정 안내: 기한이 10초 이하로 남으면 계정을 조회하지 
   assert.deepEqual((await runs()).at(-1), { slot_date: '2027-01-21', state: 'missed', reason: 'too_late' });
 });
 
+test('배운 것: 기한이 10초 이하로 남으면 조회하지 않고 다른 줄이 든 글은 나가며, 더 남았으면 조회함', async () => {
+  const world = fine();
+  world.pulls.homelab = [{ number: 7, title: '고침', openedAt: SLOT - DAY }];
+  world.remembered = [waiting(12, SLOT - 9 * DAY)];
+  const sources = sourcesOf(world);
+  let calls = 0;
+  // 한도를 다 쓰고 답하는 원본. 기한이 그만큼 남지 않았는데 부르면 글이 기한을 넘긴다.
+  const slow = { ...sources, remembered: { read: () => { calls++; f.advance(10_000); return sources.remembered!.read(); } } };
+  const scheduler = new BriefingScheduler(f.store, f.gate, slow, { time: '08:50', timezone: ZONE });
+  await scheduler.ensure();
+  const READ = '→ 배운 것: 병합을 기다리는 PR 1개(#12).', UNREAD = '→ 배운 것: 병합을 기다리는 PR은 확인하지 못했어요.';
+  for (const [index, [left, expected, line]] of ([[11_000, 1, READ], [10_000, 0, UNREAD], [5000, 0, UNREAD]] as const).entries()) {
+    calls = 0;
+    const sent = (await notes()).length;
+    at(SLOT + index * DAY + 12 * HOUR - left);
+    assert.equal(await scheduler.tick(), 'enqueued', `${left}ms`);
+    const added = (await notes()).slice(sent);
+    assert.deepEqual([calls, added.length], [expected, 1], `${left}ms`);
+    assert.ok(added[0]!.includes(line) && added[0]!.includes('homelab #7(고침)'), added[0]);
+    while (await f.publisher.deliver());
+  }
+});
+
 test('계정 안내: 글은 공개 검사를 지나고, 장부의 별칭·날짜·수가 들어갈 자리가 없음', () => {
   for (const note of [null, { picked: true, expiring: true, unknown: true }]) {
     const { text } = accountPart(note);
