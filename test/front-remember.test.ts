@@ -1,11 +1,13 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { PGlite } from '@electric-sql/pglite';
+import pg from 'pg';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import { Denied } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
+import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { FORGET_TEXT, FrontForgetIntake, rememberedText } from '../src/front-forget-intake.js';
@@ -18,6 +20,7 @@ import { WRITER_ROUTES, createGitHubWriter, writerRouteAllowed } from '../src/gi
 import { KNOWLEDGE_REPOSITORY } from '../src/repository-knowledge.js';
 import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { FAKE_APP_KEY, FakeGitHub, REPO } from './change-github-fake.js';
+import { dropDatabase } from './drop-database.js';
 import { fixture, localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
 import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
@@ -67,9 +70,9 @@ class Knowledge extends FakeGitHub {
   }
 }
 
-async function setup(options: { github?: Knowledge; on?: boolean; ports?: Partial<RememberPorts>; query?: Database['query'] } = {}) {
-  const local = await localDatabase();
-  opened.push(local.pg as PGlite);
+async function setup(options: { github?: Knowledge; on?: boolean; ports?: Partial<RememberPorts>; query?: Database['query']; db?: Database } = {}) {
+  const local = options.db ? { db: options.db } : await localDatabase();
+  if ('pg' in local) opened.push(local.pg as PGlite);
   const f = await fixture(local.db);
   const github = options.github ?? new Knowledge();
   github.clock = f.now();
@@ -80,8 +83,16 @@ async function setup(options: { github?: Knowledge; on?: boolean; ports?: Partia
   const stopping = new AbortController();
   // 정지 원장만 못 읽는 DB를 만들 수 있게 말 입구와 기억이 같은 것을 쓴다.
   const broken = { stop: false };
-  const db: Database = { transaction: local.db.transaction, query: ((sql: string, params?: unknown[]) => broken.stop && sql.includes('front_stop_ledger')
-    ? Promise.reject(new Error('fixture_unreadable')) : local.db.query(sql, params)) as Database['query'] };
+  // 정지 원장에 공유 잠금을 잡은 트랜잭션마다, 그것을 열 때 남아 있던 시한.
+  const permits: (number | undefined)[] = [];
+  const guarded = (query: Database['query'], left?: number) => ((sql: string, params?: unknown[]) => {
+    if (sql === 'LOCK TABLE front_stop_ledger IN SHARE MODE') permits.push(left);
+    return broken.stop && sql.includes('front_stop_ledger') ? Promise.reject(new Error('fixture_unreadable')) : query(sql, params);
+  }) as Database['query'];
+  const db: Database = { query: guarded((sql, params) => local.db.query(sql, params)), transaction: (fn, deadline) => {
+    const left = deadline && deadline.expiresAt - deadline.now();
+    return local.db.transaction(tx => fn({ ...tx, query: guarded(tx.query, left) }), deadline);
+  } };
   Object.assign(f.store, { db });
   const remember = new FrontRemember({ db, store: f.store, gate: f.gate, source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, now: f.now, log, send: github.fetch, shutdown: stopping.signal, ...options.ports });
   const forgets = new FrontForgetIntake({ db, store: f.store, now: f.now, log, kick: () => {}, pause: async () => {} });
@@ -98,7 +109,8 @@ async function setup(options: { github?: Knowledge; on?: boolean; ports?: Partia
   const stop = async () => { await prepareStop(f.store, 'fixture_admin'); await commitStop(f.store, 1, 'fixture_admin'); };
   const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true);
   const deliver = async () => { while (await publisher.deliver()) { /* 발송함을 비운다 */ } return f.rest.messages.map(item => item.body.content.split('\n')[0]); };
-  return { db: local.db, f, github, logs, submitted, remember, front, message, say, answers, stop, stopping, broken, deliver };
+  const marks = async () => (await local.db.query<{ key: string; value: unknown }>("SELECT key, value FROM controls WHERE key LIKE 'front-remember:%' ORDER BY key")).rows.map(row => [row.key.slice('front-remember:'.length), row.value]);
+  return { db: local.db, f, github, logs, submitted, remember, front, message, say, answers, stop, stopping, broken, deliver, permits, marks };
 }
 const link = (pull: number) => 'https://github.com/' + NAME + '/pull/' + pull;
 const added = (github: Knowledge, pull: number) => {
@@ -283,6 +295,77 @@ test('쓰기마다 정지와 권한을 다시 본다: 어느 쓰기 직전에 �
   }
 });
 
+// 그 쓰기의 권한 확인이 끝났지만 아직 돌아오지 않은 때에 한 번 끼어든다.
+function duringAuthorize(h: Awaited<ReturnType<typeof setup>>, before: RegExp, run: () => Promise<unknown>) {
+  let armed = false;
+  h.github.before = route => { if (before.test(route)) armed = true; };
+  const authorize = h.f.gate.authorize.bind(h.f.gate);
+  h.f.gate.authorize = async (...args) => {
+    const policy = await authorize(...args);
+    if (armed) { armed = false; h.github.before = () => {}; await run(); }
+    return policy;
+  };
+}
+const BEFORE_BLOB = /GET .*\/git\/ref\/heads\/bot/;
+
+test('권한을 확인하는 사이 정지가 확정되면 그 쓰기는 나가지 않는다: 첫 쓰기면 GitHub 쓰기 없이 정지 글로 답하고, PR 만들기면 PR이 없다', async () => {
+  for (const [before, writes, result] of [[BEFORE_BLOB, [], 'stopped'], [WRITES.ref, ['blobs', 'trees', 'commits', 'refs'], 'unknown']] as const) {
+    const h = await setup();
+    duringAuthorize(h, before, h.stop);
+    const said = await h.say('기억해 둬: ' + SAMPLE);
+    assert.deepEqual([h.github.mutations().map(item => item.path.split('/').at(-1)), h.github.pulls, said.result, said.answers, await h.marks()], [writes, [], result, [REMEMBER_TEXT[result]], []]);
+  }
+});
+
+test('쓰기 직전의 허가에는 이 말의 남은 시한이 걸리고, 시한이 많이 남아도 정지를 오래 막지 않는다', async () => {
+  for (const [ports, most] of [[{ deadlineMs: 2_500 }, 2_500], [{}, 3_000]] as const) {
+    const h = await setup({ ports });
+    assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
+    assert.equal(h.permits.length, Object.keys(WRITES).length);
+    for (const left of h.permits) assert.ok(left !== undefined && left > 0 && left <= most, String(left));
+  }
+});
+
+const socket = process.env.HOMELAB_TEST_PG_SOCKET;
+test('실제 PostgreSQL: 다른 연결이 적는 중인 정지는 끝나기를 기다려 보고, 원장이 끝내 잠겨 있으면 읽지 못한 것으로 답한다. 둘 다 GitHub 쓰기가 없다', { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+  const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `remember_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 6 });
+  try {
+    const db = new Postgres(pool);
+    await migrate(db);
+    const waiting = async () => (await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [name])).rows.length > 0;
+    // 잠금을 쥔 채 seen이 참이 될 때까지, 길어야 most ms를 둔다.
+    const hold = async (h: Awaited<ReturnType<typeof setup>>, stops: boolean, most: number, seen: () => Promise<boolean>) => {
+      let locked!: () => void;
+      const ready = new Promise<void>(resolve => { locked = resolve; });
+      const done = db.transaction(async tx => {
+        await tx.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
+        if (stops) await tx.query("INSERT INTO front_stop_ledger(generation, phase, actor, recorded_at) VALUES (1, 'stop_prepared', 'fixture_admin', $1)", [h.f.now()]);
+        locked();
+        for (const from = performance.now(); performance.now() - from < most && !await seen();) await new Promise(resolve => setTimeout(resolve, 5));
+      });
+      await ready;
+      return { done };
+    };
+    for (const [stops, most, seen, result] of [[false, 1_500, async () => false, 'unreadable'], [true, 500, waiting, 'stopped']] as const) {
+      const h = await setup({ db });
+      let holder: { done: Promise<unknown> } | undefined;
+      duringAuthorize(h, BEFORE_BLOB, async () => { holder = await hold(h, stops, most, seen); });
+      const input = h.message('기억해 둬: ' + SAMPLE, { id: stops ? '2001' : '2002' });
+      const ended = await h.remember.receive(input, { sentence: SAMPLE, quoted: false }, 'fixture-v1');
+      assert.ok(holder);
+      await holder.done;
+      assert.deepEqual([ended, await h.answers(input.id), h.github.mutations()], [result, [REMEMBER_TEXT[result]], []]);
+    }
+  } finally {
+    await pool.end();
+    await dropDatabase(admin, name);
+    await admin.end();
+  }
+});
+
 test('파일 수: 읽는 글이 56개면 쓰지 않고, 55개면 올린다. 읽지 않는 파일은 세지 않는다', async () => {
   const files = (count: number) => ({ 'INDEX.md': '색인', 'README.md': '안내', 'templates/a.md': '틀', ...Object.fromEntries(Array.from({ length: count - 1 }, (_, n) => ['runbooks/' + n + '.md', String(n)])) });
   assert.equal(REMEMBER_FILES_MAX, 56);
@@ -378,6 +461,68 @@ test('남은 브랜치에 다른 것이 섞였으면 쓰지 않고 새 브랜치
   assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
   assert.notEqual('heads/' + h.github.pulls[0]!.head.ref, stale);
   assert.deepEqual([h.github.refs.get(stale), added(h.github, 41).map(([path]) => path)], [moved, [PATH]]);
+});
+
+// 브랜치를 main에 files를 더한 커밋으로 옮긴다. 열린 PR의 머리는 GitHub에서처럼 브랜치를 따라간다.
+function rewrite(github: Knowledge, name: string, files: Record<string, string>) {
+  const main = github.refs.get('heads/main')!;
+  const kept = github.leaves(github.commits.get(main)!.tree).map(leaf => [leaf.path, github.blobs.get(leaf.blobSha)!.toString()]);
+  const { sha } = github.commitFiles({ ...Object.fromEntries(kept), ...files }, [main]);
+  github.refs.set('heads/' + name, sha);
+  for (const pull of github.open) if (pull.head.ref === name) pull.head.sha = sha;
+}
+const branchOf = (github: Knowledge) => [...github.refs.keys()].find(name => name.startsWith('heads/bot/'))!.slice('heads/'.length);
+
+test('연 PR의 머리가 확인한 커밋이 아니거나 바탕이 main이 아니면 올렸다고 하지 않고 표식도 없다. 다시 보내면 그 문장의 PR을 새로 연다', async () => {
+  for (const how of ['answered', 'lost', 'resumed', 'resumed_lost', 'base']) {
+    const h = await setup();
+    if (how.startsWith('resumed')) { h.github.fail(WRITES.pull, 'reset_before_apply'); await h.say('기억해 둬: ' + SAMPLE); }
+    if (how.endsWith('lost')) h.github.fail(WRITES.pull, 'lose_response');
+    let once = true;
+    h.github.before = route => {
+      if (!WRITES.pull.test(route) || !once) return;
+      once = false;
+      const name = branchOf(h.github);
+      if (how !== 'base') return rewrite(h.github, name, { 'lessons/other.md': '다른 글\n' });
+      return json(h.github.addPull({ head: { ref: name, sha: h.github.refs.get('heads/' + name)!, repo: { id: REPO.id } }, base: { ref: 'other', repo: { id: REPO.id } } }), 201);
+    };
+    const said = await h.say('기억해 둬: ' + SAMPLE);
+    assert.deepEqual([said.result, said.answers, h.github.pulls.length, await h.marks()], ['unknown', [REMEMBER_TEXT.unknown], 1, []], how);
+    const again = await h.say('기억해 둬: ' + SAMPLE);
+    assert.deepEqual([again.answers, added(h.github, 42).map(([path]) => path), await h.marks()], [[rememberText({ kind: 'opened', pull: 42 })], [PATH], [[again.id, { pull: 42 }]]], how);
+    await opened.pop()!.close();
+  }
+});
+
+test('앞서 열린 PR: 이 문장의 파일 하나만 더한 것일 때만 이미 있다고 답한다. 고쳐졌으면 새 PR을 열고, 읽지 못하면 모른다고 답하며 쓰지 않는다', async () => {
+  const h = await setup();
+  await h.say('기억해 둬: ' + SAMPLE);
+  const name = h.github.pulls[0]!.head.ref;
+  const from = h.github.sent.length;
+  assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'pending');
+  const repo = '/repos/' + NAME;
+  // 앞의 여덟은 새 문장과 같고, 뒤의 넷이 그 PR의 커밋과 부모와 두 트리다.
+  assert.deepEqual(h.github.sent.slice(from).map(item => (item.method + ' ' + item.path).replaceAll(/[0-9a-f]{40}/g, 'SHA').replaceAll(name, 'BRANCH')), ['GET ' + repo + '/installation', 'POST /app/installations/900/access_tokens', 'GET ' + repo,
+    'POST /app/installations/900/access_tokens', 'GET ' + repo + '/git/ref/heads/main', 'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/trees/SHA?recursive=1', 'GET ' + repo + '/pulls?state=all&head=ukyi-app:BRANCH&per_page=100',
+    'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/commits/SHA', 'GET ' + repo + '/git/trees/SHA?recursive=1', 'GET ' + repo + '/git/trees/SHA?recursive=1']);
+
+  const writes = h.github.mutations().length;
+  const marks = await h.marks();
+  const head = h.github.pulls[0]!.head.sha;
+  const { tree } = h.github.commits.get(head)!;
+  h.github.before = route => route.endsWith('/git/commits/' + head) ? json({}, 502) : undefined;
+  const failed = await h.say('기억해 둬: ' + SAMPLE);
+  h.github.before = () => {};
+  h.github.truncated.add(tree).add(tree + ':flat');
+  const cut = await h.say('기억해 둬: ' + SAMPLE);
+  h.github.truncated.clear();
+  for (const said of [failed, cut]) assert.deepEqual([said.result, said.answers], ['unknown', [REMEMBER_TEXT.unknown]]);
+  assert.deepEqual([h.github.mutations().length, await h.marks()], [writes, marks]);
+
+  rewrite(h.github, name, { [PATH]: '관리자가 고친 글\n' });
+  assert.deepEqual((await h.say('기억해 둬: ' + SAMPLE)).answers, [rememberText({ kind: 'opened', pull: 42 })]);
+  // 새 PR은 하나만 는다.
+  assert.deepEqual([(await h.say('기억해 둬: ' + SAMPLE)).answers, h.github.open.length], [[rememberText({ kind: 'pending', pull: 42 })], 2]);
 });
 
 test('닫은 PR의 문장은 새 PR로 올리고, 병합한 문장은 이미 있다고 답하며, 병합한 뒤 지운 문장은 다시 올린다', async () => {

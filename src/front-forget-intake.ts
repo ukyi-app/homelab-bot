@@ -98,11 +98,12 @@ export class FrontForgetIntake {
     const { db, now } = this.ports;
     // 다시 온 글이다. 앞에서 보통 부탁으로 접수한 글도 다시 가르지 않는다.
     if ((await db.query(`SELECT 1 WHERE ${handledSql('$1')}`, [input.id])).rows.length) { this.#wake(); return 'repeated'; }
-    // 그 말은 입력 행이 없어 아래에서는 받은 적 없는 말이 된다. 기억 스위치를 끈 뒤에도 표식은 남으므로 스위치를 보지 않는다.
-    const remembered = input.replyToMessage === undefined ? undefined : await rememberedPull(db, input.replyToMessage);
-    if (remembered) { await this.#say(input, revision, rememberedText(remembered.pull)); return 'remembered'; }
     const target = input.replyTo !== undefined ? { kind: 'ours' as const } : input.replyToMessage === undefined ? { kind: 'unpicked' as const }
       : await forgetTarget(db, { channelId: input.scope.channel, actorId: input.actor, messageId: input.replyToMessage });
+    // "기억해 둬"로 올린 말은 입력 행이 없어 받은 적 없는 말이 된다. 표식은 그때만 읽는다: 이 조회가 느려도 보통 말의 잊기는 늦지 않는다.
+    // 기억 스위치를 끈 뒤에도 표식은 남으므로 스위치를 보지 않는다.
+    const remembered = target.kind === 'none' && input.replyToMessage !== undefined ? await rememberedPull(db, input.replyToMessage) : undefined;
+    if (remembered) { await this.#say(input, revision, rememberedText(remembered.pull)); return 'remembered'; }
     if (target.kind !== 'input') { await this.#say(input, revision, FORGET_TEXT[target.kind]); return target.kind; }
     let kind: ForgetWritten['kind'] = 'already';
     const { recorded } = await recordForget(db, { inputJobId: target.input.jobId, requestMessageId: input.id }, now(), async (tx, written) => {

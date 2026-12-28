@@ -2,7 +2,7 @@
 // 스위치(FRONT_REMEMBER)가 켜졌을 때만 조립한다(main.ts). 모델도 감독도 거치지 않고, 병합은 사람만 한다.
 // 문장은 그 PR의 변경 내용에만 둔다. 답, 기록, DB, PR의 제목과 본문, 커밋 글, 브랜치 이름에는 고정 글과 해시만 싣는다.
 import { gitBlobSha, newChangeBranchName, sha256Hex } from './change-contracts.js';
-import type { ChangeTarget, PublicMetadata, WriterOutcome } from './change-contracts.js';
+import type { ChangeTarget, PublicMetadata, WriterOutcome, WriterPullSnapshot } from './change-contracts.js';
 import { gitTreeSha } from './change-policy.js';
 import { PublicReceipts, publicTraceId, scanPublicPayload } from './change-publication.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
@@ -27,6 +27,8 @@ import { localDate } from './zoned-time.js';
 // 넘치면 올린 PR의 번호를 답하지 못한 채 DB가 닫힌다.
 export const REMEMBER_DEADLINE_MS = 12_000;
 export const REMEMBER_ANSWER_MS = 3_000;
+// 쓰기 직전의 허가가 정지 원장의 잠금을 쥐는 가장 긴 시간. 그동안 정지를 거는 명령이 기다린다.
+const PERMIT_MS = 3_000;
 const ANSWER_ATTEMPTS = 3;
 const ANSWER_RETRY_MS = 300;
 
@@ -105,7 +107,8 @@ export interface RememberPorts {
   readonly deadlineMs?: number;
 }
 // left: 쓰기가 하나라도 GitHub에 닿았을 수 있다. closed: 쓰기 직전에 본 정지.
-interface Run { readonly cut: AbortSignal; left: boolean; closed?: 'stopped' | 'unreadable' }
+// until: cut이 울리는 때(performance.now()의 값).
+interface Run { readonly cut: AbortSignal; readonly until: number; left: boolean; closed?: 'stopped' | 'unreadable' }
 
 export class FrontRemember {
   // 하나씩 차례로 한다. 같은 문장 둘을 함께 하면 서로의 PR을 보지 못한다.
@@ -115,15 +118,17 @@ export class FrontRemember {
   // 권한과 대화 범위, 부름은 말 입구(front-intake.ts)가 먼저 본다. 부른 쪽은 기다리지 않아도 된다: 거절되지 않고, 종료는 idle로 기다린다.
   receive(input: EventInput, asked: RememberAsk, revision: string): Promise<RememberHeard> {
     const cut = new AbortController();
-    const timer = setTimeout(() => cut.abort(), this.ports.deadlineMs ?? REMEMBER_DEADLINE_MS);
-    const done = this.#tail.then(() => this.#one(input, asked, revision, cut.signal)).finally(() => clearTimeout(timer));
+    const ms = this.ports.deadlineMs ?? REMEMBER_DEADLINE_MS;
+    const timer = setTimeout(() => cut.abort(), ms);
+    const run: Run = { cut: cut.signal, until: performance.now() + ms, left: false };
+    const done = this.#tail.then(() => this.#one(input, asked, revision, run)).finally(() => clearTimeout(timer));
     this.#tail = done;
     return done;
   }
   async idle(): Promise<void> { await this.#tail; }
 
-  async #one(input: EventInput, asked: RememberAsk, revision: string, cut: AbortSignal): Promise<RememberHeard> {
-    const run: Run = { cut, left: false };
+  async #one(input: EventInput, asked: RememberAsk, revision: string, run: Run): Promise<RememberHeard> {
+    const { cut } = run;
     const refusals = new Set<number>();
     const late = new Promise<Ended>(resolve => {
       const end = () => resolve({ kind: 'failed', code: 'timeout' });
@@ -176,18 +181,30 @@ export class FrontRemember {
     if (tree.leaves.some(leaf => leaf.path === path)) return { kind: 'merged', path };
     if (tree.leaves.filter(isKnowledgeFile).length >= REMEMBER_FILES_MAX) return { kind: 'full' };
 
-    const open = async (branch: string) => (await writer.findPulls({ target, headBranch: branch })).find(pull => pull.state === 'open')?.number;
+    const opened = (pulls: readonly WriterPullSnapshot[]) => pulls.find(pull => pull.state === 'open' && pull.baseBranch === BASE);
+    const open = async (branch: string) => opened(await writer.findPulls({ target, headBranch: branch }));
+    // 먼저 열려 있던 PR이 이 문장의 것인가. 관리자가 GitHub에서 고쳤을 수 있다. 읽지 못하고 끝나면 이미 올라간 문장일 수 있어 답은 모름이다.
+    const holds = async (pull: WriterPullSnapshot): Promise<boolean> => {
+      const before = run.left;
+      run.left = true;
+      const same = await onlyAdds(writer, target, pull.headSha, path, sentence, at);
+      if (same === undefined) throw new WriterReadError('pull_unverified');
+      run.left = before;
+      return same;
+    };
     let branch: string | undefined;
-    let resumed = false;
+    // 그 브랜치의 끝으로 확인한 커밋. PR의 머리가 이 값일 때만 이 문장의 PR이다.
+    let sha: string | undefined;
     for (let round = 0; round < BRANCH_ROUNDS && !branch; round++) {
       const name = newChangeBranchName(undefined, () => publicTraceId('change', `remember:${hash}:${round}`).slice(1));
       const pulls = await writer.findPulls({ target, headBranch: name });
-      const found = pulls.find(pull => pull.state === 'open');
-      if (found) return { kind: 'pending', pull: found.number };
+      const found = opened(pulls);
+      if (found && await holds(found)) return { kind: 'pending', pull: found.number };
+      // 고쳐진 PR이면 모른다고 하지 않고 새로 연다: 모름은 다시 보내라는 답이라, 그 PR이 열려 있는 동안 몇 번을 보내도 끝나지 않는다.
       if (pulls.length) continue;
       const left = await writer.readBranchHead({ target, branch: name });
       if (left && !await onlyAdds(writer, target, left.sha, path, sentence, at)) continue;
-      resumed = left !== null;
+      sha = left?.sha;
       branch = name;
     }
     if (!branch) return { kind: 'failed', code: 'branch_rounds_exhausted' };
@@ -199,7 +216,7 @@ export class FrontRemember {
     if (!scanned.ok) return { kind: 'withheld' };
     receipts.record(target.key, scanned.receipt);
 
-    if (!resumed) {
+    if (sha === undefined) {
       const blobSha = gitBlobSha(content);
       const blob = await put(run, () => writer.createBlobs({ target, files: [{ path, content, blobSha }] }));
       if (blob.kind !== 'confirmed') return failed('blob', blob);
@@ -216,29 +233,41 @@ export class FrontRemember {
       // 답을 잃었거나 이름이 이미 있다고 하면 브랜치를 읽어 본다. 다른 커밋이면 다른 봇이 같은 문장을 올리는 중일 수 있다.
       if (!(ref.kind === 'confirmed' && ref.value.sha === commitSha) && (ref.kind === 'not_sent' || (await writer.readBranchHead({ target, branch }))?.sha !== commitSha)) {
         const other = await open(branch);
-        return other === undefined ? failed('ref', ref) : { kind: 'pending', pull: other };
+        return other && await holds(other) ? { kind: 'pending', pull: other.number } : failed('ref', ref);
       }
+      sha = commitSha;
     }
     const name = branch;
     const pull = await put(run, () => writer.createPull({ target, branch: name, baseBranch: BASE, title: publication.title, body: publication.body, draft: publication.draft }));
-    if (pull.kind === 'confirmed') return { kind: 'opened', pull: pull.value.number };
     // 답만 잃었거나 이미 열려 있다고 거절된 PR이 있을 수 있다. 브랜치가 남아 있으므로 못 찾으면 모름이다.
     run.left = true;
-    const made = pull.kind === 'not_sent' ? undefined : await open(branch);
-    return made === undefined ? failed('pull', pull) : { kind: 'opened', pull: made };
+    const made = pull.kind === 'confirmed' ? opened([pull.value]) : pull.kind === 'not_sent' ? undefined : await open(branch);
+    // PR은 만드는 순간의 브랜치 끝을 싣는다. 확인한 뒤에 브랜치가 옮겨졌으면 이 문장이 없는 PR이다.
+    return made?.headSha === sha ? { kind: 'opened', pull: made.number } : failed('pull', pull);
   }
 
-  async #closed(): Promise<'stopped' | 'unreadable' | undefined> {
-    const ledger = await readStopLedger(this.ports.db);
+  async #closed(db: Pick<Database, 'query'> = this.ports.db): Promise<Run['closed']> {
+    const ledger = await readStopLedger(db);
     return intakeOpen(ledger) ? undefined : ledger.state === 'unreadable' ? 'unreadable' : 'stopped';
   }
   // 쓰기마다 보내기 직전에 writer가 부른다. GitHub을 기다리는 사이에 걸린 정지와 거둔 권한은 여기서만 잡힌다.
+  // 정책은 파일이나 네트워크에서 읽으므로 잠금을 잡기 전에 본다. 거부된 사람은 트랜잭션 안에서 다시 본다.
+  // 공유 잠금은 적는 중인 정지를 기다리게 한다. GitHub의 응답은 잠금을 놓고 기다리므로, 이 COMMIT 뒤에 걸린 정지는 이 쓰기를 막지 못한다.
   async #permit(input: EventInput, run: Run): Promise<void> {
     run.cut.throwIfAborted();
-    run.closed = await this.#closed();
-    if (run.closed) throw new PublicationStopped();
     await this.ports.gate.authorize(input.actor, input.scope);
+    // 원장을 보기 전에 끝난 트랜잭션은 원장을 읽지 못한 것이다.
+    let closed = 'unreadable' as Run['closed'];
+    try {
+      await this.ports.db.transaction(async tx => {
+        await tx.query('LOCK TABLE front_stop_ledger IN SHARE MODE');
+        closed = await this.#closed(tx);
+        if (!closed && (await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [input.actor])).rows.length) throw new Denied();
+      }, { expiresAt: Math.min(run.until, performance.now() + PERMIT_MS), now: () => performance.now(), discard: true });
+    } catch (error) { if (!closed) throw error; }
     run.cut.throwIfAborted();
+    run.closed = closed;
+    if (closed) throw new PublicationStopped();
     run.left = true;
   }
 
@@ -274,13 +303,16 @@ async function put<T>(run: Run, call: () => Promise<WriterOutcome<T>>): Promise<
   if (outcome.kind === 'not_sent' || (outcome.kind === 'rejected' && outcome.status >= 400)) run.left = before;
   return outcome;
 }
-// PR 없이 남은 브랜치가 이 문장의 파일 하나만 더한 것인가. 그러면 이어서 PR만 연다: 앞 PR 요청이 늦게 처리돼도 열린 PR은 하나다.
+// 그 커밋이 이 문장의 파일 하나만 더한 것인가. undefined는 읽지 못해 모르는 것이다.
+// PR 없이 남은 브랜치가 그러면 이어서 PR만 연다: 앞 PR 요청이 늦게 처리돼도 열린 PR은 하나다.
 // 파일에는 만든 날짜가 들어서, 다시 볼 날이 지나지 않은 날짜마다 견준다.
-async function onlyAdds(writer: GitHubWriterPort, target: ChangeTarget, sha: string, path: string, sentence: string, at: number): Promise<boolean> {
+async function onlyAdds(writer: GitHubWriterPort, target: ChangeTarget, sha: string, path: string, sentence: string, at: number): Promise<boolean | undefined> {
   const commit = await writer.readCommit({ target, sha });
-  const parent = commit?.parents.length === 1 ? await writer.readCommit({ target, sha: commit.parents[0]! }) : null;
+  if (commit && commit.parents.length !== 1) return false;
+  const parent = commit && await writer.readCommit({ target, sha: commit.parents[0]! });
   const [after, before] = commit && parent ? await Promise.all([commit, parent].map(item => writer.readTreeLeaves({ target, sha: item.treeSha }))) : [];
-  if (!after?.complete || !before?.complete || after.leaves.length !== before.leaves.length + 1) return false;
+  if (!after?.complete || !before?.complete) return undefined;
+  if (after.leaves.length !== before.leaves.length + 1) return false;
   const known = new Set(before.leaves.map(leaf => `${leaf.mode} ${leaf.blobSha} ${leaf.path}`));
   const added = after.leaves.filter(leaf => !known.has(`${leaf.mode} ${leaf.blobSha} ${leaf.path}`));
   return added.length === 1 && added[0]!.path === path && added[0]!.mode === MODE
