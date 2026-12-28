@@ -634,12 +634,15 @@ test('진입점: 켠 봇의 하루 글은 읽기 다섯으로 "배운 것"을 �
   const off = await noteOf(false), on = await noteOf(true);
   const body = ['→ 기다리는 PR: homelab, homelab-bot 저장소의 PR은 확인하지 못했어요.', '→ 밤사이: 밤사이 경보는 확인하지 못했어요.',
     '→ 살펴본 것: 백업은 확인하지 못했어요. 인증서는 확인하지 못했어요. 디스크는 확인하지 못했어요. 예약 작업은 확인하지 못했어요.', '→ 계정: 계정 상태는 확인하지 못했어요.'];
-  // 어제 회차는 보내지 못한 날로 적힌다. 날짜는 시험이 도는 날을 따른다.
-  const delivery = off.note.split('\n\n').at(-1)!;
-  assert.match(delivery, /^→ 글 배달: \d+월 \d+일 글은 보내지 못했어요\./);
-  assert.equal(off.note, ['**확인된 할 일은 없지만, 확인하지 못한 것이 8개 있어요.**', ...body, delivery].join('\n\n'));
+  // 어제 회차는 보내지 못한 날로 적힌다. 날짜와 시각은 봇이 뜬 때를 따르므로 두 글이 다를 수 있어 글마다 따로 읽는다.
+  const delivery = (note: string) => {
+    const last = note.split('\n\n').at(-1)!;
+    assert.match(last, /^→ 글 배달: \d+월 \d+일 글은 보내지 못했어요\./);
+    return last;
+  };
+  assert.equal(off.note, ['**확인된 할 일은 없지만, 확인하지 못한 것이 8개 있어요.**', ...body, delivery(off.note)].join('\n\n'));
   assert.deepEqual(ours(off.github), []);
-  assert.equal(on.note, ['**봐 주실 PR이 1개 있어요. 확인하지 못한 것도 8개 있어요.**', '→ 배운 것: 병합을 기다리는 PR 1개(#41). 병합하시면 기억해요. #41은 곧 닫혀요.', ...body, delivery].join('\n\n'));
+  assert.equal(on.note, ['**봐 주실 PR이 1개 있어요. 확인하지 못한 것도 8개 있어요.**', '→ 배운 것: 병합을 기다리는 PR 1개(#41). 병합하시면 기억해요. #41은 곧 닫혀요.', ...body, delivery(on.note)].join('\n\n'));
   assert.deepEqual([routes(on.github), on.github.writes], [LISTING, []]);
   for (const item of on.kept) assert.ok(!item.includes(CANARY) && !item.includes('#41') && !/"(pull|number)":\s*41\b/.test(item), item);
 });
