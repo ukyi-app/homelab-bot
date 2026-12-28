@@ -430,8 +430,8 @@ const SLOT = Date.UTC(2027, 0, 15, 23, 50);
 async function daily(sources: (now: () => number) => ReturnType<typeof briefingSources>) {
   const f = await fixture(database.db);
   await database.pg.exec('TRUNCATE outbox,schedules,briefing_runs,briefing_copies,briefing_observations RESTART IDENTITY CASCADE');
-  const scheduler = new BriefingScheduler(f.store, f.gate, { observations: sources(f.now), pulls: [], alerts: { read: async () => ({ named: [], others: { count: 0, ringing: 0 } }) } },
-    { time: '08:50', timezone: 'Asia/Seoul' });
+  const scheduler = new BriefingScheduler(f.store, f.gate, { observations: sources(f.now), pulls: [], alerts: { read: async () => ({ named: [], others: { count: 0, ringing: 0 } }) },
+    accounts: { read: async () => ({ picked: false, expiring: false, unknown: false }) } }, { time: '08:50', timezone: 'Asia/Seoul' });
   await scheduler.ensure();
   return { f, async day(n: number): Promise<string | null> {
     f.advance(SLOT + n * DAY - f.now()); f.policy.confirmedAt = f.now();

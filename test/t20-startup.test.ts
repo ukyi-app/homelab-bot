@@ -88,6 +88,31 @@ test('T20 기동 [하루 글 꺼짐] BRIEFING_TIME이 없으면 원장이 켜져
   assert.deepEqual(await outboxState(database.db, live), ['pending']);
 });
 
+test('T20 기동 [하루 글 켜짐] 계정 지표 셋을 경보와 같은 Grafana 주소와 자격으로 한 번씩 읽어 오늘 글에 실음', async () => {
+  const trace = new Trace();
+  // 처음 켠 예약은 다음 회차부터 돈다. 어제 회차를 만들어 두어 오늘 글이 바로 나오게 한다.
+  const time = briefingTime();
+  await stageBriefing(database.db, publisherConfig(), time, 1);
+  const { dir } = await ledgerDir();
+  const asked: { url: string; auth: string | null; expr: string }[] = [];
+  const { rest } = await start(trace, { dir, probe: probeAt(dir, trace), briefing: time, deps: {
+    send: async (url, init) => {
+      if (!String(url).endsWith('/api/ds/query')) throw new Error('fixture_offline');
+      const body = JSON.parse(String(init?.body)), expr: string = body.queries[0].expr;
+      asked.push({ url: String(url), auth: new Headers(init?.headers).get('authorization'), expr });
+      if (!expr.includes('account_note')) throw new Error('fixture_offline');
+      return Response.json({ results: { A: { status: 200, frames: [{ schema: { fields: [{ name: 'Time', type: 'time' }, { name: 'Value', type: 'number' }] },
+        data: { values: [[Number(body.to)], [expr.includes('_picked[') ? 1 : 0]] } }] } } });
+    } } });
+  await waitFor(() => rest.sent.length === 1);
+  await sleep(300);
+  const accounts = asked.filter(({ expr }) => expr.includes('account_note'));
+  assert.deepEqual(accounts.map(({ expr }) => expr), ['picked', 'expiring', 'unknown'].map(flag => `max(last_over_time(olive_supervisor_account_note_${flag}[5m]))`));
+  const alerts = asked.find(({ expr }) => expr.includes('ALERTS'))!;
+  assert.ok(accounts.every(({ url, auth }) => url === alerts.url && auth === alerts.auth && auth === 'Bearer fixture-grafana-token'));
+  assert.ok(rest.sent[0]!.content.includes('\n\n→ 계정: 계정은 수동 선택 중이에요. `homelab olive account list --apply` 로 볼 수 있어요.'), rest.sent[0]!.content);
+});
+
 test('T20 기동 [장벽 순서] 원장 열기 → 재적용 → ensure → 첫 tick이 끝나기 전에는 게시자가 아무것도 보내지 않고, 지난 회차 브리핑은 첫 tick이 막음', async () => {
   const trace = new Trace();
   const time = briefingTime();

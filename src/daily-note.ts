@@ -24,6 +24,10 @@ export const BRIEFING_TEXT = Object.freeze({
   otherAlerts: (count: number, ringing: number) => ringing
     ? `이 글이 설명하지 못하는 경보가 ${count}개 있었어요. 아직 울리는 ${ringing}개는 Telegram에서 확인해 주세요.`
     : `이 글이 설명하지 못하는 경보가 ${count}개 있었고 모두 풀렸어요.`,
+  accountsUnread: '계정 상태는 확인하지 못했어요.',
+  accountPicked: '계정은 수동 선택 중이에요. `homelab olive account list --apply` 로 볼 수 있어요.',
+  tokenExpiring: '만료가 30일 안인 구독 토큰이 있어요. 새 토큰으로 바꿔 주세요.',
+  tokenUnknown: '구독 토큰의 만료는 확인하지 못했어요.',
   lastRead: (at: string) => `마지막으로 읽은 때는 ${at}이에요.`,
   missed: (dates: string) => `${dates} 글은 보내지 못했어요.`,
   previousBlocked: (date: string) => `${date} 글은 전해 드리지 못했어요.`,
@@ -105,6 +109,18 @@ export function checkedPart(checked: readonly Checked[], zone: string): NotePart
   const unknown = unsure.length + unread.length + problems.filter(item => item.alsoUnsure).length;
   return { review: 0, check: problems.length, unread: unknown, told: problems.length + unknown > 0,
     text: sentences.length ? `→ 살펴본 것: ${sentences.join(' ')}` : null };
+}
+
+// expiring은 30일 안에 만료되거나 이미 만료된 구독 토큰이 있다는 뜻이고, unknown은 만료를 모르는 토큰이 있다는 뜻이다. 둘은 함께 참일 수 있다.
+export interface AccountNote { picked: boolean; expiring: boolean; unknown: boolean }
+// 이 재료는 잠긴 계정을 보지 않는다. 그래서 모두 거짓이어도 정상이라고 적지 않고 줄을 뺀다.
+export function accountPart(note: AccountNote | null): NotePart {
+  if (!note) return { ...EMPTY, unread: 1, told: true, text: `→ 계정: ${BRIEFING_TEXT.accountsUnread}` };
+  const { picked, expiring, unknown } = note;
+  const sentences = [...(picked ? [BRIEFING_TEXT.accountPicked] : []), ...(expiring ? [BRIEFING_TEXT.tokenExpiring] : []), ...(unknown ? [BRIEFING_TEXT.tokenUnknown] : [])];
+  if (!sentences.length) return EMPTY;
+  // 수동 선택은 관리자가 일부러 한 것이라 할 일로 세지 않지만, 잊지 않게 그것만으로도 글을 보낸다.
+  return { review: 0, check: expiring ? 1 : 0, unread: unknown ? 1 : 0, told: true, text: `→ 계정: ${sentences.join(' ')}` };
 }
 
 // 글이 오지 않은 날은 "전할 것이 없던 날"과 "보내지 못한 날"이 똑같이 보인다. 그래서 보내지 못한 날은 다음 글에 알린다.
