@@ -184,18 +184,16 @@ export class FrontRemember {
 
     const opened = (pulls: readonly WriterPullSnapshot[]) => pulls.find(pull => pull.state === 'open' && pull.baseBranch === BASE);
     const open = async (branch: string) => opened(await writer.findPulls({ target, headBranch: branch }));
-    // 먼저 열려 있던 PR이 이 문장의 것인가. 관리자가 GitHub에서 고쳤을 수 있다. 읽지 못하고 끝나면 이미 올라간 문장일 수 있어 답은 모름이다.
+    // 먼저 열려 있던 PR에 이 문장이 그대로 있는가. 관리자가 GitHub에서 고쳤을 수 있다. 읽지 못하고 끝나면 이미 올라간 문장일 수 있어 답은 모름이다.
     const holds = async (pull: WriterPullSnapshot): Promise<boolean> => {
       const before = run.left;
       run.left = true;
-      const same = await onlyAdds(writer, target, pull.headSha, path, sentence, at);
+      const same = await hasSentence(writer, target, pull.headSha, path, sentence, at);
       if (same === undefined) throw new WriterReadError('pull_unverified');
       run.left = before;
       return same;
     };
     let branch: string | undefined;
-    // 그 브랜치의 끝으로 확인한 커밋. PR의 머리가 이 값일 때만 이 문장의 PR이다.
-    let sha: string | undefined;
     for (let round = 0; round < BRANCH_ROUNDS && !branch; round++) {
       const name = newChangeBranchName(undefined, () => publicTraceId('change', `remember:${hash}:${round}`).slice(1));
       const pulls = await writer.findPulls({ target, headBranch: name });
@@ -203,9 +201,8 @@ export class FrontRemember {
       if (found && await holds(found)) return { kind: 'pending', pull: found.number };
       // 고쳐진 PR이면 모른다고 하지 않고 새로 연다: 모름은 다시 보내라는 답이라, 그 PR이 열려 있는 동안 몇 번을 보내도 끝나지 않는다.
       if (pulls.length) continue;
-      const left = await writer.readBranchHead({ target, branch: name });
-      if (left && !await onlyAdds(writer, target, left.sha, path, sentence, at)) continue;
-      sha = left?.sha;
+      // PR 없이 남은 브랜치는 내용을 보지 않고 다음 이름으로 간다. 다른 커밋이 섞였을 수 있어 그 위에 PR을 열지 않는다.
+      if (await writer.readBranchHead({ target, branch: name })) continue;
       branch = name;
     }
     if (!branch) return { kind: 'failed', code: 'branch_rounds_exhausted' };
@@ -217,34 +214,30 @@ export class FrontRemember {
     if (!scanned.ok) return { kind: 'withheld' };
     receipts.record(target.key, scanned.receipt);
 
-    if (sha === undefined) {
-      const blobSha = gitBlobSha(content);
-      const blob = await put(run, () => writer.createBlobs({ target, files: [{ path, content, blobSha }] }));
-      if (blob.kind !== 'confirmed') return failed('blob', blob);
-      const wrote = await put(run, () => writer.createTree({ target, baseTree: base!.treeSha, entries: [{ path, mode: MODE, blobSha }] }));
-      if (wrote.kind !== 'confirmed') return failed('tree', wrote);
-      // 앞 목록에 이 파일 하나만 더한 트리인지 직접 계산해 본다.
-      if (wrote.value.treeSha !== gitTreeSha([...tree.leaves, { path, mode: MODE, blobSha }])) return { kind: 'failed', code: 'tree_mismatch' };
-      const commit = await put(run, () => writer.createCommit({ target, treeSha: wrote.value.treeSha, parent: head.sha, metadata: { message: publication.commitMessage, author: person, committer: person } }));
-      if (commit.kind !== 'confirmed') return failed('commit', commit);
-      const { commitSha, treeSha, parents } = commit.value;
-      if (treeSha !== wrote.value.treeSha || parents.length !== 1 || parents[0] !== head.sha) return { kind: 'failed', code: 'commit_mismatch' };
-      const name = branch;
-      const ref = await put(run, () => writer.createRef({ target, branch: name, sha: commitSha }));
-      // 답을 잃었거나 이름이 이미 있다고 하면 브랜치를 읽어 본다. 다른 커밋이면 다른 봇이 같은 문장을 올리는 중일 수 있다.
-      if (!(ref.kind === 'confirmed' && ref.value.sha === commitSha) && (ref.kind === 'not_sent' || (await writer.readBranchHead({ target, branch }))?.sha !== commitSha)) {
-        const other = await open(branch);
-        return other && await holds(other) ? { kind: 'pending', pull: other.number } : failed('ref', ref);
-      }
-      sha = commitSha;
-    }
+    const blobSha = gitBlobSha(content);
+    const blob = await put(run, () => writer.createBlobs({ target, files: [{ path, content, blobSha }] }));
+    if (blob.kind !== 'confirmed') return failed('blob', blob);
+    const wrote = await put(run, () => writer.createTree({ target, baseTree: base!.treeSha, entries: [{ path, mode: MODE, blobSha }] }));
+    if (wrote.kind !== 'confirmed') return failed('tree', wrote);
+    // 앞 목록에 이 파일 하나만 더한 트리인지 직접 계산해 본다.
+    if (wrote.value.treeSha !== gitTreeSha([...tree.leaves, { path, mode: MODE, blobSha }])) return { kind: 'failed', code: 'tree_mismatch' };
+    const commit = await put(run, () => writer.createCommit({ target, treeSha: wrote.value.treeSha, parent: head.sha, metadata: { message: publication.commitMessage, author: person, committer: person } }));
+    if (commit.kind !== 'confirmed') return failed('commit', commit);
+    const { commitSha, treeSha, parents } = commit.value;
+    if (treeSha !== wrote.value.treeSha || parents.length !== 1 || parents[0] !== head.sha) return { kind: 'failed', code: 'commit_mismatch' };
     const name = branch;
+    const ref = await put(run, () => writer.createRef({ target, branch: name, sha: commitSha }));
+    // 답을 잃었거나 이름이 이미 있다고 하면 브랜치를 읽어 본다. 다른 커밋이면 다른 봇이 같은 문장을 올리는 중일 수 있다.
+    if (!(ref.kind === 'confirmed' && ref.value.sha === commitSha) && (ref.kind === 'not_sent' || (await writer.readBranchHead({ target, branch }))?.sha !== commitSha)) {
+      const other = await open(branch);
+      return other && await holds(other) ? { kind: 'pending', pull: other.number } : failed('ref', ref);
+    }
     const pull = await put(run, () => writer.createPull({ target, branch: name, baseBranch: BASE, title: publication.title, body: publication.body, draft: publication.draft }));
     // 답만 잃었거나 이미 열려 있다고 거절된 PR이 있을 수 있다. 브랜치가 남아 있으므로 못 찾으면 모름이다.
     run.left = true;
     const made = pull.kind === 'confirmed' ? opened([pull.value]) : pull.kind === 'not_sent' ? undefined : await open(branch);
     // PR은 만드는 순간의 브랜치 끝을 싣는다. 확인한 뒤에 브랜치가 옮겨졌으면 이 문장이 없는 PR이다.
-    return made?.headSha === sha ? { kind: 'opened', pull: made.number } : failed('pull', pull);
+    return made?.headSha === commitSha ? { kind: 'opened', pull: made.number } : failed('pull', pull);
   }
 
   async #closed(db: Pick<Database, 'query'> = this.ports.db): Promise<Run['closed']> {
@@ -304,21 +297,12 @@ async function put<T>(run: Run, call: () => Promise<WriterOutcome<T>>): Promise<
   if (outcome.kind === 'not_sent' || (outcome.kind === 'rejected' && outcome.status >= 400)) run.left = before;
   return outcome;
 }
-// 그 커밋에서 끝나는 브랜치가 main에 이 문장의 파일 하나만 더한 것인가. undefined는 읽지 못해 모르는 것이다.
-// PR 없이 남은 브랜치가 그러면 이어서 PR만 연다: 앞 PR 요청이 늦게 처리돼도 열린 PR은 하나다.
+// 그 커밋의 트리에 이 문장의 파일이 그대로 있는가. undefined는 읽지 못해 모르는 것이다. 다른 변경이 함께 있는지는 보지 않는다: 병합하는 관리자가 PR에서 본다.
 // 파일에는 만든 날짜가 들어서, 다시 볼 날이 지나지 않은 날짜마다 견준다.
-async function onlyAdds(writer: GitHubWriterPort, target: ChangeTarget, sha: string, path: string, sentence: string, at: number): Promise<boolean | undefined> {
+async function hasSentence(writer: GitHubWriterPort, target: ChangeTarget, sha: string, path: string, sentence: string, at: number): Promise<boolean | undefined> {
   const commit = await writer.readCommit({ target, sha });
-  if (commit && commit.parents.length !== 1) return false;
-  const parent = commit && await writer.readCommit({ target, sha: commit.parents[0]! });
-  const [after, before] = commit && parent ? await Promise.all([commit, parent].map(item => writer.readTreeLeaves({ target, sha: item.treeSha }))) : [];
-  if (!after?.complete || !before?.complete) return undefined;
-  if (after.leaves.length !== before.leaves.length + 1) return false;
-  const known = new Set(before.leaves.map(leaf => `${leaf.mode} ${leaf.blobSha} ${leaf.path}`));
-  const added = after.leaves.filter(leaf => !known.has(`${leaf.mode} ${leaf.blobSha} ${leaf.path}`));
-  if (added.length !== 1 || added[0]!.path !== path || added[0]!.mode !== MODE
-    || !Array.from({ length: RECHECK_DAYS + 1 }, (_, days) => gitBlobSha(rememberedFile(sentence, at - days * DAY_MS).content)).includes(added[0]!.blobSha)) return false;
-  // 부모가 main의 이력에 없으면 그 앞 커밋의 다른 변경도 PR에 실린다.
-  const main = await writer.readDefaultBranch({ target, commit: commit!.parents[0]! });
-  return main.branch === BASE ? main.contains : undefined;
+  const tree = commit && await writer.readTreeLeaves({ target, sha: commit.treeSha });
+  if (!tree?.complete) return undefined;
+  const leaf = tree.leaves.find(item => item.path === path);
+  return leaf?.mode === MODE && Array.from({ length: RECHECK_DAYS + 1 }, (_, days) => gitBlobSha(rememberedFile(sentence, at - days * DAY_MS).content)).includes(leaf.blobSha);
 }
