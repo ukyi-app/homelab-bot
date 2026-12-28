@@ -1721,6 +1721,7 @@ node dist/src/main.js           # 게시 서버. 8080(/readyz·/metrics·/github
 - 비밀 env(Infisical `/apps/homelab-bot/`): `DATABASE_URL`(차트가 넣음), `DISCORD_BOT_TOKEN`, `RUNTIME_POLICIES`, `GRAFANA_READER_TOKEN`, `HEALTHCHECKS_PING_URL`, `WORKER_CONTROL_PRIVATE_KEY`(Ed25519 PKCS8 PEM), `GITHUB_REVIEW_WEBHOOK_SECRET`(16자 이상).
 - 주소 env(차트 values, 기본값 없음): `WORKER_URL`(http, 경로 `/`), `GRAFANA_URL`, `KUBERNETES_API_URL`(https). 차트가 넣는 `PORT`가 있으면 8080이어야 한다.
 - 로컬에서 실제 Discord·플랫폼에 붙이지 않는다. 진입점 시험은 `test/publisher-*.test.ts`(가짜 Gateway·REST·HTTP)다.
+- 기동 실패, Discord 끊김, 이관 실패를 알리는 로그 줄은 올리브의 진단이 센다. 그 사건의 이름, 칸의 차례(`time`, `event`, 나머지), `code` 의 꼴을 바꾸려면 olive 저장소의 `src/diagnosis/log-phrases.ts` 도 함께 바꾼다. 세는 줄의 목록은 `test/log-phrases.test.ts` 에 있다.
 
 ### 작업자 실행
 
