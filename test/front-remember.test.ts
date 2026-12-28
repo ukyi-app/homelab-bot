@@ -19,6 +19,7 @@ import { KNOWLEDGE_REPOSITORY } from '../src/repository-knowledge.js';
 import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { FAKE_APP_KEY, FakeGitHub, REPO } from './change-github-fake.js';
 import { fixture, localDatabase } from './helpers.js';
+import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
 import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
 // "기억해 둬: 문장". 말 입구부터 가짜 GitHub과 발송함까지를 본다. 네트워크를 쓰지 않고, 키와 번호와 토큰은 꾸며 낸 값이다.
@@ -150,10 +151,14 @@ test('관리 요청의 낱말이 든 문장도 올린다. 기억이 꺼져 있�
 
 // ---- 문장이 남는 자리
 
-test('문장은 PR의 변경 내용에만 있다: 답, 기록, DB의 모든 행, PR 제목과 본문, 커밋 글, 브랜치 이름에 없고, GitHub이 오류에 문장을 되돌려 줘도 새지 않는다', async () => {
+test('문장은 PR의 변경 내용에만 있다: 답, 기록, 지표, DB의 모든 행, PR 제목과 본문, 커밋 글, 브랜치 이름에 없고, GitHub이 오류에 문장을 되돌려 줘도 새지 않는다', async () => {
   const canary = '표식QZX7문장';
   const sentence = '백업은 ' + canary + ' 새벽에 돈다';
-  const hidden = (value: string) => !value.includes(canary) && !value.includes(Buffer.from(canary).toString('base64')) && !value.includes(encodeURIComponent(canary)) && !value.includes(JSON.stringify(canary).slice(1, -1));
+  // base64는 표식이 글의 몇째 바이트에서 시작하느냐에 따라 세 가지로 적힌다. 앞뒤 글과 섞이는 끝 글자는 뺀다.
+  const base64 = [0, 1, 2].map(pad => { const bytes = Buffer.from(' '.repeat(pad) + canary); return bytes.toString('base64').slice(pad ? 4 : 0, Math.floor(bytes.length / 3) * 4); });
+  const forms = [canary, encodeURIComponent(canary), JSON.stringify(canary).slice(1, -1), ...base64, ...base64.map(form => form.replaceAll('+', '-').replaceAll('/', '_'))];
+  const hidden = (value: string) => !forms.some(form => value.includes(form));
+  for (const before of ['', 'x', 'xx']) for (const encoded of [before + sentence, encodeURIComponent(before + sentence), Buffer.from(before + sentence).toString('base64'), Buffer.from(before + sentence).toString('base64url')]) assert.equal(hidden(encoded), false, encoded);
   const dump = async (db: Database) => {
     const tables = (await db.query<{ name: string }>("SELECT quote_ident(table_name) AS name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")).rows;
     const rows: string[] = [];
@@ -186,6 +191,31 @@ test('문장은 PR의 변경 내용에만 있다: 답, 기록, DB의 모든 행,
   // 기록은 결과 이름과 고정 코드뿐이다.
   for (const item of h.logs as { event: string; code?: string }[]) if (item.event === 'front_remember') assert.match(item.code ?? 'none', /^[a-z0-9_]{1,60}$/);
   assert.equal(h.f.rest.messages[0]!.body.content.split('\n')[0], said.answers[0]);
+
+  // 지표는 뜬 봇이 8080의 /metrics로 내보내는 글 전체를 본다. 올리고, 같은 문장에 답하고, GitHub이 문장을 되돌려 준 오류로 실패한 뒤다.
+  const e = await entry(true, true);
+  try {
+    await waitFor(() => e.trace.count('commands_registered') === 1);
+    let id = 800_002;
+    const ended = async (text: string) => {
+      const key = 'front:' + id;
+      e.dispatch(String(id++), '기억해 둬: ' + text);
+      await waitFor(async () => (await e.db.query('SELECT 1 FROM outbox WHERE idempotency_key = $1', [key])).rows.length === 1);
+    };
+    await ended(sentence);
+    await ended(sentence);
+    for (const route of [/installation$/, WRITES.blob]) for (const fault of faults) {
+      e.github.before = path => route.test(path) ? fault() : undefined;
+      await ended(sentence + id);
+    }
+    assert.deepEqual(e.trace.events.filter(item => item.name === 'front_remember').map(item => (item.detail as { result: string }).result), ['opened', 'pending', 'failed', 'failed', 'failed', 'failed', 'failed', 'unknown', 'unknown', 'unknown']);
+    const response = await fetch('http://127.0.0.1:' + e.live.publisher.ports.app + '/metrics');
+    const metrics = await response.text();
+    assert.equal(response.status, 200);
+    // 앞은 늘 있는 계열이고 뒤는 링크를 켜야 나오는 계열이다.
+    for (const line of [/^homelab_bot_gateway_connected 1$/m, /^homelab_bot_front_input_total\{result="accepted"\} 0$/m]) assert.match(metrics, line);
+    assert.ok(hidden(metrics), metrics);
+  } finally { await e.live.close(); }
 });
 
 test('나가는 요청: 저장소 하나와 그 번호로 좁힌 토큰 셋, 읽기, 쓰기 다섯이 전부이고, PR의 글은 고정 글이다', async () => {
@@ -513,13 +543,20 @@ test('스위치: 없거나 off면 꺼짐이고, on은 링크와 지식 글 조�
   assert.equal(bad.filter(problem => problem === 'GITHUB_WRITER_APP_ID(invalid)').length, 1);
 });
 
-async function entry(on: boolean) {
+// linked면 운영처럼 감독 링크도 켠다. 감독에는 닿지 못한다.
+async function entry(on: boolean, linked = false) {
   const local = await localDatabase();
   opened.push(local.pg as PGlite);
   const github = new Knowledge();
   github.clock = Date.now();
   const trace = new Trace();
-  const live = await boot(local.db, publisherConfig(on ? { frontRemember: { app: { appId: '2', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id } } : {}), trace, { send: github.fetch, stopTimeoutMs: 20_000 }, { userId: BOT });
+  const pki = makePki();
+  const leaf = pki.frontDoor();
+  const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    '/v/sup': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+  const { oliveLink } = loadPublisherConfig({ ...BASE_ENV, ...LINK_ENV, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
+  const live = await boot(local.db, publisherConfig({ ...(on ? { frontRemember: { app: { appId: '2', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id } } : {}), ...(linked ? { oliveLink } : {}) }), trace, { send: github.fetch, stopTimeoutMs: 20_000,
+    oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } }, { userId: BOT });
   const dispatch = (id: string, text: string) => live.gw.dispatch(live.gw.latest, Number(id) - 800_000, 'MESSAGE_CREATE', { id, type: 0, channel_id: chat.channel, guild_id: 'fixture-guild', author: { id: OWNER }, content: '<@' + BOT + '> ' + text, mentions: [{ id: BOT }] });
   return { db: local.db, github, trace, live, dispatch };
 }
