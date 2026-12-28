@@ -24,15 +24,19 @@ export type WordKind = ReplyKind | 'blank' | 'unsure';
 // U+0085와 U+2800(점자 빈칸)은 빈 자리로 보이지만 \s에도 앞의 속성에도 들지 않는다.
 const BLANK = /^[\s\p{Default_Ignorable_Code_Point}\u0085\u2800]*$/u;
 // 시작이나 진행, 앞으로 할 일을 말하는 낱말. 짧은 진짜 답에도 들 수 있지만 그때는 unknown이 될 뿐이다.
-const PROGRESS = /시작|착수|조사|진단|점검|분석|맡(?:겼|았)|잠시|잠깐|기다려|기다리|끝나면|끝나는 대로|길면|곧\s|(?:확인해|알아|살펴)\s*볼|게요|(?:하|보|드리)겠|는\s*중|(?:확인|검토|수집|처리|준비)\s*(?:중|하고 있)|(?:보|찾|모으|읽)고 있/;
+const PROGRESS = /시작|착수|조사|진단|점검|분석|맡(?:겼|았)|잠시|잠깐|기다려|기다리|끝나면|끝나는 대로|길면|곧\s|(?:확인해|알아|살펴)\s*볼|게요|(?:하|보|드리)겠|는\s*중|(?:확인|검토|수집|처리|준비)\s*(?:중|하고\s*있)|(?:보|찾|모으|읽)고\s*있/;
 // 서비스가 다시 떴다는 결과는 시작 알림이 아니다.
 const RESTARTED = /재시작|다시\s*시작(?:됐|되|된|돼)/g;
+// 말한 자리에서 끝나는 다짐 한 문장. 앞에 할 일("로그를 읽고", "결과를 받는 즉시")이 끼면 결과가 더 올 수 있어, "기억" 앞에는 조사로 끝나는 낱말만 받는다.
+// "찾는 대로"의 "대로"는 "로"로 끝나도 할 일이다. 낱말 안의 마침 부호는 빈칸 없이 붙은 앞 문장일 수 있어 받지 않는다.
+const PLEDGE = /^\s*(?:(?:네|예|알겠습니다)[,\s]\s*)?(?:(?:(?!\S*대로\s)[^\s.!?~…]*[은는을를이가로의도]\s+)*기억|(?:(?:앞으로는?|다음에도)\s+)?그렇게 )(?:하겠습니다|할게요)[.!~…]*\s*$/;
 // 시작 알림까지 목적 answer로 보내는 감독의 글은 낱말로만 가를 수 있고, replyKind가 놓친 시작 글은 answer로 온다.
 export function wordKind(text: string): WordKind {
   if (BLANK.test(text)) return 'blank';
   const kind = replyKind(text);
   if (kind !== 'answer' || Array.from(text.trim()).length > START_MAX_CHARS) return kind;
-  return PROGRESS.test(text.replace(RESTARTED, '')) ? 'unsure' : 'answer';
+  const rest = text.split(/(?<=[.!~…])\s+|\n/).filter(sentence => !PLEDGE.test(sentence)).join('\n');
+  return PROGRESS.test(rest.replace(RESTARTED, '')) ? 'unsure' : 'answer';
 }
 
 // 답 글마다의 갈래. 반응 행의 kinds는 반응을 정리하면 사라지므로 하루 뒤에 볼 것을 따로 둔다. 아래의 세기가 지운다.
