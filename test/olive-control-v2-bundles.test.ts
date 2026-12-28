@@ -121,8 +121,12 @@ test('묶음 동작 스물둘: 바른 쪽이 서명하면 통과해 nonce를 한
     ['front-door', 'pull_reply', {
       in_reply_to: uuidOf(35), repository: 'a/b', number: 1, pull: { state: 'unavailable', reason: 'pull_closed' },
     }, { awaiting: lookups('pull_lookup', { repository: 'a/b', number: 1 }) }],
+    ['supervisor', 'knowledge_fetch', { commit: null, offset: 0 }, {}],
+    ['front-door', 'knowledge_chunk', {
+      in_reply_to: uuidOf(36), asked_commit: null, offset: 0, piece: { state: 'unavailable', reason: 'not_configured' },
+    }, { awaiting: lookups('knowledge_fetch', { commit: null, offset: 0 }) }],
   ];
-  assert.equal(cases.length, 22);
+  assert.equal(cases.length, 24);
   const covered = new Set(cases.map(([, action]) => action));
   for (const [name, spec] of ACTIONS) if (spec.bundle !== 'common' && spec.bundle !== 'stop') assert.ok(covered.has(name), name);
   for (const [sender, action, body, over] of cases) {

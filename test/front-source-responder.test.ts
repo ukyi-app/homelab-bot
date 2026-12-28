@@ -369,14 +369,15 @@ test('기록·지표: 조각을 내고 줄 수 없음·무응답을 거쳐도 �
   assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_source_unanswered').map(l => l.fields), [{ reason: 'store_error' }]);
 });
 
-test('정적: src에서 응답기 모듈을 가져오는 곳은 olive-link.ts(형만)와 main.ts뿐이고, 계약 해석기 밖에서 조각 칸을 짓는 곳은 응답기 하나다', () => {
+test('정적: src에서 응답기 모듈을 가져오는 곳은 olive-link.ts(형만)와 main.ts뿐이고, 계약 해석기 밖에서 조각 칸을 짓는 곳은 응답기와 지식 글 읽는 쪽뿐이다', () => {
   const src = fileURLToPath(new URL('../../src/', import.meta.url));
   const importers = readdirSync(src).filter(name => name.endsWith('.ts') && readFileSync(src + name, 'utf8').includes("from './front-source-responder.js'")).sort();
   assert.deepEqual(importers, ['main.ts', 'olive-link.ts']);
   assert.match(readFileSync(src + 'olive-link.ts', 'utf8'), /^import type \{ FrontSourceResponder \} from '\.\/front-source-responder\.js';$/m);
   // 계약 해석기(olive-control-*.ts) 밖에서 조각 칸을 짓는(객체 칸으로 쓰는) 모듈. 답 글 발송기는 받은 조각의 길이만 읽는다.
+  // 지식 글 읽는 쪽(repository-knowledge.ts)은 원문 보관소를 가져오지 않는다. 그 모듈의 시험이 가져오는 목록을 정확히 단언한다.
   const builders = readdirSync(src).filter(name => name.endsWith('.ts') && !name.startsWith('olive-control') && /chunk_b64url\s*:/.test(readFileSync(src + name, 'utf8')));
-  assert.deepEqual(builders, ['front-source-responder.ts']);
+  assert.deepEqual(builders, ['front-source-responder.ts', 'repository-knowledge.ts']);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다.

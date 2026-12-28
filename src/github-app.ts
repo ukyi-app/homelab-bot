@@ -37,6 +37,9 @@ const ALLOWED = Object.freeze([
   `GET ${REPO}/git/commits/${SHA}`,
   String.raw`GET ${REPO}/git/trees/${SHA}\?recursive=1`,
   `POST ${REPO}/pulls/${NUMBER}/reviews`,
+  // 지식 글 조회(repository-knowledge.ts). 저장소와 브랜치를 글자 그대로 둔다: 넓히면 다른 저장소의 글이나 병합 전 가지를 읽을 수 있다.
+  'GET /repos/ukyi-app/olive-knowledge/git/ref/heads/main',
+  `GET /repos/ukyi-app/olive-knowledge/git/blobs/${SHA}`,
 ].map(rule => new RegExp(`^${rule}$`)));
 export function assertAllowed(method: string, path: string): void {
   if (!ALLOWED.some(rule => rule.test(`${method} ${path}`))) throw new Denied();
@@ -102,10 +105,11 @@ export class GitHubApi {
 
 export interface GitHubAppCredentials { appId: string; privateKey: KeyObject }
 export interface BoundRepository { id: number; fullName: string; installationId: number }
-export type TokenScope = 'read' | 'write';
+export type TokenScope = 'read' | 'write' | 'contents';
 const SCOPES: Readonly<Record<TokenScope, Readonly<Record<string, string>>>> = Object.freeze({
   read: Object.freeze({ contents: 'read', pull_requests: 'read' }),
   write: Object.freeze({ pull_requests: 'write' }),
+  contents: Object.freeze({ contents: 'read' }),
 });
 const base64url = (value: string) => Buffer.from(value).toString('base64url');
 // exp는 지금부터 9분이다. GitHub 상한(10분)에 시계 차이 여유를 둔다.

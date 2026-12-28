@@ -1,4 +1,4 @@
-// v2의 동작 표: 서른둘 모두의 방향·분류·접수·정책·세대·답 관계와 본문·확정 결과의 해석기.
+// v2의 동작 표: 모든 동작의 방향·분류·접수·정책·세대·답 관계와 본문·확정 결과의 해석기.
 import { baseAnswersLookup, parseBaseLookup, parseBaseReply } from './olive-control-bases.js';
 import { chunkAnswersFetch, parseCandidateChunk, parseCandidateFetch } from './olive-control-candidates.js';
 import { parseHandshake, parseHandshakeReply, parseJobLookup, parseJobStatus, sameJob } from './olive-control-common.js';
@@ -8,6 +8,7 @@ import {
   eventResult, inputCancelResult, inputSubmitResult, parseApprovalChanged, parseInputCancel, parseInputSubmit, parseMergeObserved,
   parsePublicationChanged, parseSourceForgotten,
 } from './olive-control-inputs.js';
+import { chunkAnswersKnowledgeFetch, parseKnowledgeChunk, parseKnowledgeFetch } from './olive-control-knowledge.js';
 import {
   cardResult, parseApprovalCardRequest, parseExecutionGenerationLookup, parseExecutionGenerationReply, parseProgressUpdate,
   parsePublicationCandidate, parseReplyCandidate, progressResult, publicationResult, replyResult,
@@ -25,7 +26,7 @@ import {
 export const PARTIES = ['front-door', 'supervisor'] as const;
 export type Party = (typeof PARTIES)[number];
 export type ActionClass = 'handshake' | 'query' | 'effect';
-export type Bundle = 'common' | 'stop' | 'input' | 'output' | 'candidate' | 'observation' | 'source' | 'base' | 'pull';
+export type Bundle = 'common' | 'stop' | 'input' | 'output' | 'candidate' | 'observation' | 'source' | 'base' | 'pull' | 'knowledge';
 
 export interface EffectView {
   readonly from: readonly Party[];
@@ -56,7 +57,7 @@ export interface ActionSpec {
   readonly generations: GenerationRules | null;
   // 답 동작이 가리킬 수 있는 요청 동작. 답이 아니면 null.
   readonly answers: readonly string[] | null;
-  // 답이 기다리는 요청의 작업이나 본문을 되풀이해야 하는 동작(job_status, candidate_chunk, observation_reply, source_chunk, base_reply, pull_reply)의 대조. 그 밖은 null.
+  // 답이 기다리는 요청의 작업이나 본문을 되풀이해야 하는 동작(job_status, candidate_chunk, observation_reply, source_chunk, base_reply, pull_reply, knowledge_chunk)의 대조. 그 밖은 null.
   readonly matches: ReplyMatch | null;
   readonly parse: BodyParser;
   // 효과의 확정 결과(job_status의 confirmed.result) 해석기.
@@ -105,6 +106,7 @@ const lookupMatch: ReplyMatch = (awaited, reply) => observationAnswersLookup(awa
 const sourceMatch: ReplyMatch = (awaited, reply) => chunkAnswersSourceFetch(awaited.body, reply);
 const baseMatch: ReplyMatch = (awaited, reply) => baseAnswersLookup(awaited.body, reply);
 const pullMatch: ReplyMatch = (awaited, reply) => pullAnswersLookup(awaited.body, reply);
+const knowledgeMatch: ReplyMatch = (awaited, reply) => chunkAnswersKnowledgeFetch(awaited.body, reply);
 
 const NA = 'not_applicable';
 
@@ -148,6 +150,8 @@ const ROWS: readonly Row[] = [
   query('base_reply', 'base', FD, false, ['base_lookup'], parseBaseReply, baseMatch),
   query('pull_lookup', 'pull', SV, false, null, parsePullLookup),
   query('pull_reply', 'pull', FD, false, ['pull_lookup'], parsePullReply, pullMatch),
+  query('knowledge_fetch', 'knowledge', SV, false, null, parseKnowledgeFetch),
+  query('knowledge_chunk', 'knowledge', FD, false, ['knowledge_fetch'], parseKnowledgeChunk, knowledgeMatch),
 ];
 
 // 표의 모양을 만들 때 한 번 확인한다. 어긋나면 모듈을 읽는 순간 던진다. 행과 그 안의 배열·세대 객체는 복사해 동결한다.

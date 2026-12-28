@@ -1598,5 +1598,6 @@ test('말의 끝은 반응을 정리한 뒤에도 실제로 나간 글과 거둔
   // 갈래를 적지 않던 봇이 보낸 답: 발송함의 안내와 거둔 말만 확실하다.
   await h.db.query("DELETE FROM controls WHERE key LIKE 'front-reply-kind:%'");
   assert.deepEqual(await count(), [line('answered', 0), line('notice', 2), line('cancelled', 3), line('forgotten', 1), line('unanswered', 3), line('unknown', 8)]);
-  assert.doesNotMatch(JSON.stringify(logs), new RegExp(`${OWNER}|${MEMO.slice(0, 8)}|${refused}`));
+  // 값을 견준다. 말의 번호는 짧은 숫자라 글자로 찾으면 무작위 작업 ID 안에서도 나온다.
+  assert.deepEqual(logs.filter(([event, detail]) => !/^front_word_(?:unanswered|unknown)$/.test(event) || Object.keys(detail as object).join() !== 'job' || !names.has((detail as { job: string }).job)), [], '로그에는 작업 ID만 남는다');
 });

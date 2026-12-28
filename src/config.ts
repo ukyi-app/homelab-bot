@@ -80,6 +80,9 @@ export interface PublisherConfig {
   frontPullLookup?: true;
   // 감독의 저장소 기준 조회에 답하는 스위치(FRONT_BASE_LOOKUP). 없으면 꺼짐이고, 그때는 옛 변경 기능이 조립됐을 때만 답한다. 링크를 켰을 때만 읽는다.
   frontBaseLookup?: true;
+  // 감독의 지식 글 조회에 답하는 스위치(FRONT_KNOWLEDGE_LOOKUP)와 그 저장소의 번호. 없으면 꺼짐이고 not_configured로 답한다. 있으면 githubReviewApp도
+  // 있다. 링크를 켰을 때만 읽는다.
+  frontKnowledgeLookup?: { repositoryId: number };
   // 감독이 낸 PR 리뷰를 리뷰 App으로 다는 스위치(FRONT_REVIEW). 없으면 꺼짐이고 후보는 받자마자 not_posted다. 링크를 켰을 때만 읽는다.
   // 켜져도 main.ts의 frontReviewPrecondition이 맞아야 열린다. 옛 자동 리뷰(reviewEnabled)와 상관없다.
   frontReview?: true;
@@ -153,6 +156,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontApproval = oliveLink ? frontApprovalConfig(env, problems) : undefined;
   const frontPullLookup = oliveLink ? frontPullLookupConfig(env, problems) : undefined;
   const frontBaseLookup = oliveLink ? frontBaseLookupConfig(env, problems) : undefined;
+  const frontKnowledgeLookup = oliveLink ? frontKnowledgeLookupConfig(env, problems) : undefined;
   const frontReview = oliveLink ? frontReviewConfig(env, problems) : undefined;
   const frontSentLookup = oliveLink ? frontSentLookupConfig(env, problems) : undefined;
   const frontPostWithoutRef = oliveLink ? frontPostRefConfig(env, frontSentLookup, problems) : undefined;
@@ -167,7 +171,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     kubernetes: { url: kubernetesUrl }, workerUrl, healthchecksUrl,
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontWriterApp ? { frontPublication: true, frontWriterApp } : {}),
-    ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontBaseLookup ? { frontBaseLookup } : {}), ...(frontReview ? { frontReview } : {}),
+    ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontBaseLookup ? { frontBaseLookup } : {}), ...(frontKnowledgeLookup ? { frontKnowledgeLookup } : {}), ...(frontReview ? { frontReview } : {}),
     ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
@@ -211,6 +215,21 @@ function frontBaseLookupConfig(env: Env, problems: string[]): PublisherConfig['f
   const raw = env.FRONT_BASE_LOOKUP;
   if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_BASE_LOOKUP(invalid)');
   return raw === 'on' ? true : undefined;
+}
+// 저장소의 이름은 코드에 있고 번호만 설정으로 받는다: 같은 이름을 다른 저장소가 이어받으면 번호가 달라 답하지 않는다.
+function frontKnowledgeLookupConfig(env: Env, problems: string[]): PublisherConfig['frontKnowledgeLookup'] {
+  const raw = env.FRONT_KNOWLEDGE_LOOKUP;
+  if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_KNOWLEDGE_LOOKUP(invalid)');
+  if (raw !== 'on') return undefined;
+  const id = env.FRONT_KNOWLEDGE_REPOSITORY_ID?.trim();
+  const repositoryId = id !== undefined && /^[1-9]\d{0,15}$/.test(id) ? Number(id) : Number.NaN;
+  if (id === undefined) problems.push('FRONT_KNOWLEDGE_REPOSITORY_ID(missing)');
+  else if (!Number.isSafeInteger(repositoryId)) problems.push('FRONT_KNOWLEDGE_REPOSITORY_ID(invalid)');
+  // 하나만 있거나 틀린 자격은 reviewAppConfig가 이미 오류로 냈다. 둘 다 없는 켜짐만 여기서 막는다.
+  if (env.GITHUB_REVIEW_APP_ID === undefined && env.GITHUB_REVIEW_APP_PRIVATE_KEY === undefined) {
+    problems.push(`FRONT_KNOWLEDGE_LOOKUP(on requires ${REVIEW_APP_KEYS.join(', ')})`);
+  }
+  return { repositoryId };
 }
 function frontReviewConfig(env: Env, problems: string[]): PublisherConfig['frontReview'] {
   const raw = env.FRONT_REVIEW;

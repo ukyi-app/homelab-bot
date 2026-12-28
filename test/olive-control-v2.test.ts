@@ -5,7 +5,7 @@ import type { KeyObject } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterHandshake, canonicalJson, digestOf, verify } from '../src/olive-control.js';
+import { afterHandshake, canonicalJson, digestOf, KNOWLEDGE_UNAVAILABLE_REASONS, verify } from '../src/olive-control.js';
 import type { AwaitedRequest, Generations, HandshakeState, Party, VerifyContext, VerifyOutcome } from '../src/olive-control.js';
 
 // olive-control/v2 표본 재생. olive 저장소의 표본 사본(test/fixtures/olive-control-v2/SOURCE.md)을 받는 쪽 문맥 그대로
@@ -107,13 +107,13 @@ const listedIn = (re: RegExp) => new Map([...SOURCE_MD.matchAll(re)].map((m) => 
 const signedListed = listedIn(/^([0-9a-f]{64}) {2}((?:accept|reject)\/[a-z0-9-]+\.json)$/gm);
 const unsignedListed = listedIn(/^([0-9a-f]{64}) {2}(content\/[a-z0-9-]+\.json)$/gm);
 
-test('서명 표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 81, 거절 169)', () => {
-  assert.match(SOURCE_MD, /`dfdc7046f4b31f0da5bfb3e833a5d0cf9f84cdd0`/);
-  assert.equal(signedListed.size, 250);
+test('서명 표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 90, 거절 193)', () => {
+  assert.match(SOURCE_MD, /`d173d0fc2235407d96b2ee29478077166816a4a5`/);
+  assert.equal(signedListed.size, 283);
   assert.deepEqual([...signedListed.keys()].sort(), loaded.map((item) => item.rel).sort());
   for (const item of loaded) assert.equal(sha256Of(item.bytes), signedListed.get(item.rel), item.rel);
-  assert.equal(loaded.filter((item) => item.rel.startsWith('accept/')).length, 81);
-  assert.equal(loaded.filter((item) => item.rel.startsWith('reject/')).length, 169);
+  assert.equal(loaded.filter((item) => item.rel.startsWith('accept/')).length, 90);
+  assert.equal(loaded.filter((item) => item.rel.startsWith('reject/')).length, 193);
 });
 
 test('비서명 바이트 벡터 2개는 따로 세고 재생기에 들어가지 않는다: 폴더의 모든 파일이 두 목록 중 하나에만 있다', () => {
@@ -127,7 +127,7 @@ test('비서명 바이트 벡터 2개는 따로 세고 재생기에 들어가지
     .map((entry) => relative(ROOT, join(entry.parentPath, entry.name)))
     .sort();
   assert.deepEqual(everyFile, ['SOURCE.md', ...signedListed.keys(), ...unsignedListed.keys()].sort());
-  assert.equal(new Set([...signedListed.keys(), ...unsignedListed.keys()]).size, 252);
+  assert.equal(new Set([...signedListed.keys(), ...unsignedListed.keys()]).size, 285);
 });
 
 test('표본의 꼴: 후보 표시(status 칸)가 없고, 이름이 파일 이름과 같고, 받는 쪽은 상대 키 하나만 믿는다', () => {
@@ -139,7 +139,7 @@ test('표본의 꼴: 후보 표시(status 칸)가 없고, 이름이 파일 이�
   }
 });
 
-test('독립 정규화가 표본 250개의 서명 입력과 본문 digest를 같은 바이트로 만든다', () => {
+test('독립 정규화가 표본 283개의 서명 입력과 본문 digest를 같은 바이트로 만든다', () => {
   const digestDiffers: string[] = [];
   for (const { rel, fx } of loaded) {
     assert.equal(canonicalJson(fx.message.header), fx.signing_input, rel);
@@ -149,24 +149,24 @@ test('독립 정규화가 표본 250개의 서명 입력과 본문 digest를 같
   assert.deepEqual(digestDiffers, ['reject/body-changed-after-signing.json']);
 });
 
-test('재생 수: 250개 전부가 expect와 같다(통과 81, 거절 169), 남김 0', () => {
-  assert.equal(results.length, 250);
+test('재생 수: 283개 전부가 expect와 같다(통과 90, 거절 193), 남김 0', () => {
+  assert.equal(results.length, 283);
   const mismatched = results.filter((result) => !matches(result)).map((result) => result.rel);
   assert.deepEqual(mismatched, []);
-  assert.equal(results.filter((result) => result.outcome.ok).length, 81);
-  assert.equal(results.filter((result) => !result.outcome.ok).length, 169);
+  assert.equal(results.filter((result) => result.outcome.ok).length, 90);
+  assert.equal(results.filter((result) => !result.outcome.ok).length, 193);
   // 결과는 통과나 거절 사유 둘뿐이다(해석기 없는 동작의 "받지 않음" 갈래가 없다).
   for (const { rel, outcome } of results) assert.ok(outcome.ok || Object.keys(outcome).join() === 'ok,reason', rel);
 });
 
-test('입력·이벤트·출력·후보 내용·관측·입력 원문·저장소 기준·PR 고정 묶음의 해석기가 정하는 표본 143개(통과 60, 거절 83), 공통 검사가 정하는 107개(통과 21)', () => {
-  assert.equal(bundled.length, 143);
-  assert.equal(accepts(bundled), 60);
+test('입력·이벤트·출력·후보 내용·관측·입력 원문·저장소 기준·PR 고정·지식 글 묶음의 해석기가 정하는 표본 170개(통과 69, 거절 101), 공통 검사가 정하는 113개(통과 21)', () => {
+  assert.equal(bundled.length, 170);
+  assert.equal(accepts(bundled), 69);
   const reasons: Record<string, number> = {};
   for (const { fx } of bundled) if (!fx.expect.ok) reasons[fx.expect.reason] = (reasons[fx.expect.reason] ?? 0) + 1;
-  assert.deepEqual(reasons, { body_malformed: 45, unknown_field: 22, reply_mismatch: 16 });
+  assert.deepEqual(reasons, { body_malformed: 55, unknown_field: 26, reply_mismatch: 20 });
   for (const result of bundled) assert.ok(matches(result), result.rel);
-  assert.equal(results.length - bundled.length, 107);
+  assert.equal(results.length - bundled.length, 113);
   assert.equal(accepts(results) - accepts(bundled), 21);
 });
 
@@ -207,6 +207,22 @@ test('PR 고정 묶음 표본 28개(통과 10, 거절 18): 방향·연결·금�
   });
   assert.equal(pull.filter(needsBundleParsers).length, 22);
   for (const result of pull) assert.ok(matches(result), result.rel);
+});
+
+test('지식 글 묶음 표본 33개(통과 9, 거절 24): 방향·연결·금지 이름은 공통 검사, 나머지 27개는 두 행의 해석기·대조가 정한다. 까닭마다 통과 표본이 하나다', () => {
+  const knowledge = results.filter(({ fx }) => fx.message.header.action === 'knowledge_fetch' || fx.message.header.action === 'knowledge_chunk');
+  assert.equal(knowledge.length, 33);
+  assert.equal(accepts(knowledge), 9);
+  const reasons: Record<string, number> = {};
+  for (const { fx } of knowledge) if (!fx.expect.ok) reasons[fx.expect.reason] = (reasons[fx.expect.reason] ?? 0) + 1;
+  assert.deepEqual(reasons, {
+    wrong_direction: 2, handshake_required: 1, policy_mismatch: 2, forbidden_field: 1, unknown_field: 4, body_malformed: 10, reply_mismatch: 4,
+  });
+  assert.equal(knowledge.filter(needsBundleParsers).length, 27);
+  for (const result of knowledge) assert.ok(matches(result), result.rel);
+  // 봇이나 olive가 까닭을 혼자 더하거나 빼면 여기서 갈라진다.
+  const sampled = knowledge.filter(({ fx }) => fx.expect.ok).map(({ fx }) => (fx.message.body as { piece?: { reason?: string } }).piece?.reason).filter((reason) => reason !== undefined);
+  assert.deepEqual(sampled.sort(), [...KNOWLEDGE_UNAVAILABLE_REASONS].sort());
 });
 
 for (const { rel, fx, outcome, consumed } of results) {

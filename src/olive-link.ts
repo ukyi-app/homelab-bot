@@ -4,7 +4,8 @@
 // (olive-link-input.ts, 연결마다 하나), 인사가 agreed일 때마다 실행 세대를 묻고 더 높은 값을 033에 적어 이 연결의 검증 권위 값으로 쓰기,
 // 재료 파일 다섯을 주기마다 다시 읽어 바뀌고 한 벌로 맞으면 통째로 바꾼 뒤 새 재료로 다시 붙기(D-231. 맞지 않으면 옛 재료 그대로 + 경보 기록).
 // 감독의 원문 조회(source_fetch)는 받기 줄 밖에서 원문 조회 응답기(front-source-responder.ts)에 넘긴다. 응답기가 없으면 처리기 없는 조회다.
-// 감독의 저장소 기준 조회(base_lookup)와 PR 고정 조회(pull_lookup)도 받기 줄 밖에서 읽는 쪽(repository-base.ts, repository-pull.ts)에 넘긴다.
+// 감독의 저장소 기준 조회(base_lookup), PR 고정 조회(pull_lookup), 지식 글 조회(knowledge_fetch)도 받기 줄 밖에서 읽는 쪽(repository-base.ts,
+// repository-pull.ts, repository-knowledge.ts)에 넘긴다.
 // GitHub를 기다리기 때문이다.
 // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup은 받기 줄 안에서 출력 장부(front-replies.ts)에 적고 읽어 job_status로 답한다.
 // 출력 효과를 검증할 때는 DB에 남은 실행 세대(033·032)를 이 연결의 권위 값에 합친다. 장부가 없으면 출력 효과는 검증만 하고 job_lookup은 unknown이다.
@@ -33,10 +34,12 @@ import type { GenerationAuthority } from './olive-control-generations.js';
 import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
 import type { CandidateChunkReply, CandidateFetchOutcome } from './olive-control-candidates.js';
+import type { KnowledgeFetch } from './olive-control-knowledge.js';
 import type { PullLookup } from './olive-control-pulls.js';
 import type { SourceFetch } from './olive-control-sources.js';
 import type { FrontSourceResponder } from './front-source-responder.js';
 import type { RepositoryBaseReader } from './repository-base.js';
+import type { RepositoryKnowledgeReader } from './repository-knowledge.js';
 import type { RepositoryPullReader } from './repository-pull.js';
 import { OUTPUT_ACTIONS } from './front-replies.js';
 import type { FrontReplies } from './front-replies.js';
@@ -78,7 +81,7 @@ export const LINK_PERIODS: { readonly [K in 'reconnectMinMs' | 'reconnectMaxMs' 
 export type LinkPeriods = typeof LINK_PERIODS;
 
 // 넘으면 연결을 닫는 상한. 상대는 상호 TLS로 인증된 감독뿐이지만, 읽지 않거나 쏟아 붓는 감독에 메모리가 끝없이 늘지 않게 한다.
-export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferBytes: number; readonly sourceFetches: number; readonly baseLookups: number; readonly pullLookups: number } = Object.freeze({
+export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferBytes: number; readonly sourceFetches: number; readonly baseLookups: number; readonly pullLookups: number; readonly knowledgeFetches: number } = Object.freeze({
   // 처리 전 받은 봉투 수. 감독은 답을 기다리는 조회를 몇 개만 겹쳐 보내므로 64면 넉넉하고, 틀 상한 64KiB로 쳐도 4MiB에서 멈춘다.
   receiveQueue: 64,
   // 상대가 읽지 않아 쌓인 쓰기 바이트. 답 하나는 틀 상한 64KiB 안이므로 1MiB는 답 열여섯 개 넘게 읽지 않았다는 뜻이다.
@@ -91,6 +94,8 @@ export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferB
   baseLookups: 2,
   // 연결 하나에서 동시에 처리하는 PR 고정 조회 수. 까닭은 baseLookups와 같다. 따로 세어 한쪽의 물음이 다른 쪽의 자리를 막지 않게 한다.
   pullLookups: 2,
+  // 연결 하나에서 동시에 처리하는 지식 글 조회 수. 넘는 물음은 답하지 않는다. 감독은 조각을 차례로 묻고, 묶음 하나를 만드는 데 글마다 한 번씩 읽는다.
+  knowledgeFetches: 1,
 });
 
 export interface LinkTimers {
@@ -134,6 +139,8 @@ export interface OliveLinkPorts {
   bases?: RepositoryBaseReader;
   // PR의 두 커밋을 읽는 쪽. 없거나 던질 때는 bases와 같다.
   pulls?: RepositoryPullReader;
+  // 지식 글의 조각을 읽는 쪽. 없거나 던질 때는 bases와 같다.
+  knowledge?: RepositoryKnowledgeReader;
   // 감독 출력 효과와 job_lookup의 장부. 조립은 스위치가 켜졌을 때만 넘긴다. 없으면 출력 효과는 검증만 하고 job_lookup은 unknown이다.
   outputs?: Pick<FrontReplies, 'receive' | 'lookup' | 'metrics'>;
 }
@@ -170,10 +177,12 @@ interface Connection {
   bases: number;
   // detached 가운데 PR 고정 조회의 수(LINK_LIMITS.pullLookups와 비교).
   pulls: number;
+  // detached 가운데 지식 글 조회의 수(LINK_LIMITS.knowledgeFetches와 비교).
+  knowledge: number;
   // 인사 뒤 실행 세대 조회처럼 받기 줄 밖으로 넘긴 링크 자신의 일. 받기 상한에는 세지 않고 멈출 때만 기다린다.
   readonly background: Set<Promise<void>>;
   closed: boolean;
-  // closed와 함께 중단된다. 받기 줄 밖에서 바깥을 읽는 처리(저장소 기준 조회, PR 고정 조회)에 넘겨 닫힌 연결의 읽기를 끊는다.
+  // closed와 함께 중단된다. 받기 줄 밖에서 바깥을 읽는 처리(저장소 기준 조회, PR 고정 조회, 지식 글 조회)에 넘겨 닫힌 연결의 읽기를 끊는다.
   readonly ended: AbortController;
 }
 
@@ -333,7 +342,7 @@ export class OliveLink {
       request: (action, body, job, issuedAt) => this.#request(conn, action, body, job, issuedAt),
     });
     const conn: Connection = { id, socket, decoder: new FrameDecoder(), awaiting: new Map(), follower, inputs, execution: { known: false }, handshake: 'none',
-      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), sources: 0, bases: 0, pulls: 0, background: new Set(), closed: false, ended: new AbortController() };
+      verified: false, peerNotAfter: 0, agreedAt: null, queue: Promise.resolve(), pending: 0, detached: new Set(), sources: 0, bases: 0, pulls: 0, knowledge: 0, background: new Set(), closed: false, ended: new AbortController() };
     this.#conn = conn;
     socket.once('secureConnect', () => this.#onSecure(conn));
     socket.on('data', (chunk: Buffer) => this.#onData(conn, chunk));
@@ -502,6 +511,19 @@ export class OliveLink {
       });
       conn.detached.add(answer);
       void answer.finally(() => { conn.detached.delete(answer); conn.pulls--; });
+      return;
+    }
+    if (handled && v.action === 'knowledge_fetch' && this.#ports.knowledge) {
+      if (conn.knowledge >= LINK_LIMITS.knowledgeFetches) { this.#ports.log('olive_link_knowledge', { result: 'busy' }); return; }
+      conn.knowledge++;
+      const asked = body as unknown as KnowledgeFetch;
+      const answer = this.#ports.knowledge(asked, conn.ended.signal).then(piece => {
+        this.#send(conn, 'knowledge_chunk', { in_reply_to: v.header.request_id, asked_commit: asked.commit, offset: asked.offset, piece });
+      }).catch(error => {
+        this.#ports.log('olive_link_receive_failed', { connection: conn.id, error: error instanceof Error ? error.name : 'unknown' });
+      });
+      conn.detached.add(answer);
+      void answer.finally(() => { conn.detached.delete(answer); conn.knowledge--; });
       return;
     }
     if (handled && v.action === 'job_lookup') {
