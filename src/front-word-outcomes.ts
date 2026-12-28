@@ -24,15 +24,30 @@ export type WordKind = ReplyKind | 'blank' | 'unsure';
 // U+0085와 U+2800(점자 빈칸)은 빈 자리로 보이지만 \s에도 앞의 속성에도 들지 않는다.
 const BLANK = /^[\s\p{Default_Ignorable_Code_Point}\u0085\u2800]*$/u;
 // 시작이나 진행, 앞으로 할 일을 말하는 낱말. 짧은 진짜 답에도 들 수 있지만 그때는 unknown이 될 뿐이다.
-const PROGRESS = /시작|착수|조사|진단|점검|분석|맡(?:겼|았)|잠시|잠깐|기다려|기다리|끝나면|끝나는 대로|길면|곧\s|(?:확인해|알아|살펴)\s*볼|게요|(?:하|보|드리)겠|는\s*중|(?:확인|검토|수집|처리|준비)\s*(?:중|하고 있)|(?:보|찾|모으|읽)고 있/;
+const PROGRESS = /시작|착수|조사|진단|점검|분석|맡(?:겼|았)|잠시|잠깐|기다려|기다리|끝나면|끝나는 대로|길면|곧\s|(?:확인해|알아|살펴)\s*볼|게요|(?:하|보|드리)겠|는\s*중|(?:확인|검토|수집|처리|준비)\s*(?:중|하고\s*있)|(?:보|찾|모으|읽)고\s*있/;
 // 서비스가 다시 떴다는 결과는 시작 알림이 아니다.
 const RESTARTED = /재시작|다시\s*시작(?:됐|되|된|돼)/g;
+// 이미 끝낸 조사와 확인. 뒤에 올 결과를 말하지 않는다.
+const DONE = /(?:조사|진단|점검|분석|확인)(?:을|를|은|는|이|가|도)?\s*(?:모두|다|방금|이미)?\s*(?:했|하였|해\s*(?:봤|보았|보니)|마쳤|끝냈|끝났|완료(?:했|됐|되었))/g;
+// 말한 자리에서 끝나는 다짐. 여기 없는 다짐은 unknown이 될 뿐이므로, 결과를 가져올 수 있는 동사는 넣지 않는다.
+// "답하겠"은 조사한 뒤의 답일 수도 있어 앞으로의 말투를 다짐할 때만 든다. 앞쪽은 지우지 않고 보기만 한다: 함께 지우면 그 안의 시작 낱말을 놓친다.
+const PLEDGE = /(?:기억|참고|그렇게)\s*(?:하겠|할게)|(?:적어|기억해)\s*(?:두겠|둘게)|(?<=(?:앞으로|짧게)[^.!?\n\d]*)답\s*(?:하겠|할게)/g;
+// 다짐과 함께 있으면 먼저 할 일이 남았다는 낱말. "확인하고 그렇게 하겠습니다"는 결과가 더 온다.
+const BEFORE_PLEDGE = /확인|살펴|알아|찾아|보고|되면|나중|이따|\s(?:뒤|후)(?:에)?\s/;
+// PROGRESS가 모르는 앞일("가져오겠습니다"). 끝낸 일이나 다짐을 지운 글에서만 본다: 지운 낱말이 이런 글을 모름으로 붙들고 있었을 수 있다.
+const LATER = /(?<![알르])겠|께요|이어서/;
+function mayBeStart(text: string): boolean {
+  const plain = text.replace(RESTARTED, '');
+  const said = plain.replace(DONE, '');
+  const rest = said.replace(PLEDGE, '');
+  return PROGRESS.test(rest) || (rest !== plain && LATER.test(rest)) || (rest !== said && BEFORE_PLEDGE.test(rest));
+}
 // 시작 알림까지 목적 answer로 보내는 감독의 글은 낱말로만 가를 수 있고, replyKind가 놓친 시작 글은 answer로 온다.
 export function wordKind(text: string): WordKind {
   if (BLANK.test(text)) return 'blank';
   const kind = replyKind(text);
   if (kind !== 'answer' || Array.from(text.trim()).length > START_MAX_CHARS) return kind;
-  return PROGRESS.test(text.replace(RESTARTED, '')) ? 'unsure' : 'answer';
+  return mayBeStart(text) ? 'unsure' : 'answer';
 }
 
 // 답 글마다의 갈래. 반응 행의 kinds는 반응을 정리하면 사라지므로 하루 뒤에 볼 것을 따로 둔다. 아래의 세기가 지운다.
