@@ -558,6 +558,20 @@ test('이 문장의 브랜치가 남아 있는 것을 보고도 올리지 못하
   }
 });
 
+test('이 문장의 PR이 닫힌 것만 보고 다음 이름을 읽지 못해도 저장된 것이 없다고 하지 않는다', async () => {
+  const h = await setup();
+  assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
+  h.github.pulls[0]!.state = 'closed';
+  h.github.refs.delete('heads/' + branchOf(h.github));
+  const marks = await h.marks();
+  const writes = h.github.mutations().length;
+  let listed = 0;
+  h.github.before = route => /GET .*\/pulls$/.test(route) && ++listed === 2 ? json({}, 502) : undefined;
+  const said = await h.say('기억해 둬: ' + SAMPLE);
+  assert.deepEqual([said.result, said.answers], ['leftover', ['지금은 PR을 올리지 못했어요. 문장이 든 브랜치가 GitHub에 남아 있을 수 있어요.']]);
+  assert.deepEqual([h.github.mutations().length - writes, await h.marks()], [0, marks]);
+});
+
 test('답을 잃은 PR 요청이 늦게 처리돼도, 다시 보낼 때 그 PR이 보이면 새로 열지 않고 그 PR을 안내한다', async () => {
   const h = await setup();
   h.github.fail(WRITES.pull, 'reset_before_apply');

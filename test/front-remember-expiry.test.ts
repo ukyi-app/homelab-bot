@@ -203,7 +203,7 @@ test('번호로 읽은 답이 다른 PR이면 읽지 못한 것으로 보고, �
 });
 
 test('번호로 읽은 답에 병합된 때의 칸이 없거나 꼴이 다르면 병합됐는지 알 수 없어 닫지 않고, 번호를 남겨 다음 날 다시 본다', async () => {
-  for (const merged_at of [undefined, 0]) {
+  for (const merged_at of [undefined, 0, '', 'bad-date']) {
     const h = await setup();
     const pull = h.github.plant(30 * DAY);
     h.github.before = route => route === 'GET ' + R + '/pulls/41' ? json({ ...pull, merged_at }) : undefined;
