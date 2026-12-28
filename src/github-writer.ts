@@ -14,6 +14,7 @@ import type { GitHubAppCredentials } from './github-app.js';
 import { checkOutbound, finalPayload, openOutbound, OUTBOUND_RULES_REVISION, OutboundRefused, sendOutbound } from './outbound.js';
 import type { PublicScan } from './outbound.js';
 import type { PublicReceipts } from './change-publication.js';
+import { wholeResponse } from './whole-reading.js';
 
 // 봇이 공개 저장소에 쓰는 유일한 경로다. 네트워크 호출은 createGitHubWriter 안의 exchange 한 곳이고, 밖으로는 도메인 메서드만 나간다.
 // URL·method·token을 받는 함수가 없어서 표에 없는 API를 부를 방법이 코드에 없다. 키가 새면 이 경계는 우회되고, 남는 상한은 설치 저장소와 서버 ruleset이다.
@@ -122,7 +123,8 @@ function usableRepository(repo: WriterRepository, repoId: number): boolean {
 
 // 전송 시작 전에 끝났다고 확실한 오류만 미전송이다. 나머지는 나갔을 수 있어 unknown이다.
 const BEFORE_REQUEST = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
-type Exchange = { kind: 'ok'; status: number; json: unknown } | { kind: 'http'; status: number; limited: boolean } | { kind: 'not_sent'; code: string } | { kind: 'lost'; code: string };
+// whole: 답이 이것으로 전부다(wholeResponse). 목록을 읽는 자리만 본다.
+type Exchange = { kind: 'ok'; status: number; whole: boolean; json: unknown } | { kind: 'http'; status: number; limited: boolean } | { kind: 'not_sent'; code: string } | { kind: 'lost'; code: string };
 
 const Target = z.strictObject({ key: z.strictObject({ changeId: ChangeIdSchema, generation: GenerationSchema }), repoId: RepoIdSchema });
 const Mode = z.enum(['100644', '100755']);
@@ -199,7 +201,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (typeof code === 'string' && BEFORE_REQUEST.has(code)) return { kind: 'not_sent', code: code === 'ECONNREFUSED' ? 'connection_refused' : 'connection_failed' };
       return { kind: 'lost', code: 'response_lost' };
     }
-    if (!response.ok) {
+    // 읽기의 성공은 200 하나다. 206 같은 다른 2xx는 일부만 온 답일 수 있다.
+    if (!response.ok || (method === 'GET' && response.status !== 200)) {
       await response.body?.cancel().catch(() => {});
       const limited = response.status === 429 || (response.status === 403 && (response.headers.has('retry-after') || response.headers.get('x-ratelimit-remaining') === '0'));
       return { kind: 'http', status: response.status, limited };
@@ -207,7 +210,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     // 지우기의 성공은 본문 없는 204 하나다.
     if (method === 'DELETE') {
       await response.body?.cancel().catch(() => {});
-      return response.status === 204 ? { kind: 'ok', status: 204, json: null } : { kind: 'lost', code: 'response_invalid' };
+      return response.status === 204 ? { kind: 'ok', status: 204, whole: true, json: null } : { kind: 'lost', code: 'response_invalid' };
     }
     if (Number(response.headers.get('content-length') ?? '0') > limit) {
       await response.body?.cancel().catch(() => {});
@@ -223,7 +226,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       }
     } catch { return { kind: 'lost', code: 'response_lost' }; }
     if (size > limit) return { kind: 'lost', code: 'response_too_large' };
-    try { return { kind: 'ok', status: response.status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }; }
+    try { return { kind: 'ok', status: response.status, whole: wholeResponse(response), json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }; }
     catch { return { kind: 'lost', code: 'response_invalid' }; }
   };
 
@@ -434,8 +437,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (isDenied(repo)) throw readFailure(repo.denied);
       return repo;
     };
-    // whole이면 200만 받는다. 빈 답을 "없다"로 읽는 물음은 일부만 온 답(206)을 받으면 안 된다.
-    const fetchJson = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number, whole = false): Promise<unknown | null> => {
+    // 없으면(404) null이다.
+    const fetchOk = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number): Promise<Extract<Exchange, { kind: 'ok' }> | null> => {
       const attempt = async (fresh: boolean): Promise<Exchange> => {
         let token: string | null;
         try { token = await credential(target, repo, fresh); }
@@ -451,13 +454,20 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (result.kind === 'http' && result.status === 404) return null;
       if (result.kind === 'http') throw readFailure(result.limited ? 'read_rate_limited' : `read_http_${result.status}`);
       if (result.kind !== 'ok') throw readFailure(`read_${result.code}`);
-      if (whole && result.status !== 200) throw readFailure(`read_http_${result.status}`);
-      return result.json;
+      return result;
     };
+    const fetchJson = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number): Promise<unknown | null> => (await fetchOk(target, repo, suffix, limit))?.json ?? null;
     const parseRead = <S extends z.ZodType>(schema: S, json: unknown): z.infer<S> => {
       const parsed = schema.safeParse(json);
       if (!parsed.success) throw readFailure('read_response_invalid');
       return parsed.data;
+    };
+    // 목록은 모두 이 길로 읽는다. 목록에 없다는 것을 근거로 쓰기를 가르므로, 뒤에 더 있을 수 있는 답은 읽지 못한 것이다.
+    const fetchList = async <S extends z.ZodType>(target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number, item: S): Promise<z.infer<S>[]> => {
+      const result = await fetchOk(target, repo, suffix, limit);
+      if (result === null) throw readFailure('read_http_404');
+      if (!result.whole) throw readFailure('pull_list_incomplete');
+      return parseRead(z.array(item), result.json);
     };
     const requireSha = (sha: string) => { if (!GitShaSchema.safeParse(sha).success) throw readFailure('read_input_invalid'); };
     const readTreeLeaves: ChangeWriterPort['readTreeLeaves'] = async ({ target, sha }) => {
@@ -520,6 +530,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       requireSha,
       repoFor,
       fetchJson,
+      fetchList,
       parseRead,
     };
   };
@@ -591,9 +602,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       const repo = await signed.repoFor(target);
       if (baseBranch !== undefined && (!repo.baseBranches.includes(baseBranch) || !safeBranchPath(baseBranch))) throw readFailure('read_input_invalid');
       const owner = repo.fullName.split('/')[0]!;
-      const raw = await signed.fetchJson(target, repo, `/pulls?state=all&head=${owner}:${headBranch}${baseBranch === undefined ? '' : `&base=${baseBranch}`}&per_page=${PULL_PAGE}`, LIMIT.large);
-      if (raw === null) throw readFailure('read_http_404');
-      const rows = signed.parseRead(z.array(PullRow), raw);
+      const rows = await signed.fetchList(target, repo, `/pulls?state=all&head=${owner}:${headBranch}${baseBranch === undefined ? '' : `&base=${baseBranch}`}&per_page=${PULL_PAGE}`, LIMIT.large, PullRow);
       // 한 쪽이 가득 차면 뒤에 더 있을 수 있어 "일치 한 건"을 입증할 수 없다.
       if (rows.length >= PULL_PAGE) throw readFailure('pull_list_incomplete');
       return rows.filter(row => row.head.ref === headBranch && (baseBranch === undefined || row.base.ref === baseBranch) && row.head.repo?.id === repo.id && row.base.repo.id === repo.id).map(snapshot);
@@ -608,11 +617,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       return snapshot(row);
     },
   };
-  const usedAsBase = async (target: ChangeTarget, branch: string): Promise<boolean> => {
-    const raw = await signed.fetchJson(target, await signed.repoFor(target), `/pulls?state=open&base=${branch}&per_page=1`, LIMIT.pull, true);
-    if (raw === null) throw readFailure('read_http_404');
-    return signed.parseRead(z.array(z.unknown()), raw).length > 0;
-  };
+  const usedAsBase = async (target: ChangeTarget, branch: string): Promise<boolean> =>
+    (await signed.fetchList(target, await signed.repoFor(target), `/pulls?state=open&base=${branch}&per_page=1`, LIMIT.pull, z.unknown())).length > 0;
   const only = (...fixed: string[]): PublicScan => texts => texts.length === fixed.length && texts.every((text, index) => text === fixed[index]) ? null : 'unscanned';
   const expiry: PullExpiryPort = {
     async closePull({ target, number }) {

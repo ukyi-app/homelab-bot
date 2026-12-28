@@ -395,15 +395,37 @@ test('목록이 100개로 가득 찬 날에도 바탕으로 쓰는 열린 PR이 
   assert.deepEqual([h.github.writes, (await h.state()).pulls], [[closing(pull), deleting(pull)], []]);
 });
 
-test('바탕으로 쓰는 PR이 있는지 읽지 못하면 지우지 않고 다음 날 다시 묻는다: 200이 아님, 배열이 아님', async () => {
+test('바탕으로 쓰는 PR이 있는지 읽지 못하면 지우지 않고 다음 날 다시 묻는다: 200이 아님, 다음 쪽이 남음, 배열이 아님', async () => {
   for (const [code, answer] of [['read_http_206', () => json([], 206)], ['read_http_404', () => json({}, 404)], ['read_http_500', () => json([], 500)], ['read_rate_limited', () => json([], 429)],
-    ['read_response_invalid', () => json({ message: 'x' })], ['read_response_lost', () => { throw new Error('fixture_lost'); }]] as const) {
+    ['pull_list_incomplete', () => new Response('[]', { headers: nextPage })], ['read_response_invalid', () => json({ message: 'x' })], ['read_response_lost', () => { throw new Error('fixture_lost'); }]] as const) {
     const h = await setup();
     const pull = h.github.plant(31 * DAY);
     h.github.before = route => route.includes('&base=') ? answer() : undefined;
     assert.deepEqual(await h.round(), done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code }));
     assert.deepEqual([h.github.writes, h.github.has(pull)], [[closing(pull)], true], code);
     h.github.before = () => {};
+    assert.deepEqual(await h.round(), done({ deleted: 1 }), code);
+    await opened.pop()!.close();
+  }
+});
+
+// GitHub이 다음 쪽이 있을 때 붙이는 표시.
+const nextPage = { link: '<https://api.github.com/repositories/4242/pulls?page=2>; rel="next", <https://api.github.com/repositories/4242/pulls?page=3>; rel="last"' };
+
+test('같은 브랜치를 머리로 쓰는 열린 PR이 덜 온 답에서 빠져도 지우지 않고, 온전한 답을 받은 차례에 가른다: 부분 응답, 다음 쪽이 남음', async () => {
+  const human = { user: { id: 1, login: 'fixture-human', type: 'User' } };
+  for (const [code, init] of [['read_http_206', { status: 206 }], ['pull_list_incomplete', { status: 200, headers: nextPage }]] as const) {
+    const h = await setup();
+    const pull = h.github.plant(31 * DAY);
+    const sharing = h.github.plant(15 * DAY, { ...human, head: pull.head, base: { ref: 'release', repo: { id: REPO.id } } }, 'topic');
+    for (let n = 0; n < 98; n++) h.github.plant(10 * DAY, human, 'topic-' + n);
+    h.github.before = route => route.includes('&head=') ? new Response(JSON.stringify([pull]), init) : undefined;
+    const log = await h.round();
+    assert.deepEqual([h.github.writes, h.github.has(pull), (await h.state()).pulls.map(([number]) => number)], [[closing(pull)], true, [pull.number]], code);
+    assert.deepEqual(log, done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code }));
+    h.github.before = () => {};
+    assert.deepEqual(await h.round(), done({ kept: 1 }), code);
+    sharing.state = 'closed';
     assert.deepEqual(await h.round(), done({ deleted: 1 }), code);
     await opened.pop()!.close();
   }
