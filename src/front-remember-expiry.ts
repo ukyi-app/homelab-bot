@@ -37,6 +37,8 @@ const Pull = z.object({
   head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ repo: z.object({ id: z.number().int() }) }),
 });
 type Pull = z.infer<typeof Pull>;
+// 번호로 읽은 답. 병합된 때가 적혀 있으면 state가 아직 open이어도 병합된 PR이다. 때로 읽히지 않는 글은 받지 않는다: 병합된 것으로 보면 번호를 빼고 다시 보지 않는다.
+const PullByNumber = Pull.extend({ merged_at: z.iso.datetime({ offset: true }).nullable() });
 
 // 지식 저장소의 열린 PR과, 그 가운데 "기억해 둬"로 올린 것(ours)을 가르는 규칙. 30일 정리와 하루 글(briefing-remembered.ts)이 함께 쓴다. 읽기만 하고 요청은 다섯이다.
 // 읽지 못하거나 가를 수 없으면 던진다. 빈 목록은 읽었는데 없다는 뜻이다. full이면 목록에 없는 PR이 더 있을 수 있다.
@@ -108,10 +110,10 @@ export class FrontRememberExpiry {
     };
     // 읽지 못하거나 가를 수 없으면 여기서 던져 아무것도 건드리지 않는다.
     const { bound, get, ours, open } = await knowledgePulls(source, send, now);
-    const read = async (number: number): Promise<Pull | null> => {
+    const read = async (number: number): Promise<z.infer<typeof PullByNumber> | null> => {
       const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
       if (found === null) return null;
-      const pull = Pull.parse(found);
+      const pull = PullByNumber.parse(found);
       // 다른 PR의 답으로 가르면 물은 번호의 PR을 닫는다.
       if (pull.number !== number) throw new WriterReadError('read_response_invalid');
       return pull;
@@ -128,7 +130,7 @@ export class FrontRememberExpiry {
     // 참이면 이 PR에는 더 할 일이 없다.
     const settle = async (number: number): Promise<boolean> => {
       const pull = await read(number);
-      if (!pull || !ours(pull) || pull.state !== 'open') return true;
+      if (!pull || !ours(pull) || pull.state !== 'open' || pull.merged_at !== null) return true;
       if (now() - Date.parse(pull.created_at) < EXPIRY_AGE_MS) return false;
       const closed = await expiry.closePull({ target, number });
       // 답을 잃은 닫기는 됐을 수 있다. 번호를 남겨 다음 차례에 다시 읽는다.

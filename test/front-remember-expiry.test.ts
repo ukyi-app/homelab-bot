@@ -151,7 +151,8 @@ test('건드리지 않는다: 30일이 안 된 것, 다른 작성자, 다른 꼴
 });
 
 test('목록을 읽은 뒤에 병합됐거나 관리자가 닫은 PR은 닫지 않고, 다시 찾지 않는다', async () => {
-  for (const change of [{ state: 'closed', merged_at: '2027-01-16T00:00:00Z' }, { state: 'closed' }]) {
+  // 마지막은 병합된 때가 이미 적혔는데 상태는 아직 열림인 답이다.
+  for (const change of [{ state: 'closed', merged_at: '2027-01-16T00:00:00Z' }, { state: 'closed' }, { merged_at: '2027-01-16T00:00:00Z' }]) {
     const h = await setup();
     const pull = h.github.plant(40 * DAY);
     h.github.after = route => { if (route.includes('state=open')) Object.assign(pull, change); };
@@ -199,6 +200,19 @@ test('번호로 읽은 답이 다른 PR이면 읽지 못한 것으로 보고, �
   h.github.before = route => route === 'GET ' + R + '/pulls/' + other.number ? json({ ...due, state: 'open' }) : undefined;
   assert.deepEqual(await h.round(), done({ open: 1, closed: 1, failed: 1 }, { result: 'failed', code: 'read_response_invalid' }));
   assert.deepEqual([h.github.writes, (await h.state()).pulls.map(([number]) => number)], [[closing(due)], [other.number]]);
+});
+
+test('번호로 읽은 답에 병합된 때의 칸이 없거나 꼴이 다르면 병합됐는지 알 수 없어 닫지 않고, 번호를 남겨 다음 날 다시 본다', async () => {
+  for (const merged_at of [undefined, 0, '', 'bad-date']) {
+    const h = await setup();
+    const pull = h.github.plant(30 * DAY);
+    h.github.before = route => route === 'GET ' + R + '/pulls/41' ? json({ ...pull, merged_at }) : undefined;
+    const log = await h.round();
+    assert.deepEqual([log?.result, log?.failed, h.github.writes, (await h.state()).pulls.map(([number]) => number)], ['failed', 1, [], [41]], String(merged_at));
+    h.github.before = () => {};
+    assert.deepEqual([await h.round(), h.github.writes], [done({ open: 1, closed: 1 }), [closing(pull)]], String(merged_at));
+    await opened.pop()!.close();
+  }
 });
 
 // ---- 정지, 주기, 상한

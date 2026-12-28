@@ -400,8 +400,9 @@ test('실제 PostgreSQL: 허가가 원장의 잠금을 쥔 채 DB의 응답이 1
   } finally { await close(); }
 });
 
+// 읽는 글이 count개인 저장소. README와 틀은 세지 않는 파일이다.
+const files = (count: number) => ({ 'INDEX.md': '색인', 'README.md': '안내', 'templates/a.md': '틀', ...Object.fromEntries(Array.from({ length: count - 1 }, (_, n) => ['runbooks/' + n + '.md', String(n)])) });
 test('파일 수: 읽는 글이 56개면 쓰지 않고, 55개면 올린다. 읽지 않는 파일은 세지 않는다', async () => {
-  const files = (count: number) => ({ 'INDEX.md': '색인', 'README.md': '안내', 'templates/a.md': '틀', ...Object.fromEntries(Array.from({ length: count - 1 }, (_, n) => ['runbooks/' + n + '.md', String(n)])) });
   assert.equal(REMEMBER_FILES_MAX, 56);
   const full = await setup({ github: new Knowledge(files(56)) });
   const said = await full.say('기억해 둬: ' + SAMPLE);
@@ -412,6 +413,23 @@ test('파일 수: 읽는 글이 56개면 쓰지 않고, 55개면 올린다. 읽�
   const tree = cut.github.commits.get(cut.github.refs.get('heads/main')!)!.tree;
   cut.github.truncated.add(tree).add(tree + ':flat');
   assert.deepEqual([(await cut.say('기억해 둬: ' + SAMPLE)).answers, cut.github.mutations()], [[REMEMBER_TEXT.failed], []]);
+});
+
+test('파일 수가 상한이어도 이미 올린 문장은 그 자리를 알려 준다: 열린 PR이면 그 번호, main에 있으면 그 파일이다. 새 파일이 필요한 말만 많다고 답하고, 어느 쪽도 쓰지 않는다', async () => {
+  const h = await setup({ github: new Knowledge(files(55)) });
+  assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
+  const main = (all: Record<string, string>) => { h.github.refs.set('heads/main', h.github.commitFiles(all, [h.github.refs.get('heads/main')!]).sha); };
+  main(files(REMEMBER_FILES_MAX));
+  const writes = h.github.mutations().length;
+  const pending = await h.say('기억해 둬: ' + SAMPLE);
+  assert.deepEqual([pending.result, pending.answers], ['pending', [rememberText({ kind: 'pending', pull: 41 })]]);
+  assert.deepEqual((await h.say('기억해 둬: 다른 문장')).answers, [REMEMBER_TEXT.full]);
+  // 닫은 PR의 문장은 새 파일이 필요하다.
+  h.github.pulls[0]!.state = 'closed';
+  assert.deepEqual((await h.say('기억해 둬: ' + SAMPLE)).answers, [REMEMBER_TEXT.full]);
+  main({ ...files(REMEMBER_FILES_MAX), [PATH]: rememberedFile(SAMPLE, h.f.now()).content.toString() });
+  assert.deepEqual((await h.say('기억해 둬: ' + SAMPLE)).answers, [rememberText({ kind: 'merged', path: PATH })]);
+  assert.equal(h.github.mutations().length, writes);
 });
 
 test('저장소: 번호나 이름이 다르거나 공개이거나 공개인지 알 수 없으면 쓰지 않는다', async () => {
@@ -517,6 +535,41 @@ test('PR 없이 남은 브랜치는 이 문장의 것이든 아니든 다시 쓰
     assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'pending', how);
     await opened.pop()!.close();
   }
+});
+
+test('이 문장의 브랜치가 남아 있는 것을 보고도 올리지 못하면 저장된 것이 없다고 하지 않는다: 이름을 다 썼을 때, 다음 이름을 읽지 못했을 때, 첫 쓰기가 거절됐을 때', async () => {
+  const LEFT = '지금은 PR을 올리지 못했어요. 문장이 든 브랜치가 GitHub에 남아 있을 수 있어요.';
+  for (const [how, leftovers, code] of [['이름을 다 씀', 10, 'branch_rounds_exhausted'], ['읽기 실패', 1, 'read_http_502'], ['쓰기 거절', 1, 'blob_http_403']] as const) {
+    const h = await setup();
+    for (let n = 0; n < leftovers; n++) {
+      h.github.fail(WRITES.pull, 'reset_before_apply');
+      assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'unknown', how);
+    }
+    assert.equal(h.github.refs.size, 1 + leftovers, how);
+    const writes = h.github.mutations().length;
+    let listed = 0;
+    if (how === '읽기 실패') h.github.before = route => /GET .*\/pulls$/.test(route) && ++listed === 2 ? json({}, 502) : undefined;
+    if (how === '쓰기 거절') h.github.fail(WRITES.blob, { status: 403 });
+    h.logs.length = 0;
+    const said = await h.say('기억해 둬: ' + SAMPLE);
+    assert.deepEqual([said.answers, h.logs, await h.marks()], [[LEFT], [{ event: 'front_remember', result: 'leftover', code }], []], how);
+    assert.equal(h.github.mutations().length - writes, how === '쓰기 거절' ? 1 : 0, how);
+    await opened.pop()!.close();
+  }
+});
+
+test('이 문장의 PR이 닫힌 것만 보고 다음 이름을 읽지 못해도 저장된 것이 없다고 하지 않는다', async () => {
+  const h = await setup();
+  assert.equal((await h.say('기억해 둬: ' + SAMPLE)).result, 'opened');
+  h.github.pulls[0]!.state = 'closed';
+  h.github.refs.delete('heads/' + branchOf(h.github));
+  const marks = await h.marks();
+  const writes = h.github.mutations().length;
+  let listed = 0;
+  h.github.before = route => /GET .*\/pulls$/.test(route) && ++listed === 2 ? json({}, 502) : undefined;
+  const said = await h.say('기억해 둬: ' + SAMPLE);
+  assert.deepEqual([said.result, said.answers], ['leftover', ['지금은 PR을 올리지 못했어요. 문장이 든 브랜치가 GitHub에 남아 있을 수 있어요.']]);
+  assert.deepEqual([h.github.mutations().length - writes, await h.marks()], [0, marks]);
 });
 
 test('답을 잃은 PR 요청이 늦게 처리돼도, 다시 보낼 때 그 PR이 보이면 새로 열지 않고 그 PR을 안내한다', async () => {
