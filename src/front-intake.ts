@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
-import { waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, CANCELLED_TEXT } from './front-reactions.js';
+import { carriesContext, handledSql, waitingInputs } from './front-input-jobs.js';
+import { ACCEPTED_TEXT, CANCELLED_AFTER_TEXT } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -11,7 +11,9 @@ import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
 import type { FrontOliveDesk } from './front-olive-desk.js';
-import type { FrontHistory } from './front-history.js';
+import type { FrontHistory, Reread } from './front-history.js';
+import { REREAD_TEXT, rereadNotice, rereadRequest } from './front-reread.js';
+import { discordScan } from './public-check.js';
 import type { FrontApprovals } from './front-approval.js';
 import type { ForgetHeard, FrontForgetIntake } from './front-forget-intake.js';
 
@@ -28,8 +30,10 @@ export const FRONT_TEXT = Object.freeze({
   // 감독 갈래(링크를 켰을 때만). 받았다는 것은 현관이 입력을 배정해 감독에 넘길 차례에 올렸다는 뜻이다. 보통은 👀로 알리고 이 글은 대신할 때만 나간다.
   accepted: ACCEPTED_TEXT,
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
-  cancelled: CANCELLED_TEXT,
+  cancelled: CANCELLED_AFTER_TEXT,
   nothingToCancel: '취소할 부탁이 없어요.',
+  // 조회의 답이 공개 검사에 걸렸을 때 그 답 대신 넣는다. 걸린 값과 사유는 말하지 않는다.
+  withheld: '답에 비밀로 보이는 내용이 섞여 있어 보내지 않았어요. 서버에서 직접 확인해 주세요.',
 });
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 
@@ -43,8 +47,9 @@ const FORGET = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|�
 export const forgetRequest = (request: string): boolean => FORGET.test(request.trim());
 
 // Discord에서 받지 않는 관리 요청(D-09·D-21·D-28): 비상 정지 걸기·풀기, 계정 전환·등록·삭제, 권한 변경, 자동 진단 끄기.
-// 명시어 뒤에 동작 낱말이 올 때만 맞는다("비상 정지 상태 알려줘"는 아니다). 놓친 말도 모델로 가지 않고 관리 효과는 CLI에만 있어서,
-// 넓게 잡아 오탐을 늘리기보다 명시어만 본다. "멈춰"·"아니"는 비상 정지가 아니라 진행 중인 그 요청의 취소라 넣지 않는다(discord.md §2).
+// 명시어 뒤에 동작 낱말이 올 때만 맞는다("비상 정지 상태 알려줘"는 아니다). 놓친 말은 보통 부탁으로 올리브에 가고, 관리하는 일은 올리브의
+// 지시문이 거절한다(olive 저장소 src/body/config.ts). 관리 효과는 CLI에만 있어서, 넓게 잡아 오탐을 늘리기보다 명시어만 본다.
+// "멈춰"·"아니"는 비상 정지가 아니라 진행 중인 그 요청의 취소라 넣지 않는다(discord.md §2).
 export const ADMIN_REQUESTS = Object.freeze([
   { action: 'emergency_stop', pattern: /비상\s*정지\s*(?:를|을)?\s*(?:걸|켜|해|시작|풀|꺼|끄|끝|멈)/ },
   { action: 'account', pattern: /계정\s*(?:을|를|으로)?\s*(?:전환|바꾸|바꿔|변경|교체|등록|추가|삭제|지우|지워|제거)/ },
@@ -105,6 +110,7 @@ function outsideRenderedQuotes(text: string): string {
   return (block < 0 ? lines : lines.slice(0, block)).filter(line => !/^ *> /.test(line)).join('\n');
 }
 
+export type RereadEnd = Exclude<Reread['kind'], 'read'> | 'unpicked' | 'repeated';
 export type FrontOutcome =
   | { outcome: 'ignored' }
   | { outcome: 'admin_refused'; action: AdminAction; request: string; quoted: string[] }
@@ -114,6 +120,8 @@ export type FrontOutcome =
   | { outcome: 'cancel'; result: Awaited<ReturnType<FrontOliveDesk['cancel']>>; request: string; quoted: string[] }
   // 잊어 달라는 말로 끝났다. 적고 답하는 것은 front-forget-intake.ts가 뒤에서 하고, result는 거절되지 않는다.
   | { outcome: 'forget'; result: Promise<ForgetHeard>; request: string; quoted: string[] }
+  // 다시 읽어 달라는 말을 올리브에 넘기지 않고 끝냈다. repeated는 이미 다룬 글이 다시 온 것이라 읽지도 답하지도 않았다. 읽어서 넘겼으면 submitted다.
+  | { outcome: 'reread'; result: RereadEnd; request: string; quoted: string[] }
   // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
   | { outcome: 'card'; result: string }
   // reason: stopped는 원장에 적힌 정지(정지 준비~풀기 확정 전), unreadable은 원장을 읽지 못해 닫은 것이다.
@@ -127,11 +135,12 @@ export class FrontIntake {
   // history: 새 입력에 앞말을 붙이는 쪽. 스위치를 켰을 때만 넘긴다.
   // approvals: 확인 카드에 대한 말을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "올려"는 보통 말이다.
   // forgets: "잊어 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "잊어 줘"는 보통 말이다.
+  // rereads: "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
     private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
-    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>) {
+    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread' | 'owe'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -184,18 +193,27 @@ export class FrontIntake {
     const lookup = asked && (asked.view === 'status' ? !pointsElsewhere(input, quoted) : !closed) ? asked : undefined;
     // 조회는 Gateway 이벤트 차례 안에서 끝난다. 조회 전송 한 건의 예산은 5초이고 정책·DB 대기는 그 밖이라, 뒤 이벤트는 그 합만큼 기다린다.
     const answer = lookup && await this.answer(input.actor, input.scope, lookup, closed);
-    const reply = answer && !('unanswered' in answer) ? answer : undefined;
+    const reply = answer && !('unanswered' in answer) ? await this.cleared(answer) : undefined;
+    // 다시 읽어 달라는 말은 관리 요청, 취소, 잊기, 정지, 바로 답하는 물음 뒤다. 앞의 것들은 Discord를 읽지 않고 끝나고, 정지 중에는 읽어도 넘길 수 없다.
+    // 취소와 잊기와 바로 답하는 물음은 글 전체가 그 꼴일 때만 맞아 이 말과 겹치지 않는다. 관리 요청이 섞인 말은 거절이 먼저다.
+    const reread = !action && !closed && !lookup && this.olive && this.rereads && rereadRequest({ request, quoted })
+      ? await this.readAgain(this.rereads, this.olive, input, policy.revision) : undefined;
+    if (reread && 'ended' in reread) return { outcome: 'reread', result: reread.ended, request, quoted };
     const alertOf = input.scope.kind === 'thread' ? this.alertOf : undefined;
-    const context = [...(alertOf ? [{ kind: 'alert' as const, read: () => alertOf(input.scope) }] : []),
-      ...(this.history ? [this.history.source(input)] : [])];
+    // 다시 읽은 글은 앞말 대신 넣는다. 함께 넣으면 같은 말이 두 벌 붙는다.
+    const past = reread?.source ?? this.history?.source(input);
+    const context = [...(alertOf ? [{ kind: 'alert' as const, read: () => alertOf(input.scope) }] : []), ...(past ? [past] : [])];
     // 감독 갈래: 접수대가 있고, 관리 요청·조회가 아니고, 원장이 열렸을 때만. 링크 인사·보관소 준비는 접수대가 본다.
     // 본문의 정지 세대는 열린 원장의 세대다(기록 없음이면 0, 풀린 세대면 그 세대).
-    const submitted = !action && !closed && !lookup && this.olive && ledger && ledger.state !== 'unreadable'
+    const submitted = !action && !closed && !lookup && !(reread && !reread.source) && this.olive && ledger && ledger.state !== 'unreadable'
       ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
         stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0,
         ...(context.length ? { context } : {}) }) === 'accepted' : false;
     // 접수는 글 대신 반응으로 알린다. 반응할 말은 접수대가 입력과 함께 적었고, 여기서는 Discord를 기다리지 않는다(front-reactions.ts).
-    if (submitted) return { outcome: 'submitted', request, quoted };
+    if (submitted) {
+      if (reread?.source && !reread.stored()) await this.tellLost(input, policy.revision);
+      return { outcome: 'submitted', request, quoted };
+    }
     // 서비스를 읽은 답은 그 서비스를 묶어 둔다. 게시자가 보내기 직전 정책에 그 서비스가 아직 있는지 다시 본다.
     await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
       ...(reply?.services.length ? { services: reply.services } : {}),
@@ -204,6 +222,43 @@ export class FrontIntake {
     if (action) return { outcome: 'admin_refused', action, request, quoted };
     if (closed && !lookup) return { outcome: 'intake_closed', reason: closed, request, quoted };
     return lookup ? { outcome: 'lookup', view: lookup.view, request, quoted } : { outcome: 'unavailable', request, quoted };
+  }
+  // 지난 대화를 다시 읽는다. source는 감독에 넘길 조각이고, stored는 그 조각이 이 입력에 들었는가다. source가 없으면 지금 부탁을 받을 수 없다. ended면 답까지 끝났다.
+  // 같은 이벤트 안에서 읽고 넘긴다: 그 사이에 온 취소는 다음 이벤트라, 읽은 뒤에 취소한 말이 넘어가지 않는다.
+  private async readAgain(rereads: Pick<FrontHistory, 'reread' | 'owe'>, olive: OlivePort, input: EventInput, revision: string):
+    Promise<{ ended: RereadEnd } | { source?: ReturnType<FrontHistory['source']>; stored: () => boolean }> {
+    // 다시 온 글을 또 읽으면 안내와 조회가 되풀이된다. 접수가 열렸는지보다 먼저 본다: 이미 접수한 글에 받을 수 없다고 답하게 된다.
+    if ((await this.store.db.query(`SELECT 1 WHERE ${handledSql('$1')}`, [input.id])).rows.length) return { ended: 'repeated' };
+    let stored = false;
+    if (olive.intake() !== 'open') return { stored: () => stored };
+    const say = (key: string, content: string) => this.say(input, revision, key, content);
+    if (input.replyToMessage === undefined) {
+      await say(`front:${input.id}`, REREAD_TEXT.unpicked);
+      return { ended: 'unpicked' };
+    }
+    const result = await rereads.reread(input, input.replyToMessage);
+    const notice = rereadNotice(result);
+    if (result.kind !== 'read') {
+      if (notice) await say(`front:${input.id}`, notice);
+      return { ended: result.kind };
+    }
+    // 넘기기 전에 적는다. 조각이 빠진 채 접수돼도 다음 말은 최근 앞말을 받아야 한다.
+    rereads.owe(input);
+    // 접수한 뒤에 넣으면, 그 사이에 봇이 죽었을 때 안내가 영영 나가지 않는다. 접수하기 전에 죽으면 부탁도 사라진다: 새로 뜬 봇에는 같은 글이 다시 오지 않는다.
+    // 함정: 접수의 답이 쓰는 키(front:)로 넣으면 접수하지 않은 글이 다룬 글로 보인다.
+    if (notice) await say(`front-reread:${input.id}`, notice);
+    // 받은 때(receivedAt)를 주지 않는다: 새 입력이라 만료를 옛 말에 맞춰 당기지 않는다.
+    return { source: { kind: 'history', read: async () => ({ text: result.text, from: result.from, onStored: () => { stored = true; } }) }, stored: () => stored };
+  }
+  // 앞말은 덤이라 접수대가 빼고 받아도 되지만 다시 읽은 글은 부탁의 내용이라, 빠졌으면 알린다. 같은 글의 다른 처리가 읽은 글과 함께 먼저 접수했으면 빠진 것이 아니다.
+  // 부탁은 이미 접수됐으므로 여기서 던지지 않는다.
+  private async tellLost(input: EventInput, revision: string): Promise<void> {
+    try { if (!await carriesContext(this.store.db, input.id)) await this.say(input, revision, `front-reread-lost:${input.id}`, REREAD_TEXT.lost); }
+    catch (error) { this.log('front_reread_lost_untold', { error: error instanceof Error ? error.name : 'unknown' }); }
+  }
+  private say(input: EventInput, revision: string, key: string, content: string): Promise<boolean> {
+    return this.store.enqueue({ key, actor: input.actor, scope: input.scope, revision,
+      payload: { kind: 'message', channel: input.scope.channel, content, classification: 'safe_summary', replyTo: input.id } });
   }
   // 종료 기한이 오면 조회를 기다리지 않는다. 남은 조회는 조회기 예산 안에 스스로 끝나고 그 결과는 버린다(같은 키의 행은 이미 고정 안내다).
   // 살아 있는지는 외부 조회가 없어 기한과 상관없이 바로 답한다. 정지 원장은 부른 쪽이 먼저 봤다.
@@ -223,6 +278,14 @@ export class FrontIntake {
     });
     try { return await Promise.race([pending, stopping]); }
     finally { cutoff.removeEventListener('abort', onAbort); }
+  }
+  // 게시 직전의 공개 검사(discord.ts)에 막힌 글은 관리자에게 아무 말 없이 사라진다. 같은 규칙으로 먼저 보고, 걸린 답은 고정 글로 바꾼다.
+  // 조회하는 사이에 정책이 바뀔 수 있어 지금 정책을 다시 읽는다. 읽지 못하면 답을 그대로 넣는다: 게시자도 정책을 읽어 검사하기 전에는 보내지 않는다.
+  private async cleared(answer: Extract<LookupAnswer, { content: string }>): Promise<Extract<LookupAnswer, { content: string }>> {
+    try { if (discordScan(await this.gate.current())([answer.content]) === null) return answer; }
+    catch { return answer; }
+    this.log('front_answer_withheld');
+    return { content: FRONT_TEXT.withheld, services: [] };
   }
   // 부탁을 받을 수 없는 상태면 그 까닭을 앞에 둔다. 기록을 읽지 못한 것을 "없음"으로 답하지 않는다.
   private async status(actor: string, scope: Scope, closed?: 'stopped' | 'unreadable'): Promise<string> {

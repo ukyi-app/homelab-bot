@@ -85,6 +85,8 @@ export interface PublisherConfig {
   frontPostWithoutRef?: true;
   // 답장으로 고른 말을 잊는 스위치(FRONT_FORGET). 없거나 off면 꺼짐이고 "잊어 줘"는 보통 말이다. 켜지면 oliveLink, frontRaw, memory가 모두 있다.
   frontForget?: true;
+  // "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 스위치(FRONT_REREAD). 없거나 off면 꺼짐이고 그 말은 보통 말이다. 켜지면 frontHistory와 frontForget도 켜져 있다.
+  frontReread?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -150,6 +152,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontSentLookup = oliveLink ? frontSentLookupConfig(env, problems) : undefined;
   const frontPostWithoutRef = oliveLink ? frontPostRefConfig(env, frontSentLookup, problems) : undefined;
   const frontForget = frontForgetConfig(env, { OLIVE_LINK: oliveLink, [FRONT_RAW_KEYS.join(', ')]: frontRaw, MEMORY_LEDGER_DIR: memory }, problems);
+  const frontReread = frontRereadConfig(env, problems);
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -160,7 +163,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontPublication ? { frontPublication } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontReview ? { frontReview } : {}),
-    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}) };
+    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -221,6 +224,15 @@ function frontForgetConfig(env: Env, needs: Readonly<Record<string, object | nul
   if (raw !== 'on') { problems.push('FRONT_FORGET(invalid)'); return undefined; }
   const missing = Object.entries(needs).filter(([, ready]) => !ready).map(([key]) => key);
   if (missing.length) problems.push(`FRONT_FORGET(on requires ${missing.join(', ')})`);
+  return true;
+}
+// 잊기가 꺼진 봇에서는 "잊어 줘"가 표에 남지 않아 다시 읽은 글에서 잊은 말을 가를 수 없다. 링크와 보관소와 원장은 FRONT_FORGET이 본다.
+function frontRereadConfig(env: Env, problems: string[]): PublisherConfig['frontReread'] {
+  const raw = env.FRONT_REREAD;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_REREAD(invalid)'); return undefined; }
+  const missing = (['FRONT_HISTORY', 'FRONT_FORGET'] as const).filter(key => env[key] !== 'on').map(key => `${key}=on`);
+  if (missing.length) problems.push(`FRONT_REREAD(on requires ${missing.join(', ')})`);
   return true;
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {

@@ -172,6 +172,10 @@ export const withdrawnSql = (id: string): string =>
 // 이 메시지를 현관이 이미 다뤘는가. 답 글(front:<ID>), 글 없이 반응만 단 접수, 취소, 잊기의 행으로 안다. id는 메시지 ID의 SQL 식이다.
 export const handledSql = (id: string): string => `(EXISTS (SELECT 1 FROM outbox WHERE idempotency_key = 'front:' || ${id}::text) OR EXISTS (SELECT 1 FROM front_input_jobs WHERE message_id = ${id})`
   + ` OR EXISTS (SELECT 1 FROM front_input_cancels WHERE message_id = ${id}) OR EXISTS (SELECT 1 FROM front_input_forgets WHERE request_message_id = ${id}))`;
+// 이 메시지의 입력에 다른 입력의 말이 사본으로 들었는가(035).
+export async function carriesContext(db: Db, messageId: string): Promise<boolean> {
+  return (await db.query('SELECT 1 FROM front_input_context c JOIN front_input_jobs i ON i.job_id = c.input_job_id WHERE i.message_id = $1 LIMIT 1', [messageId])).rows.length > 0;
+}
 export async function inputWithdrawn(db: Db, inputJobId: string): Promise<boolean> {
   return (await db.query(`SELECT 1 WHERE ${withdrawnSql('$1')}`, [inputJobId])).rows.length > 0;
 }
