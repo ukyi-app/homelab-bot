@@ -31,7 +31,7 @@ beforeEach(async () => {
 const NOTICE = '답에 비밀로 보이는 내용이 섞여 있어 보내지 않았어요. 서버에서 직접 확인해 주세요.';
 // 표시명은 40자까지라(src/read.ts) 둘을 섞어도 들어가게 짧게 둔다.
 const TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0';
-const TAILNET = 'fixture-host.fixture-net.ts.net';
+const TAILNET = ['fixture-host', 'fixture-net', 'ts', 'net'].join('.');
 const MARKER = 'fixture-mrk9';
 const SECRETS = { '토큰 꼴': TOKEN, '내부 표식': MARKER, '섞인 글': `값 ${MARKER} ${TOKEN}`, 'tailnet 이름': TAILNET };
 const NEEDLES = [TOKEN, MARKER, TAILNET, 'secret_detected', 'internal_marker', 'public_check'];
