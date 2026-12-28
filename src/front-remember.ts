@@ -73,7 +73,7 @@ export function rememberText(ended: Ended): string {
 }
 
 // 이 길로 올린 말의 표식. 이 말은 입력 행이 없어서, "잊어 줘"는 이 표식으로만 알아본다. 문장은 두지 않는다. pull이 null이면 그때 이미 병합된 글이었다.
-const PLACED_KEY = 'front-remember:';
+export const PLACED_KEY = 'front-remember:';
 export async function rememberedPull(db: Pick<Database, 'query'>, messageId: string): Promise<{ pull: number | null } | undefined> {
   const value = (await db.query<{ value: { pull?: unknown } }>('SELECT value FROM controls WHERE key = $1', [PLACED_KEY + messageId])).rows[0]?.value;
   return value && { pull: typeof value.pull === 'number' ? value.pull : null };
@@ -108,7 +108,28 @@ export interface RememberPorts {
 }
 // left: 쓰기가 하나라도 GitHub에 닿았을 수 있다. closed: 쓰기 직전에 본 정지.
 // until: cut이 울리는 때(performance.now()의 값).
-interface Run { readonly cut: AbortSignal; readonly until: number; left: boolean; closed?: 'stopped' | 'unreadable' }
+interface Run { readonly cut: AbortSignal; readonly until: number; left: boolean; closed?: StopClosed }
+
+// 정지 원장이 닫혔는가. undefined면 열려 있다.
+export type StopClosed = 'stopped' | 'unreadable' | undefined;
+export async function stopClosed(db: Pick<Database, 'query'>): Promise<StopClosed> {
+  const ledger = await readStopLedger(db);
+  return intakeOpen(ledger) ? undefined : ledger.state === 'unreadable' ? 'unreadable' : 'stopped';
+}
+// 쓰기 직전에 정지 원장을 잠그고 다시 본다. until은 부른 일의 시한이다(performance.now()의 값). also는 열려 있을 때 같은 트랜잭션에서 볼 것이다.
+// 공유 잠금은 적는 중인 정지를 기다리게 한다. GitHub의 응답은 잠금을 놓고 기다리므로, 이 COMMIT 뒤에 걸린 정지는 이 쓰기를 막지 못한다.
+export async function lockedStop(db: Pick<Database, 'transaction'>, until: number, also?: (tx: Database) => Promise<void>): Promise<StopClosed> {
+  // 원장을 보기 전에 끝난 트랜잭션은 원장을 읽지 못한 것이다.
+  let closed = 'unreadable' as StopClosed;
+  try {
+    await db.transaction(async tx => {
+      await tx.query('LOCK TABLE front_stop_ledger IN SHARE MODE');
+      closed = await stopClosed(tx);
+      if (!closed) await also?.(tx);
+    }, { expiresAt: Math.min(until, performance.now() + PERMIT_MS), now: () => performance.now(), discard: true });
+  } catch (error) { if (!closed) throw error; }
+  return closed;
+}
 
 export class FrontRemember {
   // 하나씩 차례로 한다. 같은 문장 둘을 함께 하면 서로의 PR을 보지 못한다.
@@ -149,7 +170,7 @@ export class FrontRemember {
   async #work(input: EventInput, { sentence, quoted }: RememberAsk, run: Run, refusals: Set<number>): Promise<Ended | null> {
     const { db, gate, now, source, shutdown } = this.ports;
     if ((await db.query(`SELECT 1 WHERE ${handledSql('$1')}`, [input.id])).rows.length) return null;
-    const closed = await this.#closed();
+    const closed = await stopClosed(db);
     if (closed) return { kind: closed };
     if (quoted || !writable(sentence)) return { kind: 'refused' };
     const policy = await gate.current();
@@ -246,25 +267,14 @@ export class FrontRemember {
     return made?.headSha === sha ? { kind: 'opened', pull: made.number } : failed('pull', pull);
   }
 
-  async #closed(db: Pick<Database, 'query'> = this.ports.db): Promise<Run['closed']> {
-    const ledger = await readStopLedger(db);
-    return intakeOpen(ledger) ? undefined : ledger.state === 'unreadable' ? 'unreadable' : 'stopped';
-  }
   // 쓰기마다 보내기 직전에 writer가 부른다. GitHub을 기다리는 사이에 걸린 정지와 거둔 권한은 여기서만 잡힌다.
   // 정책은 파일이나 네트워크에서 읽으므로 잠금을 잡기 전에 본다. 거부된 사람은 트랜잭션 안에서 다시 본다.
-  // 공유 잠금은 적는 중인 정지를 기다리게 한다. GitHub의 응답은 잠금을 놓고 기다리므로, 이 COMMIT 뒤에 걸린 정지는 이 쓰기를 막지 못한다.
   async #permit(input: EventInput, run: Run): Promise<void> {
     run.cut.throwIfAborted();
     await this.ports.gate.authorize(input.actor, input.scope);
-    // 원장을 보기 전에 끝난 트랜잭션은 원장을 읽지 못한 것이다.
-    let closed = 'unreadable' as Run['closed'];
-    try {
-      await this.ports.db.transaction(async tx => {
-        await tx.query('LOCK TABLE front_stop_ledger IN SHARE MODE');
-        closed = await this.#closed(tx);
-        if (!closed && (await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [input.actor])).rows.length) throw new Denied();
-      }, { expiresAt: Math.min(run.until, performance.now() + PERMIT_MS), now: () => performance.now(), discard: true });
-    } catch (error) { if (!closed) throw error; }
+    const closed = await lockedStop(this.ports.db, run.until, async tx => {
+      if ((await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [input.actor])).rows.length) throw new Denied();
+    });
     run.cut.throwIfAborted();
     run.closed = closed;
     if (closed) throw new PublicationStopped();
@@ -293,7 +303,7 @@ export class FrontRemember {
 }
 
 // 오류의 글은 옮기지 않는다. WriterReadError의 글은 github-writer.ts가 정한 고정 코드다.
-const codeOf = (error: unknown, refusals: ReadonlySet<number>): string => error instanceof WriterReadError ? error.message
+export const codeOf = (error: unknown, refusals: ReadonlySet<number>): string => error instanceof WriterReadError ? error.message
   : error instanceof PolicyUnavailable ? 'policy_unavailable' : error instanceof Denied ? 'authorization_revoked' : causeOf(error, refusals);
 const failed = (step: string, outcome: WriterOutcome<unknown>): Ended => ({ kind: 'failed', code: 'code' in outcome ? `${step}_${outcome.code}` : `${step}_mismatch` });
 // 보내지 않았거나 GitHub이 거절한 쓰기는 남은 것이 없다. 답을 잃은 쓰기는 남았을 수 있다.

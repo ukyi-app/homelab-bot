@@ -15,7 +15,7 @@ export type OutboundTarget =
   | { kind: 'discord-message'; channel: string }
   | { kind: 'discord-thread'; channel: string; from?: string }
   | { kind: 'discord-edit'; channel: string; message: string }
-  | { kind: 'github'; method: 'POST' | 'PATCH'; path: string };
+  | { kind: 'github'; method: 'POST' | 'PATCH' | 'DELETE'; path: string };
 export interface OutboundPayload { readonly target: OutboundTarget; readonly bytes: string }
 export interface OutboundCheck {
   readonly target: OutboundTarget; readonly digest: string; readonly policyRevision: string; readonly rules: string;
@@ -31,7 +31,8 @@ export class OutboundRefused extends Denied {
 // 그래서 전송층은 instanceof가 아니라 이 파일 안의 등록부(sealed)로 판정한다. 등록은 sendOutbound의 mint만 하고,
 // 등록에는 method·path가 묶이며 전송 자리 호출이 끝나면 닫힌다(그 호출 안의 401 재시도는 같은 경로라 열려 있다).
 const MINT = Symbol('outbound-mint');
-type WireMethod = 'POST' | 'PATCH';
+// DELETE에는 글이 없다. 본문을 빈 객체로 두고 이 길을 지나는 까닭은 보내기 직전의 대조(ledger.admit)를 건너뛰지 못하게 하려는 것이다.
+type WireMethod = 'POST' | 'PATCH' | 'DELETE';
 let mint: (bytes: string, method: WireMethod, path: string) => OutboundBytes;
 const sealed = new WeakMap<object, { method: WireMethod; path: string; bytes: string; open: boolean }>();
 export class OutboundBytes {
@@ -64,7 +65,11 @@ export interface OutboundPorts {
   ledger: { admit(target: OutboundTarget, digest: string): Promise<boolean> };
   wire: OutboundWire;
 }
-export interface OutboundWire { wire(method: 'POST' | 'PATCH', path: string, body: OutboundBytes): Promise<unknown> }
+export interface OutboundWire {
+  wire(method: 'POST' | 'PATCH', path: string, body: OutboundBytes): Promise<unknown>;
+  // 지우기를 보낼 수 있는 전송층만 둔다. 없으면 보내기 전에 거절한다.
+  remove?(path: string, body: OutboundBytes): Promise<unknown>;
+}
 
 const issued = new WeakSet<OutboundCheck>();
 const sha256 = (bytes: string) => createHash('sha256').update(bytes, 'utf8').digest('hex');
@@ -94,12 +99,12 @@ function validTarget(target: OutboundTarget): boolean {
     case 'discord-message': return id(target.channel);
     case 'discord-thread': return id(target.channel) && (target.from === undefined || id(target.from));
     case 'discord-edit': return id(target.channel) && id(target.message);
-    case 'github': return (target.method === 'POST' || target.method === 'PATCH') && GITHUB_PATH.test(target.path)
+    case 'github': return (target.method === 'POST' || target.method === 'PATCH' || target.method === 'DELETE') && GITHUB_PATH.test(target.path)
       && !target.path.split('/').some(part => part === '.' || part === '..');
   }
 }
 // 목적지에서 경로를 만드는 곳은 여기 하나다. 호출자는 경로를 넘기지 않는다(github은 경로 자체가 목적지다).
-function route(target: OutboundTarget): { method: 'POST' | 'PATCH'; path: string } {
+function route(target: OutboundTarget): { method: 'POST' | 'PATCH' | 'DELETE'; path: string } {
   const part = encodeURIComponent;
   switch (target.kind) {
     case 'discord-message': return { method: 'POST', path: `/channels/${part(target.channel)}/messages` };
@@ -189,7 +194,11 @@ export async function sendOutbound(payload: OutboundPayload, check: OutboundChec
   if (!issued.delete(check)) throw new OutboundRefused('unchecked');
   const { method, path } = route(check.target);
   const token = mint(bytes, method, path);
-  try { return await ports.wire.wire(method, path, token); } finally { sealed.get(token)!.open = false; }
+  try {
+    if (method !== 'DELETE') return await ports.wire.wire(method, path, token);
+    if (!ports.wire.remove) throw new OutboundRefused('shape');
+    return await ports.wire.remove(path, token);
+  } finally { sealed.get(token)!.open = false; }
 }
 
 // Discord 글·스레드 응답의 ID. 응답 모양이 다르면 보냈을 수 있으므로 호출자가 결과 불명으로 다룬다.

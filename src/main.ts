@@ -37,6 +37,7 @@ import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { FrontRemember } from './front-remember.js';
+import { EXPIRY_TICK_MS, FrontRememberExpiry } from './front-remember-expiry.js';
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
@@ -387,6 +388,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (forget) desk?.attachForgets(() => forget.runner.ready());
   // "기억해 둬: 문장". 스위치를 켰을 때만 만든다. 말이 오기 전에는 GitHub을 부르지 않는다.
   const remember = config.frontRemember && new FrontRemember({ db: deps.db, store, gate, source: config.frontRemember, now, log, send, shutdown: stop.signal });
+  // 그 길로 올린 PR의 30일 정리. 같은 스위치를 따르고, 마지막으로 돈 때를 DB에서 봐 하루에 한 번만 GitHub을 부른다.
+  const rememberExpiry = config.frontRemember && new FrontRememberExpiry({ db: deps.db, source: config.frontRemember, now, log, send, shutdown: stop.signal });
   let briefingEnabled = false;
   health.watchMemory(() => ({ ledger: t20 ? t20.ledger.status().state : 'disabled', briefingEnabled }));
   let taskIntake: TaskIntakeStatus = TASK_INTAKE_UNREACHED;
@@ -819,6 +822,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     overdueCounted = true;
     if (overdue) log('raw_text_overdue', { counts: overdue });
   });
+  if (rememberExpiry) every('front_remember_expiry', EXPIRY_TICK_MS, () => rememberExpiry.step());
   if (external) every('external_task_purge', deps.externalPurgeMs ?? EXTERNAL_PURGE_MS, async () => {
     const purged = await external.links.purge();
     if (purged.events || purged.connections) log('external_task_purged', purged);

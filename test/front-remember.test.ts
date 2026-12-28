@@ -543,13 +543,13 @@ test('닫은 PR의 문장은 새 PR로 올리고, 병합한 문장은 이미 있
 
 // ---- 병합하는 길이 없다
 
-test('병합하는 길이 없다: 두 모듈이 보낼 수 있는 쓰기를 모두 모아도 병합, 자동 병합, main에 쓰기, PR 고치기가 없다', () => {
+test('병합하는 길이 없다: 두 모듈이 보낼 수 있는 쓰기를 모두 모아도 병합, 자동 병합, main에 쓰기가 없고, PR 고치기와 브랜치 지우기는 지식 저장소의 것 하나씩이다', () => {
   const REPOSITORY = /^\/repos\/\(\?!.*?\]\+\/\(\?!.*?\]\+/;
   const writes = [...WRITER_ROUTES, ...APP_ROUTES].filter(route => !route.startsWith('GET ')).map(route => { const [method, ...path] = route.split(' '); return method + ' ' + path.join(' ').replace(REPOSITORY, 'REPO'); });
-  assert.deepEqual([...new Set(writes)].sort(), ['PATCH REPO/git/refs/heads/bot/change/c[0-9a-f]{24}', 'POST /app/installations/[1-9][0-9]{0,15}/access_tokens', 'POST REPO/git/blobs', 'POST REPO/git/commits', 'POST REPO/git/refs', 'POST REPO/git/trees',
+  assert.deepEqual([...new Set(writes)].sort(), ['DELETE /repos/ukyi-app/olive-knowledge/git/refs/heads/bot/change/c[0-9a-f]{24}', 'PATCH /repos/ukyi-app/olive-knowledge/pulls/[1-9][0-9]{0,9}', 'PATCH REPO/git/refs/heads/bot/change/c[0-9a-f]{24}', 'POST /app/installations/[1-9][0-9]{0,15}/access_tokens', 'POST REPO/git/blobs', 'POST REPO/git/commits', 'POST REPO/git/refs', 'POST REPO/git/trees',
     'POST REPO/pulls', 'POST REPO/pulls/[1-9][0-9]{0,15}/reviews']);
   const repo = '/repos/' + NAME;
-  for (const [method, path] of [['PUT', repo + '/pulls/41/merge'], ['POST', repo + '/pulls/41/merge'], ['PUT', repo + '/pulls/41/update-branch'], ['POST', repo + '/merges'], ['POST', repo + '/merge-upstream'], ['POST', '/graphql'], ['PATCH', repo + '/pulls/41'],
+  for (const [method, path] of [['PUT', repo + '/pulls/41/merge'], ['POST', repo + '/pulls/41/merge'], ['PUT', repo + '/pulls/41/update-branch'], ['POST', repo + '/merges'], ['POST', repo + '/merge-upstream'], ['POST', '/graphql'], ['PATCH', '/repos/ukyi-app/other/pulls/41'],
     ['PATCH', repo + '/git/refs/heads/main'], ['PUT', repo + '/contents/lessons/a.md'], ['DELETE', repo + '/git/refs/heads/main'], ['PATCH', repo]] as const) {
     assert.equal(writerRouteAllowed(method, path), false, method + ' ' + path);
     assert.throws(() => assertAllowed(method, path), Denied, method + ' ' + path);

@@ -45,7 +45,7 @@ class KnowledgeFailure extends Error {
   constructor(readonly failure: KnowledgeFailureCause) { super(failure); }
 }
 // 토큰을 받는 단계의 404는 저장소나 설치 조회의 답이 아니다.
-const isMissing = (error: unknown) => error instanceof GitHubError && !(error instanceof GitHubTokenError) && error.status === 404;
+export const isMissing = (error: unknown) => error instanceof GitHubError && !(error instanceof GitHubTokenError) && error.status === 404;
 // refusals는 GitHub이 실제로 돌려준 거절의 100의 자리다. GitHubError의 상태만 보면 연결 실패와 읽지 못한 응답도 5xx로 보인다.
 // 오류의 글은 견주기만 하고 옮기지 않는다: 스키마 오류의 글에는 저장소의 내용이 섞일 수 있다.
 export function causeOf(error: unknown, refusals: ReadonlySet<number>): KnowledgeFailureCause {
@@ -75,7 +75,8 @@ export interface RepositoryKnowledgePorts {
 export type RepositoryKnowledgeReader = (asked: KnowledgeFetch, closed: AbortSignal) => Promise<KnowledgePiece>;
 
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
-const Installation = z.object({ id: z.number().int().positive() });
+// app_slug는 쓰는 쪽만 본다. 없거나 꼴이 달라도 읽는 길은 그대로여야 한다.
+const Installation = z.object({ id: z.number().int().positive(), app_slug: z.string().optional().catch(undefined) });
 const Repository = z.object({ id: z.number().int().positive(), full_name: z.string(), private: z.boolean(), visibility: z.string().optional() });
 const Ref = z.object({ ref: z.literal(MAIN_REF), object: z.object({ type: z.literal('commit'), sha: Sha }) });
 const Commit = z.object({ sha: Sha, tree: z.object({ sha: Sha }) });
@@ -116,10 +117,12 @@ export function knowledgeRepository(source: { app: GitHubAppCredentials; reposit
     schema.parse(await auth.withToken(repository, 'contents', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}${suffix}`, token)));
   return {
     read,
-    async bind(): Promise<BoundRepository> {
+    // appSlug는 그 자격의 App 이름이다. App이 만든 PR의 작성자는 `<이름>[bot]`이다.
+    async bind(): Promise<BoundRepository & { appSlug: string | undefined }> {
       const found = await api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/installation`, appJwt(source.app, now()))
         .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('installation_missing') : error; });
-      return { id: source.repositoryId, fullName: KNOWLEDGE_REPOSITORY, installationId: Installation.parse(found).id };
+      const installation = Installation.parse(found);
+      return { id: source.repositoryId, fullName: KNOWLEDGE_REPOSITORY, installationId: installation.id, appSlug: installation.app_slug };
     },
     // 공개 저장소면 누구나 글과 병합 전 가지를 본다는 뜻이라 관리자가 정한 전제와 다르다.
     async confirm(repository: BoundRepository): Promise<void> {
