@@ -28,7 +28,7 @@ beforeEach(async () => {
   duringRead = () => {};
 });
 
-const NOTICE = '답하려던 글에 밖에 내면 안 되는 내용이 섞여 있어 보내지 않았어요. 호스트에서 확인해 주세요.';
+const NOTICE = '답에 비밀로 보이는 내용이 섞여 있어 보내지 않았어요. 서버에서 직접 확인해 주세요.';
 // 표시명은 40자까지라(src/read.ts) 둘을 섞어도 들어가게 짧게 둔다.
 const TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0';
 const TAILNET = 'fixture-host.fixture-net.ts.net';

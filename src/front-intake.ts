@@ -33,7 +33,7 @@ export const FRONT_TEXT = Object.freeze({
   cancelled: CANCELLED_AFTER_TEXT,
   nothingToCancel: '취소할 부탁이 없어요.',
   // 조회의 답이 공개 검사에 걸렸을 때 그 답 대신 넣는다. 걸린 값과 사유는 말하지 않는다.
-  withheld: '답하려던 글에 밖에 내면 안 되는 내용이 섞여 있어 보내지 않았어요. 호스트에서 확인해 주세요.',
+  withheld: '답에 비밀로 보이는 내용이 섞여 있어 보내지 않았어요. 서버에서 직접 확인해 주세요.',
 });
 type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
 
