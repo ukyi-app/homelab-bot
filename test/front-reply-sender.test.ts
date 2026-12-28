@@ -289,6 +289,20 @@ test('보내기: 감독이 B-F04 벡터를 주면 원래 메시지에 답장으�
   assert.match(s.sender.metrics(), /homelab_bot_olive_reply_posted_total 1\n/);
 });
 
+test('보내기: 지표의 갈래를 적는 쓰기가 실패하거나 끝나지 않아도 기한 직전의 답을 미루지 않고 보낸다', async () => {
+  for (const write of [() => Promise.reject(new Error('fixture_broken')), () => new Promise<never>(() => {})]) {
+    const local = await localDatabase();
+    opened.push(local);
+    let tried = 0;
+    const s = await setup({ database: { transaction: (fn, deadline) => local.db.transaction(fn, deadline),
+      query: (sql, params) => { if (!String(params?.[0]).startsWith('front-reply-kind:')) return local.db.query(sql, params); tried++; return write(); } } });
+    s.clock.t = s.queued.expiresAt - 500;
+    assert.equal(await Promise.race([s.sender.step(), settle(3_000).then(() => 'stuck')]), true);
+    const { outcome, retry_reason: retry } = await job(s);
+    assert.deepEqual([outcome, retry, s.discord.messages.length, tried], ['posted', null, 1, 1]);
+  }
+});
+
 test('D-236: 보낸 뒤 DB 모든 표의 모든 행, 모든 질의의 매개변수(실패한 것 포함), 기록에 답 글 글자·base64·바이트가 없다', async () => {
   const text = '평문-표지-QX17 답 글 본문입니다';
   const s = await setup({ bytes: b04(text) });
@@ -1148,41 +1162,74 @@ test('거절 안내와 같은 입력의 시작 글: 시작 글이 나갔거나 �
   assert.deepEqual([(await job(late)).refusal, await notices(posted)], ['public_check', []]);
 });
 
-test('열린 답 글이 상한이라 받자마자 거절한 답: 시작 글이 나간 부탁이면 안내를 한 번 내고, 시작 글이 없거나 취소했거나 다른 답이 나갔으면 내지 않는다', async () => {
-  const cases: [string, 'start' | 'answer', (s: Setup) => Promise<unknown>, string[]][] = [
-    ['시작 글이 나감', 'start', async () => {}, [UNDELIVERED_NOTICE]],
-    ['answer만 나감', 'answer', async () => {}, []],
-    ['시작 글과 답이 나감', 'start', async s => drain(await another(s, b04('원인은 메모리 부족이에요.'))), []],
-    ['시작 글 뒤 취소', 'start', s => insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: '7777' }, NOW), []],
-  ];
-  for (const [name, purpose, arrange, expected] of cases) {
-    const s = await setup({ purpose });
-    await drain(s);
-    await arrange(s);
-    const busy = await input(s.d);
-    for (let i = 0; i < MAX_OPEN_REPLIES; i++) {
-      const filler = replyEffect(busy.jobId, s.digest);
-      assert.deepEqual(await s.ledger.receive(filler.job, filler.body), { state: 'pending' });
-    }
-    // 시작 글의 거절은 답이 막힌 것이 아니다. 같은 답의 재전달과 다음 답에도 안내는 하나다.
-    const start = replyEffect(s.queued.jobId, s.digest, 3, 'start');
-    await s.ledger.receive(start.job, start.body);
-    assert.deepEqual(await notices(s), [], name);
-    const [late, next] = [replyEffect(s.queued.jobId, s.digest), replyEffect(s.queued.jobId, s.digest)];
-    for (const x of [late, late, next]) assert.deepEqual(await s.ledger.receive(x.job, x.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
-    assert.equal((await job({ ...s, x: late })).refusal, name === '시작 글 뒤 취소' ? 'input_withdrawn' : 'open_limit', name);
-    // 아무 글도 나가지 않은 부탁의 답은 안내 없이 거절만 한다.
-    const silent = replyEffect((await input(s.d)).jobId, s.digest);
-    assert.deepEqual(await s.ledger.receive(silent.job, silent.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
-    assert.deepEqual((await notices(s)).map(n => [n.key, n.content]), expected.map(text => [`front-refused:${s.queued.messageId}`, text]), name);
+// 한 입력의 열린 답 글을 상한까지 채운다. 안내는 열린 답(answer)이 있으면 그 끝을 기다리므로 기본은 시작 글이다.
+async function fill(s: Setup, inputJobId: string, purpose: 'answer' | 'start' = 'start'): Promise<void> {
+  for (let i = 0; i < MAX_OPEN_REPLIES; i++) {
+    const filler = replyEffect(inputJobId, s.digest, 3, purpose);
+    assert.deepEqual(await s.ledger.receive(filler.job, filler.body), { state: 'pending' });
   }
-});
+}
+const nothing = async () => {};
+const LIMIT_CASES: [string, 'start' | 'answer', 'start' | 'answer', (s: Setup) => Promise<unknown>, (s: Setup) => Promise<unknown>, string[]][] = [
+  ['시작 글이 나감', 'start', 'start', nothing, nothing, [UNDELIVERED_NOTICE]],
+  ['answer만 나감', 'answer', 'start', nothing, nothing, []],
+  ['시작 글이 나갔고 다른 답이 열려 있음', 'start', 'answer', nothing, nothing, []],
+  ['시작 글과 답이 나감', 'start', 'start', async s => drain(await another(s, b04('원인은 메모리 부족이에요.'))), nothing, []],
+  ['시작 글 뒤 취소', 'start', 'start', nothing, s => insertCancel(s.d, { inputJobId: s.queued.jobId, messageId: '7777' }, NOW), []],
+];
+// 사례마다 빈 DB를 쓴다: 앞 사례의 열린 답이 남아 있으면 발송기가 그것부터 보낸다.
+async function noticeAtLimit([name, purpose, filler, before, after, expected]: typeof LIMIT_CASES[number], database?: Database): Promise<void> {
+  const s = await setup({ purpose, database });
+  await drain(s);
+  await before(s);
+  await fill(s, s.queued.jobId, filler);
+  await after(s);
+  // 시작 글의 거절은 답이 막힌 것이 아니다. 같은 답의 재전달과 다음 답에도 안내는 하나다.
+  const start = replyEffect(s.queued.jobId, s.digest, 3, 'start');
+  await s.ledger.receive(start.job, start.body);
+  assert.deepEqual(await notices(s), [], name);
+  const [late, next] = [replyEffect(s.queued.jobId, s.digest), replyEffect(s.queued.jobId, s.digest)];
+  for (const x of [late, late, next]) assert.deepEqual(await s.ledger.receive(x.job, x.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
+  assert.equal((await job({ ...s, x: late })).refusal, name === '시작 글 뒤 취소' ? 'input_withdrawn' : 'open_limit', name);
+  // 아무 글도 나가지 않은 부탁의 답은 안내 없이 거절만 한다.
+  const quiet = await input(s.d);
+  await fill(s, quiet.jobId);
+  const silent = replyEffect(quiet.jobId, s.digest);
+  assert.deepEqual(await s.ledger.receive(silent.job, silent.body), { state: 'confirmed', result: { outcome: 'refused' } }, name);
+  assert.deepEqual((await notices(s)).map(n => [n.key, n.content]), expected.map(text => [`front-refused:${s.queued.messageId}`, text]), name);
+}
+test('한 부탁의 열린 답 글이 상한이라 받자마자 거절한 답: 시작 글이 나간 부탁이면 안내를 한 번 내고, 시작 글이 없거나 취소했거나 다른 답이 열려 있거나 나갔으면 내지 않는다', async () => { for (const one of LIMIT_CASES) await noticeAtLimit(one); });
+
+// 여러 말의 답 200개가 밀린 뒤에 온 새 말의 답까지, 조회 예산만큼씩 받은 차례대로 나간다.
+async function backlog(database?: Database): Promise<void> {
+  const s = await setup({ database });
+  const expected = [s.queued.messageId];
+  const inputs = [];
+  for (let i = 0; i < 25; i++) inputs.push(await input(s.d));
+  const receive = async (to: InputJob) => {
+    s.clock.t += 1;
+    const x = replyEffect(to.jobId, s.digest);
+    assert.deepEqual(await s.ledger.receive(x.job, x.body), { state: 'pending' });
+    expected.push(to.messageId);
+  };
+  for (let i = 0; i < 200; i++) await receive(inputs[i % inputs.length]!);
+  await receive(await input(s.d));
+  let windows = 0;
+  for (; s.discord.messages.length < expected.length && windows < 20; windows++) {
+    for (let i = 0; i < 1_000 && await s.sender.step(); i++) { /* 예산을 다 쓰면 남은 답을 모두 미루고 멈춘다 */ }
+    s.clock.t += REPLY_SENDER_PERIODS.fetchWindowMs;
+  }
+  assert.deepEqual(s.discord.messages.map(m => m.body.message_reference?.message_id), expected);
+  assert.equal(windows, Math.ceil(expected.length / REPLY_SENDER_PERIODS.fetchBudget));
+  assert.equal(s.link.fetches.length, expected.length);
+  assert.deepEqual((await s.d.query("SELECT state, outcome, count(*)::int AS n FROM front_output_jobs GROUP BY 1, 2")).rows, [{ state: 'confirmed', outcome: 'posted', n: expected.length }]);
+}
+test('밀린 답 200개: 조회 예산만큼씩 받은 차례대로 모두 나가고, 맨 뒤에 온 다른 말의 답도 거절되지 않는다', () => backlog());
 
 test('열린 답 글이 상한이라 거절한 답의 안내를 넣지 못하면 거절도 적지 않아, 다시 온 같은 답이 거절과 안내를 함께 남긴다', async () => {
   const s = await setup({ purpose: 'start' });
   await drain(s);
-  const busy = await input(s.d);
-  for (let i = 0; i < MAX_OPEN_REPLIES; i++) { const filler = replyEffect(busy.jobId, s.digest); await s.ledger.receive(filler.job, filler.body); }
+  await fill(s, s.queued.jobId);
   const late = replyEffect(s.queued.jobId, s.digest);
   const failing = new FrontReplies({ db: s.d, now: () => s.clock.t, log: () => {}, noticeLimit: async () => { throw new Error('fixture_died'); } });
   await assert.rejects(failing.receive(late.job, late.body), /fixture_died/);
@@ -1588,6 +1635,10 @@ test('실제 PostgreSQL: 034 트리거 아래에서 429 되돌림 → 같은 바
     assert.deepEqual([(await job(none)).refusal, (await pageRows(none)).length, none.link.fetches.length], ['reply_malformed', 0, 1]);
   });
 });
+
+test('실제 PostgreSQL: 밀린 답 200개가 받은 차례대로 모두 나간다', realPg, () => withRealPg(backlog));
+
+test('실제 PostgreSQL: 한 부탁의 상한으로 거절한 답의 안내는 시작 글만 나간 부탁에 한 번이다', realPg, async () => { for (const one of LIMIT_CASES) await withRealPg(database => noticeAtLimit(one, database)); });
 
 test('실제 PostgreSQL: 지표의 상태마다의 수가 답의 진행(접수 → 미룸 → 보내는 중 → 결과 모름 → 확정·거절)을 따른다', realPg, async () => {
   await withRealPg(database => replyMetricWalk(database));

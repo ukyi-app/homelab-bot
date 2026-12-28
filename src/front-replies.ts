@@ -20,10 +20,10 @@ export const PUBLICATION_WINDOW_MS = 2 * 3_600_000;
 export const REVIEW_HELD_UNTIL = Number.MAX_SAFE_INTEGER;
 // 034의 page_count·page_index CHECK와 같은 값(시험이 대조한다). 넘는 답 글은 쪽 행을 쓰기 전에 refused로 확정한다.
 export const MAX_REPLY_PAGES = 32;
-// 한 번에 열려 있을 수 있는 기한 안의 답 글 수. 넘는 후보는 받자마자 refused다. 보내는 쪽은 한 번에 하나씩 가장 이른 것부터 다루므로, 끝없이 쌓인
-// 열린 행이 기한 안의 새 답 글을 밀어내지 않게 둔다. 기한이 지난 열린 행은 보낼 수 없어 세지 않는다(정리되기 전까지 자리를 차지하지 않게).
-// 감독은 입력 하나에 답 글을 몇 개만 내므로 넉넉한 값이다.
-export const MAX_OPEN_REPLIES = 64;
+// 입력 하나에 한 번에 열려 있을 수 있는 기한 안의 답 글 수. 넘는 후보는 받자마자 refused다. 모델이 한 말에 답을 거듭 내도 발송 줄이 끝없이 늘지 않게 둔다.
+// 함정: 모든 입력을 합해 세면 밀린 다른 말의 답이나 안내가 이 말의 답을 거절하게 한다. 기한이 지난 열린 행은 보낼 수 없어 세지 않는다(정리되기 전까지 자리를 차지하지 않게).
+// 올리브의 지시대로면 한 입력의 글은 맡긴 일마다의 시작 알림과 결과, 실패 안내를 모두 합해도 이보다 적다.
+export const MAX_OPEN_REPLIES = 16;
 
 // 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
 export const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'open_limit', 'out_of_scope'] as const;
@@ -164,7 +164,8 @@ export class FrontReplies {
     if (await inputWithdrawn(tx, input.jobId)) return refuse('input_withdrawn', deadline);
     // 만료 정각부터 지난 것이다(원문 보관소의 가림과 같다).
     if (now >= deadline) return refuse('input_expired', deadline);
-    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open' AND deadline_at > $1", [now])).rows[0]?.n;
+    const open = (await tx.query<{ n: number }>("SELECT count(*)::int AS n FROM front_output_jobs WHERE action = 'reply_candidate' AND state = 'open' AND deadline_at > $1 AND input_job_id = $2",
+      [now, input.jobId])).rows[0]?.n;
     if (typeof open !== 'number') throw new Error('output_count_malformed');
     if (open >= MAX_OPEN_REPLIES) return refuse('open_limit', deadline);
     return { state: 'open', deadline };

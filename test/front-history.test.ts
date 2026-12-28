@@ -977,6 +977,7 @@ test('생략: 앞말을 읽지 못한 채 넘긴 뒤에는 30분 안의 다음 �
 
 const FAILED = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
 const NOT_TAKEN = '지금은 답할 수 없어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.';
+const INTERRUPTED = '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. 필요하면 다시 부탁해 주세요.';
 
 test('생략: 바로 앞 말에 답하지 못했다는 안내가 하나라도 나갔거나 답을 읽지 못했으면 30분 안의 다음 말에도 붙인다', async () => {
   type H = Awaited<ReturnType<typeof open>>;
@@ -984,6 +985,7 @@ test('생략: 바로 앞 말에 답하지 못했다는 안내가 하나라도 �
     ['답하지 못했다는 안내', (h, id) => h.reply(id, [FAILED]), true],
     ['답할 수 없다는 안내', (h, id) => h.reply(id, [NOT_TAKEN]), true],
     ['시작 글 뒤의 실패', async (h, id) => { await h.reply(id, ['조사를 시작했어요. 길면 20분쯤 걸려요.']); h.advance(MIN); await h.reply(id, [FAILED]); }, true],
+    ['시작 글 뒤에 세션이 바뀌어 끊겼다는 안내', async (h, id) => { await h.reply(id, ['조사를 시작했어요. 길면 20분쯤 걸려요.']); h.advance(MIN); await h.reply(id, [INTERRUPTED]); }, true],
     ['실패 안내 뒤의 답', async (h, id) => { await h.reply(id, [FAILED]); h.advance(MIN); await h.reply(id, ['다시 해 보니 됐어요.']); }, true],
     ['실패 안내가 나갔는지 모름', (h, id) => h.reply(id, [FAILED], 'open', 'unknown'), true],
     ['올리브의 비밀 안내', (h, id) => h.reply(id, [REPLY_NOTICE_TEXT.secret]), true],

@@ -9,6 +9,7 @@ import { AlertIngress } from './alerts.js';
 import { presenceOf, showAway } from './away.js';
 import { BriefingScheduler } from './briefing.js';
 import type { BriefingSources, ObservationSource } from './briefing.js';
+import { accountSource } from './briefing-accounts.js';
 import { alertSource } from './briefing-alerts.js';
 import { briefingSources } from './briefing-observations.js';
 import { pullSources } from './briefing-pulls.js';
@@ -44,6 +45,7 @@ import { FrontPublisher } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import { FrontReviewer } from './front-review.js';
 import { frontReplyMetrics } from './front-reply-metrics.js';
+import { FrontWordOutcomes, WORDS_TICK_MS } from './front-word-outcomes.js';
 import { FrontReplySender, REPLY_SWEEP_MS } from './front-reply-sender.js';
 import { FrontSourceResponder } from './front-source-responder.js';
 import type { DeskTimers, FrontRawPort } from './front-olive-desk.js';
@@ -276,7 +278,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
-      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined, policy: () => gate.current(), log, send, shutdown: stop.signal }),
+      forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined || config.frontBaseLookup === true, policy: () => gate.current(), log, send, shutdown: stop.signal }),
       // 옛 리뷰가 꺼져 있어도 정책의 저장소 목록은 읽는다. 그래서 REVIEW_ENABLED를 함께 보는 GatedReviewPolicy를 쓰지 않는다.
       pulls: repositoryPullReader({ enabled: () => config.frontPullLookup === true, policy: () => new ReviewPolicySource(gate).current(), log, send, shutdown: stop.signal }) }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
@@ -361,12 +363,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const memory = new MemoryService(deps.db, gate, ledger, deps.documents ?? githubDocuments({ send }), now);
     // 관측 원본: 백업(CNPG, 복원 검증 기록 포함)·인증서(cert-manager 지표)·디스크(node-exporter 지표)·예약 작업(CronJob).
     // kubernetes는 읽기 transport와 같은 연결(SA 토큰·CA)이고 닫기는 종료의 kubernetes.close()가 맡는다.
-    // 인증서, 디스크, 경보는 /read와 같은 Grafana 자격·메트릭 datasource를 쓴다. 설정이 비면 세 원본을 만들지 않는다.
+    // 인증서, 디스크, 경보, 계정은 /read와 같은 Grafana 자격·메트릭 datasource를 쓴다. 설정이 비면 이 원본들을 만들지 않는다.
     const datasource = Object.entries(GRAFANA_DATASOURCES).find(([, kind]) => kind === 'metrics')?.[0];
     const metrics = config.grafana.url && config.grafana.token && datasource
       ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
     const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, metrics }, now), pulls: pullSources(send),
-      alerts: metrics && alertSource(metrics) };
+      alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics) };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
@@ -838,6 +840,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
     const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
+    // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
+    const words = new FrontWordOutcomes({ db: deps.db, now, log });
+    every('front_words', WORDS_TICK_MS, () => words.step());
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
     const writerApp = config.frontPublication ? config.changePr?.writerApp : undefined;
@@ -851,7 +856,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '')
+    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + words.metrics()
       + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();

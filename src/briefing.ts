@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { BRIEFING_TEXT, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart } from './daily-note.js';
-import type { Checked, NightAlerts, OpenPull, PullReading } from './daily-note.js';
+import { BRIEFING_TEXT, accountPart, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart } from './daily-note.js';
+import type { AccountNote, Checked, NightAlerts, OpenPull, PullReading } from './daily-note.js';
 import type { Database } from './database.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { assembledRisk } from './public-check.js';
@@ -32,8 +32,11 @@ export interface ObservationSource {
 // 읽지 못하면 던진다. 빈 목록은 읽었는데 없다는 뜻이다.
 export interface PullSource { repository: string; read(): Promise<OpenPull[]> }
 export interface AlertSource { read(from: number, to: number): Promise<NightAlerts> }
+export interface AccountSource { read(at: number): Promise<AccountNote> }
 // 없는 원본은 읽지 못한 것으로 말한다. 빼면 연결하지 않은 것까지 정상처럼 읽힌다.
-export interface BriefingSources { observations: readonly ObservationSource[]; pulls: readonly PullSource[]; alerts?: AlertSource | undefined }
+export interface BriefingSources {
+  observations: readonly ObservationSource[]; pulls: readonly PullSource[]; alerts?: AlertSource | undefined; accounts?: AccountSource | undefined;
+}
 interface ScheduleRow {
   id: string; owner_id: string; scope: Scope; timezone: string; next_run: string | number;
   payload: { kind?: string; time?: string }; enabled: boolean;
@@ -208,7 +211,7 @@ export class BriefingScheduler {
         });
       }
       // 원본을 함께 읽어 작성 시간이 원본 수에 비례해 lease를 넘지 않게 한다.
-      const [pulls, night, checked, failures] = await Promise.all([this.pulls(), this.night(claim.slot), this.checked(), this.failures(claim)]);
+      const [pulls, night, checked, accounts, failures] = await Promise.all([this.pulls(), this.night(claim.slot), this.checked(), this.accounts(), this.failures(claim)]);
       return await this.db.transaction(async tx => {
         // 예약 끄기(ensure)와 줄 세운다. 끄기가 먼저 끝났으면 이 회차의 lease가 이미 지워졌거나 여기서 막는다.
         // 큐 확정이 먼저 끝났으면 끄기가 이 잠금을 기다렸다가 방금 넣은 사본을 막는다.
@@ -231,7 +234,7 @@ export class BriefingScheduler {
         // 원본을 읽는 동안 기한이 지날 수 있다.
         if (this.expired(claim.slot)) { await skip('too_late'); return 'idle'; }
         const note = dailyNote(shown => [pullPart(pulls, current, this.store.now(), zone, shown), alertPart(night, zone, shown), checkedPart(checked, zone),
-          deliveryPart(failures, this.late(claim))]);
+          accountPart(accounts), deliveryPart(failures, this.late(claim))]);
         if (note === null) return await skip(NOTHING_TO_TELL) ? 'quiet' : 'idle';
         // 표식을 읽지 못하면 PolicyUnavailable로 미룬다(작성한 글을 검사 없이 넣지 않는다).
         const content = assembledRisk(note, current) === null ? note : BRIEFING_TEXT.withheld;
@@ -296,6 +299,10 @@ export class BriefingScheduler {
   private async night(slot: number): Promise<NightAlerts | null> {
     const { alerts } = this.sources;
     return alerts ? await attempt(() => alerts.read(slot - BRIEFING.nightMs, this.store.now())) ?? null : null;
+  }
+  private async accounts(): Promise<AccountNote | null> {
+    const { accounts } = this.sources;
+    return accounts ? await attempt(() => accounts.read(this.store.now())) ?? null : null;
   }
   // 정상은 현재 관측이 있을 때만 말한다. 읽지 못했거나 오래된 관측은 마지막으로 읽은 때와 함께 확인하지 못했다고 말한다.
   private async checked(): Promise<Checked[]> {

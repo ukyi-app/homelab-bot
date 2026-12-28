@@ -49,14 +49,14 @@ export const NOTICE_LOOK_MS = 5_000;
 
 // 답 글의 갈래. start는 조사나 변경을 시작했다는 알림이라 뒤에 답이 더 온다. failed는 답하지 못했다는 안내다.
 export type ReplyKind = 'answer' | 'start' | 'failed';
-const START_MAX_CHARS = 400;
+export const START_MAX_CHARS = 400;
 const WORK = '(?:조사|진단|점검|분석|변경|수정|작업|고치기|고치는 일|살펴보기)';
 const STARTED = new RegExp(`${WORK}(?:를|을)?\\s*(?:막|바로|지금|방금)?\\s*시작(?:했|할게|하겠|합니다|해요)|${WORK}(?:를|을)\\s*맡(?:겼|길게)`);
 const LONGEST = /길면\s*(?:약\s*)?\d+\s*분/;
 const WORKING = /조사|진단|고치|변경/;
 // 올리브가 답 대신 보내는 고정 글의 앞머리. olive 저장소 src/session/turn-report.ts 의 FAILURE_NOTICES(턴이 오류로 끝남)와
-// src/session/input.ts 의 WAITING_NOTICES·BLOCKED_NOTICE(말을 넣지 않음)다.
-const NOT_ANSWERED = ['지금은 답하지 못했어요.', '지금은 답할 수 없어요.'];
+// src/session/input.ts 의 WAITING_NOTICES·BLOCKED_NOTICE(말을 넣지 않음), 감독이 세션이 바뀌며 끊긴 말에 내는 안내다.
+const NOT_ANSWERED = ['지금은 답하지 못했어요.', '지금은 답할 수 없어요.', '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요.'];
 // 목적 칸(purpose)이 start인 글은 이 판정을 쓰지 않고 시작으로 본다(goalOf). 함정: 목적 칸이 answer여도 답이라고 볼 수 없다. 시작 알림까지 answer로
 // 보내는 감독이 있다. 그 시작 알림은 모델이 쓰므로 본체 지시가 넣으라는 말(시작했다는 것,
 // 길면 몇 분)로 알아본다. 못 알아보면 ✅가 조사가 끝나기 전에 달리고, 답을 시작 알림으로 잘못 보면 ✅ 없이 FOLLOW_UP_MS 뒤 👀만 지워진다.
@@ -113,14 +113,14 @@ export class ReplyKinds {
   of(jobId: string): ReplyKind | undefined { return this.#kinds.get(jobId); }
 }
 
-interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
+export interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
 interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.
 // quiet는 👀만 지우고 행은 남긴다: 목적 칸이 start인 글이 나간 부탁은 두 시간 뒤에도, 답 하나가 막힌 뒤에도 답이 더 올 수 있고, 그때 행이 없으면 ✅를 달 자리가 없다.
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
 
 // 답 글의 갈래를 정한다. 목적 칸으로 시작을 알린 부탁의 뒤 글은 낱말로 시작이라고 보지 않는다: 결과에도 "조사를 시작했을 때"가 들어간다.
-function kindsOf(facts: Facts, row: Pick<Row, 'kinds'> | undefined): { announcedAt: number; kindOf: (reply: Reply) => ReplyKind } {
+export function kindsOf<K extends string = ReplyKind>(facts: Pick<Facts, 'replies'>, row: { kinds?: Record<string, K> } | undefined): { announcedAt: number; kindOf: (reply: Reply) => K | ReplyKind } {
   const announcedAt = Math.min(...facts.replies.filter(reply => reply.purpose === 'start' && reply.outcome === 'posted').map(reply => reply.receivedAt));
   return { announcedAt, kindOf: reply => {
     if (reply.purpose === 'start') return 'start';
