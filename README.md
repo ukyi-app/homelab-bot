@@ -187,7 +187,7 @@ sandbox 작업자는 모델만 실행한다. 대화와 리뷰는 실행 자리 �
 | `FRONT_HISTORY` | `on`일 때 | 새 입력에 같은 대화의 앞말을 붙인다. 없음·`off`는 꺼짐, `on`은 켜짐, 그 밖은 기동 거절 |
 | `FRONT_HISTORY_REPLIES` | `on`일 때 | 올리브의 답 글도 붙인다(그 사본이 원문 보관소에 들어간다). `FRONT_HISTORY`가 켜졌을 때만 효과가 있다. 없음·`off`는 꺼짐, `on`은 켜짐, 그 밖은 기동 거절 |
 | `FRONT_INPUT_VERSION` | `on`일 때 | 새로 저장하는 입력의 판. 없음·`1`은 판 1, `2`는 판 2, 그 밖은 기동 거절. 바꾸기 전에 위 "입력의 판"의 순서를 본다 |
-| `FRONT_PUBLICATION` | `on`일 때 | 올리브의 변경 후보로 초안 PR을 만든다. 보호 경로는 `FRONT_APPROVAL` 도 켜져 있을 때만 승인을 받아 올린다. 없음·`off`는 꺼짐, `on`은 켜짐, 그 밖은 기동 거절. `CHANGE_PR_ENABLED=true`와 쓰기 App의 두 키가 없으면 `on`도 기동 거절 |
+| `FRONT_PUBLICATION` | `on`일 때 | 올리브의 변경 후보로 초안 PR을 만든다. 보호 경로는 `FRONT_APPROVAL` 도 켜져 있을 때만 승인을 받아 올린다. 없음·`off`는 꺼짐, `on`은 켜짐, 그 밖은 기동 거절. 쓰기 App의 두 키(`GITHUB_WRITER_APP_ID`, `GITHUB_WRITER_APP_PRIVATE_KEY`)가 없거나 틀리면 `on`도 기동 거절. 옛 변경 기능(`CHANGE_PR_ENABLED`)은 켤 필요가 없고 함께 켜지지도 않는다 |
 | `FRONT_APPROVAL` | `on`일 때 | 확인 카드에 대한 말(`올려`, `취소`)을 현관이 받는다. 없음·`off`는 꺼짐이고 그 말은 보통 말이다. `on`은 켜짐, 그 밖은 기동 거절. `FRONT_PUBLICATION` 이 꺼져 있으면 카드가 뜨지 않는다. 켜기 전에 위 "확인 카드의 승인"을 본다 |
 | `FRONT_PULL_LOOKUP` | `on`일 때 | 감독의 PR 고정 조회에 답한다. 없음·`off`는 꺼짐이고 `not_configured` 로 답한다. `on`은 켜짐, 그 밖은 기동 거절. `OLIVE_LINK` 가 켜졌을 때만 읽는다 |
 | `FRONT_BASE_LOOKUP` | `on`일 때 | 감독의 저장소 기준 조회에 답한다. 없음·`off`는 꺼짐이고, 옛 변경 기능이 조립되지 않았으면 `not_configured` 로 답한다. `on`은 켜짐, 그 밖은 기동 거절. `OLIVE_LINK` 가 켜졌을 때만 읽는다 |

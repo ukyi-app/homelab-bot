@@ -650,7 +650,7 @@ test('이관 037의 잠금: 읽기까지 막는 트랜잭션은 행을 검증하
   await pg.exec('COMMIT');
   assert.deepEqual(await added(), [true, true, true, true]);
 });
-test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, 쓰기 App 없이 켜거나 다른 값이면 기동을 거절한다', () => {
+function configEnv() {
   const pem = (key: ReturnType<typeof generateKeyPairSync>['privateKey']) => (key as unknown as { export(o: object): string }).export({ type: 'pkcs8', format: 'pem' });
   const env = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
     WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/', WORKER_CONTROL_PRIVATE_KEY: pem(generateKeyPairSync('ed25519').privateKey as never),
@@ -658,6 +658,10 @@ test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, 쓰기 
   const linked = { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm', OLIVE_LINK_SUPERVISOR_HOST: 'supervisor.olive-system.svc', OLIVE_LINK_SUPERVISOR_PORT: '8443', OLIVE_LINK_SUPERVISOR_NAMESPACE: 'olive-system',
     OLIVE_LINK_SUPERVISOR_DNS_NAME: 'supervisor.olive-system.svc', OLIVE_LINK_FRONT_DOOR_NAMESPACE: 'homelab-bot', OLIVE_LINK_POLICY_REVISION: 'policy-7', OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt',
     OLIVE_LINK_TLS_KEY_FILE: '/t/key', OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' };
+  return { pem, env, linked };
+}
+test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, 쓰기 App 없이 켜거나 다른 값이면 기동을 거절한다', () => {
+  const { pem, env, linked } = configEnv();
   const writer = { CHANGE_PR_ENABLED: 'true', GITHUB_WRITER_APP_ID: '12345', GITHUB_WRITER_APP_PRIVATE_KEY: pem(FAKE_APP_KEY as never) };
   const load = (extra: Record<string, string>) => loadPublisherConfig({ ...env, ...extra }, Date.now()).frontPublication;
   assert.equal(load({ FRONT_PUBLICATION: 'yes' }), undefined);
@@ -677,6 +681,54 @@ test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, 쓰기 
   assert.match(main, /new FrontPublisher\(\{[^;]*approval: approvals \}\)/);
   // 둘 다 켜졌을 때만 남은 카드를 그대로 둔다.
   assert.match(main, /!\(config\.frontApproval && config\.frontPublication\) && !stop\.signal\.aborted/);
+});
+test('설정 표: 게시와 옛 변경은 서로의 스위치를 보지 않고, 둘 다 꺼져 있으면 쓰기 App 키를 읽지 않으며, 거절에는 이름만 남는다', () => {
+  const { pem, env, linked } = configEnv();
+  const ID = 'GITHUB_WRITER_APP_ID', KEY = 'GITHUB_WRITER_APP_PRIVATE_KEY';
+  const good = { [ID]: '12345', [KEY]: pem(FAKE_APP_KEY as never) };
+  const small = pem(generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey as never), other = pem(generateKeyPairSync('ed25519').privateKey as never);
+  const keys: Record<string, [Record<string, string>, string[]][]> = {
+    both: [[good, []]],
+    one: [[{ [ID]: good[ID]! }, []], [{ [KEY]: good[KEY]! }, []], [{ [ID]: 'canary-id' }, []]],
+    none: [[{}, []]],
+    // 둘째 칸은 틀렸다고 이름이 적히는 키다.
+    bad: [[{ ...good, [ID]: 'canary-id' }, [ID]], [{ ...good, [KEY]: 'canary-key' }, [KEY]], [{ ...good, [KEY]: small }, [KEY]], [{ ...good, [KEY]: other }, [KEY]], [{ [ID]: 'canary-id', [KEY]: 'canary-key' }, [ID, KEY]]],
+  };
+  const needs = `FRONT_PUBLICATION(on requires ${ID}, ${KEY})`, unknown = 'FRONT_PUBLICATION(invalid)';
+  // 뜨면 [게시, 옛 변경](closed는 켰지만 키가 없어 닫힌 옛 변경), 뜨지 않으면 거절의 이름이다. KEYS 자리에는 틀린 키의 이름이 온다.
+  type Boots = ['off' | 'on', 'off' | 'on' | 'closed'];
+  const up = (...boots: Boots) => ({ boots }), no = (...problems: string[]) => ({ problems });
+  const table: [front: (string | undefined)[], change: (string | undefined)[], reads: boolean, Record<'both' | 'one' | 'none' | 'bad', { boots: Boots } | { problems: string[] }>][] = [
+    [[undefined, 'off'], [undefined, 'false'], false, { both: up('off', 'off'), one: up('off', 'off'), none: up('off', 'off'), bad: up('off', 'off') }],
+    [[undefined, 'off'], ['true'], true, { both: up('off', 'on'), one: up('off', 'closed'), none: up('off', 'closed'), bad: no('KEYS') }],
+    [['on'], [undefined, 'false'], true, { both: up('on', 'off'), one: no(needs), none: no(needs), bad: no('KEYS', needs) }],
+    [['on'], ['true'], true, { both: up('on', 'on'), one: no(needs), none: no(needs), bad: no('KEYS', needs) }],
+    [['true', 'ON', ''], [undefined, 'false'], false, { both: no(unknown), one: no(unknown), none: no(unknown), bad: no(unknown) }],
+    [['true', 'ON', ''], ['true'], true, { both: no(unknown), one: no(unknown), none: no(unknown), bad: no('KEYS', unknown) }],
+  ];
+  const load = (extra: Record<string, string | undefined>) => {
+    const read = new Set<string>();
+    const watched = new Proxy({ ...env, ...linked, ...extra } as Record<string, string | undefined>, { get: (target, name) => { read.add(String(name)); return target[String(name)]; } });
+    try {
+      const config = loadPublisherConfig(watched, Date.now());
+      return { read, config, result: { boots: [config.frontPublication ? 'on' : 'off', config.changePr ? config.changePr.writerApp ? 'on' : 'closed' : 'off'] } };
+    } catch (error) {
+      assert.ok(error instanceof ConfigError);
+      assert.doesNotMatch(error.message, /canary|BEGIN/);
+      return { read, result: { problems: [...error.problems] } };
+    }
+  };
+  for (const [fronts, changes, reads, row] of table) for (const front of fronts) for (const change of changes) for (const [state, samples] of Object.entries(keys)) for (const [sample, wrong] of samples) {
+    const name = JSON.stringify({ front, change, state, wrong });
+    const { read, config, result } = load({ FRONT_PUBLICATION: front, CHANGE_PR_ENABLED: change, ...sample });
+    const expected = row[state as keyof typeof row];
+    assert.deepEqual(result, 'boots' in expected ? expected : { problems: expected.problems.flatMap(item => item === 'KEYS' ? wrong.map(key => `${key}(invalid)`) : [item]) }, name);
+    assert.deepEqual([read.has(ID), read.has(KEY)], [reads, reads], name);
+    if (config) assert.equal(config.frontWriterApp?.appId, front === 'on' ? '12345' : undefined, name);
+  }
+  // 링크가 꺼지면 게시 스위치를 읽지 않으므로 키도 읽지 않는다.
+  const { config, read } = load({ OLIVE_LINK: 'off', FRONT_PUBLICATION: 'on', [ID]: 'canary-id', [KEY]: 'canary-key' });
+  assert.deepEqual([config?.frontPublication, config?.frontWriterApp, config?.changePr, read.has(ID), read.has(KEY)], [undefined, undefined, null, false, false]);
 });
 
 // ---- 실제 PostgreSQL(HOMELAB_TEST_PG_SOCKET, 유닉스 소켓). 없으면 건너뛴다. PGlite는 연결이 하나라 잠금을 기다리는 순서를 보지 못한다.

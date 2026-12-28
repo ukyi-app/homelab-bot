@@ -2287,7 +2287,8 @@ bwrap은 `--unshare-all --die-with-parent --new-session --cap-drop ALL --clearen
 
 | 상황 | 동작 |
 |---|---|
-| `CHANGE_PR_ENABLED` 없음·`false` | writer 객체·명령·루프·GitHub 호출·변경 행이 모두 없다. App 키를 읽지도 않아 새 Secret 없이 뜬다 |
+| `CHANGE_PR_ENABLED` 없음·`false` | 변경 기능의 writer 객체·명령·루프·GitHub 호출·변경 행이 모두 없다. `FRONT_PUBLICATION` 도 꺼져 있으면 App 키를 읽지도 않아 새 Secret 없이 뜬다 |
+| `CHANGE_PR_ENABLED` 없음·`false`, `FRONT_PUBLICATION=on` | 위와 같고, 올리브의 후보로 초안 PR을 만드는 게시기만 같은 App 키로 만든다. 키가 없거나 틀리면 기동 오류 |
 | `CHANGE_PR_ENABLED`가 그 밖의 값, 키가 있는데 형식이 틀림, `change` 절이 틀림 | 기동 오류. 값 없이 키 이름·필드 경로만 남긴다 |
 | 켰는데 키 부족·`change` 절 없음·작업 레인 닫힘·리뷰 닫힘·작업 정책과 경로 뜻이 다름 | 명령은 등록하고 `/change`·`/change-publish`가 사유를 안내한다. writer·루프는 없다. 조회·취소는 된다. 대화·작업·리뷰는 그대로다 |
 | 조건은 맞는데 작업자가 v2가 아니거나(`intake.change` 없음) 후보 리뷰 경로가 없음(`/v1/change-review` 404) | writer와 루프는 있고 접수만 닫힌다. 30초마다 다시 본다 |
