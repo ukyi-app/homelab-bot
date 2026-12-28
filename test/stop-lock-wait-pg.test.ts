@@ -45,7 +45,10 @@ async function hold(mode: 'SHARE' | 'SHARE ROW EXCLUSIVE', ms: number): Promise<
   await client.query(`LOCK TABLE front_stop_ledger IN ${mode} MODE`);
   return { released: sleep(ms).then(async () => { await client.query('COMMIT'); client.release(); }) };
 }
-const waiting = async () => (await db.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE%'")).rows.length;
+// 정지가 쓰는 모드의 잠금. granted가 거짓이면 기다리는 중이다. 표의 oid는 데이터베이스마다 따로라 지금 데이터베이스의 것만 본다.
+const STOP_LOCK = `SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND relation = 'front_stop_ledger'::regclass AND mode = 'ShareRowExclusiveLock'`;
+const waiting = async () => (await db.query(`${STOP_LOCK} AND NOT granted`)).rows.length;
 async function untilWaiting(): Promise<void> {
   for (let i = 0; i < 100; i++) { if (await waiting()) return; await sleep(10); }
   assert.fail('정지가 잠금을 기다리지 않는다');
@@ -91,14 +94,20 @@ test('쥔 쪽이 끝내 놓지 않으면 정지 명령은 failed(exit 1)이고 �
   assert.deepEqual(await phases(), []);
 });
 
-test('잠금을 잡은 뒤의 문장은 다른 트랜잭션과 같은 시한으로 돈다', { skip }, async () => {
-  const seen: unknown[] = [];
+test('잠금을 기다리는 문장만 시한이 길고, 잡은 뒤에는 바로 다음 문장부터 다른 트랜잭션과 같은 시한으로 시작한다', { skip }, async () => {
+  type Limits = { held: boolean; lock: string; statement: string };
+  const seen: Limits[] = [];
   const watched: Database = { query: (sql, params) => db.query(sql, params), transaction: (fn, deadline) => db.transaction(tx => fn({ transaction: tx.transaction, query: async (sql, params) => {
-    if (/^(LOCK TABLE|INSERT INTO) front_stop_ledger/.test(sql)) seen.push((await tx.query("SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement")).rows[0]);
+    // 서버는 문장을 시작할 때의 값으로 문장 시한을 건다. 그래서 문장마다 그 앞에서 잠금을 쥐었는지와 시한을 함께 본다.
+    seen.push((await tx.query<Limits>(`SELECT EXISTS (${STOP_LOCK} AND granted AND pid = pg_backend_pid()) AS held,
+      current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement`)).rows[0]!);
     return tx.query(sql, params);
   } }), deadline) };
   await prepareStop(new Store(watched), 'fixture_admin');
-  assert.deepEqual(seen, [{ lock: '6s', statement: '7500ms' }, { lock: '1s', statement: '1500ms' }]);
+  const first = seen.findIndex(limits => limits.held);
+  assert.ok(first > 0, '잠금을 잡은 뒤에 시작한 문장이 있다');
+  assert.deepEqual(seen[first - 1], { held: false, lock: '6s', statement: '7500ms' });
+  assert.deepEqual(seen.slice(first).filter(limits => limits.lock !== '1s' || limits.statement !== '1500ms'), []);
 });
 
 test('풀기는 다른 트랜잭션과 같은 시한만 기다린다', { skip }, async () => {

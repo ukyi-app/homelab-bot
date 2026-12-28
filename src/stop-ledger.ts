@@ -83,8 +83,8 @@ export type StopStep = { outcome: 'changed' | 'stale' | 'withheld'; ledger: Stop
 // 트랜잭션 안에서만 부른다. 표를 잠그고 마지막 행을 읽는다: 동시에 온 두 관리 명령이 같은 세대를 고르지 않게 한다.
 // 읽지 못하면 던져 트랜잭션을 되돌린다. waitMs가 없으면 트랜잭션의 잠금 시한(LOCK_WAIT_MS)만 기다린다.
 export async function lockStopLedger(s: Store, waitMs?: number): Promise<Exclude<StopLedgerState, { state: 'unreadable' }>> {
-  const lock = () => s.db.query('LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE');
-  await (waitMs === undefined ? lock() : withLockWait(s.db, waitMs, lock));
+  const lock = 'LOCK TABLE front_stop_ledger IN SHARE ROW EXCLUSIVE MODE';
+  await (waitMs === undefined ? s.db.query(lock) : withLockWait(s.db, waitMs, lock));
   const now = await readStopLedger(s.db);
   if (now.state === 'unreadable') throw new StopLedgerUnreadable();
   return now;

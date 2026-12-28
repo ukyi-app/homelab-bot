@@ -1363,7 +1363,7 @@ function lockingDatabase(local: Awaited<ReturnType<typeof localDatabase>>, lock:
   const run = async <R>(session: object | null, sql: string, params?: unknown[], pending?: [string, unknown[] | undefined][]) => {
     const me = session ?? {};
     try {
-      const explicit = /^LOCK TABLE front_stop_ledger IN ([A-Z ]+) MODE$/.exec(sql);
+      const explicit = /\bLOCK TABLE front_stop_ledger IN ([A-Z ]+) MODE\b/.exec(sql);
       if (explicit) { lock.explicit.push(explicit[1]!); await lock.take(me, explicit[1]!); return { rows: [] as R[] }; }
       if (sql.startsWith('INSERT INTO front_stop_ledger')) {
         await lock.take(me, 'ROW EXCLUSIVE');
