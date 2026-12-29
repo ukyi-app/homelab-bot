@@ -9,6 +9,7 @@ export interface NotePart {
   review: number;       // 관리자가 봐 줄 PR의 수
   check: number;        // 관리자가 확인해 줄 것의 수
   unread: number;       // 읽지 못해 정상인지 말할 수 없는 것의 수
+  more?: boolean;       // 참이면 review보다 더 있을 수 있다
   told: boolean;        // 거짓이면 이 줄만으로는 글을 보내지 않는다
   text: string | null;  // null이면 줄을 싣지 않는다
 }
@@ -19,6 +20,7 @@ export const BRIEFING_TEXT = Object.freeze({
   todo: (counts: string) => `**${counts} 있어요.**`,
   todoWithUnread: (counts: string, unread: number) => `**${counts} 있어요. 확인하지 못한 것도 ${unread}개 있어요.**`,
   onlyUnread: (unread: number) => `**확인된 할 일은 없지만, 확인하지 못한 것이 ${unread}개 있어요.**`,
+  rememberedUnread: '병합을 기다리는 PR은 확인하지 못했어요.',
   pullsUnread: (repositories: string) => `${repositories} 저장소의 PR은 확인하지 못했어요.`,
   alertsUnread: '밤사이 경보는 확인하지 못했어요.',
   otherAlerts: (count: number, ringing: number) => ringing
@@ -48,6 +50,31 @@ function listed(title: string, summary: (count: number) => string, items: readon
   if (items.length < 2) return `→ ${title}: ${[...items, ...tail].join(' ')}`;
   return [`→ ${title}: ${summary(items.length)}`, ...items.slice(0, shown).map(item => `- ${item}`),
     ...(shown && items.length > shown ? [`- 그 밖에 ${items.length - shown}개`] : []), ...tail].join('\n');
+}
+
+// "기억해 둬"로 올려 병합을 기다리는 PR. closesAt이 지나면 봇이 닫는다.
+export interface RememberedPull { number: number; openedAt: number; closesAt: number }
+// more면 목록이 가득 차 여기 없는 것이 더 있을 수 있다. 그때는 수를 "이상"으로만 말한다.
+export interface RememberedReading { pulls: RememberedPull[]; more: boolean }
+// 닫힐 날이 이만큼 안이면 알린다. 그 시간대의 달력 날짜로 센다.
+const CLOSING_DAYS = 7;
+// 숫자를 한글로 읽은 끝소리에 받침이 없는 것: 이, 사, 오, 구.
+const numbered = (pull: number) => `#${pull}${/[2459]$/.test(String(pull)) ? '는' : '은'}`;
+// undefined는 스위치가 꺼져 원본이 없는 것이라 줄이 없고, null은 읽지 못한 것이다.
+// 병합은 급하지 않아 날마다 재촉하지 않는다: 이 줄뿐인 날에는 since(어제의 글 시각)부터 새로 생겼거나 곧 닫힐 때만 글을 보낸다. 읽지 못한 것만으로도 보내지 않는다.
+export function rememberedPart(reading: RememberedReading | null | undefined, since: number, now: number, zone: string, shown = SHOWN): NotePart {
+  if (reading === null) return { ...EMPTY, unread: 1, text: `→ 배운 것: ${BRIEFING_TEXT.rememberedUnread}` };
+  if (!reading?.pulls.length) return EMPTY;
+  const { more } = reading;
+  const amount = (count: number) => `${count}개${more ? ' 이상' : ''}`;
+  const open = [...reading.pulls].sort((a, b) => a.openedAt - b.openedAt || a.number - b.number);
+  const listing = [...open.slice(0, shown).map(pull => `#${pull.number}`), ...(open.length > shown ? [`그 밖에 ${amount(open.length - shown)}`] : [])];
+  const daysLeft = (pull: RememberedPull) => daysBetween(now, pull.closesAt, zone);
+  const [first, ...others] = open.filter(pull => daysLeft(pull) <= CLOSING_DAYS);
+  const closing = first && `${numbered(first.number)} ${daysLeft(first) < 1 ? '곧' : `${daysLeft(first)}일 뒤`}${others.length ? `, 그 밖의 ${amount(others.length)}도 ${CLOSING_DAYS}일 안에` : ''} 닫혀요.`;
+  // 만든 시각은 초까지만 온다. 어제의 글 시각과 같은 초에 생긴 것은 어제 글이 못 봤을 수 있어 새것으로 센다.
+  return { review: open.length, more, check: 0, unread: 0, told: first !== undefined || open.some(pull => pull.openedAt >= since),
+    text: `→ 배운 것: 병합을 기다리는 PR ${amount(open.length)}${shown ? `(${listing.join(', ')})` : ''}. 병합하시면 기억해요.${closing ? ` ${closing}` : ''}` };
 }
 
 // bounded는 이모지를 반으로 가를 수 있고, 남은 반쪽은 PostgreSQL의 jsonb가 받지 않아 글 전체가 저장되지 않는다.
@@ -141,7 +168,7 @@ function assemble(parts: readonly NotePart[]): string | null {
   if (!parts.some(part => part.told)) return null;
   const sum = (key: 'review' | 'check' | 'unread') => parts.reduce((total, part) => total + part[key], 0);
   const review = sum('review'), check = sum('check'), unread = sum('unread');
-  const counts = [...(review ? [`봐 주실 PR이 ${review}개`] : []), ...(check ? [`확인해 주실 것이 ${check}개`] : [])].join(', ');
+  const counts = [...(review ? [`봐 주실 PR이 ${review}개${parts.some(part => part.more) ? ' 이상' : ''}`] : []), ...(check ? [`확인해 주실 것이 ${check}개`] : [])].join(', ');
   const head = counts ? unread ? BRIEFING_TEXT.todoWithUnread(counts, unread) : BRIEFING_TEXT.todo(counts)
     : unread ? BRIEFING_TEXT.onlyUnread(unread) : BRIEFING_TEXT.nothingToDo;
   return [head, ...parts.flatMap(part => part.text === null ? [] : [part.text])].join('\n\n');

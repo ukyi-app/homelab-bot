@@ -32,12 +32,20 @@ async function setup() {
         receivedAt: spec.receivedAt ?? at, stopGeneration: 0, source: spec.source }, at, jobId));
       return jobId;
     },
-    async posted(inputJobId: string, at: number, kind: string | null): Promise<string> {
+    async posted(inputJobId: string, at: number, kind: string | null, purpose: 'answer' | 'start' = 'answer'): Promise<string> {
       const jobId = randomUUID();
       await db.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,'
-        + "deadline_at,next_attempt_at,state,outcome,settled_at) VALUES ($1,'reply_candidate',$2,$3,$2,'answer',0,1,$4,$5,$4,'confirmed','posted',$4)", [jobId, 'b'.repeat(64), inputJobId, at, at + 168 * HOUR]);
+        + "deadline_at,next_attempt_at,state,outcome,settled_at) VALUES ($1,'reply_candidate',$2,$3,$2,$6,0,1,$4,$5,$4,'confirmed','posted',$4)", [jobId, 'b'.repeat(64), inputJobId, at, at + 168 * HOUR, purpose]);
       if (kind) await db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb)', [`front-reply-kind:${jobId}`, JSON.stringify({ kind, at })]);
       return jobId;
+    },
+    // 글을 발송기와 같은 길로 적는다. 갈래를 시험이 정하지 않는다.
+    async said(inputJobId: string, at: number, text: string, purpose: 'answer' | 'start' = 'answer'): Promise<void> {
+      const jobId = await h.posted(inputJobId, at, null, purpose);
+      await new Promise<void>((resolve, reject) => {
+        new WordKindNotes({ now: () => at, log: (event, detail) => { reject(new Error(`${event} ${JSON.stringify(detail)}`)); },
+          db: { query: async (sql, params) => { const done = await db.query(sql, params); resolve(); return done as never; } } }).note(jobId, text);
+      });
     },
     // 쪽의 응답을 잃은 답이 거절로 닫힌 뒤에 그 쪽들을 표식으로 찾은 꼴. found는 찾은 쪽의 수다(둘 가운데).
     async foundLate(inputJobId: string, at: number, found: number, purpose: 'answer' | 'start' = 'answer'): Promise<string> {
@@ -223,6 +231,104 @@ test('지표의 갈래: 기억하겠다거나 그렇게 하겠다는 한 문장�
   const starts = ['진단을 맡길게요.', '그렇게 하겠습니다. 조사를 시작할게요.'];
   assert.deepEqual([...answers, ...unsure, ...starts].map(text => [text, wordKind(text)]),
     [...answers.map(text => [text, 'answer']), ...unsure.map(text => [text, 'unsure']), ...starts.map(text => [text, 'start'])]);
+});
+
+const NOTICE = '조사를 시작했어요. 길면 5분쯤 걸려요.';
+// "본 곳:" 줄이 있는 진단의 답. 모두 진행 낱말이 들어 있어, 앞에 목적 start의 글이 없으면 모름이다.
+const RESULTS = [
+  '조사해 보니 메모리 상한이 낮아 파드가 밀려났어요.\n재시작은 세 번이었어요.\n본 곳: 파드 상태와 로그, 최근 1시간\n지금 하실 일은 없어요.',
+  '파드가 새로 뜨기 시작했어요. 지금은 이미지를 받는 중이에요.\n본 곳: 파드 상태, 최근 1시간',
+  '진단했지만 원인을 확인하지 못했어요. 로그 조회가 거절됐어요.\n  본 곳: 파드 상태, 메모리 지표, 조회한 때의 상태',
+];
+// 답에 필요한 "본 곳: 대상, 시간 범위" 줄이 없는 글.
+const UNPROVEN = [
+  NOTICE, 'PR 읽기를 맡겼어요. 길면 5분쯤 걸려요.', '아직 조사하고 있어요. 조금만 더 기다려 주세요.', '조사 부탁은 받아 두었지만 지금 일할 수 있는 작업자가 없어요.',
+  '진단 결과까지 보통 3분, 길어도 13분 정도예요.', '조사가 끝났어요. 결과를 정리 중이에요.', '진단 결과를 받았어요. 정리 중이에요.', '진단 결과 대기 중이에요.',
+  // 진짜 결과일 수 있지만 위의 알림과 낱말로 가를 수 없다.
+  '조사해 보니 메모리 상한이 낮아 파드가 밀려났어요. 지금 하실 일은 없어요.', '점검했어요. 문제는 없어요.', '조사를 시작했을 때 이미 메모리가 가득 차 있었어요. 원인은 메모리 부족이었어요.',
+  // 줄이 비었거나, 대상이나 시간 범위가 없거나, 본 곳을 적은 줄이 아니다.
+  '조사하고 있어요.\n본 곳:', '조사하고 있어요.\n본 곳: 아직 없음', '조사하고 있어요.\n본 곳:\n파드 상태, 최근 1시간', '조사하고 있어요.\n본 곳: , 최근 1시간', '조사하고 있어요.\n본 곳: 파드 상태,\n최근 1시간',
+  '조사를 이어서 해요.\n볼 곳: 파드 상태, 최근 1시간', '조사하고 있어요. 본 곳: 파드 상태, 최근 1시간', '본 곳은 아직 없어요. 조사를 이어서 해요.',
+];
+
+test('목적 start의 글 뒤에 온 글은 "본 곳:" 줄이 있으면 진행 낱말이 있어도 답이다. 목적 칸이 없으면 같은 글도 모름이다', async () => {
+  const h = await setup();
+  const at = MIDNIGHT - HOUR;
+  const texts = new Map<string, string>();
+  // 뒤의 글은 줄이 없으면 시작 글로 읽히는 꼴이다.
+  const results = [...RESULTS, '조사를 시작했을 때 이미 메모리가 가득 차 있었어요.\n본 곳: 메모리 지표, 최근 1시간'];
+  for (const text of results) {
+    const word = await h.word(at);
+    texts.set(word, text);
+    await h.said(word, at, NOTICE, 'start');
+    await h.said(word, at + 1, text);
+  }
+  const bot = h.bot();
+  const seen = await bot.count();
+  assert.deepEqual(bot.logs.map(([, detail]) => texts.get((detail as { job: string }).job)), []);
+  assert.deepEqual(seen, { ...ZERO, answered: results.length });
+
+  // 시작 알림까지 answer로 오는 감독과, 시작 글이 없는 말.
+  const old = await setup();
+  for (const text of RESULTS) {
+    const word = await old.word(at);
+    await old.said(word, at, NOTICE);
+    await old.said(word, at + 1, text);
+    await old.said(await old.word(at), at, text);
+  }
+  assert.deepEqual(await old.bot().count(), { ...ZERO, unknown: 2 * RESULTS.length });
+});
+
+test('목적 start의 글 뒤에 온 짧은 글에 진행 낱말이 있고 "본 곳: 대상, 시간 범위" 줄이 없으면 모름이다', async () => {
+  const h = await setup();
+  const at = MIDNIGHT - HOUR;
+  const texts = new Map<string, string>();
+  for (const text of UNPROVEN) {
+    const word = await h.word(at);
+    texts.set(word, text);
+    await h.said(word, at, NOTICE, 'start');
+    await h.said(word, at + 1, text);
+  }
+  const bot = h.bot();
+  await bot.count();
+  assert.deepEqual(bot.logs.map(([event, detail]) => [event, texts.get((detail as { job: string }).job)]).sort(), [...texts.values()].map(text => ['front_word_unknown', text]).sort());
+});
+
+test('시작 글만 있거나 결과가 마지막 시작 글보다 먼저 온 말은 답한 말이 아니고, 확실한 답과 거둔 말의 차례는 그대로다', async () => {
+  const h = await setup();
+  const at = MIDNIGHT - HOUR;
+  const result = RESULTS[0]!;
+  await h.said(await h.word(at), at, NOTICE, 'start');
+  assert.deepEqual(await h.bot().count(), { ...ZERO, unanswered: 1 });
+  // 같은 때에 온 글은 뒤에 온 것인지 모른다.
+  for (const start of [at, at + 1]) {
+    const word = await h.word(at);
+    await h.said(word, at, result);
+    await h.said(word, start, NOTICE, 'start');
+  }
+  const twoJobs = await h.word(at);
+  await h.said(twoJobs, at, NOTICE, 'start');
+  await h.said(twoJobs, at + 1, result);
+  await h.said(twoJobs, at + 2, NOTICE, 'start');
+  assert.deepEqual(await h.bot().count(), { ...ZERO, unanswered: 1, unknown: 3 });
+  await h.said(twoJobs, at + 3, result);
+  for (const [text, when] of [[result, at + 5], [result, at + 1], ['네, 지금은 모두 정상이에요.', at + 5], ['지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.', at + 5], [' ', at + 5]] as const) {
+    const word = await h.word(at);
+    await h.said(word, at, NOTICE, 'start');
+    await h.said(word, at + 3, text);
+    if (text !== ' ') await insertCancel(h.db, { inputJobId: word, messageId: String(when) + text.length }, when);
+  }
+  // 답이 나간 뒤에 거둔 둘은 답함, 먼저 거뒀거나 실패 안내만 나간 둘은 취소, 공백은 답 없음이다.
+  assert.deepEqual(await h.bot().count(), { ...ZERO, answered: 3, cancelled: 2, unanswered: 2, unknown: 2 });
+});
+
+test('지표의 갈래: 숫자 하나를 기억하겠다는 글은 글 전체가 그 한 문장일 때만 답이다', () => {
+  const answers = ['숫자 1234를 기억하겠습니다', '숫자 1234, 기억할게요', '숫자 1234를 기억하겠습니다.', '네, 숫자 1234를 기억할게요!', '알겠습니다. 숫자 1234, 기억하겠습니다.', '네, 알겠습니다. 번호 7은 기억할게요.', '숫자 1234로 기억하겠습니다.', '숫자 1234 기억할게요.'];
+  const unsure = ['로그 3개를 읽고 기억하겠습니다', '10분 뒤에 기억할게요', '숫자 3개를 읽고 기억하겠습니다.', '숫자 3개를 찾아 기억할게요.', '숫자 1234를 확인하고 기억하겠습니다.', '숫자 1234, 확인하고 기억할게요.',
+    '숫자 10분 뒤에 기억할게요.', '숫자 1234를 찾는 대로 기억하겠습니다.', '숫자 1234를 받는 즉시 기억할게요.', '로그의 숫자 1234, 기억할게요.', '로그를 읽고 숫자 1234, 기억할게요.', '숫자 1234, 5678, 기억할게요.', '숫자 1234와 5678 기억할게요.',
+    '숫자 1234, 기억할게요. 결과를 가져오겠습니다.', '조사하겠습니다. 숫자 1234, 기억할게요.', '조사하겠습니다.숫자 1234, 기억할게요.', '숫자 1234, 기억할게요, 먼저 로그를 읽어요.', '숫자 1234, 기억하겠습니다만 먼저 로그를 읽어요.', '숫자 1234, 기억할게요?', '숫자 3.5, 기억할게요.',
+    '파드 3, 기억할게요.', '1234, 기억할게요.'];
+  assert.deepEqual([...answers, ...unsure].map(text => [text, wordKind(text)]), [...answers.map(text => [text, 'answer']), ...unsure.map(text => [text, 'unsure'])]);
 });
 
 test('확실한 답이 없고 시작 글일 수 있는 글만 나간 말은 모름이고, 공백만 나간 말은 답 없음이다', async () => {

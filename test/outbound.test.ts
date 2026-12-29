@@ -318,6 +318,8 @@ const ALLOWED: Record<string, number> = {
   'github-app.ts: api.call(': 1,
   'github-app.ts: api.github.com': 1,
   "github-writer.ts: exchange('POST'": 1,
+  // 지식 저장소의 오래된 PR을 찾아 읽는 GET. 경로는 github-app.ts의 허용 목록이 정한다.
+  'front-remember-expiry.ts: api.call(': 1,
   'github-writer.ts: api.github.com': 1,
   'read-transports.ts: api.github.com': 1,
   // 하루 글의 기다리는 PR: 자격 없이 공개 저장소의 PR 목록을 GET한다. 본문이 없다.

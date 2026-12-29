@@ -67,6 +67,19 @@ export async function forgetTarget(db: Db, who: { channelId: string; actorId: st
   return input.source === 'admin' ? { kind: 'input', input } : { kind: 'ours' };
 }
 
+// 답장으로 단 "취소"가 거둘 입력의 작업 ID. 대상의 판정은 forgetTarget이고, 잊기와 달리 봇의 글이면 그 글이 답한 말로 넘어간다: 진단을 멈추려는 관리자는
+// 바로 앞에 보이는 시작 알림에 답장한다. 취소는 일을 멈출 뿐이라 가리킨 글과 거두는 말이 달라도 잃는 말이 없다.
+// 경보 글은 그 경보가 맡긴 진단이다. 찾지 못했거나 하나로 정해지지 않으면 null이다. 대화와 사람은 cancelTarget이 입력 행을 잠그며 본다.
+export async function repliedInput(db: Db, who: { channelId: string; actorId: string; messageId: string }): Promise<string | null> {
+  const target = await forgetTarget(db, who);
+  if (target.kind === 'input') return target.input.jobId;
+  if (target.kind === 'none') return null;
+  const rows = (await db.query<{ job_id: string }>('SELECT job_id FROM front_input_jobs WHERE message_id = $1'
+    + ' UNION SELECT o.input_job_id FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id WHERE p.external_id = $1'
+    + " UNION SELECT i.job_id FROM outbox b JOIN front_input_jobs i ON i.message_id = b.payload->>'replyTo' WHERE b.external_id = $1", [who.messageId])).rows;
+  return rows.length === 1 ? rows[0]!.job_id : null;
+}
+
 interface Reached { inputJobId: string; sourceRef: string; cause: ForgetJob['cause'] }
 interface Marked extends Reached { requestMessageId: string }
 // 여러 줄을 한 문장으로 넣는다. 이미 적힌 말은 건너뛴다. 넣은 줄의 까닭을 돌려준다.

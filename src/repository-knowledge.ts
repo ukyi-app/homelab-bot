@@ -45,10 +45,10 @@ class KnowledgeFailure extends Error {
   constructor(readonly failure: KnowledgeFailureCause) { super(failure); }
 }
 // 토큰을 받는 단계의 404는 저장소나 설치 조회의 답이 아니다.
-const isMissing = (error: unknown) => error instanceof GitHubError && !(error instanceof GitHubTokenError) && error.status === 404;
+export const isMissing = (error: unknown) => error instanceof GitHubError && !(error instanceof GitHubTokenError) && error.status === 404;
 // refusals는 GitHub이 실제로 돌려준 거절의 100의 자리다. GitHubError의 상태만 보면 연결 실패와 읽지 못한 응답도 5xx로 보인다.
 // 오류의 글은 견주기만 하고 옮기지 않는다: 스키마 오류의 글에는 저장소의 내용이 섞일 수 있다.
-function causeOf(error: unknown, refusals: ReadonlySet<number>): KnowledgeFailureCause {
+export function causeOf(error: unknown, refusals: ReadonlySet<number>): KnowledgeFailureCause {
   if (error instanceof KnowledgeFailure) return error.failure;
   if (!(error instanceof GitHubError)) return 'unknown';
   if (error instanceof GitHubTokenError) {
@@ -75,7 +75,8 @@ export interface RepositoryKnowledgePorts {
 export type RepositoryKnowledgeReader = (asked: KnowledgeFetch, closed: AbortSignal) => Promise<KnowledgePiece>;
 
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
-const Installation = z.object({ id: z.number().int().positive() });
+// app_slug는 쓰는 쪽만 본다. 없거나 꼴이 달라도 읽는 길은 그대로여야 한다.
+const Installation = z.object({ id: z.number().int().positive(), app_slug: z.string().optional().catch(undefined) });
 const Repository = z.object({ id: z.number().int().positive(), full_name: z.string(), private: z.boolean(), visibility: z.string().optional() });
 const Ref = z.object({ ref: z.literal(MAIN_REF), object: z.object({ type: z.literal('commit'), sha: Sha }) });
 const Commit = z.object({ sha: Sha, tree: z.object({ sha: Sha }) });
@@ -86,8 +87,10 @@ type Entry = z.infer<typeof Tree>['tree'][number];
 type Text = { text: string } | { reason: 'too_large' | 'not_utf8' };
 interface Bundle { commit: string; bytes: Buffer; digest: string; files: number; leftOut: number }
 
-const isTarget = (entry: Entry) => entry.type === 'blob' && entry.mode === REGULAR_FILE
-  && (entry.path === 'INDEX.md' || (entry.path.endsWith('.md') && FOLDERS.some(folder => entry.path.startsWith(folder))));
+// 읽는 글인가. 쓰는 쪽(front-remember.ts)도 이것으로 상한까지 남은 자리를 센다.
+export const isKnowledgeFile = (file: { path: string; mode: string }) => file.mode === REGULAR_FILE
+  && (file.path === 'INDEX.md' || (file.path.endsWith('.md') && FOLDERS.some(folder => file.path.startsWith(folder))));
+const isTarget = (entry: Entry) => entry.type === 'blob' && isKnowledgeFile(entry);
 const byPath = (left: { path: string }, right: { path: string }) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
 // 바이트가 그 이름의 Git 객체가 맞는지 견주는 값. GitHub이 준 sha 칸만 견주면 내용이 다른 응답을 가리지 못한다.
 const blobSha = (bytes: Buffer) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
@@ -107,6 +110,29 @@ function bundleOf(commit: string, read: readonly ({ path: string } & Text)[]): B
   return { commit, bytes, digest: createHash('sha256').update(bytes).digest('hex'), files: files.length, leftOut: left_out.length };
 }
 const unavailable = (reason: KnowledgeUnavailableReason): KnowledgePiece => ({ state: 'unavailable', reason });
+
+// 저장소의 설치를 찾고, 번호와 이름과 비공개를 확인한다. 어느 App의 자격으로 볼지는 부르는 쪽이 정한다: 읽는 쪽은 리뷰 App, 쓰는 쪽(front-remember.ts)은 쓰기 App이다.
+export function knowledgeRepository(source: { app: GitHubAppCredentials; repositoryId: number }, api: GitHubApi, auth: GitHubAppAuth, now: () => number) {
+  const read = async <T>(schema: z.ZodType<T>, repository: BoundRepository, suffix: string): Promise<T> =>
+    schema.parse(await auth.withToken(repository, 'contents', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}${suffix}`, token)));
+  return {
+    read,
+    // appSlug는 그 자격의 App 이름이다. App이 만든 PR의 작성자는 `<이름>[bot]`이다.
+    async bind(): Promise<BoundRepository & { appSlug: string | undefined }> {
+      const found = await api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/installation`, appJwt(source.app, now()))
+        .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('installation_missing') : error; });
+      const installation = Installation.parse(found);
+      return { id: source.repositoryId, fullName: KNOWLEDGE_REPOSITORY, installationId: installation.id, appSlug: installation.app_slug };
+    },
+    // 공개 저장소면 누구나 글과 병합 전 가지를 본다는 뜻이라 관리자가 정한 전제와 다르다.
+    async confirm(repository: BoundRepository): Promise<void> {
+      const found = await read(Repository, repository, '')
+        .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('repository_not_found') : error; });
+      if (found.id !== repository.id || found.full_name !== repository.fullName) throw new KnowledgeFailure('repository_mismatch');
+      if (!found.private || found.visibility === 'public') throw new KnowledgeFailure('repository_public');
+    },
+  };
+}
 
 export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): RepositoryKnowledgeReader {
   const { source, log } = ports;
@@ -132,20 +158,7 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   let expiry: NodeJS.Timeout | undefined;
   const drop = () => { clearTimeout(expiry); held = undefined; };
 
-  const read = async <T>(schema: z.ZodType<T>, repository: BoundRepository, suffix: string): Promise<T> =>
-    schema.parse(await auth.withToken(repository, 'contents', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}${suffix}`, token)));
-  const bind = async (): Promise<BoundRepository> => {
-    const found = await api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/installation`, appJwt(source.app, now()))
-      .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('installation_missing') : error; });
-    return { id: source.repositoryId, fullName: KNOWLEDGE_REPOSITORY, installationId: Installation.parse(found).id };
-  };
-  // 공개 저장소면 누구나 글과 병합 전 가지를 본다는 뜻이라 관리자가 정한 전제와 다르다.
-  const confirm = async (repository: BoundRepository): Promise<void> => {
-    const found = await read(Repository, repository, '')
-      .catch((error: unknown) => { throw isMissing(error) ? new KnowledgeFailure('repository_not_found') : error; });
-    if (found.id !== repository.id || found.full_name !== repository.fullName) throw new KnowledgeFailure('repository_mismatch');
-    if (!found.private || found.visibility === 'public') throw new KnowledgeFailure('repository_public');
-  };
+  const { read, bind, confirm } = knowledgeRepository(source, api, auth, now);
   const textFrom = async (repository: BoundRepository, entry: Entry): Promise<Text> => {
     if (entry.size === undefined) throw new Error('tree_invalid');
     if (entry.size > TEXT_MAX_BYTES) return { reason: 'too_large' };

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { BRIEFING_TEXT, accountPart, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart } from './daily-note.js';
-import type { AccountNote, Checked, NightAlerts, OpenPull, PullReading } from './daily-note.js';
+import { BRIEFING_TEXT, accountPart, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart, rememberedPart } from './daily-note.js';
+import type { AccountNote, Checked, NightAlerts, OpenPull, PullReading, RememberedReading } from './daily-note.js';
 import type { Database } from './database.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { assembledRisk } from './public-check.js';
@@ -33,9 +33,13 @@ export interface ObservationSource {
 export interface PullSource { repository: string; read(): Promise<OpenPull[]> }
 export interface AlertSource { read(from: number, to: number): Promise<NightAlerts> }
 export interface AccountSource { read(at: number): Promise<AccountNote> }
+// 읽지 못하면 던진다. 빈 목록은 읽었는데 없다는 뜻이다.
+export interface RememberedSource { read(): Promise<RememberedReading> }
 // 없는 원본은 읽지 못한 것으로 말한다. 빼면 연결하지 않은 것까지 정상처럼 읽힌다.
+// remembered만 다르다: 스위치가 꺼진 봇에는 기다리는 것이 없으므로, 없으면 아무 말도 하지 않는다.
 export interface BriefingSources {
   observations: readonly ObservationSource[]; pulls: readonly PullSource[]; alerts?: AlertSource | undefined; accounts?: AccountSource | undefined;
+  remembered?: RememberedSource | undefined;
 }
 interface ScheduleRow {
   id: string; owner_id: string; scope: Scope; timezone: string; next_run: string | number;
@@ -211,7 +215,7 @@ export class BriefingScheduler {
         });
       }
       // 원본을 함께 읽어 작성 시간이 원본 수에 비례해 lease를 넘지 않게 한다.
-      const [pulls, night, checked, accounts, failures] = await Promise.all([this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
+      const [remembered, pulls, night, checked, accounts, failures] = await Promise.all([this.remembered(claim.slot), this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
       return await this.db.transaction(async tx => {
         // 예약 끄기(ensure)와 줄 세운다. 끄기가 먼저 끝났으면 이 회차의 lease가 이미 지워졌거나 여기서 막는다.
         // 큐 확정이 먼저 끝났으면 끄기가 이 잠금을 기다렸다가 방금 넣은 사본을 막는다.
@@ -233,7 +237,8 @@ export class BriefingScheduler {
         [schedule.id, claim.date, claim.token, reason, this.store.now()])).rows.length > 0;
         // 원본을 읽는 동안 기한이 지날 수 있다.
         if (this.expired(claim.slot)) { await skip('too_late'); return 'idle'; }
-        const note = dailyNote(shown => [pullPart(pulls, current, this.store.now(), zone, shown), alertPart(night, zone, shown), checkedPart(checked, zone),
+        const yesterday = shift(claim.slot, -1, claim.time, zone);
+        const note = dailyNote(shown => [rememberedPart(remembered, yesterday, this.store.now(), zone, shown), pullPart(pulls, current, this.store.now(), zone, shown), alertPart(night, zone, shown), checkedPart(checked, zone),
           accountPart(accounts), deliveryPart(failures, this.late(claim))]);
         if (note === null) return await skip(NOTHING_TO_TELL) ? 'quiet' : 'idle';
         // 표식을 읽지 못하면 PolicyUnavailable로 미룬다(작성한 글을 검사 없이 넣지 않는다).
@@ -294,6 +299,14 @@ export class BriefingScheduler {
       return [BRIEFING_TEXT[kind](`${dates.slice(0, 7).join(', ')}${more}`)];
     });
   }
+  // 읽기 한 번의 한도보다 기한이 더 남았을 때만 읽는다. 기다리다 기한을 넘기면 그 줄이 아니라 그날 글 전체가 빠진다.
+  private async inTime<T>(slot: number, read: () => Promise<T>): Promise<T | null> {
+    return this.remaining(slot) > BRIEFING.sourceTimeoutMs ? await attempt(read) ?? null : null;
+  }
+  private async remembered(slot: number): Promise<RememberedReading | null | undefined> {
+    const { remembered } = this.sources;
+    return remembered && this.inTime(slot, () => remembered.read());
+  }
   private pulls(): Promise<PullReading[]> {
     return Promise.all(this.sources.pulls.map(async source => ({ repository: source.repository, pulls: await attempt(() => source.read()) ?? null })));
   }
@@ -301,10 +314,9 @@ export class BriefingScheduler {
     const { alerts } = this.sources;
     return alerts ? await attempt(() => alerts.read(slot - BRIEFING.nightMs, this.store.now())) ?? null : null;
   }
-  // 읽기 한 번의 한도보다 기한이 더 남았을 때만 읽는다. 기다리다 기한을 넘기면 계정 줄이 아니라 그날 글 전체가 빠진다.
   private async accounts(slot: number): Promise<AccountNote | null> {
     const { accounts } = this.sources;
-    return accounts && this.remaining(slot) > BRIEFING.sourceTimeoutMs ? await attempt(() => accounts.read(this.store.now())) ?? null : null;
+    return accounts ? this.inTime(slot, () => accounts.read(this.store.now())) : null;
   }
   // 정상은 현재 관측이 있을 때만 말한다. 읽지 못했거나 오래된 관측은 마지막으로 읽은 때와 함께 확인하지 못했다고 말한다.
   private async checked(): Promise<Checked[]> {

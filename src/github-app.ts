@@ -22,7 +22,7 @@ const SEGMENT = String.raw`(?!\.\.?/)[A-Za-z0-9_.-]+`;
 const REPO = `/repos/${SEGMENT}/${SEGMENT}`;
 const NUMBER = '[1-9][0-9]{0,15}';
 const SHA = '[a-f0-9]{40}';
-const ALLOWED = Object.freeze([
+export const APP_ROUTES: readonly string[] = Object.freeze([
   `POST /app/installations/${NUMBER}/access_tokens`,
   // 리뷰 요청(C30) 대상 확인: 그 저장소의 App 설치(App JWT)와 저장소 정보(ID·공개 범위, 이름으로 좁힌 설치 토큰).
   `GET ${REPO}/installation`,
@@ -40,7 +40,10 @@ const ALLOWED = Object.freeze([
   // 지식 글 조회(repository-knowledge.ts). 저장소와 브랜치를 글자 그대로 둔다: 넓히면 다른 저장소의 글이나 병합 전 가지를 읽을 수 있다.
   'GET /repos/ukyi-app/olive-knowledge/git/ref/heads/main',
   `GET /repos/ukyi-app/olive-knowledge/git/blobs/${SHA}`,
-].map(rule => new RegExp(`^${rule}$`)));
+  // "기억해 둬"로 올린 PR 찾기(front-remember-expiry.ts). 오래된 것부터 한 쪽만 읽는다.
+  String.raw`GET /repos/ukyi-app/olive-knowledge/pulls\?state=open&sort=created&direction=asc&per_page=100`,
+]);
+const ALLOWED = APP_ROUTES.map(rule => new RegExp(`^${rule}$`));
 export function assertAllowed(method: string, path: string): void {
   if (!ALLOWED.some(rule => rule.test(`${method} ${path}`))) throw new Denied();
 }

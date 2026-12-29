@@ -302,6 +302,28 @@ test('겹친 처리: 다른 봇이 적지 못했다고 먼저 답했으면 이�
   assert.deepEqual([await h.answer(input.id), await h.marks()], [[FORGET_TEXT.failed], {}]);
 });
 
+test('"기억해 둬"의 표식은 받은 적 없는 말에 답장했을 때만 읽는다: 그 조회가 끝나지 않아도 보통 말은 바로 잊고, 봇의 글에는 그대로 답한다', async () => {
+  const local = await localDatabase();
+  opened.push(local.pg as PGlite);
+  let reads = 0;
+  let stuck = true;
+  const query = ((sql: string, params?: unknown[]) => {
+    if (!sql.includes('FROM controls') || !String(params?.[0]).startsWith('front-remember:')) return local.db.query(sql, params);
+    reads++;
+    return stuck ? new Promise(() => {}) : local.db.query(sql, params);
+  }) as Database['query'];
+  const h = await open({ db: local.db, ports: { db: { query, transaction: local.db.transaction } } });
+  const target = await h.asked();
+  const input = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
+  assert.deepEqual([await h.receive(input), await h.answer(input.id), await h.marks(), reads], [heard('recorded'), [FORGET_TEXT.recorded], { [target.jobId]: 'asked' }, 0]);
+  await h.deliver();
+  const ours = h.message('잊어 줘', { reply: true, replyToMessage: h.f.rest.messages[0]!.id });
+  const unpicked = h.message('잊어 줘');
+  assert.deepEqual([await h.receive(ours), await h.receive(unpicked), reads], [heard('ours'), heard('unpicked'), 0]);
+  stuck = false;
+  assert.deepEqual([await h.receive(h.message('잊어 줘', { reply: true, replyToMessage: '77' })), reads], [heard('none'), 1]);
+});
+
 test('시한: 조회나 풀이 답하지 않아도 정한 때에 적지 못했다고 한 번 답하고, 그때까지 그 채널만 잊는 중이다', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const said: string[] = [];

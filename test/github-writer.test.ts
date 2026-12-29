@@ -451,6 +451,29 @@ test('T19 B3 writer: 읽기 응답을 믿지 않는다', async () => {
   await assert.rejects(lying({ type: 'file', encoding: 'base64', sha: sha('b'), content: Buffer.from('x').toString('base64') }).preflight.readPinnedWorkflow({ uses: 'o/r/.github/workflows/a.yaml@app-build-v1.0.1' }), /read_response_invalid/);
 });
 
+test('writer: 읽기는 200만 받고, 다음 쪽 표시는 목록에서만 실패다', async () => {
+  const s = seeded();
+  const pull = s.github.addPull({ head: { ref: BRANCH, sha: s.base.sha, repo: { id: REPO.id } }, base: { ref: 'main', repo: { id: REPO.id } } });
+  s.github.pinned.set('fixture-org/fixture-platform/.github/workflows/app-build.yaml@app-build-v1.0.1', 'on: workflow_call\n');
+  const leaf = s.base.leaves[0]!.blobSha;
+  const over = (init: ResponseInit) => createGitHubWriter({ app: { appId: '1', privateKey: FAKE_APP_KEY }, receipts: OPEN_RECEIPTS, repositories: async () => REPOSITORY, authorizeWrite: ALLOW, now: () => s.github.clock,
+    send: async (input, sent) => { const response = await s.github.send(input, sent); return (sent?.method ?? 'GET') === 'GET' ? new Response(await response.text(), init) : response; } });
+  const reads: [string, (io: ReturnType<typeof over>) => Promise<unknown>][] = [
+    ['브랜치', io => io.writer.readBranchHead({ target: TARGET, branch: 'main' })], ['커밋', io => io.writer.readCommit({ target: TARGET, sha: s.base.sha })],
+    ['tree', io => io.writer.readTreeLeaves({ target: TARGET, sha: s.base.tree })], ['blob', io => io.writer.readBlobExists({ target: TARGET, sha: leaf })],
+    ['기본 브랜치', io => io.writer.readDefaultBranch({ target: TARGET, commit: s.base.sha })], ['PR 하나', io => io.writer.readPull({ target: TARGET, number: pull.number })],
+    ['선행 blob', io => io.preflight.readBlobText(TARGET, leaf)], ['workflow', io => io.preflight.readPinnedWorkflow({ uses: 'fixture-org/fixture-platform/.github/workflows/app-build.yaml@app-build-v1.0.1' })],
+  ];
+  const list = (io: ReturnType<typeof over>) => io.writer.findPulls({ target: TARGET, headBranch: BRANCH });
+  for (const status of [203, 206]) for (const [name, read] of [...reads, ['PR 목록', list] as const]) await assert.rejects(read(over({ status })), { message: `read_http_${status}` }, name);
+  // 비교는 커밋 목록의 첫 쪽만 부르고 merge_base_commit만 보므로 다음 쪽 표시가 붙는 것이 정상이다.
+  const paged = over({ headers: { link: '<https://api.github.com/x?page=2>; rel="next"' } });
+  for (const [name, read] of reads) assert.ok(await read(paged), name);
+  await assert.rejects(list(paged), { message: 'pull_list_incomplete' });
+  // 마지막 쪽에는 앞 쪽의 표시만 붙는다.
+  assert.equal((await list(over({ headers: { link: '<https://api.github.com/x?page=1>; rel="prev"' } }))).length, 1);
+});
+
 test('T19 B3 writer: 잘린 tree는 제한된 비재귀 탐색으로 입증하거나 complete=false다', async () => {
   const { github, preflight, base } = seeded();
   github.truncated.add(base.tree);

@@ -6,6 +6,7 @@ import type { Database } from './database.js';
 import { countOpenRequests, forgetTarget, forgottenInput, recordForget } from './front-forgets.js';
 import type { ForgetTarget, ForgetWritten } from './front-forgets.js';
 import { handledSql, inputScope } from './front-input-jobs.js';
+import { rememberedPull } from './front-remember.js';
 import type { Log } from './log.js';
 import { FORGET_DONE_KEY } from './store.js';
 import type { Store } from './store.js';
@@ -22,6 +23,10 @@ export const FORGET_TEXT = Object.freeze({
 } satisfies Record<Exclude<ForgetTarget['kind'], 'input'> | ForgetWritten['kind'] | 'done' | 'unpicked' | 'failed', string>);
 // 사본이 든 뒤의 말도 통째로 지워지고 되돌릴 수 없으므로 수를 말한다.
 export const recordedText = (copies: number): string => copies ? `${FORGET_TEXT.recorded} 이 말의 사본이 든 다른 말 ${copies}개도 함께 잊어요.` : FORGET_TEXT.recorded;
+// "기억해 둬"로 올린 말. 이 봇에는 지울 것이 없고 GitHub의 일은 관리자가 한다. PR이 지금 열려 있는지는 묻지 않고 두 경우를 다 말한다.
+const DROP_FILE = '그 파일을 지우는 PR을 병합하고, 그다음 새 대화에서 확인해 주세요. GitHub의 기록에는 계속 남아요.';
+export const rememberedText = (pull: number | null): string => pull === null ? `이 말은 지식 저장소에 병합된 글이에요. ${DROP_FILE}`
+  : `이 말은 지식 저장소의 PR #${pull}에 있어요. 아직 병합하지 않았으면 PR #${pull}을 닫아 주세요. 병합했으면 ${DROP_FILE}`;
 
 export const FORGET_ATTEMPTS = 3;
 export const FORGET_RETRY_MS = 500;
@@ -31,8 +36,8 @@ export const FORGET_DEADLINE_MS = 8_000;
 // 같은 글에 다른 처리가 먼저 답했다. 그 답이 "적지 못했다"일 수 있으므로 이번에 적은 것은 되돌린다.
 class AnswerTaken extends Error {}
 
-// repeated: 이미 다룬 글이 다시 왔다. 적지도 답하지도 않았다.
-export type ForgetHeard = Exclude<keyof typeof FORGET_TEXT, 'done'> | 'repeated';
+// repeated: 이미 다룬 글이 다시 왔다. 적지도 답하지도 않았다. remembered: "기억해 둬"로 올린 말이라 PR을 알려 주었고 적은 것은 없다.
+export type ForgetHeard = Exclude<keyof typeof FORGET_TEXT, 'done'> | 'repeated' | 'remembered';
 export interface ForgetIntakePorts {
   readonly db: Pick<Database, 'query' | 'transaction'>;
   readonly store: Pick<Store, 'enqueue'>;
@@ -95,6 +100,10 @@ export class FrontForgetIntake {
     if ((await db.query(`SELECT 1 WHERE ${handledSql('$1')}`, [input.id])).rows.length) { this.#wake(); return 'repeated'; }
     const target = input.replyTo !== undefined ? { kind: 'ours' as const } : input.replyToMessage === undefined ? { kind: 'unpicked' as const }
       : await forgetTarget(db, { channelId: input.scope.channel, actorId: input.actor, messageId: input.replyToMessage });
+    // "기억해 둬"로 올린 말은 입력 행이 없어 받은 적 없는 말이 된다. 표식은 그때만 읽는다: 이 조회가 느려도 보통 말의 잊기는 늦지 않는다.
+    // 기억 스위치를 끈 뒤에도 표식은 남으므로 스위치를 보지 않는다.
+    const remembered = target.kind === 'none' && input.replyToMessage !== undefined ? await rememberedPull(db, input.replyToMessage) : undefined;
+    if (remembered) { await this.#say(input, revision, rememberedText(remembered.pull)); return 'remembered'; }
     if (target.kind !== 'input') { await this.#say(input, revision, FORGET_TEXT[target.kind]); return target.kind; }
     let kind: ForgetWritten['kind'] = 'already';
     const { recorded } = await recordForget(db, { inputJobId: target.input.jobId, requestMessageId: input.id }, now(), async (tx, written) => {

@@ -12,7 +12,9 @@ import { Denied, PolicyUnavailable } from './contracts.js';
 import { REFRESH_MARGIN_MS, TokenResponse, appJwt, grantedExactly } from './github-app.js';
 import type { GitHubAppCredentials } from './github-app.js';
 import { checkOutbound, finalPayload, openOutbound, OUTBOUND_RULES_REVISION, OutboundRefused, sendOutbound } from './outbound.js';
+import type { PublicScan } from './outbound.js';
 import type { PublicReceipts } from './change-publication.js';
+import { wholeResponse } from './whole-reading.js';
 
 // 봇이 공개 저장소에 쓰는 유일한 경로다. 네트워크 호출은 createGitHubWriter 안의 exchange 한 곳이고, 밖으로는 도메인 메서드만 나간다.
 // URL·method·token을 받는 함수가 없어서 표에 없는 API를 부를 방법이 코드에 없다. 키가 새면 이 경계는 우회되고, 남는 상한은 설치 저장소와 서버 ruleset이다.
@@ -31,18 +33,22 @@ const SEGMENT = String.raw`(?!\.\.?(?:/|$|\?|&|:))[A-Za-z0-9_.-]+`;
 const REPO = `/repos/${SEGMENT}/${SEGMENT}`;
 const BRANCH = `${SEGMENT}(?:/${SEGMENT})*`;
 const SHA = '[0-9a-f]{40}';
-const ROUTES: readonly RegExp[] = Object.freeze([
+// 이 모듈이 보낼 수 있는 요청의 전부다. 병합, 자동 병합, 기본 브랜치에 쓰는 경로를 더하면 안 된다.
+export const WRITER_ROUTES: readonly string[] = Object.freeze([
   'POST /app/installations/[1-9][0-9]{0,15}/access_tokens',
   `POST ${REPO}/git/blobs`, `POST ${REPO}/git/trees`, `POST ${REPO}/git/commits`, `POST ${REPO}/git/refs`, `POST ${REPO}/pulls`,
   // 갱신은 새 꼴 변경 브랜치 모양만 연다(옛 꼴은 읽기만). 어느 change·generation인지는 도메인 메서드가 ownsBranch로 다시 본다.
   `PATCH ${REPO}/git/refs/heads/bot/change/c[0-9a-f]{24}`,
+  // 지식 저장소에서 오래된 PR 닫기(front-remember-expiry.ts). 저장소를 글자 그대로 둔다: 넓히면 다른 저장소의 PR을 닫을 수 있다.
+  'PATCH /repos/ukyi-app/olive-knowledge/pulls/[1-9][0-9]{0,9}',
   // compare의 구분자(...)는 고정이고 앞은 커밋 SHA만 받는다. 커밋 목록은 쓰지 않아 한 건만 부른다.
   `GET ${REPO}`, String.raw`GET ${REPO}/compare/${SHA}\.\.\.${BRANCH}\?per_page=1`,
   `GET ${REPO}/git/ref/heads/${BRANCH}`, `GET ${REPO}/git/commits/${SHA}`, `GET ${REPO}/git/blobs/${SHA}`,
   `GET ${REPO}/git/trees/${SHA}`, String.raw`GET ${REPO}/git/trees/${SHA}\?recursive=1`,
   String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}(?:&base=${BRANCH})?&per_page=100`, `GET ${REPO}/pulls/[1-9][0-9]{0,9}`,
   String.raw`GET ${REPO}/contents/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\?ref=${SEGMENT}`,
-].map(rule => new RegExp(`^${rule}$`)));
+]);
+const ROUTES: readonly RegExp[] = WRITER_ROUTES.map(rule => new RegExp(`^${rule}$`));
 export function writerRouteAllowed(method: string, path: string): boolean {
   return ROUTES.some(rule => rule.test(`${method} ${path}`));
 }
@@ -52,8 +58,10 @@ const exactKeys = (body: unknown, keys: readonly string[]) => {
   return found.length === keys.length && [...keys].sort().every((key, index) => key === found[index]);
 };
 // 도메인 메서드가 이미 본 값이지만 전송 직전에 다시 본다. 표에 없는 필드(force, merge_method 등)가 나갈 길을 닫는다.
-function bodyAllowed(method: string, path: string, body: unknown): boolean {
+export function writerBodyAllowed(method: string, path: string, body: unknown): boolean {
   if (method === 'GET') return body === undefined;
+  // PR은 닫기만 한다. 제목, 바탕, 다시 열기는 보내지 않는다.
+  if (method === 'PATCH' && /\/pulls\/[0-9]+$/.test(path)) return exactKeys(body, ['state']) && (body as { state: unknown }).state === 'closed';
   // force가 참이면 남의 커밋을 덮는다. 빠뜨려도 GitHub 기본값은 거짓이지만 보내는 값을 거짓 하나로 고정한다.
   if (method === 'PATCH') return exactKeys(body, ['sha', 'force']) && (body as { force: unknown }).force === false;
   if (path.endsWith('/access_tokens')) return exactKeys(body, ['repository_ids', 'permissions']);
@@ -111,7 +119,8 @@ function usableRepository(repo: WriterRepository, repoId: number): boolean {
 
 // 전송 시작 전에 끝났다고 확실한 오류만 미전송이다. 나머지는 나갔을 수 있어 unknown이다.
 const BEFORE_REQUEST = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
-type Exchange = { kind: 'ok'; status: number; json: unknown } | { kind: 'http'; status: number; limited: boolean } | { kind: 'not_sent'; code: string } | { kind: 'lost'; code: string };
+// whole: 답이 이것으로 전부다(wholeResponse). 목록을 읽는 자리만 본다.
+type Exchange = { kind: 'ok'; status: number; whole: boolean; json: unknown } | { kind: 'http'; status: number; limited: boolean } | { kind: 'not_sent'; code: string } | { kind: 'lost'; code: string };
 
 const Target = z.strictObject({ key: z.strictObject({ changeId: ChangeIdSchema, generation: GenerationSchema }), repoId: RepoIdSchema });
 const Mode = z.enum(['100644', '100755']);
@@ -152,8 +161,12 @@ export interface GitHubWriterPort extends ChangeWriterPort {
   // 번호를 아는 PR 하나. 대상 브랜치나 머리 브랜치가 바뀌었어도 찾는다.
   readPull(input: { target: ChangeTarget; number: number }): Promise<WriterPullSnapshot | null>;
 }
+// 지식 저장소의 오래된 PR을 닫는 쓰기. 다른 저장소면 토큰도 받지 않고 route_denied다.
+export interface PullExpiryPort {
+  closePull(input: { target: ChangeTarget; number: number }): Promise<WriterOutcome<{ number: number }>>;
+}
 // receipts는 받은 책 그대로다. 게시자에 같은 책을 넘기는 자리(change-assembly)가 이 값을 쓴다.
-export interface GitHubWriterIO { writer: GitHubWriterPort; preflight: ChangePreflightPort; receipts: PublicReceipts }
+export interface GitHubWriterIO { writer: GitHubWriterPort; preflight: ChangePreflightPort; receipts: PublicReceipts; expiry: PullExpiryPort }
 export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO {
   const { app, repositories, authorizeWrite, receipts, approvedPaths } = options;
   const send = options.send ?? fetch;
@@ -167,7 +180,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     const sealed = method === 'GET' ? undefined : openOutbound(body, method, path);
     if (method !== 'GET' && path.startsWith('/repos/') && sealed === undefined) return { kind: 'not_sent', code: 'route_denied' };
     const shape = sealed === undefined ? body : JSON.parse(sealed) as unknown;
-    if (!writerRouteAllowed(method, path) || !bodyAllowed(method, path, shape)) return { kind: 'not_sent', code: 'route_denied' };
+    if (!writerRouteAllowed(method, path) || !writerBodyAllowed(method, path, shape)) return { kind: 'not_sent', code: 'route_denied' };
     let response: Response;
     try {
       response = await send(`${API}${path}`, { method, redirect: 'manual', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -179,7 +192,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (typeof code === 'string' && BEFORE_REQUEST.has(code)) return { kind: 'not_sent', code: code === 'ECONNREFUSED' ? 'connection_refused' : 'connection_failed' };
       return { kind: 'lost', code: 'response_lost' };
     }
-    if (!response.ok) {
+    // 읽기의 성공은 200 하나다. 206 같은 다른 2xx는 일부만 온 답일 수 있다.
+    if (!response.ok || (method === 'GET' && response.status !== 200)) {
       await response.body?.cancel().catch(() => {});
       const limited = response.status === 429 || (response.status === 403 && (response.headers.has('retry-after') || response.headers.get('x-ratelimit-remaining') === '0'));
       return { kind: 'http', status: response.status, limited };
@@ -198,7 +212,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       }
     } catch { return { kind: 'lost', code: 'response_lost' }; }
     if (size > limit) return { kind: 'lost', code: 'response_too_large' };
-    try { return { kind: 'ok', status: response.status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }; }
+    try { return { kind: 'ok', status: response.status, whole: wholeResponse(response), json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }; }
     catch { return { kind: 'lost', code: 'response_invalid' }; }
   };
 
@@ -208,11 +222,13 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
   // 본문은 발송 한 길에서 바이트로 굳혀 검사하고 이 경로(저장소·대상)에 묶는다. 인가 확인이 그 길의 발송함 대조 자리다.
   // 이 저장소 쓰기에는 Discord 정책 판이 없어 검사 규칙의 판에 묶는다.
   // extra: 공개 검사 밖에서 정해진 값(PR의 base 브랜치는 정책 값). 영수증 대조에서 그 값만 더 받는다.
-  const sendWrite = async (target: ChangeTarget, path: string, token: string, body: unknown, limit: number, method: 'POST' | 'PATCH' = 'POST', extra: readonly string[] = []): Promise<Exchange> => {
+  // scan: 글이 없어 영수증도 없는 쓰기(닫기)는 본문이 고정값과 같은지로 대신 본다.
+  const sendWrite = async (target: ChangeTarget, path: string, token: string, body: unknown, limit: number, method: 'POST' | 'PATCH' = 'POST', extra: readonly string[] = [],
+    scan: PublicScan = receipts.scanFor(target.key, extra)): Promise<Exchange> => {
     let refused: string | undefined;
     try {
       const payload = finalPayload({ kind: 'github', method, path }, body);
-      return await sendOutbound(payload, checkOutbound(payload, { policyRevision: OUTBOUND_RULES_REVISION, scan: receipts.scanFor(target.key, extra) }), {
+      return await sendOutbound(payload, checkOutbound(payload, { policyRevision: OUTBOUND_RULES_REVISION, scan }), {
         revision: () => OUTBOUND_RULES_REVISION,
         ledger: { admit: async () => {
           try { await authorizeWrite(target); return true; }
@@ -407,7 +423,8 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (isDenied(repo)) throw readFailure(repo.denied);
       return repo;
     };
-    const fetchJson = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number): Promise<unknown | null> => {
+    // 없으면(404) null이다.
+    const fetchOk = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number): Promise<Extract<Exchange, { kind: 'ok' }> | null> => {
       const attempt = async (fresh: boolean): Promise<Exchange> => {
         let token: string | null;
         try { token = await credential(target, repo, fresh); }
@@ -423,8 +440,9 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       if (result.kind === 'http' && result.status === 404) return null;
       if (result.kind === 'http') throw readFailure(result.limited ? 'read_rate_limited' : `read_http_${result.status}`);
       if (result.kind !== 'ok') throw readFailure(`read_${result.code}`);
-      return result.json;
+      return result;
     };
+    const fetchJson = async (target: ChangeTarget, repo: WriterRepository, suffix: string, limit: number): Promise<unknown | null> => (await fetchOk(target, repo, suffix, limit))?.json ?? null;
     const parseRead = <S extends z.ZodType>(schema: S, json: unknown): z.infer<S> => {
       const parsed = schema.safeParse(json);
       if (!parsed.success) throw readFailure('read_response_invalid');
@@ -490,6 +508,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       },
       requireSha,
       repoFor,
+      fetchOk,
       fetchJson,
       parseRead,
     };
@@ -562,11 +581,11 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       const repo = await signed.repoFor(target);
       if (baseBranch !== undefined && (!repo.baseBranches.includes(baseBranch) || !safeBranchPath(baseBranch))) throw readFailure('read_input_invalid');
       const owner = repo.fullName.split('/')[0]!;
-      const raw = await signed.fetchJson(target, repo, `/pulls?state=all&head=${owner}:${headBranch}${baseBranch === undefined ? '' : `&base=${baseBranch}`}&per_page=${PULL_PAGE}`, LIMIT.large);
-      if (raw === null) throw readFailure('read_http_404');
-      const rows = signed.parseRead(z.array(PullRow), raw);
-      // 한 쪽이 가득 차면 뒤에 더 있을 수 있어 "일치 한 건"을 입증할 수 없다.
-      if (rows.length >= PULL_PAGE) throw readFailure('pull_list_incomplete');
+      const found = await signed.fetchOk(target, repo, `/pulls?state=all&head=${owner}:${headBranch}${baseBranch === undefined ? '' : `&base=${baseBranch}`}&per_page=${PULL_PAGE}`, LIMIT.large);
+      if (found === null) throw readFailure('read_http_404');
+      const rows = signed.parseRead(z.array(PullRow), found.json);
+      // 다음 쪽 표시가 있거나 한 쪽이 가득 차면 뒤에 더 있을 수 있어 "일치 한 건"도 "없다"도 입증할 수 없다.
+      if (!found.whole || rows.length >= PULL_PAGE) throw readFailure('pull_list_incomplete');
       return rows.filter(row => row.head.ref === headBranch && (baseBranch === undefined || row.base.ref === baseBranch) && row.head.repo?.id === repo.id && row.base.repo.id === repo.id).map(snapshot);
     },
     readPull: async ({ target, number }) => {
@@ -577,6 +596,17 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       const row = signed.parseRead(PullRow, raw);
       if (row.number !== number || row.base.repo.id !== repo.id) throw readFailure('read_response_invalid');
       return snapshot(row);
+    },
+  };
+  const closedOnly: PublicScan = texts => texts.length === 2 && texts[0] === 'state' && texts[1] === 'closed' ? null : 'unscanned';
+  const expiry: PullExpiryPort = {
+    async closePull({ target, number }) {
+      const path = (repo: WriterRepository) => `/repos/${repo.fullName}/pulls/${number}`;
+      return withWriteAccess(target, 'pull', async (repo, token) =>
+        classify(await sendWrite(target, path(repo), token, { state: 'closed' }, LIMIT.pull, 'PATCH', [], closedOnly), json => {
+          const row = PullRow.safeParse(json);
+          return row.success && row.data.number === number && row.data.base.repo.id === repo.id && row.data.state === 'closed' && !row.data.merged_at ? { kind: 'confirmed', value: { number } } : invalid;
+        }), repo => writerRouteAllowed('PATCH', path(repo)) ? null : 'route_denied');
     },
   };
   const preflight: ChangePreflightPort = {
@@ -606,5 +636,5 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
       return { blobSha: parsed.data.sha, text: bytes.toString('utf8') };
     },
   };
-  return { writer: port, preflight, receipts };
+  return { writer: port, preflight, receipts, expiry };
 }
