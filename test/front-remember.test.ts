@@ -790,6 +790,7 @@ test('답을 적지 못하면 다시 하고, 표식은 답과 함께만 남는�
 const DROPPED = 'homelab_bot_front_words_dropped_total';
 const NONE = [`${DROPPED} 0\n`, []];
 const ONE = [`${DROPPED} 1\n`, [{ event: 'front_word_dropped', reason: 'error' }]];
+const TWO = [`${DROPPED} 2\n`, [{ event: 'front_word_dropped', reason: 'error' }, { event: 'front_word_dropped', reason: 'error' }]];
 const cuttable = async () => {
   const local = await localDatabase();
   opened.push(local.pg as PGlite);
@@ -815,6 +816,12 @@ test('받지 못한 말: DB의 모든 질의가 실패해 답을 적지 못한 �
   assert.deepEqual(await Promise.all([hear(lost, '다른 문장'), hear(lost, '다른 문장')]), ['failed', 'failed']);
   cut.state.broken = false;
   assert.deepEqual([await h.answers(lost.id), h.github.sent.length, h.dropped.seen()], [[], sent, ONE]);
+  // 같은 처리기가 잃은 다음 말도 센다.
+  const next = h.message('');
+  cut.state.broken = true;
+  assert.equal(await hear(next, '다른 문장'), 'failed');
+  cut.state.broken = false;
+  assert.deepEqual([await h.answers(next.id), h.dropped.seen()], [[], TWO]);
 });
 
 test('받지 못한 말: PR이 열렸는데 답만 적지 못해도 하나 오른다. GitHub에 다시 쓰지 않고, 같은 문장을 다시 보내면 그 PR을 알려 준다', async () => {
@@ -826,6 +833,7 @@ test('받지 못한 말: PR이 열렸는데 답만 적지 못해도 하나 오�
   assert.equal(await h.remember.receive(lost, { sentence: SAMPLE, quoted: false }, 'fixture-v1'), 'opened');
   cut.state.broken = false;
   const writes = h.github.mutations().length;
+  assert.deepEqual(h.github.mutations().map(item => item.path.split('/').at(-1)), ['blobs', 'trees', 'commits', 'refs', 'pulls']);
   assert.deepEqual([await h.answers(lost.id), await h.marks(), h.github.open.length, h.github.count(WRITES.pull), h.dropped.seen()], [[], [], 1, 1, ONE]);
   const again = await h.say('기억해 둬: ' + SAMPLE);
   assert.deepEqual([again.result, again.answers, h.github.mutations().length, h.github.open.length], ['pending', [rememberText({ kind: 'pending', pull: 41 })], writes, 1]);

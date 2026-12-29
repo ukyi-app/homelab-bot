@@ -363,6 +363,7 @@ test('답을 넣지 못하면 적은 것도 되돌린다: 답 없이 잊은 말�
 const DROPPED = 'homelab_bot_front_words_dropped_total';
 const NONE = [`${DROPPED} 0\n`, []];
 const ONE = [`${DROPPED} 1\n`, [{ reason: 'error' }]];
+const TWO = [`${DROPPED} 2\n`, [{ reason: 'error' }, { reason: 'error' }]];
 
 test('받지 못한 말: DB의 모든 질의가 실패해 실패 답도 적지 못한 말만 말마다 하나 센다. 적은 말, 실패 답이 저장된 말, 이미 다룬 글은 세지 않는다', async () => {
   const local = await localDatabase();
@@ -370,7 +371,8 @@ test('받지 못한 말: DB의 모든 질의가 실패해 실패 답도 적지 �
   let down: 'none' | 'record' | 'all' = 'none';
   const cut = breakable(local.db, sql => down === 'all' || (down === 'record' && sql.startsWith('LOCK TABLE front_input_context')), () => new Error('Connection terminated to fixture-host'));
   const h = await open({ db: cut.db });
-  const hear = (input: EventInput) => h.forgets().receive(input, 'fixture-v1');
+  const intake = h.forgets();
+  const hear = (input: EventInput) => intake.receive(input, 'fixture-v1');
   const ask = async () => h.message('잊어 줘', { reply: true, replyToMessage: (await h.asked()).messageId });
   const done = await ask();
   assert.deepEqual([await hear(done), await hear(done), h.dropped.seen()], ['recorded', 'repeated', NONE]);
@@ -378,12 +380,17 @@ test('받지 못한 말: DB의 모든 질의가 실패해 실패 답도 적지 �
   down = 'record';
   assert.deepEqual([await hear(told), await h.answer(told.id), h.dropped.seen()], ['failed', [FORGET_TEXT.failed], NONE]);
   down = 'none';
-  const lost = await ask();
+  const [lost, next] = [await ask(), await ask()];
   down = 'all';
   // 같은 이벤트가 함께 두 번, 끝난 뒤 한 번 더 온다.
   assert.deepEqual([await Promise.all([hear(lost), hear(lost)]), await hear(lost)], [['failed', 'failed'], 'failed']);
   down = 'none';
   assert.deepEqual([await h.answer(lost.id), h.dropped.seen()], [[], ONE]);
+  // 같은 처리기가 잃은 다음 말도 센다.
+  down = 'all';
+  assert.equal(await hear(next), 'failed');
+  down = 'none';
+  assert.deepEqual([await h.answer(next.id), h.dropped.seen()], [[], TWO]);
 });
 
 test('받지 못한 말: 적기가 커밋되고 응답부터 끊겨도 하나 오른다. 다시 보낸 "잊어 줘"는 이미 잊은 말로 끝난다', async () => {
