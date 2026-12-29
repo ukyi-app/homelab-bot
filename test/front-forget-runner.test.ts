@@ -543,7 +543,7 @@ test('복원: 켠 봇은 원장을 다시 적용할 때까지 앞말을 붙이�
   const message = (input: InputJob, content: string) => [input.messageId, { authorId: OWNER, person: true, own: false, content }] as const;
   const history = (over: Partial<HistoryPorts> = {}) => new FrontHistory({ db: bed.db, gate: { current: async () => ({ services: [] }) as never }, reader: { pickMessages: async (_channel, _before, wanted) => ({ count: 1, oldest: '1',
     messages: new Map([message(forgotten, '비밀 이야기'), message(kept, '남은 이야기'), message(fresh, '새 이야기')].filter(([id]) => wanted.has(id))) }) },
-    raw: () => bed.desk.source(), agreedSince: () => null, kinds: { of: () => undefined }, limits: { discordPauseUntil: async () => 0, recordRateLimit: async () => {} }, replies: false, now: () => bed.clock.t, log: () => {}, ...over });
+    raw: () => bed.desk.source(), limits: { discordPauseUntil: async () => 0, recordRateLimit: async () => {} }, replies: false, now: () => bed.clock.t, log: () => {}, ...over });
   const attached = async (over: Partial<HistoryPorts> = {}) => ((await history(over).source({ id: '9999999', actor: OWNER, scope: chat }).read(new AbortController().signal)) as { text: string }).text;
   const fetched = (input: InputJob) => fetchPiece(bed, input);
   const seen = async () => [await attached(), await fetched(forgotten), await fetched(kept), await fetched(fresh)];
@@ -567,7 +567,8 @@ test('복원: 켠 봇은 원장을 다시 적용할 때까지 앞말을 붙이�
   // 앞말을 읽는 동안 끝난 잊기: 행을 읽기 전에 물은 답을 쓴다.
   const channels: string[] = [];
   let busy = true;
-  assert.equal(await attached({ raw: channel => { channels.push(channel); return busy ? null : bed.desk.source(); }, db: { query: async (sql, params) => { const rows = await bed.db.query(sql, params); if (sql.includes('source_ref')) busy = false; return rows as never; } } }), unread);
+  const query: Database['query'] = async (sql, params) => { const rows = await bed.db.query(sql, params); if (sql.includes('source_ref')) busy = false; return rows as never; };
+  assert.equal(await attached({ raw: channel => { channels.push(channel); return busy ? null : bed.desk.source(); }, db: { query, transaction: fn => fn({ query, transaction: () => { throw new Error('nested'); } }) } }), unread);
   assert.deepEqual([channels, busy], [[chat.channel], false]);
   await bed.desk.stop();
 });

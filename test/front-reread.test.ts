@@ -13,7 +13,6 @@ import { FrontHistory } from '../src/front-history.js';
 import type { Reread } from '../src/front-history.js';
 import { inputByMessage, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import { splitQuotes, withoutMention } from '../src/front-intake.js';
-import { ReplyKinds } from '../src/front-reactions.js';
 import { rereadNotice, rereadRequest } from '../src/front-reread.js';
 import { replyDeliveryKey } from '../src/front-reply-sender.js';
 import { dropDatabase } from './drop-database.js';
@@ -73,8 +72,8 @@ async function open(replies = false) {
   const held = async (): Promise<boolean> => { throw new Error('held'); };
   const front: { raw: boolean; query: Database['query'] } = { raw: true, query: db.query.bind(db) };
   const logs: string[] = [];
-  const history = new FrontHistory({ db: { query: (sql, params) => front.query(sql, params) }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
-    raw: () => front.raw ? { held } : null, agreedSince: () => 1, kinds: new ReplyKinds(), limits: f.store, replies, now: f.now,
+  const history = new FrontHistory({ db: { query: (sql, params) => front.query(sql, params), transaction: db.transaction.bind(db) }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
+    raw: () => front.raw ? { held } : null, limits: f.store, replies, now: f.now,
     log: (event, fields) => { logs.push(JSON.stringify([event, fields])); } });
   let seq = 0n;
   const post = (content: string, scope = chat, author = OWNER): Post => {
@@ -305,23 +304,6 @@ test('잊음 기록을 읽지 못하거나 잊는 중이면 Discord를 부르지
   h.front.raw = true;
   h.discord.before = async () => { await h.forget(first.jobId); };
   assert.deepEqual(await h.reread(picked.id), { kind: 'read', text: `${HEAD}\n관리자 01-15 17:01: 고른 말`, from: from(picked), count: 1, cut: false, missing: true });
-});
-
-test('다시 읽은 대화로 적어 두면 이어진 세션으로 보일 다음 말에도 최근 앞말을 한 번 붙인다. 다른 대화는 그대로다', async () => {
-  const h = await open();
-  await h.say('바로 앞의 말');
-  // 앞말은 원문이 남은 말만 붙인다.
-  const history = new FrontHistory({ ...h.history['ports'], raw: () => ({ held: async () => true }) });
-  const next = (scope = chat) => history.source(h.request(scope)).read(new AbortController().signal);
-  assert.equal(await next(), undefined);
-  history.owe(h.request(other));
-  assert.equal(await next(), undefined);
-  history.owe(h.request());
-  const context = await next();
-  assert.ok(typeof context === 'object');
-  assert.equal(context.text, `${HEAD}\n관리자 01-15 17:00: 바로 앞의 말`);
-  context.onStored!();
-  assert.equal(await next(), undefined);
 });
 
 test('시작하는 말: "대화"를 다시 봐 달라는 첫 문장일 때만이고 뒤에 물음을 이어 써도 되며, 인용이 섞이면 아니다', () => {
