@@ -3,7 +3,7 @@ import pg from 'pg';
 
 export interface QueryResult<T> { rows: T[] }
 // discard: 기한이 지나면 봇 쪽에서도 그 DB 연결을 버린다(서버가 세션을 끝내 쥔 잠금을 놓게). 서버 응답이 봇에 늦게 오는 동안에도
-// 잠금 보유 시간이 기한을 넘지 않게 하는 쪽(원장 표 잠금을 쥐는 링크 트랜잭션)만 켠다. now는 단조 시계여야 타이머와 어긋나지 않는다.
+// 잠금 보유 시간이 기한을 넘지 않게 하는 쪽(원장 표 잠금을 쥐는 트랜잭션)만 켠다. now는 단조 시계여야 타이머와 어긋나지 않는다.
 // commitIf: COMMIT을 내기 바로 앞, 마지막 DB 왕복이 끝난 뒤의 동기 구간에서 부른다. 거짓이면 COMMIT 대신 되돌리고 CommitWithdrawn을
 // 던진다. 트랜잭션 안의 마지막 확인과 COMMIT 사이에도 기한 설정(SET LOCAL)의 응답을 기다리므로, 그 사이 사라질 수 있는 근거는 여기서 본다.
 export interface TransactionDeadline { expiresAt: number; now: () => number; discard?: boolean; commitIf?: () => boolean }

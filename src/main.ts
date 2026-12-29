@@ -13,6 +13,7 @@ import { accountSource } from './briefing-accounts.js';
 import { alertSource } from './briefing-alerts.js';
 import { briefingSources } from './briefing-observations.js';
 import { pullSources } from './briefing-pulls.js';
+import { rememberedSource } from './briefing-remembered.js';
 import { ARGOCD_APPLICATIONS, GRAFANA_DATASOURCES, SERVICES, TEMPLATES } from './catalog.js';
 import { ClaudeTaskBridge } from './claude-task-bridge.js';
 import { assembleChange, assembleChangeReview, changeCommandHandler, changePrecondition, guardedTaskCommands, workerRouteAnswers } from './change-assembly.js';
@@ -36,6 +37,8 @@ import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
+import { FrontRemember } from './front-remember.js';
+import { EXPIRY_TICK_MS, FrontRememberExpiry } from './front-remember-expiry.js';
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
@@ -291,6 +294,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontSentLookup) log('front_sent_lookup_mode', { mode: 'on' });
   if (config.frontPostWithoutRef) log('front_post_ref_mode', { mode: 'off' });
   if (config.frontForget) log('front_forget_mode', { mode: 'on' });
+  if (config.frontRemember) log('front_remember_mode', { mode: 'on' });
   if (config.frontReread) log('front_reread_mode', { mode: 'on' });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
@@ -371,7 +375,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     const metrics = config.grafana.url && config.grafana.token && datasource
       ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
     const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, metrics }, now), pulls: pullSources(send),
-      alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics) };
+      alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics),
+      remembered: config.frontRemember && rememberedSource({ source: config.frontRemember, send, now, shutdown: stop.signal }) };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
@@ -383,6 +388,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, kick: () => { oliveLink?.kickInputs(); }, finished: (tx, id) => intake.finished(tx, id) }) };
   })() : undefined;
   if (forget) desk?.attachForgets(() => forget.runner.ready());
+  // "기억해 둬: 문장". 스위치를 켰을 때만 만든다. 말이 오기 전에는 GitHub을 부르지 않는다.
+  const remember = config.frontRemember && new FrontRemember({ db: deps.db, store, gate, source: config.frontRemember, now, log, send, shutdown: stop.signal });
+  // 그 길로 올린 PR의 30일 정리. 같은 스위치를 따르고, 마지막으로 돈 때를 DB에서 봐 하루에 한 번만 GitHub을 부른다.
+  const rememberExpiry = config.frontRemember && new FrontRememberExpiry({ db: deps.db, source: config.frontRemember, now, log, send, shutdown: stop.signal });
   let briefingEnabled = false;
   health.watchMemory(() => ({ ledger: t20 ? t20.ledger.status().state : 'disabled', briefingEnabled }));
   let taskIntake: TaskIntakeStatus = TASK_INTAKE_UNREACHED;
@@ -725,7 +734,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           agreedSince: () => oliveLink.agreedSince(), kinds: replyKinds, limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -815,6 +824,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     overdueCounted = true;
     if (overdue) log('raw_text_overdue', { counts: overdue });
   });
+  if (rememberExpiry) every('front_remember_expiry', EXPIRY_TICK_MS, () => rememberExpiry.step());
   if (external) every('external_task_purge', deps.externalPurgeMs ?? EXTERNAL_PURGE_MS, async () => {
     const purged = await external.links.purge();
     if (purged.events || purged.connections) log('external_task_purged', purged);
@@ -881,8 +891,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       external && closeServer(external.server, Math.min(5000, left()))]);
     // 진행 중인 한 바퀴(드레인·취소 확인 포함)와 이미 받은 Gateway 이벤트(느린 조회 뒤에 줄 선 메시지)는 기한까지 기다린다.
     // 넘으면 lease 만료가 unknown으로 남기고, 처리를 마치지 못한 메시지는 답 없이 남는다(재기동 뒤 지난 메시지를 읽지 않는다).
-    // 잊기는 이벤트 차례 밖에서 돌므로, 줄 선 이벤트가 끝난 뒤에 기다린다.
-    await Promise.race([Promise.all([...loops, ...background, gateway.drained().then(() => forget?.intake.idle())]), sleep(left())]);
+    // 잊기와 기억은 이벤트 차례 밖에서 돌므로, 줄 선 이벤트가 끝난 뒤에 기다린다. 둘의 시한은 받은 때부터 재고 전체 기한보다 짧다.
+    // 여기서 끊기면 PR을 올리고도 답과 표식을 적지 못한다. 같은 문장을 다시 보내면 그 PR을 찾아 답한다.
+    await Promise.race([Promise.all([...loops, ...background, gateway.drained().then(() => Promise.all([forget?.intake.idle(), remember?.idle()]))]), sleep(left())]);
     clearTimeout(frontCut);
     // 루프가 멈춘 뒤다. nonce를 기다리던 글은 다시 뜨면 기억에 없으므로 지금 확인하고 적는다.
     await sentLookup?.close(Math.min(SENT_LOOKUP_STOP_MS, left()));

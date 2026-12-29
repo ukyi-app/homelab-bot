@@ -92,6 +92,9 @@ export interface PublisherConfig {
   frontPostWithoutRef?: true;
   // 답장으로 고른 말을 잊는 스위치(FRONT_FORGET). 없거나 off면 꺼짐이고 "잊어 줘"는 보통 말이다. 켜지면 oliveLink, frontRaw, memory가 모두 있다.
   frontForget?: true;
+  // "기억해 둬: 문장"을 지식 저장소의 PR로 올리는 스위치(FRONT_REMEMBER). 없거나 off면 꺼짐이고 그 말은 보통 말이다. 켜지면 쓰기 App과 그 저장소의 번호가 있다.
+  // frontWriterApp에 넣지 않는다: 그 칸은 게시기의 것이다.
+  frontRemember?: { app: { appId: string; privateKey: KeyObject }; repositoryId: number };
   // "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 스위치(FRONT_REREAD). 없거나 off면 꺼짐이고 그 말은 보통 말이다. 켜지면 frontHistory와 frontForget도 켜져 있다.
   frontReread?: true;
 }
@@ -144,7 +147,10 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const reviewEnabled = reviewSwitch(env, problems);
   const taskLane = taskLaneConfig(env, problems);
   const externalTask = externalTaskConfig(env, problems);
-  const changePr = changePrConfig(env, problems);
+  // 여러 스위치가 같은 키를 쓴다. 한 번만 읽어야 틀린 키가 오류에 두 번 적히지 않는다.
+  let writerApp: ReturnType<typeof writerAppConfig> | undefined;
+  const writer = () => writerApp === undefined ? writerApp = writerAppConfig(env, problems) : writerApp;
+  const changePr = changePrConfig(env, writer, problems);
   const { alertThreads, alertDiagnose } = alertThreadsSwitch(env, problems);
   const linkProblems = problems.length;
   const oliveLink = oliveLinkConfig(env, problems);
@@ -152,7 +158,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontRaw = oliveLink ? frontRawConfig(env, problems) : null;
   const frontHistory = oliveLink ? frontHistoryConfig(env, problems) : null;
   const frontInputVersion = oliveLink ? frontInputVersionConfig(env, problems) : undefined;
-  const frontWriterApp = oliveLink ? frontPublicationConfig(env, changePr, problems) : undefined;
+  const frontWriterApp = oliveLink ? frontPublicationConfig(env, writer, problems) : undefined;
   const frontApproval = oliveLink ? frontApprovalConfig(env, problems) : undefined;
   const frontPullLookup = oliveLink ? frontPullLookupConfig(env, problems) : undefined;
   const frontBaseLookup = oliveLink ? frontBaseLookupConfig(env, problems) : undefined;
@@ -162,6 +168,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontPostWithoutRef = oliveLink ? frontPostRefConfig(env, frontSentLookup, problems) : undefined;
   const frontForget = frontForgetConfig(env, { OLIVE_LINK: oliveLink, [FRONT_RAW_KEYS.join(', ')]: frontRaw, MEMORY_LEDGER_DIR: memory }, problems);
   const frontReread = frontRereadConfig(env, problems);
+  const frontRemember = frontRememberConfig(env, { link: Boolean(oliveLink), writer, knowledge: frontKnowledgeLookup }, problems);
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -172,7 +179,7 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontWriterApp ? { frontPublication: true, frontWriterApp } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontBaseLookup ? { frontBaseLookup } : {}), ...(frontKnowledgeLookup ? { frontKnowledgeLookup } : {}), ...(frontReview ? { frontReview } : {}),
-    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}) };
+    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}), ...(frontRemember ? { frontRemember } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -190,13 +197,13 @@ function frontInputVersionConfig(env: Env, problems: string[]): PublisherConfig[
   if (raw !== undefined && raw !== '1' && raw !== '2') problems.push('FRONT_INPUT_VERSION(invalid)');
   return raw === '2' ? 2 : undefined;
 }
-// 쓰기 App 키는 CHANGE와 같은 것을 쓴다. CHANGE가 이미 읽었으면 그 결과를 쓴다: 다시 읽으면 틀린 키가 두 번 적힌다.
+type WriterApp = () => ReturnType<typeof writerAppConfig>;
 // 키 없이 켜면 후보를 받기만 하고 하나도 올리지 못하므로 기동을 거절한다.
-function frontPublicationConfig(env: Env, changePr: PublisherConfig['changePr'], problems: string[]): PublisherConfig['frontWriterApp'] {
+function frontPublicationConfig(env: Env, writer: WriterApp, problems: string[]): PublisherConfig['frontWriterApp'] {
   const raw = env.FRONT_PUBLICATION;
   if (raw !== undefined && raw !== 'off' && raw !== 'on') problems.push('FRONT_PUBLICATION(invalid)');
   if (raw !== 'on') return undefined;
-  const app = changePr ? changePr.writerApp : writerAppConfig(env, problems);
+  const app = writer();
   if (!app) problems.push('FRONT_PUBLICATION(on requires GITHUB_WRITER_APP_ID, GITHUB_WRITER_APP_PRIVATE_KEY)');
   return app ?? undefined;
 }
@@ -258,6 +265,16 @@ function frontForgetConfig(env: Env, needs: Readonly<Record<string, object | nul
   if (missing.length) problems.push(`FRONT_FORGET(on requires ${missing.join(', ')})`);
   return true;
 }
+// 링크가 꺼져 있어도 값을 본다. 저장소의 번호와 읽는 길이 없으면 올린 글을 아무 대화도 읽지 못하므로 기동을 거절한다.
+function frontRememberConfig(env: Env, { link, writer, knowledge }: { link: boolean; writer: WriterApp; knowledge: PublisherConfig['frontKnowledgeLookup'] }, problems: string[]): PublisherConfig['frontRemember'] {
+  const raw = env.FRONT_REMEMBER;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_REMEMBER(invalid)'); return undefined; }
+  const app = writer();
+  const missing = [...(link ? [] : ['OLIVE_LINK']), ...(env.FRONT_KNOWLEDGE_LOOKUP === 'on' ? [] : ['FRONT_KNOWLEDGE_LOOKUP=on']), ...(app ? [] : ['GITHUB_WRITER_APP_ID', 'GITHUB_WRITER_APP_PRIVATE_KEY'])];
+  if (missing.length) problems.push(`FRONT_REMEMBER(on requires ${missing.join(', ')})`);
+  return app && knowledge ? { app, repositoryId: knowledge.repositoryId } : undefined;
+}
 // 잊기가 꺼진 봇에서는 "잊어 줘"가 표에 남지 않아 다시 읽은 글에서 잊은 말을 가를 수 없다. 링크와 보관소와 원장은 FRONT_FORGET이 본다.
 function frontRereadConfig(env: Env, problems: string[]): PublisherConfig['frontReread'] {
   const raw = env.FRONT_REREAD;
@@ -272,11 +289,11 @@ function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boole
   if (!mode) problems.push(`${ALERT_THREADS_KEY}(invalid)`);
   return { alertThreads: mode === 'post' || mode === 'diagnose', alertDiagnose: mode === 'diagnose' };
 }
-function changePrConfig(env: Env, problems: string[]): PublisherConfig['changePr'] {
+function changePrConfig(env: Env, writer: WriterApp, problems: string[]): PublisherConfig['changePr'] {
   const raw = env.CHANGE_PR_ENABLED;
   if (raw === undefined || raw === 'false') return null;
   if (raw !== 'true') { problems.push('CHANGE_PR_ENABLED(invalid)'); return null; }
-  return { writerApp: writerAppConfig(env, problems) };
+  return { writerApp: writer() };
 }
 // 하나라도 없으면 null이고, 둘 다 있는데 틀리면 기동 오류로 적는다. 키가 필요한 스위치가 켜졌을 때만 부른다.
 function writerAppConfig(env: Env, problems: string[]): NonNullable<PublisherConfig['frontWriterApp']> | null {
