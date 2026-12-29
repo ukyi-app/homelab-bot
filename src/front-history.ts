@@ -221,8 +221,9 @@ export class FrontHistory {
   }
 
   async #collect(request: Request, signal: AbortSignal): Promise<ContextText | undefined> {
-    // 버린 질의가 풀의 연결을 계속 쥐면 새 말의 저장이 연결을 기다린다. 그래서 표 조회는 앞말을 포기할 즈음 서버가 끊게 한다.
-    const deadline = { expiresAt: performance.now() + CONTEXT_WAIT_MS, now: () => performance.now() };
+    // 버린 질의가 풀의 연결을 계속 쥐면 새 말의 저장이 연결을 기다린다. 그래서 표 조회는 앞말을 포기할 즈음 서버가 끊게 하고,
+    // 서버의 응답이 봇에 오지 않는 때에도 연결을 놓도록 봇도 그 연결을 버린다(discard).
+    const deadline = { expiresAt: performance.now() + CONTEXT_WAIT_MS, now: () => performance.now(), discard: true };
     const { said, dropped } = await this.#said(request, signal, deadline);
     // 이 뒤의 기다림마다 다시 본다. 이미 버려진 읽기가 Discord를 부르거나 "붙였다"고 기록하지 않게 한다.
     signal.throwIfAborted();

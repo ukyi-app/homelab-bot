@@ -14,6 +14,17 @@ import { fixture, thread } from './helpers.js';
 const socket = process.env.HOMELAB_TEST_PG_SOCKET;
 const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
 
+test('앞말의 표 조회에서 BEGIN의 응답이 오지 않아도 접수가 포기할 즈음 그 연결을 버린다', async () => {
+  const released: unknown[] = [];
+  const client = { on: () => {}, removeListener: () => {}, query: () => new Promise(() => {}), release: (error?: Error) => { released.push(error?.message); } };
+  const db = new Postgres({ connect: async () => client } as unknown as pg.Pool);
+  const history = new FrontHistory({ db, gate: {} as never, reader: {} as never, raw: () => null, limits: {} as never, replies: false, now: Date.now, log: () => {} });
+  const pieces = await gatherContext([history.source({ id: '1000', actor: 'owner', scope: thread })], () => {});
+  assert.match(pieces[0]!.text, /앞 대화를 읽지 못함/);
+  await new Promise(resolve => { setTimeout(resolve, 100); });
+  assert.deepEqual(released, ['transaction_deadline']);
+});
+
 test('앞말의 표 조회가 느리면 접수가 포기할 즈음 서버도 질의를 끊어 풀의 연결이 돌아온다', { skip }, async () => {
   const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
   const name = `history_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
