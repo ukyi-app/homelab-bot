@@ -3,6 +3,7 @@ import { Denied, DiscordRejected, DiscordUnauthorized, RateLimited } from './con
 import type { Clock, EventInput } from './contracts.js';
 import { gatewayMessage, hasMarker } from './discord.js';
 import type { AckOutcome, DiscordRest } from './discord.js';
+import type { RestWatch } from './discord-rest-watch.js';
 import { checkOutbound, finalPayload, openOutbound, OUTBOUND_RULES_REVISION, sendOutbound } from './outbound.js';
 import type { OutboundBytes } from './outbound.js';
 import { PROPOSAL_BUTTONS } from './proposals.js';
@@ -10,6 +11,7 @@ import { QUESTION_PICK_BUTTON } from './question-pick.js';
 import { PUBLISH_BUTTON } from './change-commands.js';
 import { SESSION_KEY_BUTTON } from './external-task-commands.js';
 import { CHANGE_CHOICE_BUTTON, CHANGE_DIRECT_BUTTON } from './change-question.js';
+import type { Policy } from './policy.js';
 
 // 기한 없는 REST(게시·대조·history 복구·명령 등록·gateway URL·typing)의 전송 제한. 1초 일괄 제한은 재시작 직후
 // 복구 GET을 시간 초과로 실패시킨다(S16). 이 호출들은 게시 lease·복구 lease(각 30초)나 별도 루프 안에서 돌아 몇 초를 기다려도
@@ -17,7 +19,7 @@ import { CHANGE_CHOICE_BUTTON, CHANGE_DIRECT_BUTTON } from './change-question.js
 export const DISCORD_REST_TIMEOUT_MS = 5000;
 // Gateway dispatch 안에서 부르는 REST(이벤트의 채널 조회, 일반 메시지 👀 리액션과 그 대체 게시)의 제한.
 // dispatch는 이벤트를 하나씩 처리하므로 여기서 오래 기다리면 뒤에 밀린 상호작용이 3초 첫 응답 기한을 놓친다.
-// 실패해도 메시지는 history gap 장벽으로 메우고, 상호작용은 저장 전이라 사용자가 실패를 본다.
+// 실패한 메시지는 되찾지 못한다: 관리자의 말이면 세어 드러내기만 한다(front-dropped-words.ts).
 export const DISCORD_DISPATCH_REST_TIMEOUT_MS = 1000;
 // expiresAt: 상호작용 callback의 절대 기한. 남은 시간 전체가 제한이다(상한 없음, 기한 자체가 상한).
 // timeoutMs: 기한 없는 요청의 짧은 제한. 둘 다 없으면 DISCORD_REST_TIMEOUT_MS.
@@ -50,6 +52,12 @@ export function requestFrame(frame: Pick<z.infer<typeof MessageSchema>, 'type' |
   if (frame.type !== undefined && !REQUEST_TYPES.has(frame.type)) return false;
   if (frame.message_reference?.type === FORWARD_REFERENCE) return false;
   return !frame.message_snapshots?.length;
+}
+const byPerson = (frame: z.infer<typeof MessageSchema>): boolean => !frame.author.bot && !frame.webhook_id && requestFrame(frame);
+// 이벤트만 보고 아는 것: 사람이 직접 쓴 글이면 그 ID와 작성자와 서버(DM이면 null). 봇과 webhook의 글, 시스템 글, 전달 글, 꼴이 틀린 이벤트는 undefined다.
+export function personWord(raw: unknown): { id: string; author: string; guild: string | null } | undefined {
+  const { data: frame } = MessageSchema.safeParse(raw);
+  return frame && byPerson(frame) ? { id: frame.id, author: frame.author.id, guild: frame.guild_id ?? null } : undefined;
 }
 // 대화 한 쪽에서 고른 글. person은 사람이 직접 쓴 글(requestFrame), own은 이 봇이 게시한 글이다.
 export interface PickedMessage { authorId: string; person: boolean; own: boolean; content: string }
@@ -101,7 +109,9 @@ const DISPATCH = { timeoutMs: DISCORD_DISPATCH_REST_TIMEOUT_MS };
 export class DiscordProtocol implements DiscordRest {
   constructor(private readonly api: DiscordApi, private readonly botId: string, private readonly now: Clock = Date.now,
     // 자기 글의 이벤트가 실어 온 nonce를 받는 자리. 이벤트 차례 안에서 부르므로 기다리는 일을 하지 않는 것만 넘긴다.
-    private readonly own?: { seen(message: { id: string; channel: string; nonce: unknown }): void }) {}
+    private readonly own?: { seen(message: { id: string; channel: string; nonce: unknown }): void },
+    // 이 서버의 두 채널에 온 말은 Discord에 채널을 묻지 않고 일반 채널로 받는다. 없으면 말마다 묻는다.
+    private readonly policy?: Pick<Policy, 'guild' | 'conversationChannel' | 'notificationChannel'>) {}
   private async channel(id: string, options?: DiscordRequestOptions) {
     const c = ChannelSchema.parse(await this.api.request('GET', `/channels/${part(id)}`, undefined, options));
     if (c.id !== id) throw new Denied();
@@ -113,8 +123,12 @@ export class DiscordProtocol implements DiscordRest {
     if (type !== 'MESSAGE_CREATE') throw new Denied();
     const frame = MessageSchema.parse(raw);
     if (frame.author.id === this.botId && !frame.webhook_id) this.own?.seen({ id: frame.id, channel: frame.channel_id, nonce: frame.nonce });
-    if (frame.author.bot || frame.webhook_id || !requestFrame(frame)) return;
-    await intake.receive(await gatewayMessage(frame, this.botId, id => this.channel(id, DISPATCH)));
+    if (!byPerson(frame)) return;
+    // 조회 하나가 늦으면 아직 어디에도 적히지 않은 말이 사라진다. 허용된 곳인지는 어느 쪽이든 입구가 PolicyGate.authorize로 정한다.
+    // 종류가 바뀐 것은 여기서 알 수 없고 front-channel-check.ts가 드러낸다.
+    const { policy } = this;
+    const known = policy !== undefined && frame.guild_id === policy.guild && [policy.conversationChannel, policy.notificationChannel].includes(frame.channel_id);
+    await intake.receive(await gatewayMessage(frame, this.botId, async id => known ? { type: 0, guild_id: policy.guild } : this.channel(id, DISPATCH)));
   }
   async acknowledge(event: EventInput, content: string, options: Parameters<DiscordRest['acknowledge']>[2]): Promise<AckOutcome | void> {
     // 상호작용 응답 경로는 없다. 상호작용을 받지 않으므로 답할 토큰도 없다.
@@ -229,7 +243,8 @@ export class DiscordProtocol implements DiscordRest {
   }
 }
 
-export function discordHttpApi(token: string, send: typeof fetch, now: Clock = Date.now): DiscordApi {
+// watch: 요청이 어디서 멈췄는지 남기는 쪽(discord-rest-watch.ts). 없으면 그대로 돌린다.
+export function discordHttpApi(token: string, send: typeof fetch, now: Clock = Date.now, watch: RestWatch = run => run()): DiscordApi {
   let halted = false;
   return { async request(method, path, body, options) {
     if (halted) throw new DiscordUnauthorized();
@@ -242,16 +257,18 @@ export function discordHttpApi(token: string, send: typeof fetch, now: Clock = D
       limit = Math.floor(options.expiresAt - now());
       if (limit <= 0) throw new Error('interaction_expired');
     }
-    const response = await send(`https://discord.com/api/v10${path}`, { method, redirect: 'error',
-      headers: { authorization: `Bot ${token}`, 'content-type': 'application/json' },
-      body: body === undefined ? undefined : sealed ?? JSON.stringify(body), signal: AbortSignal.timeout(limit) });
-    if (response.status === 401) { halted = true; throw new DiscordUnauthorized(); }
-    if (response.status === 429) {
-      const error = z.object({ retry_after: z.number().finite().nonnegative(), global: z.boolean().optional() }).parse(await response.json());
-      throw new RateLimited(Math.ceil(error.retry_after * 1000), error.global === true, response.headers.get('x-ratelimit-bucket') ?? undefined);
-    }
-    if (response.status === 400 || response.status === 403 || response.status === 404) throw new DiscordRejected(response.status);
-    if (!response.ok) throw new Error('discord_request_failed');
-    return response.status === 204 ? undefined : response.json();
+    return watch(async () => {
+      const response = await send(`https://discord.com/api/v10${path}`, { method, redirect: 'error',
+        headers: { authorization: `Bot ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : sealed ?? JSON.stringify(body), signal: AbortSignal.timeout(limit) });
+      if (response.status === 401) { halted = true; throw new DiscordUnauthorized(); }
+      if (response.status === 429) {
+        const error = z.object({ retry_after: z.number().finite().nonnegative(), global: z.boolean().optional() }).parse(await response.json());
+        throw new RateLimited(Math.ceil(error.retry_after * 1000), error.global === true, response.headers.get('x-ratelimit-bucket') ?? undefined);
+      }
+      if (response.status === 400 || response.status === 403 || response.status === 404) throw new DiscordRejected(response.status);
+      if (!response.ok) throw new Error('discord_request_failed');
+      return response.status === 204 ? undefined : response.json();
+    });
   } };
 }

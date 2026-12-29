@@ -56,7 +56,7 @@ test('꺼짐: 게시 서버를 띄우고 재료 다시 읽기 주기를 여러 �
   assert.deepEqual(calls, { connect: 0, readFile: 0, timers: 0 });
   assert.deepEqual(logs[0], { event: 'olive_link', fields: { mode: 'off' } });
   assert.equal(logs.filter(l => l.event.startsWith('olive_link')).length, 1);
-  assert.doesNotMatch(metrics, /olive_link|front_words/);
+  assert.doesNotMatch(metrics, /olive_link|front_words\{/);
 });
 
 test('켜짐(대조군): 같은 주입 자리로 재료 파일 다섯 읽기·연결·타이머가 실제로 잡힌다', async () => {
@@ -87,7 +87,7 @@ test('켜짐(대조군): 같은 주입 자리로 재료 파일 다섯 읽기·�
   while (calls.readFile < booted + 10 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
   let metrics = '';
   // 끝난 말은 루프의 첫 바퀴가 센다. 그 전의 수집에는 계열이 없다.
-  while (!metrics.includes('front_words') && Date.now() < deadline) metrics = await (await fetch(`http://127.0.0.1:${publisher.ports.app}/metrics`)).text();
+  while (!metrics.includes('front_words{') && Date.now() < deadline) metrics = await (await fetch(`http://127.0.0.1:${publisher.ports.app}/metrics`)).text();
   await publisher.stop();
   assert.match(metrics, /homelab_bot_front_words\{result="unanswered"\} 0\n/);
   assert.deepEqual(logs[0], { event: 'olive_link', fields: { mode: 'on' } });

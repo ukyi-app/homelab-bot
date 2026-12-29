@@ -282,8 +282,10 @@ export class FrontHistory {
   async #collect(request: Request, signal: AbortSignal): Promise<ContextText | undefined> {
     const { said, dropped } = await this.#said(request, signal);
     if (!said.length) {
-      if (dropped) this.ports.log('front_history', { result: 'attached', pairs: 0, older: true });
-      return dropped ? { text: this.#render([], true) } : undefined;
+      if (!dropped) return undefined;
+      const text = this.#render([], true);
+      this.ports.log('front_history', { result: 'attached', pairs: 0, older: true, chars: chars(text) });
+      return { text };
     }
     // 답의 메시지 ID는 답을 붙일 때만 묻는다. 묻지 않으면 읽을 글의 목록에 없어 답 글이 이 모듈에 오지 않는다.
     const replies = this.ports.replies ? await this.#replies(said) : undefined;
@@ -322,9 +324,10 @@ export class FrontHistory {
     while (pairs.length && chars(this.#render(pairs, cutOld)) > HISTORY_LIMITS.totalChars) { pairs = pairs.slice(1); cutOld = true; }
     if (!pairs.length && !cutOld) return undefined;
     const attached = pairs.filter(pair => pair.origin !== null);
+    const text = this.#render(pairs, cutOld);
     this.ports.log('front_history', { result: 'attached', pairs: attached.length, replies: attached.filter(pair => pair.origin!.withReply).length,
-      older: cutOld, secrets });
-    return { text: this.#render(pairs, cutOld), from: attached.map(pair => pair.origin!),
+      older: cutOld, secrets, chars: chars(text) });
+    return { text, from: attached.map(pair => pair.origin!),
       ...(attached.length ? { receivedAt: Math.min(...attached.map(pair => pair.createdAt)) } : {}) };
   }
 
