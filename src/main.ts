@@ -35,6 +35,7 @@ import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
+import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { FrontRemember } from './front-remember.js';
@@ -302,6 +303,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     await response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`heartbeat_http_${response.status}`);
   });
+  // 정책의 두 채널을 보는 점검만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로 접수, 게시와 나눈다.
+  const channelCheck = new FrontChannelCheck(config.policy, deps.discord ?? discordHttpApi(config.discordToken, send, now), log);
+  health.watchFront(() => channelCheck.metrics());
   const kubernetes = kubernetesTransport({ base: config.kubernetes.url, tokenFile: deps.serviceAccount?.tokenFile ?? SERVICE_ACCOUNT.token,
     caFile: deps.serviceAccount ? deps.serviceAccount.caFile : SERVICE_ACCOUNT.ca, applications: ARGOCD_APPLICATIONS, send });
   const grafana = grafanaTransport({ base: config.grafana.url, token: config.grafana.token, datasources: GRAFANA_DATASOURCES, send });
@@ -720,8 +724,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     },
     onReady: async ready => {
       sentLookup?.connected();
+      channelCheck.ready();
       if (!discord) {
-        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup);
+        loop('front_channel_check', () => channelCheck.step(), false);
+        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup, config.policy);
         reactionProtocol = new DiscordProtocol(reactionApi, ready.userId, now);
         if (lookupApi) lookupProtocol = new DiscordProtocol(lookupApi, ready.userId, now);
         // 기억 명령은 원장이 켜졌을 때만 받는다. 장벽 전·기억이 닫힌 동안은 MemoryNotReady로, 종료 중이면 바로 "쓸 수 없음"으로 답한다.

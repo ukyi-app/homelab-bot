@@ -384,6 +384,9 @@ Gateway dispatch 안의 REST(이벤트 채널 조회, 일반 메시지 👀 리�
 하나씩 처리하므로 오래 기다리면 뒤에 밀린 상호작용이 3초 기한을 놓친다. 그 밖의 REST(게시·대조, history 복구의
 채널·history 조회, 명령 등록, gateway URL, 입력 중 표시)는 **5초**다. 게시 lease·복구 lease(각 30초)나 별도 루프 안에서
 돌아 몇 초 기다려도 계약이 깨지지 않는다. 복구 중 느린 응답으로 30초를 넘기면 기존대로 budget(gap 유지)이다.
+우리 서버에서 정책의 두 채널(`conversationChannel`·`notificationChannel`)에 온 메시지는 채널을 묻지 않고 일반 채널로 접수한다. 권한은 그대로 `PolicyGate.authorize` 가 본다.
+두 채널이 지워지거나 종류가 바뀐 것은 READY마다, 그 뒤 1시간마다 도는 점검(`src/front-channel-check.ts`)이 `homelab_bot_front_channel_usable{channel}` (1 정상, 0 바뀜)과 로그 `front_channel_changed` 로 드러낸다.
+**이 점검은 접수를 막지 않는다.** 알 수 없는 답(시간 초과·429·5xx·401)이면 앞 값을 두고, 한 번도 알지 못했으면 계열이 없다.
 `ack_uncertain` 감사 detail은 `{ processing: 'durable', reason }`이다. reason은 `timeout`(전송 제한 초과)·`expired`(기한이
 지나 callback 생략)·`rate_limited`·`paused`(채널·전역 429 중지 중)·`rejected:<상태>`(400/403/404)·`unauthorized`·`denied`·
 `policy_unavailable`·`http_error`(그 밖의 비정상 응답)·`error` 중 하나다. 오류 원문·토큰은 남기지 않는다.
