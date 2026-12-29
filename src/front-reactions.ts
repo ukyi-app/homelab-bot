@@ -101,18 +101,6 @@ export async function noteReplyKind(db: Pick<Database, 'query'>, message: string
     [KEY + message, jobId, kind]);
 }
 
-// 발송기가 읽은 답 글의 갈래. 앞말 붙이기(front-history.ts)가 바로 앞 말이 실패로 끝났는지 본다. 위 행의 kinds는 반응을 정리하면 행과 함께 사라져 쓸 수 없다.
-// 메모리에만 있어도 된다: 봇이 다시 뜨면 연결이 새로 맺혀 앞말을 어차피 붙인다. 넘쳐서 버린 것은 모르는 것이라 역시 붙인다.
-const KINDS_KEPT = 1_000;
-export class ReplyKinds {
-  readonly #kinds = new Map<string, ReplyKind>();
-  note(jobId: string, kind: ReplyKind): void {
-    this.#kinds.set(jobId, kind);
-    if (this.#kinds.size > KINDS_KEPT) this.#kinds.delete(this.#kinds.keys().next().value!);
-  }
-  of(jobId: string): ReplyKind | undefined { return this.#kinds.get(jobId); }
-}
-
 export interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
 interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.

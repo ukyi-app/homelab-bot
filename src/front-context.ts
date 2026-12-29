@@ -14,6 +14,8 @@ export interface ContextText {
   // 옮긴 말 가운데 가장 이른 받은 때. 입력의 만료를 이 말의 만료로 당긴다. 옮긴 말이 없으면 비운다.
   receivedAt?: number;
   from?: readonly ContextOrigin[];
+  // 옮긴 말을 붙여도 되는 끝. 접수 시각이 이때이거나 지났으면 조각을 출처와 함께 뺀다: 읽는 사이에 기한을 넘었을 수 있다.
+  usableUntil?: number;
   // 이 조각이 든 입력이 배정된 뒤 한 번 부른다. 조각을 버렸거나 배정하지 못했으면 부르지 않는다.
   onStored?: () => void;
 }
