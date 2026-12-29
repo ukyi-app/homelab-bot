@@ -16,7 +16,6 @@ import { inputByMessage, insertCancel, insertInput, settleJob } from '../src/fro
 import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { ReplyKinds } from '../src/front-reactions.js';
 import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { dropDatabase } from './drop-database.js';
 import { fixture, localDatabase } from './helpers.js';
@@ -100,7 +99,7 @@ async function open(options: { on?: boolean; history?: boolean } = {}) {
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(desk.ready(), true);
   const history = new FrontHistory({ db: { query: async (sql, params) => { await hooks.read(); return db.query(sql, params); } }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
-    raw: () => desk.source(), agreedSince: () => 1, kinds: new ReplyKinds(), limits: f.store, replies: false, now: f.now, log });
+    raw: () => desk.source(), limits: f.store, replies: false, now: f.now, log });
   // 말 입구가 직접 하는 조회.
   const asked: string[] = [];
   const query = f.store.db.query.bind(f.store.db);
@@ -168,7 +167,6 @@ test('읽음: 다시 읽은 글이 앞말 대신 한 벌만 들고, 만료는 �
   assert.equal(Number((await inputByMessage(h.db, input.id))!.expiresAt), h.f.now() + 168 * HOUR);
   assert.deepEqual(h.calls, [`/channels/fixture-chat/messages?limit=100&before=${BigInt(picked.id) + 1n}`]);
   assert.deepEqual([await h.outbox(), await h.origins(input.id)], [[], [first.jobId, picked.jobId].sort()]);
-  // 이 말은 확정됐고 30분 안이라, 적어 두지 않았으면 이어진 세션으로 보여 앞말이 빠진다.
   await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, input.id))!.jobId, 'queued', h.f.now());
   h.advance(MIN);
   const next = h.message('다음 말');
@@ -320,29 +318,6 @@ test('상한: 표나 Discord가 늦으면 정한 때에 읽지 못했다고 끝�
     await new Promise(resolve => setTimeout(resolve, 200));
     assert.deepEqual([await h.outbox(), h.puts, h.calls.length], [[[`front:${input.id}`, LATER]], [], slow === 'read' ? 0 : 1], slow);
     assert.deepEqual(h.lines(), [{ result: 'unavailable', reason: 'deadline' }], slow);
-  }
-});
-
-test('늦어서 버려진 앞말 읽기는 다시 읽기가 적어 둔 것을 지우지 않는다', async () => {
-  // 이어진 세션으로 보이는 대화와 앞말이 없는 대화. 둘 다 읽기가 끝나며 적어 둔 것을 지우던 자리다.
-  for (const continued of [true, false]) {
-    const h = await open();
-    if (continued) await h.said('바로 앞의 말');
-    const history = new FrontHistory({ ...h.history['ports'], raw: () => ({ held: async () => true }) });
-    const request = { id: h.post('새 말').id, actor: OWNER, scope: chat, botUser: BOT };
-    let release = () => {};
-    h.hooks.read = () => new Promise<void>(resolve => { release = resolve; });
-    const cutoff = new AbortController();
-    const abandoned = history.source(request).read(cutoff.signal);
-    cutoff.abort();
-    history.owe(request);
-    h.hooks.read = async () => {};
-    release();
-    await assert.rejects(Promise.resolve(abandoned), { name: 'AbortError' });
-    if (!continued) await h.said('바로 앞의 말');
-    const next = await history.source({ ...request, id: h.post('다음 말').id }).read(new AbortController().signal);
-    assert.ok(typeof next === 'object');
-    assert.match(next.text, /: 바로 앞의 말$/, String(continued));
   }
 });
 

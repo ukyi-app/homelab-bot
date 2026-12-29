@@ -730,8 +730,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         // 답 봉인은 스위치와 무관하다. 켰다가 끈 뒤에도 남은 CHANGE 질문의 답이 events로 들어가면 대화 모델에 샌다.
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
-        const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: new DiscordProtocol(historyApi!, ready.userId, now), raw: channel => forget?.intake.busy(channel) ? null : desk.source(),
-          agreedSince: () => oliveLink.agreedSince(), kinds: replyKinds, limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
+        const history = config.frontHistory && desk ? new FrontHistory({ db: deps.db, gate, reader: new DiscordProtocol(historyApi!, ready.userId, now), raw: channel => forget?.intake.busy(channel) ? null : desk.source(),
+          limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
             config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };

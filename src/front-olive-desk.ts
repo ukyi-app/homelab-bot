@@ -169,7 +169,7 @@ export class FrontOliveDesk {
       try {
         if (!kept.some(piece => piece.from?.length) || await inputByMessage(this.db, message.messageId).catch(() => null) !== undefined) throw error;
         // 앞말은 덤이라 그 출처를 적지 못해도 말은 받는다. 출처 없이는 사본을 둘 수 없으므로 옮긴 말이 든 조각을 모두 뺀다. 그래서 되풀이는 한 번뿐이다.
-        // onStored를 부르지 않아 다음 말이 앞말을 잇는다.
+        // 뺀 조각의 onStored는 부르지 않는다. 다시 읽은 글이 빠졌는지를 말 입구가 그것으로 안다.
         this.log('front_context_skipped', { kind: 'history', reason: 'store', error: error instanceof Error ? error.name : 'unknown' });
         return await this.#store(store, message, pieces.filter(piece => !piece.from?.length));
       } finally {
