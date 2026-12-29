@@ -1019,6 +1019,21 @@ test('기록: 붙였다는 줄의 chars는 붙인 글의 글자 수이고, 글�
   assert.doesNotMatch(JSON.stringify(h.logs), /첫 말|둘째 말/);
 });
 
+test('기록: 붙였다는 줄의 chars는 붙인 글의 글자 수이고, 글은 적지 않는다', async () => {
+  const h = await open();
+  await h.say('첫 말 😀');
+  h.advance(HOUR);
+  const one = [HEAD, NO_REPLIES, '관리자 01-15 17:00: 첫 말 😀'].join('\n');
+  assert.deepEqual((await h.say('둘째 말')).quoted, [one]);
+  h.advance(120 * HOUR);
+  const none = [HEAD, NO_REPLIES, OLDER].join('\n');
+  assert.deepEqual((await h.say('셋째 말')).quoted, [none]);
+  // 두 단위짜리 글자도 하나로 센다.
+  assert.deepEqual(h.historyLogs(), [{ result: 'attached', pairs: 1, replies: 0, older: false, secrets: 0, chars: Array.from(one).length },
+    { result: 'attached', pairs: 0, older: true, chars: Array.from(none).length }]);
+  assert.doesNotMatch(JSON.stringify(h.logs), /첫 말|둘째 말/);
+});
+
 test('늦게 끝난 읽기는 붙였다고 기록하지 않는다', async () => {
   const h = await open();
   await h.say('첫 말');
