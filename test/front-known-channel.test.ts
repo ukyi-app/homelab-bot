@@ -121,7 +121,7 @@ test('두 채널의 점검: 일반 채널이면 1, 종류나 서버가 다르거
   const policy = { guild: GUILD, conversationChannel: CHAT, notificationChannel: NOTIFY };
   const logs: unknown[] = [];
   const asked: string[] = [];
-  const good = { type: 0, guild_id: GUILD };
+  const good = { id: CHAT, type: 0, guild_id: GUILD };
   let answers: Record<string, unknown> = {};
   const api = { request: async (_method: string, path: string) => {
     asked.push(path);
@@ -130,20 +130,21 @@ test('두 채널의 점검: 일반 채널이면 1, 종류나 서버가 다르거
     return found;
   } };
   const check = new FrontChannelCheck(policy, api, (event, detail) => { logs.push([event, detail]); });
-  const ask = async (chat: unknown, notify: unknown = good) => {
+  const ask = async (chat: unknown, notify: unknown = { ...good, id: NOTIFY }) => {
     answers = { [`/channels/${CHAT}`]: chat, [`/channels/${NOTIFY}`]: notify };
     logs.length = 0; check.ready(); await check.step();
     return [check.metrics().split('\n').filter(line => line.includes('conversation')).map(line => Number(line.at(-1)))[0], ...logs.splice(0)];
   };
   const changed = (reason: string) => ['front_channel_changed', { channel: 'conversation', reason }];
-  const unknown = [new DOMException('fixture', 'TimeoutError'), new RateLimited(1000), new Error('discord_request_failed'), new DiscordUnauthorized(), new DiscordRejected(400), { fixture: true }];
+  const unknown = [new DOMException('fixture', 'TimeoutError'), new RateLimited(0), new Error('discord_request_failed'), new DiscordUnauthorized(), new DiscordRejected(400), { fixture: true },
+    { ...good, id: NOTIFY }, { id: CHAT, type: 0 }];
   for (const answer of unknown) assert.deepEqual(await ask(answer), [undefined]);
   assert.deepEqual(await ask(good), [1]);
   for (const answer of unknown) assert.deepEqual(await ask(answer), [1]);
-  assert.deepEqual(await ask({ type: 5, guild_id: GUILD }), [0, changed('type')]);
-  assert.deepEqual(await ask({ type: 5, guild_id: GUILD }), [0], '같은 까닭은 다시 적지 않는다');
+  assert.deepEqual(await ask({ ...good, type: 5 }), [0, changed('type')]);
+  assert.deepEqual(await ask({ ...good, type: 5 }), [0], '같은 까닭은 다시 적지 않는다');
   for (const answer of unknown) assert.deepEqual(await ask(answer), [0]);
-  assert.deepEqual(await ask({ type: 0, guild_id: 'fixture-other-guild' }), [0, changed('guild')]);
+  assert.deepEqual(await ask({ ...good, guild_id: 'fixture-other-guild' }), [0, changed('guild')]);
   assert.deepEqual(await ask(new DiscordRejected(403)), [0, changed('forbidden')]);
   assert.deepEqual(await ask(new DiscordRejected(404)), [0, changed('not_found')]);
   assert.deepEqual(await ask(good), [1]);
@@ -155,6 +156,12 @@ test('두 채널의 점검: 일반 채널이면 1, 종류나 서버가 다르거
   await same.step();
   assert.deepEqual([asked, same.metrics()], [[`/channels/${CHAT}`],
     'homelab_bot_front_channel_usable{channel="conversation"} 1\nhomelab_bot_front_channel_usable{channel="notification"} 1\n']);
+  // 429를 받았으면 새 READY가 와도 그 시간 동안은 묻지 않는다.
+  await ask(new RateLimited(60_000));
+  asked.length = 0;
+  check.ready();
+  await check.step();
+  assert.deepEqual(asked, []);
 });
 
 test('두 채널의 점검 진입점: 종류가 바뀐 채널은 지표와 로그로 드러나되 그 채널의 말은 받고, READY마다 다시 묻는다', async () => {

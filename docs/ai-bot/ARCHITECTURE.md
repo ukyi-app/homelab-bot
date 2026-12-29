@@ -388,6 +388,7 @@ REST가 실패했거나 500ms(`REST_SLOW_MS`)를 넘으면 로그 `discord_rest_
 `dns`·`tcp`·`tls`·`sent`(보냄)·`total` 까지의 ms, 오류 이름과 정한 꼴의 `reason`·`code` 다. 새 연결에서 처음 빠진 칸이 멈춘 단계이고, `sent` 까지 있으면 답을 기다리다 멈춘 것이다.
 주소·경로·채널은 싣지 않는다. Discord가 답한 거절(400·401·403·404·429)은 늦지 않았으면 남기지 않는다.
 우리 서버에서 정책의 두 채널(`conversationChannel`·`notificationChannel`)에 온 메시지는 채널을 묻지 않고 일반 채널로 접수한다. 권한은 그대로 `PolicyGate.authorize` 가 본다.
+**두 ID에는 일반 텍스트 채널만 넣는다.** 스레드의 ID를 넣으면 일반 채널로 접수되어 부모 채널과 대화 소유자의 검사를 건너뛴다. 아래 점검이 0과 `reason: type` 으로 드러낸다.
 두 채널이 지워지거나 종류가 바뀐 것은 READY마다, 그 뒤 1시간마다 도는 점검(`src/front-channel-check.ts`)이 `homelab_bot_front_channel_usable{channel}` (1 정상, 0 바뀜)과 로그 `front_channel_changed` 로 드러낸다.
 **이 점검은 접수를 막지 않는다.** 알 수 없는 답(시간 초과·429·5xx·401)이면 앞 값을 두고, 한 번도 알지 못했으면 계열이 없다.
 `ack_uncertain` 감사 detail은 `{ processing: 'durable', reason }`이다. reason은 `timeout`(전송 제한 초과)·`expired`(기한이
