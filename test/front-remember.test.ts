@@ -10,6 +10,7 @@ import type { EventInput, Scope } from '../src/contracts.js';
 import { LOCK_WAIT_MS, Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordPublisher } from '../src/discord.js';
+import { FrontDroppedWords } from '../src/front-dropped-words.js';
 import { FORGET_TEXT, FrontForgetIntake, rememberedText } from '../src/front-forget-intake.js';
 import { FRONT_TEXT, FrontIntake, rememberRequest } from '../src/front-intake.js';
 import { FrontRemember, REMEMBER_ANSWER_MS, REMEMBER_DEADLINE_MS, REMEMBER_FILES_MAX, REMEMBER_TEXT, rememberText, rememberedFile } from '../src/front-remember.js';
@@ -23,7 +24,7 @@ import { FAKE_APP_KEY, FakeGitHub, REPO } from './change-github-fake.js';
 import { dropDatabase } from './drop-database.js';
 import { fixture, localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
-import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
+import { boot, breakable, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
 // "기억해 둬: 문장". 말 입구부터 가짜 GitHub과 발송함까지를 본다. 네트워크를 쓰지 않고, 키와 번호와 토큰은 꾸며 낸 값이다.
 const opened: { close(): Promise<void> }[] = [];
@@ -94,8 +95,10 @@ async function setup(options: { github?: Knowledge; on?: boolean; ports?: Partia
     return local.db.transaction(tx => fn({ ...tx, query: guarded(tx.query, left) }), deadline);
   } };
   Object.assign(f.store, { db });
-  const remember = new FrontRemember({ db, store: f.store, gate: f.gate, source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, now: f.now, log, send: github.fetch, shutdown: stopping.signal, ...options.ports });
-  const forgets = new FrontForgetIntake({ db, store: f.store, now: f.now, log, kick: () => {}, pause: async () => {} });
+  const words = new FrontDroppedWords({ owner: OWNER, guild: 'fixture-guild', dmEnabled: false }, log);
+  const dropped = { count: words.count.bind(words), seen: () => [words.metrics(), logs.filter(item => (item as { event: string }).event === 'front_word_dropped')] };
+  const remember = new FrontRemember({ db, store: f.store, gate: f.gate, source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, now: f.now, log, send: github.fetch, shutdown: stopping.signal, dropped: dropped.count, ...options.ports });
+  const forgets = new FrontForgetIntake({ db, store: f.store, now: f.now, log, kick: () => {}, pause: async () => {}, dropped: dropped.count });
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, undefined, forgets, undefined, options.on === false ? undefined : remember);
   let ids = 1000;
   const message = (text: string, extra: Partial<EventInput> = {}): EventInput => ({ id: String(++ids), actor: OWNER, scope: chat, kind: 'message', text: '<@' + BOT + '> ' + text, mention: true, botUser: BOT, ...extra });
@@ -110,7 +113,7 @@ async function setup(options: { github?: Knowledge; on?: boolean; ports?: Partia
   const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true);
   const deliver = async () => { while (await publisher.deliver()) { /* 발송함을 비운다 */ } return f.rest.messages.map(item => item.body.content.split('\n')[0]); };
   const marks = async () => (await local.db.query<{ key: string; value: unknown }>("SELECT key, value FROM controls WHERE key LIKE 'front-remember:%' ORDER BY key")).rows.map(row => [row.key.slice('front-remember:'.length), row.value]);
-  return { db: local.db, f, github, logs, submitted, remember, front, message, say, answers, stop, stopping, broken, deliver, permits, marks };
+  return { db: local.db, f, github, logs, dropped, submitted, remember, front, message, say, answers, stop, stopping, broken, deliver, permits, marks };
 }
 const link = (pull: number) => 'https://github.com/' + NAME + '/pull/' + pull;
 const added = (github: Knowledge, pull: number) => {
@@ -781,6 +784,52 @@ test('답을 적지 못하면 다시 하고, 표식은 답과 함께만 남는�
   assert.equal((await local.db.query('SELECT 1 FROM outbox')).rows.length, 1);
   assert.deepEqual((await local.db.query("SELECT key, value FROM controls WHERE key LIKE 'front-remember:%'")).rows, [{ key: 'front-remember:' + input.id, value: { pull: 41 } }]);
   assert.deepEqual(h.logs.filter(item => (item as { event: string }).event === 'front_remember_answer_failed'), [{ event: 'front_remember_answer_failed', attempt: 1, error: 'Error' }]);
+  assert.deepEqual(h.dropped.seen(), NONE);
+});
+
+const DROPPED = 'homelab_bot_front_words_dropped_total';
+const NONE = [`${DROPPED} 0\n`, []];
+const ONE = [`${DROPPED} 1\n`, [{ event: 'front_word_dropped', reason: 'error' }]];
+const cuttable = async () => {
+  const local = await localDatabase();
+  opened.push(local.pg as PGlite);
+  const cut = breakable(local.db, () => true, () => new Error('Connection terminated to fixture-host'));
+  cut.state.broken = false;
+  return cut;
+};
+
+test('받지 못한 말: DB의 모든 질의가 실패해 답을 적지 못한 말만 말마다 하나 센다. 올린 말, 실패 답이 저장된 말, 이미 다룬 글은 세지 않는다', async () => {
+  const cut = await cuttable();
+  const h = await setup({ db: cut.db });
+  const hear = (input: EventInput, sentence = SAMPLE) => h.remember.receive(input, { sentence, quoted: false }, 'fixture-v1');
+  const done = h.message('');
+  assert.deepEqual([await hear(done), await hear(done), h.dropped.seen()], ['opened', 'repeated', NONE]);
+  h.github.before = () => json({}, 500);
+  const told = h.message('');
+  assert.deepEqual([await hear(told, '다른 문장'), await h.answers(told.id), h.dropped.seen()], ['failed', [REMEMBER_TEXT.failed], NONE]);
+  h.github.before = () => {};
+  const sent = h.github.sent.length;
+  const lost = h.message('');
+  cut.state.broken = true;
+  // 같은 이벤트가 두 번 온다.
+  assert.deepEqual(await Promise.all([hear(lost, '다른 문장'), hear(lost, '다른 문장')]), ['failed', 'failed']);
+  cut.state.broken = false;
+  assert.deepEqual([await h.answers(lost.id), h.github.sent.length, h.dropped.seen()], [[], sent, ONE]);
+});
+
+test('받지 못한 말: PR이 열렸는데 답만 적지 못해도 하나 오른다. GitHub에 다시 쓰지 않고, 같은 문장을 다시 보내면 그 PR을 알려 준다', async () => {
+  const cut = await cuttable();
+  const h = await setup({ db: cut.db });
+  // PR을 만드는 요청에는 쓰기 허가를 마친 뒤 닿는다.
+  h.github.before = route => { if (WRITES.pull.test(route)) cut.state.broken = true; };
+  const lost = h.message('');
+  assert.equal(await h.remember.receive(lost, { sentence: SAMPLE, quoted: false }, 'fixture-v1'), 'opened');
+  cut.state.broken = false;
+  const writes = h.github.mutations().length;
+  assert.deepEqual([await h.answers(lost.id), await h.marks(), h.github.open.length, h.github.count(WRITES.pull), h.dropped.seen()], [[], [], 1, 1, ONE]);
+  const again = await h.say('기억해 둬: ' + SAMPLE);
+  assert.deepEqual([again.result, again.answers, h.github.mutations().length, h.github.open.length], ['pending', [rememberText({ kind: 'pending', pull: 41 })], writes, 1]);
+  assert.deepEqual([await h.marks(), h.dropped.seen()], [[[again.id, { pull: 41 }]], ONE]);
 });
 
 // ---- 잊어 줘
@@ -837,7 +886,7 @@ test('스위치: 없거나 off면 꺼짐이고, on은 링크와 지식 글 조�
 });
 
 // linked면 운영처럼 감독 링크도 켠다. 감독에는 닿지 못한다.
-async function entry(on: boolean, linked = false) {
+async function entry(on: boolean, linked = false, wrap: (db: Database) => Database = db => db) {
   const local = await localDatabase();
   opened.push(local.pg as PGlite);
   const github = new Knowledge();
@@ -848,7 +897,7 @@ async function entry(on: boolean, linked = false) {
   const files: Record<string, string> = { '/t/ca': pki.ca.pem, '/t/crt': leaf.pem, '/t/key': leaf.keyPem, '/v/sign': generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
     '/v/sup': generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString() };
   const { oliveLink } = loadPublisherConfig({ ...BASE_ENV, ...LINK_ENV, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
-  const live = await boot(local.db, publisherConfig({ ...(on ? { frontRemember: { app: { appId: '2', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id } } : {}), ...(linked ? { oliveLink } : {}) }), trace, { send: github.fetch, stopTimeoutMs: 20_000,
+  const live = await boot(wrap(local.db), publisherConfig({ ...(on ? { frontRemember: { app: { appId: '2', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id } } : {}), ...(linked ? { oliveLink } : {}) }), trace, { send: github.fetch, stopTimeoutMs: 20_000,
     oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } }, { userId: BOT });
   const dispatch = (id: string, text: string) => live.gw.dispatch(live.gw.latest, Number(id) - 800_000, 'MESSAGE_CREATE', { id, type: 0, channel_id: chat.channel, guild_id: 'fixture-guild', author: { id: OWNER }, content: '<@' + BOT + '> ' + text, mentions: [{ id: BOT }] });
   return { db: local.db, github, trace, live, dispatch };
@@ -873,6 +922,24 @@ test('진입점: 켜면 말 하나가 PR 하나가 되고, 멈출 때는 올리�
     await stopping;
     assert.deepEqual((await e.db.query("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key = 'front:800002'")).rows, [{ content: rememberText({ kind: 'opened', pull: 41 }) }]);
   } finally { await stopping; await e.live.close(); }
+});
+
+test('진입점: PR을 연 뒤 DB가 끊겨 답을 적지 못하면 받지 못한 말이 하나 오르고, 같은 이벤트가 다시 와서 접수가 던져도 하나다', async () => {
+  let down = false;
+  const e = await entry(true, false, db => breakable(db, () => down, () => new Error('Connection terminated')).db);
+  const lines = async () => (await (await fetch(`http://127.0.0.1:${e.live.publisher.ports.app}/metrics`)).text()).split('\n').filter(line => line.startsWith(DROPPED));
+  try {
+    await waitFor(() => e.trace.count('commands_registered') === 1);
+    assert.deepEqual(await lines(), [`${DROPPED} 0`]);
+    e.github.before = route => { if (WRITES.pull.test(route)) down = true; };
+    e.dispatch('800002', '기억해 둬: ' + SAMPLE);
+    await waitFor(() => e.trace.count('front_remember_answer_failed') === 3);
+    assert.equal(e.trace.count('front_word_dropped'), 1);
+    e.live.gw.dispatch(e.live.gw.latest, 3, 'MESSAGE_CREATE', { id: '800002', type: 0, channel_id: chat.channel, guild_id: 'fixture-guild', author: { id: OWNER }, content: '<@' + BOT + '> 기억해 둬: ' + SAMPLE, mentions: [{ id: BOT }] });
+    await waitFor(() => e.trace.count('discord_event_failed') === 1);
+    down = false;
+    assert.deepEqual([await lines(), e.trace.events.filter(item => item.name === 'front_word_dropped').map(item => item.detail), e.github.open.length], [[`${DROPPED} 1`], [{ reason: 'error' }], 1]);
+  } finally { down = false; await e.live.close(); }
 });
 
 test('진입점: 끄면 기동 기록도 GitHub 요청도 없고 "기억해 둬: …"는 보통 말의 답을 받는다', async () => {

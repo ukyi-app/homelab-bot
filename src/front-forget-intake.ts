@@ -46,6 +46,8 @@ export interface ForgetIntakePorts {
   // 새로 적은 것이 있으니 감독에 알리기와 지우기를 서두르라는 신호. 기다리지 않는다.
   readonly kick: () => void;
   readonly pause: (ms: number) => Promise<unknown>;
+  // 마지막 답을 발송함에 적지 못한 채 끝났다. 부른 쪽은 이 일을 기다리지 않아 여기로만 안다.
+  readonly dropped: (messageId: string, error: unknown) => void;
 }
 
 export class FrontForgetIntake {
@@ -76,7 +78,10 @@ export class FrontForgetIntake {
     if (heard !== 'failed') return heard;
     // 커밋됐는데 응답만 잃었으면 같은 키의 답이 이미 있어 이 글은 들어가지 않는다. 시한을 넘긴 시도가 이 답보다 늦게 적으면 그쪽이 되돌아간다(AnswerTaken).
     try { await this.#say(input, revision, FORGET_TEXT.failed); }
-    catch (error) { this.ports.log('front_forget_answer_failed', { error: error instanceof Error ? error.name : 'unknown' }); }
+    catch (error) {
+      this.ports.log('front_forget_answer_failed', { error: error instanceof Error ? error.name : 'unknown' });
+      this.ports.dropped(input.id, error);
+    }
     // 응답만 잃고 커밋된 것이 있을 수 있다.
     this.#wake();
     return 'failed';
