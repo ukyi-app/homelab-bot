@@ -313,6 +313,69 @@ test('만료: 만료 정각부터 읽기가 가린다(파일이 남아 있어도
   });
 });
 
+test('남아 있는지 보기를 그만두면: 기다리던 뒤의 쓰기가 이어지지만, 하한을 쓰는 중이면 그것을 마친 뒤에만 줄을 놓는다', { timeout: 30_000 }, async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const ops: string[] = [];
+    const logs: unknown[] = [];
+    const io = tracing(dirs, ops);
+    // 시험이 멈춰 세우는 자리. reached는 그 자리에 닿은 때다.
+    const hold: { at?: 'floor' | 'look'; reached: ReturnType<typeof gate>; go: ReturnType<typeof gate> } = { reached: gate(), go: gate() };
+    try {
+      const pause = async (at: 'floor' | 'look') => { if (hold.at === at) { hold.reached.open(); await hold.go.promise; } };
+      let target = '';
+      const raw = store(dirs, { clock, logs, io: { ...io,
+        rename: async (from, to) => { if (to === join(dirs.dir, FRONT_RAW_CLOCK_FILE)) await pause('floor'); return io.rename(from, to); },
+        lstat: async path => { if (path === join(dirs.dir, target)) await pause('look'); return io.lstat(path); } } });
+      const a = await raw.put(BYTES, T0);
+      target = a.ref.slice(10);
+      const aborted = (promise: Promise<unknown>) => assert.rejects(promise, { name: 'AbortError' });
+
+      // 차례가 왔을 때 이미 늦었다.
+      ops.length = 0;
+      await aborted(raw.held(a.ref, a.expiresAt, AbortSignal.abort()));
+      assert.equal(ops.length, 0, ops.join());
+
+      // 하한을 쓰는 중.
+      clock.now += 1_000;
+      hold.at = 'floor';
+      const first = new AbortController();
+      const writing = aborted(raw.held(a.ref, a.expiresAt, first.signal));
+      await within(hold.reached.promise);
+      ops.length = 0;
+      first.abort();
+      const after = raw.put(BYTES, T0);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(ops.length, 0, ops.join());
+      hold.go.open();
+      await within(writing);
+      assert.ok((await within(after)).ref);
+      // 두 하한을 마저 올렸고, 원문은 보지 않은 채 쓰기로 넘어갔다.
+      assert.ok(ops.indexOf('rename:copy:clock') >= 0 && ops.indexOf('rename:copy:clock') < ops.indexOf('create:primary:tmp'));
+      assert.equal(ops.slice(0, ops.indexOf('create:primary:tmp')).includes('lstat:primary:file'), false);
+      assert.deepEqual([await floorOf(dirs.dir), await floorOf(dirs.copyDir)], [clock.now, clock.now]);
+
+      // 원문의 상태를 보는 중. 풀지 않은 채 쓰기와 정리가 끝난다.
+      Object.assign(hold, { at: 'look', reached: gate(), go: gate() });
+      const second = new AbortController();
+      const looking = aborted(raw.held(a.ref, a.expiresAt, second.signal));
+      await within(hold.reached.promise);
+      second.abort();
+      await within(looking);
+      assert.ok((await within(raw.put(BYTES, T0))).ref);
+      assert.equal((await within(raw.purgeExpired())).complete, true);
+      hold.go.open();
+      hold.at = undefined;
+      assert.equal(await within(raw.held(a.ref, a.expiresAt, new AbortController().signal)), true);
+      assert.deepEqual(logs, []);
+    } finally {
+      // 단언이 실패해도 멈춰 세운 자리를 푼다. 풀지 않으면 withDirs의 닫기가 끝나지 않는다.
+      hold.at = undefined;
+      hold.go.open();
+    }
+  });
+});
+
 test('남아 있는지 보기: 원문 파일을 열지 않고, 만료·잊기·시계 후퇴·바뀐 파일은 읽기와 같이 가른다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };

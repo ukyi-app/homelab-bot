@@ -15,7 +15,6 @@ import { FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import type { FrontRawBytesVersion } from '../src/front-raw-bytes.js';
-import { ReplyKinds } from '../src/front-reactions.js';
 import { replyDeliveryKey, replyMarker } from '../src/front-reply-sender.js';
 import { fixture, localDatabase, wireBody } from './helpers.js';
 
@@ -104,7 +103,7 @@ async function open(start: string, on: { alert?: boolean; history?: boolean } = 
   // 시험이 경보 읽기의 실패를 끼울 때만 바꾼다.
   const port: { alert: (scope: Scope) => Promise<string | undefined> } = { alert: scope => alertContext(db, f.store.scopeId(scope)) };
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk, on.alert === false ? undefined : scope => port.alert(scope),
-    on.history === false ? undefined : new FrontHistory({ db, gate: f.gate, reader: protocol, raw: () => desk.source(), agreedSince: () => 1, kinds: new ReplyKinds(), limits: f.store, replies: true, now: f.now, log }));
+    on.history === false ? undefined : new FrontHistory({ db, gate: f.gate, reader: protocol, raw: () => desk.source(), limits: f.store, replies: true, now: f.now, log }));
   await alert('firing');
   const thread = discord.threads[0]!;
   // 관리자가 올리브를 부르지 않고 쓰고, 감독이 큐에 넣었다고 확정한다. channel이 스레드가 아니면 멘션으로 부른다.
@@ -268,19 +267,20 @@ test('넘치면 앞말만 빠지고 경보 줄은 남으며, 빠진 앞말은 �
   assert.equal(next.receivedAt, first.receivedAt);
 });
 
-test('30분 안에 이어진 말은 앞말을 생략해도 경보 줄은 매번 붙고, 그 사이 풀렸으면 풀림이 붙는다', async () => {
+test('바로 이어진 말에도 경보 줄과 앞말이 매번 함께 붙고, 그 사이 풀렸으면 풀림이 붙는다', async () => {
   const h = await open('12-24 21:30');
-  await h.say('봐 줘');
+  const first = await h.say('봐 줘');
   h.f.advance(MIN);
-  assert.deepEqual((await h.say('아직이야?')).quoted, [FIRING]);
+  const PAST = HEAD + '\n관리자 12-24 21:30: 봐 줘\n올리브: (답을 확인하지 못함)';
+  assert.deepEqual((await h.say('아직이야?')).quoted, [FIRING, PAST]);
   h.at('12-24 21:34');
   await h.alert('resolved');
   h.f.advance(MIN);
   const third = await h.say('이제는?');
-  assert.deepEqual(third.quoted, [ALERT + '\n경보 12-24 21:34 풀림: KubePodNotReady, 심각, 네임스페이스 example']);
-  assert.equal(third.receivedAt, h.f.now());
-  assert.equal(h.discord.reads, 0);
-  assert.deepEqual(await h.origins(), []);
+  assert.deepEqual(third.quoted, [ALERT + '\n경보 12-24 21:34 풀림: KubePodNotReady, 심각, 네임스페이스 example', PAST + '\n관리자 12-24 21:31: 아직이야?\n올리브: (답을 확인하지 못함)']);
+  assert.equal(third.receivedAt, first.receivedAt);
+  assert.equal(h.discord.reads, 2);
+  assert.equal((await h.origins()).length, 3);
 });
 
 test('스위치 네 조합: 둘 다 끄면 바이트가 말과 인용뿐이고, 하나만 켜면 그 조각만 붙으며, 경보 스레드가 아니면 경보 줄이 없다', async () => {

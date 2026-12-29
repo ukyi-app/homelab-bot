@@ -221,6 +221,15 @@ const digestOf = (bytes: Uint8Array) => createHash('sha256').update(bytes).diges
 const sameDev = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev;
 const sameNode = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) => a.dev === b.dev && a.ino === b.ino;
 const nodeKey = (stat: { dev: bigint; ino: bigint }) => `${stat.dev}:${stat.ino}`;
+// signal이 오면 look의 결과를 기다리지 않고 signal.reason으로 실패한다. look은 뒤에서 계속 돌므로 아무것도 바꾸지 않는 읽기에만 쓴다.
+async function unlessAborted<T>(signal: AbortSignal | undefined, look: () => Promise<T>): Promise<T> {
+  if (!signal) return look();
+  signal.throwIfAborted();
+  let stop = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => { stop = () => { reject(signal.reason); }; });
+  signal.addEventListener('abort', stop, { once: true });
+  try { return await Promise.race([look(), aborted]); } finally { signal.removeEventListener('abort', stop); }
+}
 const ROLES = ['primary', 'copy'] as const;
 // 이 프로세스에서 폴더 경로를 잡은 보관소(전제 1·2). 같은 폴더를 두 보관소가 열면 서로의 하한·쓰기 상태를 모른 채 겹친다.
 const CLAIMS = new Map<string, FrontRawStore>();
@@ -431,10 +440,17 @@ export class FrontRawStore {
   }
   // 원문이 주 폴더에 남아 있고 만료 전인가. 가림·시계·하한은 read와 같게 본다. expiresAt은 그 원문을 넣을 때 돌려준 기한이다.
   // 파일을 열지 않는다: 본문 읽기가 멎으면 같은 줄의 뒤 쓰기가 모두 기다린다. 그래서 머리나 본문이 깨졌는지는 알려 주지 않는다.
-  held(ref: string, expiresAt: number): Promise<boolean> {
-    return this.track(async () => await this.lookOnce(ref, undefined, (dir, id, real) => this.statFile(dir, id, real, expiresAt)) !== null);
+  // signal이 오면 부른 쪽은 답을 버렸다. 그 뒤로 이 확인이 줄을 붙잡지 않게 한다: 차례가 왔을 때 이미 늦었으면 폴더를 열지 않고, 원문의 상태를
+  // 보던 중이면 기다리지 않고 줄을 놓는다. 둘 다 signal.reason으로 실패한다.
+  // 함정: 놓아도 되는 것은 아무것도 바꾸지 않는 statFile의 기다림뿐이다. 폴더 확인(잠금과 준비 상태를 바꾼다)과 하한 올리기는 시작했으면 끝까지 기다린다.
+  held(ref: string, expiresAt: number, signal?: AbortSignal): Promise<boolean> {
+    return this.track(async () => {
+      signal?.throwIfAborted();
+      return await this.lookOnce(ref, undefined, (dir, id, real) => unlessAborted(signal, () => this.statFile(dir, id, real, expiresAt)), signal) !== null;
+    });
   }
-  private async lookOnce<T extends { expiresAt: number }>(ref: string, at: number | undefined, look: (dir: OpenDir, id: string, real: number) => Promise<T | null>): Promise<T | null> {
+  private async lookOnce<T extends { expiresAt: number }>(ref: string, at: number | undefined, look: (dir: OpenDir, id: string, real: number) => Promise<T | null>,
+    signal?: AbortSignal): Promise<T | null> {
     const opened: OpenDir[] = [];
     try {
       const id = this.idOf(ref);
@@ -448,6 +464,7 @@ export class FrontRawStore {
       const real = this.clock();
       const limit = at ?? real;
       await this.openPair(real, opened);
+      signal?.throwIfAborted();
       const floor = await this.raiseFloors(opened, real);
       const found = await look(opened[0]!, id, real);
       const closed = await closeDirs(opened);
@@ -459,6 +476,8 @@ export class FrontRawStore {
       await this.record();
       return null;
     } catch (error) {
+      // 부른 쪽이 그만둔 것은 보관소의 고장이 아니다.
+      if (signal?.aborted && error === signal.reason) throw error;
       const failure = this.asError(error, 'read', 'primary');
       this.report('front_raw_read_failed', failure);
       throw failure;

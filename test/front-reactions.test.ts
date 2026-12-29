@@ -13,7 +13,7 @@ import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseE
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
+import { CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -117,8 +117,7 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const channel: ReplyChannel = { id: 1, open: () => true, execution: () => ({ known: false }), fetch: async (digest, offset) => ({ answered: true, reply: {
     in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: contents.get(digest)!.length, chunk_b64url: contents.get(digest)!.toString('base64url') } } }) };
   const ledger = new FrontReplies({ db, now: f.now, log });
-  const kinds = new ReplyKinds();
-  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, kinds, withoutRef: options.withoutRef });
+  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, withoutRef: options.withoutRef });
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
@@ -130,7 +129,7 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
     ({ id: String(ids++), actor: OWNER, scope: CHAT, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
   const h = {
-    db, f, api, logs, kicks, front, sender, reactions, boot, say, kinds, desk,
+    db, f, api, logs, kicks, front, sender, reactions, boot, say, desk,
     // 부탁 하나를 받고 감독이 큐에 넣었다고 적는다.
     async ask(text = '배포 하나 봐 줘'): Promise<string> {
       const message = say(text);
@@ -1230,29 +1229,6 @@ test('답 글의 갈래: 시작 알림과 실패 안내만 가르고 결과를 �
   for (const text of ['지금은 답하지 못했어요. 모델을 쓰는 중에 오류가 났어요.',
     '지금은 답할 수 없어요. 이 말은 처리하지 않았으니 나중에 다시 보내 주세요.',
     '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. 필요하면 다시 부탁해 주세요.', REPLY_NOTICE_TEXT.secret]) assert.equal(replyKind(text), 'failed', text);
-});
-
-test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, 반응 행을 정리한 뒤에도 남는다', async () => {
-  const h = await setup();
-  const kindOf = async (message: string) => h.kinds.of((await h.db.query<{ job_id: string }>('SELECT o.job_id FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id'
-    + ' WHERE i.message_id = $1', [message])).rows[0]!.job_id);
-  const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
-  for (const [text, kind] of [[failed, 'failed'], ['배포는 끝났어요.', 'answer'], [START, 'start'], ['담당자는 someone@example.com 이에요', 'answer']] as const) {
-    const id = await h.ask();
-    await h.offer(id, text);
-    assert.equal(await kindOf(id), undefined, text);
-    let posted: unknown = 'none';
-    h.api.before = async call => { if (call.startsWith('POST')) posted = await kindOf(id); };
-    await h.send();
-    // 공개 검사에 막힌 답은 나가지 않지만 읽은 답이다.
-    assert.equal(posted, text.includes('@') ? 'none' : kind, text);
-    h.api.before = () => {};
-    // 시작 글만 온 부탁은 뒤의 답을 기다리는 동안 반응 행이 남는다.
-    if (kind === 'start') h.f.advance(FOLLOW_UP_MS);
-    await h.settleAll();
-    assert.deepEqual(await h.rows(), [], text);
-    assert.equal(await kindOf(id), kind, text);
-  }
 });
 
 // ---- 취소를 알리는 반응. 기대값은 [부탁의 반응, "취소" 말의 반응, "취소" 말에 온 글]이다.

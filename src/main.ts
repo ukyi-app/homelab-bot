@@ -34,7 +34,10 @@ import type { DeletionLedger, LedgerStatus } from './deletion-ledger.js';
 import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
+import { restWatch } from './discord-rest-watch.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
+import { FrontChannelCheck } from './front-channel-check.js';
+import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { FrontRemember } from './front-remember.js';
@@ -42,7 +45,7 @@ import { EXPIRY_TICK_MS, FrontRememberExpiry } from './front-remember-expiry.js'
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
-import { FrontReactions, ReplyKinds } from './front-reactions.js';
+import { FrontReactions } from './front-reactions.js';
 import { FrontReplies } from './front-replies.js';
 import { FrontPublisher } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
@@ -256,6 +259,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const now = deps.now ?? Date.now;
   const log = deps.log ?? jsonLog;
   const send = deps.send ?? fetch;
+  const watchRest = restWatch(log);
   const stop = new AbortController();
   const pause = (ms: number) => sleep(ms, undefined, { signal: stop.signal }).catch(() => {});
   const store = new Store(deps.db, now, config.colleagueEnabled === true);
@@ -302,6 +306,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     await response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`heartbeat_http_${response.status}`);
   });
+  // 정책의 두 채널을 보는 점검만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로 접수, 게시와 나눈다.
+  const channelCheck = new FrontChannelCheck(config.policy, deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest), log);
+  const droppedWords = new FrontDroppedWords(config.policy, log);
+  health.watchFront(() => droppedWords.metrics() + channelCheck.metrics());
   const kubernetes = kubernetesTransport({ base: config.kubernetes.url, tokenFile: deps.serviceAccount?.tokenFile ?? SERVICE_ACCOUNT.token,
     caFile: deps.serviceAccount ? deps.serviceAccount.caFile : SERVICE_ACCOUNT.ca, applications: ARGOCD_APPLICATIONS, send });
   const grafana = grafanaTransport({ base: config.grafana.url, token: config.grafana.token, datasources: GRAFANA_DATASOURCES, send });
@@ -425,18 +433,17 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   }
 
   // Discord 쪽은 첫 READY에서 봇 사용자 ID를 받은 뒤 만든다. 그 전에는 수신·게시를 하지 않는다(경보·webhook 수신은 계속).
-  const api = deps.discord ?? discordHttpApi(config.discordToken, send, now);
+  const api = deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest);
   // 현관 반응만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로, 함께 쓰면 반응의 401 하나가 답 발송과 수신을 멈춘다.
-  const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now);
+  const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest);
   // 보낸 글을 ref 줄 없이 찾는 조회만의 전송. 나누는 까닭은 반응과 같다. 429의 멈춤은 store에 적어 함께 쓴다.
-  const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
+  const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
   // 앞말 조회만의 전송. 나누는 까닭은 반응과 같다. 전체 429는 store에 적어 함께 쓴다.
-  const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
+  const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
   let lookupProtocol: DiscordProtocol | undefined;
-  const replyKinds = new ReplyKinds();
   const sentLookup = lookupApi ? new SentLookup({ db: deps.db, discord: () => lookupProtocol, store, online: () => gateway.state.connected, now, log }) : undefined;
   // 확인 카드. 말 입구는 카드에 대한 말을 넘기고, 게시기는 카드를 띄우고 승인을 쓴다. Discord에 붙기 전에는 카드 글을 확인할 수 없어 던진다: 승인을 쓰지 않고 다시 한다.
   const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, now, log, discord: { messageStands: async (channel, message) => {
@@ -470,7 +477,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     }
   })());
   // 현관은 놓친 메시지를 history로 받아 오지 않는다. 받아 오면 옛 수신(DiscordIngress.recover)이 그 글을 모델 레인으로 넘긴다.
-  // 메울 것이 없으니 READY 장벽이 세운 gap을 바로 푼다. gap이 남으면 이미 접수된 옛 작업의 claim과 게시가 멈춘 채 남는다.
+  // 메울 것이 없으니 READY 장벽과 guard가 세운 gap을 바로 푼다. gap이 남으면 이미 접수된 옛 작업의 claim과 게시가 멈춘 채 남는다.
   const recovery = new RecoveryScheduler(store, async scope => {
     await store.db.query('UPDATE conversations SET gap=false,recovery_token=NULL,recovery_until=NULL WHERE id=$1', [store.scopeId(scope)]);
     return 'done' as const;
@@ -709,19 +716,23 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         await handled;
       }
       catch (error) {
+        // 이 메시지는 다시 오지 않고 되찾는 길도 없다. guard는 DB가 답할 때까지 기다리므로 그 전에 센다.
+        if (type === 'MESSAGE_CREATE') droppedWords.failed(data, error);
         // 확정 거부(권한·채널 종류, 잘못된 payload·입력, 채널 403/404)는 다시 해도 같다. 버린다.
         if (error instanceof Denied || error instanceof z.ZodError || error instanceof DiscordRejected) return;
         log('discord_event_failed', { type, ...errorInfo(error) });
-        // 일시 장애(DB·REST·429·정책 확인 불가 등). 상호작용은 토큰이 3초라 되살릴 수 없고 checkpoint와도 무관하다.
-        // 메시지는 그 대화에 장벽을 세워 history 대조로 메운다. 장벽이 설 때까지 다음 이벤트는 기다린다(순서 유지).
+        // 일시 장애(DB·REST·429·정책 확인 불가 등). 그 채널의 활성 스레드·DM에 장벽(gap)을 세우고, 위의 recovery가 history를 읽지 않고 푼다.
+        // 장벽은 이 메시지를 메우지 않는다. 설 때까지 다음 이벤트는 기다린다(순서 유지).
         const channel = MessageChannel.safeParse(data);
         if (type === 'MESSAGE_CREATE' && channel.success) await guard(channel.data.channel_id);
       }
     },
     onReady: async ready => {
       sentLookup?.connected();
+      channelCheck.ready();
       if (!discord) {
-        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup);
+        loop('front_channel_check', () => channelCheck.step(), false);
+        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup, config.policy);
         reactionProtocol = new DiscordProtocol(reactionApi, ready.userId, now);
         if (lookupApi) lookupProtocol = new DiscordProtocol(lookupApi, ready.userId, now);
         // 기억 명령은 원장이 켜졌을 때만 받는다. 장벽 전·기억이 닫힌 동안은 MemoryNotReady로, 종료 중이면 바로 "쓸 수 없음"으로 답한다.
@@ -730,8 +741,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         // 답 봉인은 스위치와 무관하다. 켰다가 끈 뒤에도 남은 CHANGE 질문의 답이 events로 들어가면 대화 모델에 샌다.
         const taskCommands = plainTaskCommands && guardedTaskCommands(plainTaskCommands, change?.inputs ?? new ChangePrivateInputs(deps.db, now), gate);
         handlers = { store, gate, log, memory: memoryCommands || undefined, tasks: taskCommands, external: external?.commands, changes: changeCommands };
-        const history = config.frontHistory && desk && oliveLink ? new FrontHistory({ db: deps.db, gate, reader: new DiscordProtocol(historyApi!, ready.userId, now), raw: channel => forget?.intake.busy(channel) ? null : desk.source(),
-          agreedSince: () => oliveLink.agreedSince(), kinds: replyKinds, limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
+        const history = config.frontHistory && desk ? new FrontHistory({ db: deps.db, gate, reader: new DiscordProtocol(historyApi!, ready.userId, now), raw: channel => forget?.intake.busy(channel) ? null : desk.source(),
+          limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
             config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };
@@ -847,7 +858,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
-    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef, kinds: config.frontHistory ? replyKinds : undefined });
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
