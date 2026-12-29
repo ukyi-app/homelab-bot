@@ -4,6 +4,7 @@
 // 감독에 싣고 결과를 적는 일은 링크(olive-link-input.ts)가 한다. 이 모듈은 감독의 답을 기다리지 않는다(Gateway 이벤트 차례를 막지 않게).
 import { contextBytes, gatherContext } from './front-context.js';
 import type { ContextPiece, ContextSource } from './front-context.js';
+import { repliedInput } from './front-forgets.js';
 import { cancelByMessage, cancelTarget, inputByMessage, insertCancel, insertInput } from './front-input-jobs.js';
 import type { InputJob, InputSource } from './front-input-jobs.js';
 import { FrontRawBytesError, frontRawRequest } from './front-raw-bytes.js';
@@ -45,9 +46,14 @@ export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
 // marked: 적었고 글을 내지 않는다. 알리는 것은 반응 루프의 일이다(front-reactions.ts). recorded: 적었지만 답이 이미 나가 글로 알린다.
 export type CancelResult = 'marked' | 'recorded' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
+// reply는 답장으로 단 취소에만 있다. to는 답장한 글의 ID이고, 답장인 것만 알고 그 글을 모르면 null이다.
+export interface DeskCancel extends DeskMessage { reply?: { to: string | null } }
 
 type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
   source?: InputSource; context?: readonly ContextSource[] };
+
+// 답장이 가리킨 부탁은 이미 답이나 실패 안내가 나갔다. 적은 취소를 되돌린다.
+class AlreadyAnswered extends Error {}
 
 export class FrontOliveDesk {
   // 마지막 정리가 두 폴더를 끝까지 보고 남은 일 없이 끝났는가. 아니면 입력 갈래만 닫는다(정지·조회 확인은 링크가 계속한다).
@@ -200,23 +206,34 @@ export class FrontOliveDesk {
 
   // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다
   // (행은 지속 기록되고 링크가 인사를 마치면 싣는다). 가리키는 입력의 규칙은 cancelTarget(front-input-jobs.ts).
-  async cancel(message: DeskMessage): Promise<CancelResult> {
+  // 답장으로 단 취소는 가리킨 부탁을 찾지 못했거나 그 부탁이 이미 끝났으면(답이 나감, 이미 거둠) none이다. 마지막 부탁으로 넘어가면 관리자가 고르지 않은 일을 거둔다.
+  async cancel(message: DeskCancel): Promise<CancelResult> {
+    const { reply } = message;
     const existing = await cancelByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_cancels_malformed');
     // 같은 말이 다시 왔다. 그 말을 적은 처리가 알릴 것을 이미 정했으므로 글을 더하지 않는다.
     if (existing) return 'marked';
+    const already = reply ? 'none' : 'already';
     const { result, inserted } = await this.db.transaction(async (tx): Promise<{ result: CancelResult; inserted?: true }> => {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);
-      const target = await cancelTarget(tx, { channelId: message.channelId, actorId: message.actorId }, this.now(), this.#forgets !== null);
+      const who = { channelId: message.channelId, actorId: message.actorId };
+      const picked = reply ? reply.to === null ? null : await repliedInput(tx, { ...who, messageId: reply.to }) : undefined;
+      if (picked === null) return { result: 'none' };
+      const target = await cancelTarget(tx, who, this.now(), this.#forgets !== null, picked);
       if (target === null) throw new Error('front_input_jobs_malformed');
       if (target.kind === 'none') return { result: 'none' };
       // 앞에서 찾지 못한 이 말의 취소가 입력 행을 기다리는 사이 적혔을 수 있다.
-      if (target.kind === 'cancelled') return { result: target.cancel.messageId === message.messageId ? 'marked' : 'already' };
+      if (target.kind === 'cancelled') return { result: target.cancel.messageId === message.messageId ? 'marked' : already };
       const now = this.now();
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
-      if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : 'already' };
-      return { result: await markCancelled(tx, { id: message.messageId, channel: message.channelId }, target.input, now) ? 'marked' : 'recorded', inserted: true };
+      if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : already };
+      const marked = await markCancelled(tx, { id: message.messageId, channel: message.channelId, ...(reply ? { replied: true } : {}) }, target.input, now);
+      if (!marked && reply) throw new AlreadyAnswered();
+      return { result: marked ? 'marked' : 'recorded', inserted: true };
+    }).catch((error: unknown): { result: CancelResult; inserted?: true } => {
+      if (error instanceof AlreadyAnswered) return { result: 'none' };
+      throw error;
     });
     if (inserted) {
       this.#counts.cancels++;

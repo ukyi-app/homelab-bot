@@ -19,8 +19,9 @@ import type { Store } from './store.js';
 export const FRONT_MARKS = Object.freeze({ received: REACTIONS.received[0], answered: '✅', withdrawn: '🚫' });
 // 👀를 달지 못할 때 대신 내는 접수 글.
 export const ACCEPTED_TEXT = '부탁을 받았어요.';
-// 취소 말에 ✅를 달지 못할 때 대신 내는 글.
+// 취소 말에 ✅를 달지 못할 때 대신 내는 글. 답장으로 단 취소는 마지막 부탁이 아닐 수 있어 글이 따로다.
 export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
+export const CANCELLED_REPLIED_TEXT = '답장하신 부탁의 취소를 적었어요.';
 // 답이나 안내가 이미 나갔거나 전에 취소한 부탁을 취소할 때 내는 글. 보내기가 늦어지는 사이 새 부탁이 올 수 있어 취소를 받은 때의 일로만 말한다. 접수대와 아래 루프가 같은 키로 먼저 넣는 쪽이 이기므로 두 곳의 글이 같아야 한다.
 export const CANCELLED_AFTER_TEXT = '취소를 받았을 때 제 기록의 마지막 부탁은 이미 답이나 안내가 나갔거나 취소한 상태였어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
 
@@ -77,8 +78,8 @@ interface Row { channel: string; since: number; next: number; attempt: number; e
 
 // 취소 말 하나의 행. message는 키에 있고 input은 거둔 부탁의 작업 ID, target은 🚫를 달 말이다. 경보가 맡긴 진단에는 부탁한 말이 없어 null이다.
 // step: text는 글로만 알릴 취소의 글, ack는 취소 말의 ✅, target은 거둔 부탁의 🚫, retract는 글로 대신한 뒤 붙었을 수 있는 ✅를 지우는 것이다. 🚫는 ✅가 붙은 뒤에만 단다:
-// 글로 대신한 취소에 🚫까지 보이면 하나의 취소를 두 번 알린다. maybe는 ✅ 요청을 시작했지만 붙었는지 모른다는 뜻이다.
-interface CancelRow { channel: string; input: string; target: string | null; since: number; next: number; attempt: number; step: 'text' | 'ack' | 'target' | 'retract'; maybe?: boolean }
+// 글로 대신한 취소에 🚫까지 보이면 하나의 취소를 두 번 알린다. maybe는 ✅ 요청을 시작했지만 붙었는지 모른다는 뜻이다. replied는 답장으로 단 취소다.
+interface CancelRow { channel: string; input: string; target: string | null; since: number; next: number; attempt: number; step: 'text' | 'ack' | 'target' | 'retract'; maybe?: boolean; replied?: true }
 
 // 접수한 말의 첫 행. 입력을 새로 넣는 문장이 함께 넣는다(insertInput). 이미 정리한 말이 다시 와도 새 행이 생기지 않는다.
 export function receivedMark(message: { id: string; channel: string }, now: number): ControlRow {
@@ -135,6 +136,19 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
   return started.length && now - Math.max(...started) < FOLLOW_UP_MS ? 'waiting' : over;
 }
 
+// 관리자에게 보인 글인가. 말의 끝을 세는 질의(front-word-outcomes.ts)와 답장으로 단 취소가 함께 쓴다: 한쪽만 고치면 지표는 끝났다고 세는 부탁이 거둬진다. 인자는 표의 별칭이다.
+// posted는 마지막 쪽까지 sent일 때만 적히므로 일부만 나갔거나 나갔는지 모르는 답은 아니다. 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이다.
+export const shownReplySql = (o: string): string =>
+  `(${o}.outcome = 'posted' OR ${o}.outcome = 'refused' AND ${o}.page_count = (SELECT count(*) FROM front_reply_pages p WHERE p.job_id = ${o}.job_id AND p.state = 'sent'))`;
+// 발송함의 실패 안내(STOP_GATED_KEY). 글 ID를 받은 unknown은 나갔고 확정만 남았다. 접수 글(front:)은 안내가 아니다.
+export const shownNoticeSql = (n: string): string => `(${n}.state = 'sent' OR ${n}.state = 'unknown' AND ${n}.external_id IS NOT NULL)`;
+// 답장으로 단 취소가 볼 끝: 답이나 실패 안내가 보였다. 함정: 목적 칸이 answer면 낱말로 시작 알림인지 가리지 않는다(replyKind). 답장은 부탁 하나를 고른 것이라,
+// "조사를 시작했을 때 이미 복구된 상태였어요" 같은 답을 시작 알림으로 읽으면 끝난 부탁을 거둔다. 대가로 시작 알림까지 answer로 보내는 감독의 부탁은 답장으로 거둘 수 없다.
+async function endingShown(tx: Pick<Database, 'query'>, input: Pick<InputJob, 'jobId' | 'messageId'>): Promise<boolean> {
+  return (await tx.query(`SELECT 1 WHERE EXISTS (SELECT 1 FROM front_output_jobs o WHERE o.input_job_id = $1 AND o.action = 'reply_candidate' AND o.purpose = 'answer' AND ${shownReplySql('o')})`
+    + ` OR EXISTS (SELECT 1 FROM outbox n WHERE n.idempotency_key = $2 AND ${shownNoticeSql('n')})`, [input.jobId, STOP_GATED_KEY + input.messageId])).rows.length > 0;
+}
+
 // 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다.
 async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promise<Map<string, Facts>> {
   const rows = (await db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean;
@@ -159,13 +173,13 @@ async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promi
 // 함정: 반응 행을 잠근 뒤에 답을 읽어야 한다. 아래 루프는 그 행을 쥔 뒤에만 ✅를 단다. 먼저 쥐었으면 게시된 답이 여기서 보이고, 나중이면 ✅ 직전에 취소를 본다.
 // 거꾸로면 ✅가 달린 부탁에 🚫까지 달린다. 입력 행을 잠근 채 불러야 다른 길(#tell, takeBackAck)과 잠그는 차례가 같다.
 // 시작 글이 아닌 게시된 글은 실패 안내여도 나간 답으로 본다: 반응을 정리하면 갈래(kinds)가 행과 함께 사라져, 곧바로 취소했는지에 따라 알리는 꼴이 달라진다.
-export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string }, input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<boolean> {
+export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true }, input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<boolean> {
   const row = (await tx.query<{ value: Row }>('SELECT value FROM controls WHERE key = $1 FOR UPDATE', [KEY + input.messageId])).rows[0]?.value;
   const facts = (await readFacts(tx, [input.messageId])).get(input.messageId);
   if (!facts) throw new Error('front_input_jobs_malformed');
   const { kindOf } = kindsOf(facts, row);
-  const answered = facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
-  const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack' };
+  const answered = cancel.replied ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
+  const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack', ...(cancel.replied ? { replied: true } : {}) };
   await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING', [CANCEL_KEY + cancel.id, JSON.stringify(mark)]);
   return !answered;
 }
@@ -351,7 +365,7 @@ export class FrontReactions {
       const input = await inputById(tx, held.row.input);
       if (!input) throw new Error('front_input_jobs_malformed');
       if (!await (maybe ? this.#write(held, { step: 'retract', attempt: 0, next: 0 }, tx) : this.#drop(held, tx))) return false;
-      await this.#enqueue(tx, held.message, input, reason ? CANCELLED_TEXT : CANCELLED_AFTER_TEXT);
+      await this.#enqueue(tx, held.message, input, !reason ? CANCELLED_AFTER_TEXT : held.row.replied ? CANCELLED_REPLIED_TEXT : CANCELLED_TEXT);
       return true;
     });
     if (told && reason) this.#fellBack(reason);

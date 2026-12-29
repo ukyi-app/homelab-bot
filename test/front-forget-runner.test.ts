@@ -621,6 +621,36 @@ test('감독의 줄: 되돌린 DB에 행이 없는 잊은 말이 맨 앞에 있�
   await bed.desk.stop();
 });
 
+test('주 폴더를 잃은 날: 새 표식의 빈 주 폴더에 사본의 원문 파일만 복사하고 새로 열면 만료 전 말은 읽히고, 만료된 말은 읽히지 않고 정리되며, 원장에 잊음이 있는 말은 원장을 적용한 뒤 읽히지 않는다', async () => {
+  const bed = await setup();
+  const expired = await bed.say([], NOW - FRONT_RAW_RETENTION_MS + 60_000);
+  const [forgotten, kept] = [await bed.say(), await bed.say()];
+  await bed.forget(forgotten);
+  // 사본 디스크가 지우지 못한 채 주 디스크를 잃었다. 잊음은 원장에 있고 파일은 사본에만 있다.
+  bed.copyDisk.stuck = true;
+  assert.equal((await bed.runner().tick()).left, 1);
+  assert.deepEqual([bed.held(expired), bed.held(forgotten), bed.held(kept)], [2, 1, 2]);
+  await bed.store.close();
+  const primary = join(bed.root, 'new-primary');
+  await mkdir(primary);
+  await chmod(primary, 0o700);
+  await writeFile(join(primary, FRONT_RAW_MARKER_FILE), `${JSON.stringify({ format: FRONT_RAW_MARKER_FORMAT, version: FRONT_RAW_MARKER_VERSION, role: 'primary', generation: randomUUID(), initializedAt: '2026-12-02T00:00:00Z' })}\n`, { mode: 0o600 });
+  const copied = (await readdir(bed.dirs.copy)).filter(name => FRONT_RAW_REF.test(`front-raw/${name}`));
+  assert.equal(copied.length, 3);
+  for (const name of copied) await cp(join(bed.dirs.copy, name), join(primary, name), { preserveTimestamps: true });
+  bed.clock.t = NOW + 60_000;
+  const restored = new FrontRawStore({ dir: primary, copyDir: bed.dirs.copy, now: () => bed.clock.t, sameDevice: (a, b) => a.dev === b.dev && a.ino === b.ino, log: () => {} });
+  stores.push(restored);
+  const text = async (input: InputJob) => (await restored.read(input.sourceRef))?.bytes.toString('utf8') ?? null;
+  assert.match(String(await text(kept)), /비밀 이야기/);
+  assert.equal(await text(expired), null);
+  assert.deepEqual(await restored.purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: true });
+  assert.deepEqual(await bed.runner({ raw: () => restored }).reapply(), { applied: 1, left: 0 });
+  assert.deepEqual([await text(forgotten), await text(kept) !== null], [null, true]);
+  const names = async (dir: string) => (await readdir(dir)).filter(name => FRONT_RAW_REF.test(`front-raw/${name}`));
+  assert.deepEqual([await names(primary), await names(bed.dirs.copy)], [[kept.sourceRef.slice('front-raw/'.length)], [kept.sourceRef.slice('front-raw/'.length)]]);
+});
+
 test('폴더에는 표식과 하한과 잊지 않은 말의 원문만 남는다', async () => {
   const bed = await setup();
   const inputs = [await bed.say(), await bed.say(), await bed.say()];
