@@ -323,9 +323,9 @@ history 대조는 `RecoveryScheduler`(`src/recovery.ts`)가 대화별로 이벤�
 gap을 푸는 마지막 transaction은 lease 마감을 transaction 마감으로 받고 마지막 UPDATE 뒤에도 마감을 확인해, 확인 뒤 조회·UPDATE 왕복 중
 마감을 넘기면 되돌려 gap을 남기고 `budget`으로 끝낸다. commit이 마감 안에 끝나면 `done`이다). 정책 거부는 재시도하지 않는다. 대기 목록은 메모리이고
 재시작하면 새 READY가 다시 만든다. RESUMED면 Discord 재생에 맡긴다.
-live 메시지 하나가 일시 장애(DB·REST·429 등)로 처리되지 못하면 그 이벤트는 sequence가 지나 다시 오지 않으므로, 그 채널의 활성 스레드·DM에만
-같은 장벽(`RecoveryScheduler.guard()`, 진행 중 복구 토큰도 지움)을 세워 history 대조로 메운다. 장벽이 설 때까지 다음 이벤트는 기다려
-뒤 메시지가 checkpoint를 먼저 올리지 못한다. 확정 거부(`Denied`·형식 오류·채널 403/404)는 장벽 없이 버린다. 상호작용은 토큰이 3초라
+live 메시지 하나가 일시 장애(DB·REST·429 등)로 처리되지 못하면 그 이벤트는 sequence가 지나 다시 오지 않는다. **게시 서버는 그 메시지를 되찾지 않고 관리자의 말이면 세기만 한다**
+(`homelab_bot_front_words_dropped_total`, 아래 "지표"). 그 채널의 활성 스레드·DM에는 같은 장벽(`RecoveryScheduler.guard()`, 진행 중 복구 토큰도 지움)을 세우지만,
+게시 서버의 복구는 history를 읽지 않고 그 gap을 풀기만 한다. 장벽이 설 때까지 다음 이벤트는 기다린다. 확정 거부(`Denied`·형식 오류·채널 403/404)는 장벽 없이 버린다. 상호작용은 토큰이 3초라
 되살리지 않는다(사용자가 다시 보낸다). 작업 claim(`Runtime` 루프)은 첫 READY 장벽이 선 뒤에 시작한다. 재시작 때 남은 queued 작업이
 중단 중 메시지를 history로 복구하기 전에 이전 입력으로 모델을 부르지 않고, 복구된 최신 메시지가 그 작업을 먼저 supersede할 수 있다. slash 명령은 READY마다 guild 단위로 FOUNDATION 12개에 맞춘다. 원장이 설정되면 `memory-*` 5개, 리뷰 경로가 열리면 `review-*` 3개, 작업 레인이 켜지면 `task` 등 5개를 더한다(같으면 쓰지 않음).
 전역 명령은 비운다. 수신도 같은 목록만 받는다. 재연결·RESUME 실측은 실연동(S16)이다.
@@ -1662,6 +1662,7 @@ Discord의 응답을 잃은 글은 끝의 `ref:` 줄로 찾는다. `FRONT_SENT_L
   - `homelab_bot_front_reply_results_total{result,reason}`: 이 프로세스가 끝낸 답의 누적 수. 다시 뜨면 0부터다. `posted` 의 까닭은 `none` 하나이고, `refused` 의 까닭은 `REPLY_NOTICES`(`src/front-reply-notice.ts`)의 코드다. 그 표에 없는 낱말은 `other` 로 모은다. 받자마자 거절한 답도 센다. 앞쪽이 나간 뒤 거절된 답은 로그 `olive_reply_refused` 처럼 원래 까닭으로 센다.
   - **배포 직전 확인:** `sum(max by (state) (homelab_bot_front_replies)) == 0` 이 값을 내야 남은 답이 없는 것이다. 빈 결과는 답이 남았거나 지표가 없다는 뜻이다. 값은 마지막 수집 때의 것이고, 올리브가 아직 만들고 있는 답은 세지 않는다.
   - **`candidate_unavailable`:** 감독이 답의 내용을 줄 수 없다고 했다. 다시 뜬 감독이 접수를 열기 전에 물음을 받아도 이렇게 답하므로, 감독이 다시 뜬 무렵에 늘면 미뤄 둔 답을 잃었을 수 있다. 첫 조회에서 거절된 답도 포함하므로 이 수치만으로는 미룬 이력이나 원인을 확정할 수 없다. 감독이 내용을 잊었거나 보관소에서 지운 것도 같은 까닭이라 감독의 재시작 시각과 함께 본다.
+- **받지 못한 말(`src/front-dropped-words.ts`):** `homelab_bot_front_words_dropped_total` 은 접수가 던진 관리자의 말의 누적 수다. olive 링크와 상관없이 뜨자마자 0으로 나오고, 다시 뜨면 0부터다. 뜻은 "받지 못했거나, 받았는지 모름"이다: 접수가 커밋되고 응답만 잃어도 하나 오른다. 봇을 부르지 않은 말도 가리지 못하고 센다. 정책의 거부(`Denied`)와 꼴이 틀린 것(`ZodError`)은 세지 않는다. 로그 `front_word_dropped` 는 정해진 까닭 이름(`ackFailureReason`)만 남긴다. **`/metrics` 는 DB를 먼저 읽으므로 DB가 끊긴 동안에는 503이고, 돌아온 뒤에 오른 값이 보인다.**
 - **접수한 말의 끝(`src/front-word-outcomes.ts`):** olive 링크를 켠 봇만 낸다. 수집 때 묻지 않고 봇의 박자가 세어 둔 값을 낸다.
   - `homelab_bot_front_words{result}`: 관리자의 말로 접수한 것 가운데 실제로 받은 때(`created_at`)가 26시간 전부터 2시간 전 앞까지인 말의 수(gauge, 0 포함). 말 하나는 한 갈래로만 세고, 합은 그 창에서 접수한 말의 수다. 여럿에 맞으면 아래 차례로 앞의 것이다.
     1. `forgotten`: 잊은 말(사본으로 함께 잊은 말 포함). 답이 나갔어도 같다.

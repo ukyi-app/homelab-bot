@@ -1,10 +1,13 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DiscordRejected, DiscordUnauthorized, RateLimited } from '../src/contracts.js';
+import { z } from 'zod';
+import { Denied, DiscordRejected, DiscordUnauthorized, PolicyUnavailable, RateLimited } from '../src/contracts.js';
+import type { Database } from '../src/database.js';
 import { FrontChannelCheck } from '../src/front-channel-check.js';
+import { FrontDroppedWords } from '../src/front-dropped-words.js';
 import { ALIVE_TEXT } from '../src/plain-lookup.js';
 import { localDatabase } from './helpers.js';
-import { CHAT, GUILD, NOTIFY, OWNER, Trace, boot, publisherConfig, waitFor } from './t20-harness.js';
+import { CHAT, GUILD, NOTIFY, OWNER, Trace, boot, breakable, publisherConfig, waitFor } from './t20-harness.js';
 
 // 접수 앞의 채널 조회가 답하지 않을 때를 게시 서버째로 본다. 가짜 Gateway로 말을 주고, Discord REST는 실제 전송(시한 포함) 아래의 fetch만 가짜다.
 const BOT = '900000000000000001';
@@ -50,9 +53,9 @@ beforeEach(async () => {
 });
 afterEach(async () => { for (const h of running.splice(0)) await h.close(); });
 
-async function open() {
+async function open(db: Database = database.db) {
   const trace = new Trace();
-  const h = await boot(database.db, publisherConfig(), trace, { discord: undefined, send: wire.send, stopTimeoutMs: 1500 }, { userId: BOT });
+  const h = await boot(db, publisherConfig(), trace, { discord: undefined, send: wire.send, stopTimeoutMs: 1500 }, { userId: BOT });
   running.push(h);
   // 두 채널의 점검(READY마다)이 물은 것과 말이 물은 것을 가르려고 점검이 물은 뒤에 비운다.
   await waitFor(() => trace.count('commands_registered') > 0 && wire.asked.length === 2);
@@ -168,4 +171,63 @@ test('두 채널의 점검 진입점: 종류가 바뀐 채널은 지표와 로�
   h.gw.latest.close(4009);
   await waitFor(() => wire.asked.length === 2);
   await waitFor(async () => (await metrics(h, 'homelab_bot_front_channel_usable')).join() === usable(1, 1).join());
+});
+
+const DROPPED = 'homelab_bot_front_words_dropped_total';
+const dropped = (h: Awaited<ReturnType<typeof open>>) => h.trace.events.filter(e => e.name === 'front_word_dropped').map(e => e.detail);
+
+test('받지 못한 관리자의 말: 뜨자마자 0이고, 스레드의 조회가 시한을 넘기거나 거절되면 하나씩 오른다. 거부된 말, 다른 사람, 봇, webhook, 시스템 글, 고친 글로는 오르지 않는다', async () => {
+  const h = await open();
+  assert.deepEqual(await metrics(h, DROPPED), [`${DROPPED} 0`]);
+  // 정책이 거부한 말: 조회는 되고 입구가 Denied로 닫는다.
+  h.say('7001', { channel_id: ELSEWHERE });
+  wire.stuck.add(THREAD);
+  const inThread = { channel_id: THREAD };
+  h.say('7002', { ...inThread, author: { id: 'fixture-other' } });
+  h.say('7003', { ...inThread, author: { id: OWNER, bot: true } });
+  h.say('7004', { ...inThread, webhook_id: '7999' });
+  h.say('7005', { ...inThread, type: 7 });
+  h.say('7006', { ...inThread, message_reference: { type: 1, message_id: '7001' } });
+  h.say('7007', { ...inThread, guild_id: 'fixture-other-guild' });
+  h.gw.dispatch(h.gw.latest, 90, 'MESSAGE_UPDATE', { id: '7008', type: 0, channel_id: THREAD, guild_id: GUILD, author: { id: OWNER }, content: '살아 있어', edited_timestamp: '2026-01-01T00:00:00Z' });
+  h.say('7009', { ...inThread, content: 7 });
+  h.say('7010');
+  await waitFor(() => wire.posts.length > 0);
+  assert.deepEqual([await metrics(h, DROPPED), dropped(h)], [[`${DROPPED} 0`], []]);
+  h.say('7011', inThread);
+  await waitFor(() => dropped(h).length === 1);
+  assert.deepEqual(await metrics(h, DROPPED), [`${DROPPED} 1`]);
+  wire.stuck.clear();
+  wire.refused.set(THREAD, 403);
+  h.say('7012', inThread);
+  await waitFor(() => dropped(h).length === 2);
+  // 로그에는 까닭의 이름만 있다.
+  assert.deepEqual([await metrics(h, DROPPED), dropped(h), await received()], [[`${DROPPED} 2`], [{ reason: 'timeout' }, { reason: 'rejected:403' }], ['front:7010']]);
+});
+
+test('DB가 끊겨 접수가 던져도 센다. 끊긴 동안 /metrics는 503이고 돌아온 뒤에 오른 값이 보인다', async () => {
+  const cut = breakable(database.db, () => true, () => Object.assign(new Error('Connection terminated'), { code: 'ECONNRESET' }));
+  cut.state.broken = false;
+  const h = await open(cut.db);
+  cut.state.broken = true;
+  h.say('7001');
+  await waitFor(() => dropped(h).length === 1);
+  assert.equal((await fetch(`http://127.0.0.1:${h.publisher.ports.app}/metrics`)).status, 503);
+  cut.state.broken = false;
+  assert.deepEqual([await metrics(h, DROPPED), dropped(h)], [[`${DROPPED} 1`], [{ reason: 'error' }]]);
+});
+
+test('같은 이벤트가 두 번 와도 말마다 하나고, DM은 정책이 허용할 때만 센다. 까닭은 정해진 이름이다', () => {
+  const word = (id: string, over: Record<string, unknown> = {}) => ({ id, channel_id: THREAD, guild_id: GUILD, author: { id: OWNER }, type: 0, ...over });
+  const count = (dmEnabled: boolean | null, events: [unknown, unknown][]) => {
+    const reasons: unknown[] = [];
+    const words = new FrontDroppedWords({ owner: OWNER, guild: GUILD, dmEnabled }, (_event, detail) => { reasons.push(detail); });
+    for (const [raw, error] of events) words.failed(raw, error);
+    return [words.metrics(), reasons.map(detail => (detail as { reason: string }).reason)];
+  };
+  const down = new Error('Connection terminated to fixture-host');
+  assert.deepEqual(count(false, [[word('1'), down], [word('1'), down], [word('2'), new PolicyUnavailable()], [word('3'), new RateLimited(1)], [word('4'), new DiscordUnauthorized()]]),
+    [`${DROPPED} 4\n`, ['error', 'policy_unavailable', 'rate_limited', 'unauthorized']]);
+  assert.deepEqual(count(false, [[word('1'), new Denied()], [word('2'), new z.ZodError([])], [word('3', { guild_id: undefined }), down]]), [`${DROPPED} 0\n`, []]);
+  assert.deepEqual(count(true, [[word('3', { guild_id: undefined }), down]]), [`${DROPPED} 1\n`, ['error']]);
 });

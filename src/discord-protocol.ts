@@ -52,6 +52,12 @@ export function requestFrame(frame: Pick<z.infer<typeof MessageSchema>, 'type' |
   if (frame.message_reference?.type === FORWARD_REFERENCE) return false;
   return !frame.message_snapshots?.length;
 }
+const byPerson = (frame: z.infer<typeof MessageSchema>): boolean => !frame.author.bot && !frame.webhook_id && requestFrame(frame);
+// 이벤트만 보고 아는 것: 사람이 직접 쓴 글이면 그 ID와 작성자와 서버(DM이면 null). 봇과 webhook의 글, 시스템 글, 전달 글, 꼴이 틀린 이벤트는 undefined다.
+export function personWord(raw: unknown): { id: string; author: string; guild: string | null } | undefined {
+  const { data: frame } = MessageSchema.safeParse(raw);
+  return frame && byPerson(frame) ? { id: frame.id, author: frame.author.id, guild: frame.guild_id ?? null } : undefined;
+}
 // 대화 한 쪽에서 고른 글. person은 사람이 직접 쓴 글(requestFrame), own은 이 봇이 게시한 글이다.
 export interface PickedMessage { authorId: string; person: boolean; own: boolean; content: string }
 // count는 쪽에 있던 글 수, oldest는 그 가운데 가장 오래된 글의 ID다(더 오래된 글이 쪽 밖에 있을 수 있는지 가른다).
@@ -116,7 +122,7 @@ export class DiscordProtocol implements DiscordRest {
     if (type !== 'MESSAGE_CREATE') throw new Denied();
     const frame = MessageSchema.parse(raw);
     if (frame.author.id === this.botId && !frame.webhook_id) this.own?.seen({ id: frame.id, channel: frame.channel_id, nonce: frame.nonce });
-    if (frame.author.bot || frame.webhook_id || !requestFrame(frame)) return;
+    if (!byPerson(frame)) return;
     // 조회 하나가 늦으면 아직 어디에도 적히지 않은 말이 사라진다. 허용된 곳인지는 어느 쪽이든 입구가 PolicyGate.authorize로 정한다.
     // 종류가 바뀐 것은 여기서 알 수 없고 front-channel-check.ts가 드러낸다.
     const { policy } = this;

@@ -36,6 +36,7 @@ import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontChannelCheck } from './front-channel-check.js';
+import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { FrontRemember } from './front-remember.js';
@@ -305,7 +306,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   });
   // 정책의 두 채널을 보는 점검만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로 접수, 게시와 나눈다.
   const channelCheck = new FrontChannelCheck(config.policy, deps.discord ?? discordHttpApi(config.discordToken, send, now), log);
-  health.watchFront(() => channelCheck.metrics());
+  const droppedWords = new FrontDroppedWords(config.policy, log);
+  health.watchFront(() => droppedWords.metrics() + channelCheck.metrics());
   const kubernetes = kubernetesTransport({ base: config.kubernetes.url, tokenFile: deps.serviceAccount?.tokenFile ?? SERVICE_ACCOUNT.token,
     caFile: deps.serviceAccount ? deps.serviceAccount.caFile : SERVICE_ACCOUNT.ca, applications: ARGOCD_APPLICATIONS, send });
   const grafana = grafanaTransport({ base: config.grafana.url, token: config.grafana.token, datasources: GRAFANA_DATASOURCES, send });
@@ -474,7 +476,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     }
   })());
   // 현관은 놓친 메시지를 history로 받아 오지 않는다. 받아 오면 옛 수신(DiscordIngress.recover)이 그 글을 모델 레인으로 넘긴다.
-  // 메울 것이 없으니 READY 장벽이 세운 gap을 바로 푼다. gap이 남으면 이미 접수된 옛 작업의 claim과 게시가 멈춘 채 남는다.
+  // 메울 것이 없으니 READY 장벽과 guard가 세운 gap을 바로 푼다. gap이 남으면 이미 접수된 옛 작업의 claim과 게시가 멈춘 채 남는다.
   const recovery = new RecoveryScheduler(store, async scope => {
     await store.db.query('UPDATE conversations SET gap=false,recovery_token=NULL,recovery_until=NULL WHERE id=$1', [store.scopeId(scope)]);
     return 'done' as const;
@@ -713,11 +715,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         await handled;
       }
       catch (error) {
+        // 이 메시지는 다시 오지 않고 되찾는 길도 없다. guard는 DB가 답할 때까지 기다리므로 그 전에 센다.
+        if (type === 'MESSAGE_CREATE') droppedWords.failed(data, error);
         // 확정 거부(권한·채널 종류, 잘못된 payload·입력, 채널 403/404)는 다시 해도 같다. 버린다.
         if (error instanceof Denied || error instanceof z.ZodError || error instanceof DiscordRejected) return;
         log('discord_event_failed', { type, ...errorInfo(error) });
-        // 일시 장애(DB·REST·429·정책 확인 불가 등). 상호작용은 토큰이 3초라 되살릴 수 없고 checkpoint와도 무관하다.
-        // 메시지는 그 대화에 장벽을 세워 history 대조로 메운다. 장벽이 설 때까지 다음 이벤트는 기다린다(순서 유지).
+        // 일시 장애(DB·REST·429·정책 확인 불가 등). 그 채널의 활성 스레드·DM에 장벽(gap)을 세우고, 위의 recovery가 history를 읽지 않고 푼다.
+        // 장벽은 이 메시지를 메우지 않는다. 설 때까지 다음 이벤트는 기다린다(순서 유지).
         const channel = MessageChannel.safeParse(data);
         if (type === 'MESSAGE_CREATE' && channel.success) await guard(channel.data.channel_id);
       }
