@@ -107,6 +107,8 @@ export interface RememberPorts {
   readonly send: typeof fetch;
   // 봇이 멈추기 시작했다. 아직 시작하지 않은 말은 GitHub을 부르지 않고 답한다.
   readonly shutdown: AbortSignal;
+  // 마지막 답을 발송함에 적지 못한 채 끝났다. 부른 쪽은 이 일을 기다리지 않아 여기로만 안다. PR은 올라갔을 수 있다.
+  readonly dropped: (messageId: string, error: unknown) => void;
   readonly deadlineMs?: number;
 }
 // left: 쓰기가 하나라도 GitHub에 닿았을 수 있다. closed: 쓰기 직전에 본 정지. kept: 이 문장의 이름을 앞서 쓴 브랜치나 PR을 보았다.
@@ -287,15 +289,20 @@ export class FrontRemember {
         payload: { kind: 'message', channel: input.scope.channel, content: rememberText(ended), classification: 'safe_summary', replyTo: input.id } }, tx);
       if (first && placed) await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2) ON CONFLICT DO NOTHING', [PLACED_KEY + input.id, JSON.stringify(placed)]);
     }, { expiresAt: until, now: Date.now });
+    let last: unknown;
     for (let attempt = 1; attempt <= ANSWER_ATTEMPTS && Date.now() < until; attempt++) {
       // 풀에서 연결을 기다리는 시간은 트랜잭션의 시한 밖이라 따로 끊는다.
       let timer: NodeJS.Timeout | undefined;
       const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('answer_timeout')), Math.max(0, until - Date.now())); });
       try { await Promise.race([write(), late]); return; }
-      catch (error) { this.ports.log('front_remember_answer_failed', { attempt, error: error instanceof Error ? error.name : 'unknown' }); }
+      catch (error) {
+        last = error;
+        this.ports.log('front_remember_answer_failed', { attempt, error: error instanceof Error ? error.name : 'unknown' });
+      }
       finally { clearTimeout(timer); }
       if (attempt < ANSWER_ATTEMPTS) await new Promise(resolve => { setTimeout(resolve, ANSWER_RETRY_MS); });
     }
+    this.ports.dropped(input.id, last);
   }
 }
 

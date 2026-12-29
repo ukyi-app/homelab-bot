@@ -310,6 +310,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const channelCheck = new FrontChannelCheck(config.policy, deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest), log);
   const droppedWords = new FrontDroppedWords(config.policy, log);
   health.watchFront(() => droppedWords.metrics() + channelCheck.metrics());
+  const dropped = (messageId: string, error: unknown) => { droppedWords.count(messageId, error); };
   const kubernetes = kubernetesTransport({ base: config.kubernetes.url, tokenFile: deps.serviceAccount?.tokenFile ?? SERVICE_ACCOUNT.token,
     caFile: deps.serviceAccount ? deps.serviceAccount.caFile : SERVICE_ACCOUNT.ca, applications: ARGOCD_APPLICATIONS, send });
   const grafana = grafanaTransport({ base: config.grafana.url, token: config.grafana.token, datasources: GRAFANA_DATASOURCES, send });
@@ -392,12 +393,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // "잊어 줘". 스위치를 켰을 때만 만든다. 받는 쪽은 적고 답하며, 실행기는 원문을 지우고 끝을 정한다. 만들기만 하고 I/O는 없다.
   let forgetDue = false;
   const forget = config.frontForget && desk && t20 ? (() => {
-    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
+    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, dropped, kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
     return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, kick: () => { oliveLink?.kickInputs(); }, finished: (tx, id) => intake.finished(tx, id) }) };
   })() : undefined;
   if (forget) desk?.attachForgets(() => forget.runner.ready());
   // "기억해 둬: 문장". 스위치를 켰을 때만 만든다. 말이 오기 전에는 GitHub을 부르지 않는다.
-  const remember = config.frontRemember && new FrontRemember({ db: deps.db, store, gate, source: config.frontRemember, now, log, send, shutdown: stop.signal });
+  const remember = config.frontRemember && new FrontRemember({ db: deps.db, store, gate, source: config.frontRemember, now, log, send, shutdown: stop.signal, dropped });
   // 그 길로 올린 PR의 30일 정리. 같은 스위치를 따르고, 마지막으로 돈 때를 DB에서 봐 하루에 한 번만 GitHub을 부른다.
   const rememberExpiry = config.frontRemember && new FrontRememberExpiry({ db: deps.db, source: config.frontRemember, now, log, send, shutdown: stop.signal });
   let briefingEnabled = false;

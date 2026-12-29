@@ -18,6 +18,7 @@ import { FrontForgetRunner } from '../src/front-forget-runner.js';
 import { openForgets, recordForget } from '../src/front-forgets.js';
 import { INPUT_RETENTION_MS, inputByMessage, insertCancel, insertInput, settleJob } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome, InputSource } from '../src/front-input-jobs.js';
+import { FrontDroppedWords } from '../src/front-dropped-words.js';
 import { FRONT_TEXT, FrontIntake, forgetRequest } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
@@ -25,7 +26,7 @@ import { commitStop, prepareStop } from '../src/stop-ledger.js';
 import { dropDatabase } from './drop-database.js';
 import { fixture, localDatabase } from './helpers.js';
 import { closeLedgers, initLedger, ledgerAt } from './ledger-fixture.js';
-import { boot, ProbeLedger, publisherConfig, Trace, waitFor } from './t20-harness.js';
+import { boot, breakable, ProbeLedger, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
 // "잊어 줘"를 받는 쪽. 말의 꼴, 답장 대상, 받는 때마다 무엇을 답하고 어느 행이 생기는지를 말 입구부터 실제 발송 길까지로 본다.
 const opened: { close(): Promise<void> }[] = [];
@@ -62,7 +63,9 @@ async function open(options: { db?: Database; on?: boolean; ports?: Partial<Forg
   const submitted: string[] = [];
   const olive = { submit: async (m: { request: string }) => { submitted.push(m.request); return 'unavailable' as const; }, cancel: desk.cancel.bind(desk), intake: () => 'open' as const };
   const calls = { kicks: 0, pauses: [] as number[] };
-  const ports: ForgetIntakePorts = { db, store: f.store, now: f.now, log, kick: () => { calls.kicks++; }, pause: async ms => { calls.pauses.push(ms); }, ...options.ports };
+  const words = new FrontDroppedWords({ owner: OWNER, guild: GUILD, dmEnabled: false }, log);
+  const dropped = { count: words.count.bind(words), seen: () => [words.metrics(), logs.filter(line => line.event === 'front_word_dropped').map(line => line.fields)] };
+  const ports: ForgetIntakePorts = { db, store: f.store, now: f.now, log, kick: () => { calls.kicks++; }, pause: async ms => { calls.pauses.push(ms); }, dropped: dropped.count, ...options.ports };
   // 부를 때마다 새로 만든다. 다시 뜬 봇처럼 기억이 DB에만 있다.
   const forgets = () => new FrontForgetIntake(ports);
   const approvals = new FrontApprovals({ db, store: f.store, discord: { messageStands: async () => true }, now: f.now, log, forgets: on });
@@ -96,7 +99,7 @@ async function open(options: { db?: Database; on?: boolean; ports?: Partial<Forg
     ledger: { append: async entry => { entries.push(entry); }, has: async id => entries.some(entry => entry.memoryId === id), entries: async () => entries } });
   // 감독이 열린 잊기에 모두 답했다.
   const settle = async () => { for (const job of await openForgets(db)) await settleJob(db, 'front_input_forgets', job.jobId, 'recorded', f.now()); };
-  return { db, f, front, receive, say, message, forget, asked, marks, outbox, answer, deliver, posts, runner, settle, submitted, calls, logs, forgets, approvals, nextId };
+  return { db, f, front, receive, say, message, forget, asked, marks, outbox, answer, deliver, posts, runner, settle, submitted, calls, logs, dropped, forgets, approvals, nextId };
 }
 const heard = (result: string, request = '잊어 줘', quoted: string[] = []) => ({ outcome: 'forget', result, request, quoted });
 
@@ -268,7 +271,7 @@ test('적지 못하면 정해진 수만큼 다시 하고, 끝내 안 되면 아�
     if ((mode === 'lost' && tries === 1) || mode === 'last') throw new Error('response_lost');
     return result;
   } };
-  const intake = () => new FrontForgetIntake({ db: flaky, store: h.f.store, now: h.f.now, log: (event, fields) => { h.logs.push({ event, fields }); }, kick: () => { h.calls.kicks++; }, pause: async ms => { h.calls.pauses.push(ms); } });
+  const intake = () => new FrontForgetIntake({ db: flaky, store: h.f.store, now: h.f.now, log: (event, fields) => { h.logs.push({ event, fields }); }, kick: () => { h.calls.kicks++; }, pause: async ms => { h.calls.pauses.push(ms); }, dropped: h.dropped.count });
   const hear = async (target: InputJob) => { tries = 0; const input = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId }); return { input, result: await intake().receive(input, 'fixture-v1') }; };
   const target = await h.asked();
   const failed = await hear(target);
@@ -298,7 +301,7 @@ test('겹친 처리: 다른 봇이 적지 못했다고 먼저 답했으면 이�
     await h.f.store.enqueue({ key: `front:${input.id}`, actor: OWNER, scope: chat, revision: 'fixture-v1', payload: { kind: 'message', channel: chat.channel, content: FORGET_TEXT.failed, classification: 'safe_summary', replyTo: input.id } });
     return h.db.transaction(fn, deadline);
   } };
-  await new FrontForgetIntake({ db, store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} }).receive(input, 'fixture-v1');
+  await new FrontForgetIntake({ db, store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {}, dropped: () => {} }).receive(input, 'fixture-v1');
   assert.deepEqual([await h.answer(input.id), await h.marks()], [[FORGET_TEXT.failed], {}]);
 });
 
@@ -329,7 +332,7 @@ test('시한: 조회나 풀이 답하지 않아도 정한 때에 적지 못했�
   const said: string[] = [];
   let kicks = 0;
   const intake = new FrontForgetIntake({ db: { query: () => new Promise(() => {}), transaction: () => new Promise(() => {}) }, store: { enqueue: async input => { said.push(input.payload.content); return true; } },
-    now: () => 1, log: () => {}, kick: () => { kicks++; }, pause: async () => {} });
+    now: () => 1, log: () => {}, kick: () => { kicks++; }, pause: async () => {}, dropped: () => {} });
   let result: string | undefined;
   const done = intake.receive({ id: '1', actor: OWNER, scope: chat, kind: 'message', text: '잊어 줘', reply: true, replyToMessage: '2' }, 'fixture-v1').then(value => { result = value; });
   t.mock.timers.tick(FORGET_DEADLINE_MS - 1);
@@ -349,12 +352,65 @@ test('답을 넣지 못하면 적은 것도 되돌린다: 답 없이 잊은 말�
   const input = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
   let broken = true;
   const store = { enqueue: async (...args: Parameters<typeof h.f.store.enqueue>) => { if (broken && args[1]) throw new Error('disk_full'); return h.f.store.enqueue(...args); } };
-  const intake = new FrontForgetIntake({ db: h.db, store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} });
+  const intake = new FrontForgetIntake({ db: h.db, store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {}, dropped: () => {} });
   assert.equal(await intake.receive(input, 'fixture-v1'), 'failed');
   assert.deepEqual([await h.marks(), await h.answer(input.id)], [{}, [FORGET_TEXT.failed]]);
   broken = false;
   assert.equal((await h.forget(target.messageId)).outcome.outcome, 'forget');
   assert.deepEqual(await h.marks(), { [target.jobId]: 'asked' });
+});
+
+const DROPPED = 'homelab_bot_front_words_dropped_total';
+const NONE = [`${DROPPED} 0\n`, []];
+const ONE = [`${DROPPED} 1\n`, [{ reason: 'error' }]];
+const TWO = [`${DROPPED} 2\n`, [{ reason: 'error' }, { reason: 'error' }]];
+
+test('받지 못한 말: DB의 모든 질의가 실패해 실패 답도 적지 못한 말만 말마다 하나 센다. 적은 말, 실패 답이 저장된 말, 이미 다룬 글은 세지 않는다', async () => {
+  const local = await localDatabase();
+  opened.push(local.pg as PGlite);
+  let down: 'none' | 'record' | 'all' = 'none';
+  const cut = breakable(local.db, sql => down === 'all' || (down === 'record' && sql.startsWith('LOCK TABLE front_input_context')), () => new Error('Connection terminated to fixture-host'));
+  const h = await open({ db: cut.db });
+  const intake = h.forgets();
+  const hear = (input: EventInput) => intake.receive(input, 'fixture-v1');
+  const ask = async () => h.message('잊어 줘', { reply: true, replyToMessage: (await h.asked()).messageId });
+  const done = await ask();
+  assert.deepEqual([await hear(done), await hear(done), h.dropped.seen()], ['recorded', 'repeated', NONE]);
+  const told = await ask();
+  down = 'record';
+  assert.deepEqual([await hear(told), await h.answer(told.id), h.dropped.seen()], ['failed', [FORGET_TEXT.failed], NONE]);
+  down = 'none';
+  const [lost, next] = [await ask(), await ask()];
+  down = 'all';
+  // 같은 이벤트가 함께 두 번, 끝난 뒤 한 번 더 온다.
+  assert.deepEqual([await Promise.all([hear(lost), hear(lost)]), await hear(lost)], [['failed', 'failed'], 'failed']);
+  down = 'none';
+  assert.deepEqual([await h.answer(lost.id), h.dropped.seen()], [[], ONE]);
+  // 같은 처리기가 잃은 다음 말도 센다.
+  down = 'all';
+  assert.equal(await hear(next), 'failed');
+  down = 'none';
+  assert.deepEqual([await h.answer(next.id), h.dropped.seen()], [[], TWO]);
+});
+
+test('받지 못한 말: 적기가 커밋되고 응답부터 끊겨도 하나 오른다. 다시 보낸 "잊어 줘"는 이미 잊은 말로 끝난다', async () => {
+  const local = await localDatabase();
+  opened.push(local.pg as PGlite);
+  const cut = breakable(local.db, () => true, () => new Error('Connection terminated'));
+  cut.state.broken = false;
+  let lose = false;
+  const h = await open({ db: { query: cut.db.query, transaction: async (fn, deadline) => {
+    const value = await cut.db.transaction(fn, deadline);
+    if (lose) { cut.state.broken = true; throw new Error('response_lost'); }
+    return value;
+  } } });
+  const target = await h.asked();
+  lose = true;
+  const first = await h.forgets().receive(h.message('잊어 줘', { id: '1', reply: true, replyToMessage: target.messageId }), 'fixture-v1');
+  lose = cut.state.broken = false;
+  assert.deepEqual([first, await h.answer('1'), await h.marks(), h.dropped.seen()], ['failed', [FORGET_TEXT.recorded], { [target.jobId]: 'asked' }, ONE]);
+  const again = await h.forget(target.messageId);
+  assert.deepEqual([again.outcome, await h.answer(again.input.id), h.dropped.seen()], [heard('already'), [FORGET_TEXT.already], ONE]);
 });
 
 // ---- 끝 알림과 지표
@@ -405,7 +461,7 @@ test('끝: 다 지운 뒤 "잊어 줘" 글에 답장으로 한 번 알리고, �
   assert.equal(intake.metrics(), '');
   let during: (() => Promise<void>) | undefined = record;
   const racing = new FrontForgetIntake({ db: { transaction: h.db.transaction, query: async (sql, params) => { const rows = await h.db.query(sql, params); const run = during; if (/count\(DISTINCT/.test(sql) && run) { during = undefined; await racing.receive(h.message('잊어 줘', { reply: true, replyToMessage: (await h.asked()).messageId }), 'fixture-v1'); } return rows as never; } },
-    store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} });
+    store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {}, dropped: () => {} });
   await racing.measure();
   assert.equal(racing.metrics(), '');
   await racing.measure();
@@ -446,7 +502,7 @@ test('만료: 산 사본이 없는 기한 지난 말도 적고 끝까지 한 번
   h.f.advance(INPUT_RETENTION_MS);
   const uncommitted: ForgetIntakePorts['db'] = { query: h.db.query, transaction: (fn, deadline) => h.db.transaction(async tx => { await fn(tx); throw new Error('commit_failed'); }, deadline) };
   const lost = h.message('잊어 줘', { reply: true, replyToMessage: target.messageId });
-  assert.equal(await new FrontForgetIntake({ db: uncommitted, store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {} }).receive(lost, 'fixture-v1'), 'failed');
+  assert.equal(await new FrontForgetIntake({ db: uncommitted, store: h.f.store, now: h.f.now, log: () => {}, kick: () => {}, pause: async () => {}, dropped: () => {} }).receive(lost, 'fixture-v1'), 'failed');
   await h.runner().tick();
   assert.deepEqual([await h.marks(), (await h.outbox()).map(row => row.content)], [{}, [FORGET_TEXT.failed]]);
   const first = await h.forget(target.messageId);
@@ -613,11 +669,14 @@ async function entry(on: boolean) {
   };
   // 걸면 잊기를 적는 트랜잭션이 그 약속을 기다린다.
   const record = { held: undefined as Promise<void> | undefined, waiting: 0 };
-  const db: Database = { query: local.db.query, transaction: async (fn, deadline) => { if (deadline && record.held) { record.waiting++; await record.held; } return local.db.transaction(fn, deadline); } };
+  // 걸면 "잊어 줘"의 첫 질의부터 DB가 끊긴다. 접수는 이미 지났다.
+  const cut = { armed: false, down: false };
+  const broken = breakable(local.db, sql => { if (cut.armed && sql.startsWith('SELECT 1 WHERE (EXISTS (SELECT 1 FROM outbox')) cut.down = true; return cut.down; }, () => new Error('Connection terminated'));
+  const db: Database = { query: broken.db.query, transaction: async (fn, deadline) => { if (deadline && record.held) { record.waiting++; await record.held; } return broken.db.transaction(fn, deadline); } };
   const start = () => boot(db, publisherConfig({ oliveLink: config.oliveLink, frontRaw: config.frontRaw, frontForget: config.frontForget, memory: { ledgerDir: dir, acceptGeneration: null }, briefing: null }), trace, {
     ledger: new Closing(inner, trace), frontRaw: { open: () => store },
     oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } }, { userId: BOT });
-  return { db: local.db, trace, inner, raw, record, asked, start };
+  return { db: local.db, trace, inner, raw, record, cut, asked, start };
 }
 
 test('진입점: 켜면 원장이 열린 뒤 원장을 한 번 다시 읽고, Gateway로 온 "잊어 줘"를 적어 바로 지우고 끝까지 알리며, 멈출 때는 도는 지우기를 기다린 뒤 원장과 보관소를 닫는다', async () => {
@@ -677,6 +736,28 @@ test('진입점: 멈출 때 적는 중인 "잊어 줘"를 기다려 적고 답�
     assert.deepEqual([early, (await e.db.query('SELECT input_job_id FROM front_input_forgets')).rows, (await e.db.query("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key = 'front:800001'")).rows],
       [0, [{ input_job_id: target.jobId }], [{ content: FORGET_TEXT.recorded }]]);
   } finally { await live.close(); }
+});
+
+test('진입점: "잊어 줘"를 받은 뒤 DB가 끊겨 답도 적지 못하면 받지 못한 말이 하나 오르고, 같은 이벤트가 다시 와서 접수가 던져도 하나다', async () => {
+  const e = await entry(true);
+  const live = await e.start();
+  const lines = async () => (await (await fetch(`http://127.0.0.1:${live.publisher.ports.app}/metrics`)).text()).split('\n').filter(line => line.startsWith(DROPPED));
+  try {
+    await waitFor(() => e.trace.count('front_forget_reapplied') === 1);
+    const target = await e.asked();
+    assert.deepEqual(await lines(), [`${DROPPED} 0`]);
+    const send = (seq: number) => live.gw.dispatch(live.gw.latest, seq, 'MESSAGE_CREATE', { id: '800001', type: 19, channel_id: chat.channel, guild_id: GUILD, author: { id: OWNER }, content: `<@${BOT}> 잊어 줘`,
+      mentions: [{ id: BOT }], message_reference: { message_id: target.messageId } });
+    e.cut.armed = true;
+    send(2);
+    await waitFor(() => e.trace.count('front_forget_answer_failed') === 1);
+    assert.equal(e.trace.count('front_word_dropped'), 1);
+    send(3);
+    await waitFor(() => e.trace.count('discord_event_failed') === 1);
+    e.cut.armed = e.cut.down = false;
+    assert.deepEqual([await lines(), e.trace.events.filter(event => event.name === 'front_word_dropped').map(event => event.detail)], [[`${DROPPED} 1`], [{ reason: 'error' }]]);
+    assert.deepEqual((await e.db.query("SELECT 1 FROM outbox WHERE idempotency_key = 'front:800001'")).rows, []);
+  } finally { e.cut.armed = e.cut.down = false; await live.close(); }
 });
 
 test('진입점: 끄면 실행기도 기록도 지표도 없고, "잊어 줘"는 보통 말이며, 이미 적힌 잊기가 있어도 원문을 지우지 않는다', async () => {
