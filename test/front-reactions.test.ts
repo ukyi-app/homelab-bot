@@ -24,7 +24,7 @@ import { recordForget } from '../src/front-forgets.js';
 import { CANCELLED_REPLIED_TEXT } from '../src/front-reactions.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
-import { FrontWordOutcomes } from '../src/front-word-outcomes.js';
+import { FrontWordOutcomes, UNKNOWN_WHYS } from '../src/front-word-outcomes.js';
 import { REFUSED_NOTICE_ATTEMPTS, REFUSED_NOTICE_WITHIN_MS, REFUSED_TEXT } from '../src/front-refused-notice.js';
 import { fixture, localDatabase } from './helpers.js';
 
@@ -1591,14 +1591,19 @@ test('말의 끝은 반응을 정리한 뒤에도 실제로 나간 글과 거둔
   };
   const line = (result: string, n: number) => `homelab_bot_front_words{result="${result}"} ${n}`;
   assert.deepEqual(await count(), [line('answered', 5), line('notice', 3), line('cancelled', 2), line('forgotten', 1), line('unanswered', 5), line('unknown', 1)]);
-  assert.deepEqual(logs.map(([event, detail]) => [event, Object.keys(detail as object).join(), names.get((detail as { job: string }).job)]).sort(),
-    [...['시작 글만(글의 꼴)', '시작 글만(목적 칸)', '아무것도 없음', '여러 쪽의 일부만', '공백만'].map(name => ['front_word_unanswered', 'job', name]),
-      ['front_word_unknown', 'job', '시작 글만(판정이 놓친 꼴)']].sort());
+  assert.deepEqual(logs.map(([event, detail]) => [event, Object.keys(detail as object).join(), (detail as { why?: string }).why, names.get((detail as { job: string }).job)]).sort(),
+    [...['시작 글만(글의 꼴)', '시작 글만(목적 칸)', '아무것도 없음', '여러 쪽의 일부만', '공백만'].map(name => ['front_word_unanswered', 'job,received_at', undefined, name]),
+      ['front_word_unknown', 'job,why,received_at', 'progress_word', '시작 글만(판정이 놓친 꼴)']].sort());
+  const before = logs.length;
   // 갈래를 적지 않던 봇이 보낸 답: 발송함의 안내와 거둔 말만 확실하다.
   await h.db.query("DELETE FROM controls WHERE key LIKE 'front-reply-kind:%'");
   assert.deepEqual(await count(), [line('answered', 0), line('notice', 2), line('cancelled', 3), line('forgotten', 1), line('unanswered', 3), line('unknown', 8)]);
+  assert.deepEqual([...new Set(logs.slice(before).filter(([event]) => event === 'front_word_unknown').map(([, detail]) => (detail as { why: string }).why))], ['no_kind']);
   // 값을 견준다. 말의 번호는 짧은 숫자라 글자로 찾으면 무작위 작업 ID 안에서도 나온다.
-  assert.deepEqual(logs.filter(([event, detail]) => !/^front_word_(?:unanswered|unknown)$/.test(event) || Object.keys(detail as object).join() !== 'job' || !names.has((detail as { job: string }).job)), [], '로그에는 작업 ID만 남는다');
+  assert.deepEqual(logs.filter(([event, detail]) => {
+    const { job, why, received_at: at, ...rest } = detail as { job: string; why?: string; received_at: string };
+    return !/^front_word_(?:unanswered|unknown)$/.test(event) || Object.keys(rest).length > 0 || !names.has(job) || (event === 'front_word_unknown') !== UNKNOWN_WHYS.includes(why as never) || new Date(at).toISOString() !== at;
+  }), [], '로그에는 작업 ID와 정해진 까닭 이름, 받은 때만 남는다');
 });
 
 // ---- 답장으로 단 "취소"

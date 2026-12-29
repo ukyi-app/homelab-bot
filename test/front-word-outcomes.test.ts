@@ -147,16 +147,18 @@ test('질의가 실패하면 옛 값 대신 지표를 빼고 한 줄을 남기�
   assert.deepEqual(await bot.count(), { ...ZERO, unanswered: 1 });
 });
 
-test('답도 안내도 없는 말과 모르는 말은 프로세스마다 한 번, 작업 ID만 기록한다', async () => {
+test('답도 안내도 없는 말과 모르는 말은 프로세스마다 한 번, 작업 ID와 실제로 받은 때, 모르는 까닭만 기록한다', async () => {
   const h = await setup();
-  const lost = await h.word(MIDNIGHT - HOUR);
+  // 앞말을 붙인 말은 received_at이 며칠 앞이라, 그때의 대화를 보면 이 말이 없다.
+  const lost = await h.word(MIDNIGHT - HOUR, { receivedAt: MIDNIGHT - 4 * DAY });
   const unclear = await h.word(MIDNIGHT - HOUR + 1);
   await h.posted(unclear, MIDNIGHT - HOUR + 1, 'unsure');
   await h.posted(await h.word(MIDNIGHT - HOUR), MIDNIGHT - HOUR, 'answer');
   const bot = h.bot();
   for (let i = 0; i < 3; i++) { await bot.count(); h.clock.at += 300_000; }
   const sorted = (logs: [string, unknown][]) => logs.toSorted(([a], [b]) => a < b ? -1 : 1);
-  assert.deepEqual(sorted(bot.logs), [['front_word_unanswered', { job: lost }], ['front_word_unknown', { job: unclear }]]);
+  assert.deepEqual(sorted(bot.logs), [['front_word_unanswered', { job: lost, received_at: '2027-01-14T14:00:00.000Z' }],
+    ['front_word_unknown', { job: unclear, why: 'progress_word', received_at: '2027-01-14T14:00:00.001Z' }]]);
   const again = h.bot();
   await again.count();
   assert.deepEqual(sorted(again.logs), sorted(bot.logs));
@@ -233,6 +235,22 @@ test('지표의 갈래: 기억하겠다거나 그렇게 하겠다는 한 문장�
     [...answers.map(text => [text, 'answer']), ...unsure.map(text => [text, 'unsure']), ...starts.map(text => [text, 'start'])]);
 });
 
+test('지표의 갈래: 진단한 횟수의 답은 글 전체가 올리브의 지시가 정한 꼴일 때만 답이다', () => {
+  const answers = [
+    '3월 5일에 6번 진단했어요(결과를 낸 것 5번, 결과 없이 끝난 것 1번).',
+    '3월 5일에 취소한 부탁은 빼고 6번 진단했어요(결과를 낸 것 5번, 결과 없이 끝난 것 1번).',
+    '3월 4일에 취소한 부탁은 빼고 0번 진단했어요. 기록은 3월 4일 17:00부터라 그 앞은 알 수 없어요.',
+    '오늘은 지금까지 취소한 부탁은 빼고 3번 진단했어요(결과를 낸 것 1번, 결과 없이 끝난 것 1번, 아직 끝나지 않은 것 1번).\n기록은 17:00부터라 그 앞은 알 수 없어요.',
+  ];
+  const unsure = [
+    '6번 진단했어요.', '3월 5일에 6번 진단했어요. 기록은 17:00부터라 그 앞은 알 수 없어요.',
+    // 뒤나 앞, 괄호 안에 할 일이 있다. PROGRESS에 없는 낱말로도 온다.
+    ...answers.flatMap(text => [`${text} 이제 조사하겠습니다.`, `${text} 나머지 결과를 가져오겠습니다.`, `${text}\n지금 상태는 작업자에게 부탁했어요.`, `작업자에게 부탁했고 ${text}`]),
+    '3월 5일에 6번 진단했어요(결과를 낸 것 5번, 나머지는 가져오겠습니다).',
+  ];
+  assert.deepEqual([...answers, ...unsure].map(text => [text, wordKind(text)]), [...answers.map(text => [text, 'answer']), ...unsure.map(text => [text, 'unsure'])]);
+});
+
 const NOTICE = '조사를 시작했어요. 길면 5분쯤 걸려요.';
 // "본 곳:" 줄이 있는 진단의 답. 모두 진행 낱말이 들어 있어, 앞에 목적 start의 글이 없으면 모름이다.
 const RESULTS = [
@@ -292,6 +310,24 @@ test('목적 start의 글 뒤에 온 짧은 글에 진행 낱말이 있고 "본 
   const bot = h.bot();
   await bot.count();
   assert.deepEqual(bot.logs.map(([event, detail]) => [event, texts.get((detail as { job: string }).job)]).sort(), [...texts.values()].map(text => ['front_word_unknown', text]).sort());
+});
+
+test('모르는 까닭은 글마다 가르고, 여럿이면 갈래가 안 적힌 것을 먼저 말한다', async () => {
+  const h = await setup();
+  const at = MIDNIGHT - HOUR;
+  const expected: [string, string][] = [];
+  const word = async (why: string, fill: (id: string) => Promise<unknown>) => { const id = await h.word(at); await fill(id); expected.push([id, why]); };
+  await word('progress_word', id => h.said(id, at, '조사를 부탁했어요.'));
+  await word('looked_no_start', id => h.said(id, at, RESULTS[0]!));
+  await word('after_start', async id => { await h.said(id, at, NOTICE, 'start'); await h.said(id, at + 1, '조사를 부탁했어요.'); });
+  await word('after_start', async id => { await h.said(id, at, NOTICE, 'start'); await h.said(id, at + 1, RESULTS[0]!); await h.said(id, at + 2, NOTICE, 'start'); });
+  await word('looked_no_start', async id => { await h.said(id, at, RESULTS[0]!); await h.said(id, at + 1, NOTICE, 'start'); });
+  await word('no_kind', async id => { await h.said(id, at, NOTICE, 'start'); await h.posted(id, at + 1, null); });
+  await word('no_kind', async id => { await h.said(id, at, '조사를 부탁했어요.'); await h.posted(id, at + 1, null); });
+  await word('cancel_order', async id => { await h.foundLate(id, at, 2); await insertCancel(h.db, { inputJobId: id, messageId: '9001' }, at + 1); });
+  const bot = h.bot();
+  await bot.count();
+  assert.deepEqual(bot.logs.map(([, detail]) => { const { job, why } = detail as { job: string; why: string }; return [job, why]; }).sort(), expected.sort());
 });
 
 test('시작 글만 있거나 결과가 마지막 시작 글보다 먼저 온 말은 답한 말이 아니고, 확실한 답과 거둔 말의 차례는 그대로다', async () => {
