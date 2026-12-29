@@ -384,6 +384,9 @@ Gateway dispatch 안의 REST(이벤트 채널 조회, 일반 메시지 👀 리�
 하나씩 처리하므로 오래 기다리면 뒤에 밀린 상호작용이 3초 기한을 놓친다. 그 밖의 REST(게시·대조, history 복구의
 채널·history 조회, 명령 등록, gateway URL, 입력 중 표시)는 **5초**다. 게시 lease·복구 lease(각 30초)나 별도 루프 안에서
 돌아 몇 초 기다려도 계약이 깨지지 않는다. 복구 중 느린 응답으로 30초를 넘기면 기존대로 budget(gap 유지)이다.
+REST가 실패했거나 500ms(`REST_SLOW_MS`)를 넘으면 로그 `discord_rest_slow` 한 줄을 남긴다(`src/discord-rest-watch.ts`). `socket`(`new`·`reused`)과, 요청을 시작한 때부터
+`dns`·`tcp`·`tls`·`sent`(보냄)·`total` 까지의 ms, 오류 이름과 정한 꼴의 `reason`·`code` 다. 새 연결에서 처음 빠진 칸이 멈춘 단계이고, `sent` 까지 있으면 답을 기다리다 멈춘 것이다.
+주소·경로·채널은 싣지 않는다. Discord가 답한 거절(400·401·403·404·429)은 늦지 않았으면 남기지 않는다.
 우리 서버에서 정책의 두 채널(`conversationChannel`·`notificationChannel`)에 온 메시지는 채널을 묻지 않고 일반 채널로 접수한다. 권한은 그대로 `PolicyGate.authorize` 가 본다.
 두 채널이 지워지거나 종류가 바뀐 것은 READY마다, 그 뒤 1시간마다 도는 점검(`src/front-channel-check.ts`)이 `homelab_bot_front_channel_usable{channel}` (1 정상, 0 바뀜)과 로그 `front_channel_changed` 로 드러낸다.
 **이 점검은 접수를 막지 않는다.** 알 수 없는 답(시간 초과·429·5xx·401)이면 앞 값을 두고, 한 번도 알지 못했으면 계열이 없다.

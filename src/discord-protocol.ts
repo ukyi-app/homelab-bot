@@ -3,6 +3,7 @@ import { Denied, DiscordRejected, DiscordUnauthorized, RateLimited } from './con
 import type { Clock, EventInput } from './contracts.js';
 import { gatewayMessage, hasMarker } from './discord.js';
 import type { AckOutcome, DiscordRest } from './discord.js';
+import type { RestWatch } from './discord-rest-watch.js';
 import { checkOutbound, finalPayload, openOutbound, OUTBOUND_RULES_REVISION, sendOutbound } from './outbound.js';
 import type { OutboundBytes } from './outbound.js';
 import { PROPOSAL_BUTTONS } from './proposals.js';
@@ -242,7 +243,8 @@ export class DiscordProtocol implements DiscordRest {
   }
 }
 
-export function discordHttpApi(token: string, send: typeof fetch, now: Clock = Date.now): DiscordApi {
+// watch: 요청이 어디서 멈췄는지 남기는 쪽(discord-rest-watch.ts). 없으면 그대로 돌린다.
+export function discordHttpApi(token: string, send: typeof fetch, now: Clock = Date.now, watch: RestWatch = run => run()): DiscordApi {
   let halted = false;
   return { async request(method, path, body, options) {
     if (halted) throw new DiscordUnauthorized();
@@ -255,16 +257,18 @@ export function discordHttpApi(token: string, send: typeof fetch, now: Clock = D
       limit = Math.floor(options.expiresAt - now());
       if (limit <= 0) throw new Error('interaction_expired');
     }
-    const response = await send(`https://discord.com/api/v10${path}`, { method, redirect: 'error',
-      headers: { authorization: `Bot ${token}`, 'content-type': 'application/json' },
-      body: body === undefined ? undefined : sealed ?? JSON.stringify(body), signal: AbortSignal.timeout(limit) });
-    if (response.status === 401) { halted = true; throw new DiscordUnauthorized(); }
-    if (response.status === 429) {
-      const error = z.object({ retry_after: z.number().finite().nonnegative(), global: z.boolean().optional() }).parse(await response.json());
-      throw new RateLimited(Math.ceil(error.retry_after * 1000), error.global === true, response.headers.get('x-ratelimit-bucket') ?? undefined);
-    }
-    if (response.status === 400 || response.status === 403 || response.status === 404) throw new DiscordRejected(response.status);
-    if (!response.ok) throw new Error('discord_request_failed');
-    return response.status === 204 ? undefined : response.json();
+    return watch(async () => {
+      const response = await send(`https://discord.com/api/v10${path}`, { method, redirect: 'error',
+        headers: { authorization: `Bot ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : sealed ?? JSON.stringify(body), signal: AbortSignal.timeout(limit) });
+      if (response.status === 401) { halted = true; throw new DiscordUnauthorized(); }
+      if (response.status === 429) {
+        const error = z.object({ retry_after: z.number().finite().nonnegative(), global: z.boolean().optional() }).parse(await response.json());
+        throw new RateLimited(Math.ceil(error.retry_after * 1000), error.global === true, response.headers.get('x-ratelimit-bucket') ?? undefined);
+      }
+      if (response.status === 400 || response.status === 403 || response.status === 404) throw new DiscordRejected(response.status);
+      if (!response.ok) throw new Error('discord_request_failed');
+      return response.status === 204 ? undefined : response.json();
+    });
   } };
 }

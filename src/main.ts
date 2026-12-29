@@ -34,6 +34,7 @@ import type { DeletionLedger, LedgerStatus } from './deletion-ledger.js';
 import { DiscordIngress, DiscordPublisher } from './discord.js';
 import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
+import { restWatch } from './discord-rest-watch.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontDroppedWords } from './front-dropped-words.js';
@@ -258,6 +259,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const now = deps.now ?? Date.now;
   const log = deps.log ?? jsonLog;
   const send = deps.send ?? fetch;
+  const watchRest = restWatch(log);
   const stop = new AbortController();
   const pause = (ms: number) => sleep(ms, undefined, { signal: stop.signal }).catch(() => {});
   const store = new Store(deps.db, now, config.colleagueEnabled === true);
@@ -305,7 +307,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (!response.ok) throw new Error(`heartbeat_http_${response.status}`);
   });
   // 정책의 두 채널을 보는 점검만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로 접수, 게시와 나눈다.
-  const channelCheck = new FrontChannelCheck(config.policy, deps.discord ?? discordHttpApi(config.discordToken, send, now), log);
+  const channelCheck = new FrontChannelCheck(config.policy, deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest), log);
   const droppedWords = new FrontDroppedWords(config.policy, log);
   health.watchFront(() => droppedWords.metrics() + channelCheck.metrics());
   const kubernetes = kubernetesTransport({ base: config.kubernetes.url, tokenFile: deps.serviceAccount?.tokenFile ?? SERVICE_ACCOUNT.token,
@@ -431,13 +433,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   }
 
   // Discord 쪽은 첫 READY에서 봇 사용자 ID를 받은 뒤 만든다. 그 전에는 수신·게시를 하지 않는다(경보·webhook 수신은 계속).
-  const api = deps.discord ?? discordHttpApi(config.discordToken, send, now);
+  const api = deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest);
   // 현관 반응만의 전송. 401을 받은 전송은 다시 뜰 때까지 모든 요청을 거절하므로, 함께 쓰면 반응의 401 하나가 답 발송과 수신을 멈춘다.
-  const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now);
+  const reactionApi = deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest);
   // 보낸 글을 ref 줄 없이 찾는 조회만의 전송. 나누는 까닭은 반응과 같다. 429의 멈춤은 store에 적어 함께 쓴다.
-  const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
+  const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
   // 앞말 조회만의 전송. 나누는 까닭은 반응과 같다. 전체 429는 store에 적어 함께 쓴다.
-  const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now) : undefined;
+  const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;

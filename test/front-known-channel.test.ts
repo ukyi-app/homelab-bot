@@ -201,6 +201,7 @@ test('받지 못한 관리자의 말: 뜨자마자 0이고, 스레드의 조회�
   wire.refused.set(THREAD, 403);
   h.say('7012', inThread);
   await waitFor(() => dropped(h).length === 2);
+  assert.ok(h.trace.count('discord_rest_slow', detail => detail.error === 'TimeoutError') > 0, '실제 전송이 멈춘 단계를 남긴다');
   // 로그에는 까닭의 이름만 있다.
   assert.deepEqual([await metrics(h, DROPPED), dropped(h), await received()], [[`${DROPPED} 2`], [{ reason: 'timeout' }, { reason: 'rejected:403' }], ['front:7010']]);
 });
