@@ -42,7 +42,7 @@ import { EXPIRY_TICK_MS, FrontRememberExpiry } from './front-remember-expiry.js'
 import { FrontHistory } from './front-history.js';
 import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
-import { FrontReactions, ReplyKinds } from './front-reactions.js';
+import { FrontReactions } from './front-reactions.js';
 import { FrontReplies } from './front-replies.js';
 import { FrontPublisher } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
@@ -436,7 +436,6 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
   let lookupProtocol: DiscordProtocol | undefined;
-  const replyKinds = new ReplyKinds();
   const sentLookup = lookupApi ? new SentLookup({ db: deps.db, discord: () => lookupProtocol, store, online: () => gateway.state.connected, now, log }) : undefined;
   // 확인 카드. 말 입구는 카드에 대한 말을 넘기고, 게시기는 카드를 띄우고 승인을 쓴다. Discord에 붙기 전에는 카드 글을 확인할 수 없어 던진다: 승인을 쓰지 않고 다시 한다.
   const approvals = config.frontApproval && desk ? new FrontApprovals({ db: deps.db, store, now, log, discord: { messageStands: async (channel, message) => {
@@ -847,7 +846,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
-    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef, kinds: config.frontHistory ? replyKinds : undefined });
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
