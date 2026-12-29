@@ -688,6 +688,17 @@ test('디스크 예측: 하루 안의 출렁임과 한 번의 큰 쓰기는 알�
   for (const [name, free, state] of cases) assert.equal(forecastOf(free).state, state, name);
 });
 
+// 크게 비운 다음 날의 여덟 점과 지금 여유. 그제까지 빠르게 줄다가 어제와 오늘 사이에 여유가 늘었다.
+const CLEARED = [0.2666, 0.2260, 0.3388, 0.4038, 0.4241, 0.4559, 0.4595, 0.4616], CLEARED_FREE = 0.2642;
+
+test('디스크 예측: 크게 비운 뒤 다시 천천히 줄면 말하지 않고, 다시 빠르게 줄면 곧 찬다고 함', () => {
+  // 비운 다음 날부터 하루 perDay씩 days일 더 줄어든 뒤의 셈.
+  const later = (perDay: number, days: number) => diskForecast(CLEARED_FREE - perDay * days,
+    [...Array.from({ length: days }, (_, day) => CLEARED[0]! - perDay * (days - day)), ...CLEARED].slice(0, 8));
+  for (let days = 1; days <= 8; days++) assert.equal(later(0.003, days).state, 'far', `${days}일 뒤`);
+  assert.equal(later(0.1, 1).state, 'soon');
+});
+
 // 가짜 Grafana의 디스크 답. 장비와 기기 이름은 글에 나오면 안 되는 표식이다.
 // free가 없으면 쓸 수 있는데 여유를 못 읽은 디스크다. resized는 창 동안의 가장 큰 크기를 가장 작은 크기로 나눈 값이다.
 type Disk = { mountpoint: string; free: number | undefined; history: (number | undefined)[]; device?: string; fstype?: string; resized?: number };
@@ -747,6 +758,39 @@ test('디스크: 경보 규칙과 같은 파일 시스템을 읽고, 디스크�
   ];
   for (const [disks, status, summary, alsoUnsure] of cases) {
     assert.deepEqual(await readDisks(diskSeries(disks, NOW)), { observedAt: NOW, status, summary, ...(alsoUnsure ? { alsoUnsure } : {}) });
+  }
+});
+
+test('디스크: 어제보다 여유가 1%p 이상 늘었으면 며칠 뒤 대신 내일 다시 셈한다고 하고, 이틀 안이거나 이미 10% 아래면 그대로 경고함', async () => {
+  const at = (free: number, history: (number | undefined)[], mountpoint = '/'): Disk => ({ mountpoint, free, history });
+  // 어제까지 하루 8%p씩 줄다가 오늘 rise만큼 늘었다. 이틀 속도는 (8%p - rise) / 2다.
+  const risen = (yesterday: number, rise: number) => [yesterday + rise, ...Array.from({ length: 7 }, (_, day) => yesterday + day * 0.08)];
+  const soon = (used: number, when: string) => `루트 디스크가 ${used}% 찼고, 이 속도면 ${when} 여유가 10% 아래로 내려가요.`;
+  const cleared = (used: number, name = '루트 디스크') => `${name}가 ${used}% 찼어요. 어제보다 여유가 늘어, 언제 찰지는 내일 다시 셈해요.`;
+  const cases: [string, Disk[], string][] = [
+    ['크게 비운 다음 날', [at(CLEARED_FREE, CLEARED)], cleared(73)],
+    ['비운 뒤 다시 크게 써서 지금 여유가 어제보다 적음', [at(0.2, CLEARED)], soon(80, '4일쯤 뒤에')],
+    ['크게 비우기 전날', [at(0.2004, [...CLEARED.slice(1), 0.4639])], soon(79, '4일쯤 뒤에')],
+    // 0.21 - 0.2는 부동소수점으로 0.01보다 작다.
+    ['꼭 1%p 늚', [at(0.21, [0.21, ...risen(0.2, 0).slice(1)])], cleared(79)],
+    ['1%p에 조금 못 미치게 늚', [at(0.2099, risen(0.2, 0.0099))], soon(79, '3일쯤 뒤에')],
+    ['1%p 넘게 줆', [at(0.2, steady(0.2, 0.011))], soon(80, '9일쯤 뒤에')],
+    ['늘었지만 꼭 이틀 뒤', [at(0.17, risen(0.16, 0.01))], soon(83, '2일쯤 뒤에')],
+    ['늘었고 이틀을 조금 넘김', [at(0.174, risen(0.16, 0.01))], cleared(82)],
+    ['늘었지만 하루 안', [at(0.13, risen(0.12, 0.01))], soon(87, '하루 안에')],
+    ['늘었지만 이미 10% 아래', [at(0.0999, risen(0.08, 0.02))], '루트 디스크의 여유가 10% 아래예요.'],
+    // 이은 값은 잰 값이 아니라 어제보다 늘었다는 근거가 되지 못한다.
+    ['어제가 빈 날', [at(CLEARED_FREE, without(CLEARED, 1))], soon(73, '6일쯤 뒤에')],
+    ['줄지 않던 디스크를 비움', [at(0.3, [0.3, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2])], ''],
+    // 늘어난 디스크의 자리도 셈한 날수로 정한다.
+    ['더 먼 디스크보다 앞', [second(0.26, 0.02), at(CLEARED_FREE, CLEARED)],
+      `${cleared(73)} 두 번째 디스크가 74% 찼고, 이 속도면 8일쯤 뒤에 여유가 10% 아래로 내려가요.`],
+    ['더 가까운 디스크보다 뒤', [at(CLEARED_FREE, CLEARED), second(0.2, 0.02)],
+      `두 번째 디스크가 80% 찼고, 이 속도면 5일쯤 뒤에 여유가 10% 아래로 내려가요. ${cleared(73)}`],
+    ['같은 이름이면 가장 급한 것만', [at(0.26, steady(0.26, 0.02), '/srv/one'), at(CLEARED_FREE, CLEARED, '/srv/two')], cleared(73, '그 밖의 디스크')],
+  ];
+  for (const [name, disks, summary] of cases) {
+    assert.deepEqual(await readDisks(diskSeries(disks, NOW)), { observedAt: NOW, status: summary ? 'problem' : 'ok', summary }, name);
   }
 });
 
@@ -910,5 +954,9 @@ test('[T24] 글: 원본이 모두 정상인 날은 보내지 않고, 되살리�
   annotations = {}; certs = healthyCerts({ earliest: seconds(SLOT + 90 * DAY) });
   disks = [root(0.22, 0.0133), second(0.99, 0)];
   assert.equal(await day(2), '**확인해 주실 것이 1개 있어요.**\n\n→ 살펴본 것: 루트 디스크가 78% 찼고, 이 속도면 9일쯤 뒤에 여유가 10% 아래로 내려가요. '
+    + '백업, 인증서, 예약 작업은 정상이에요. 백업을 되살려 본 기록은 아직 없어요.');
+  // 크게 비운 다음 날의 글도 할 일로 센다.
+  disks = [{ mountpoint: '/', free: CLEARED_FREE, history: CLEARED }, second(0.99, 0)];
+  assert.equal(await day(3), '**확인해 주실 것이 1개 있어요.**\n\n→ 살펴본 것: 루트 디스크가 73% 찼어요. 어제보다 여유가 늘어, 언제 찰지는 내일 다시 셈해요. '
     + '백업, 인증서, 예약 작업은 정상이에요. 백업을 되살려 본 기록은 아직 없어요.');
 });

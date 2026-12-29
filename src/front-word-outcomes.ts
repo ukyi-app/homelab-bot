@@ -2,7 +2,7 @@
 // 글, 사람, 글 ID는 지표와 기록에 내지 않는다. 답이 없거나 답인지 모르는 말의 작업 ID만 기록에 남긴다.
 import type { Database } from './database.js';
 import { forgottenSql } from './front-input-jobs.js';
-import { replyKind, START_MAX_CHARS } from './front-reactions.js';
+import { replyKind, shownNoticeSql, shownReplySql, START_MAX_CHARS } from './front-reactions.js';
 import type { Reply, ReplyKind } from './front-reactions.js';
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
@@ -101,16 +101,15 @@ function resultOf(word: Word): WordResult {
 }
 
 // 받은 때는 created_at이다. received_at은 붙인 앞말에 맞춰 과거로 당겨질 수 있다.
-// posted는 마지막 쪽까지 sent일 때만 적히므로 일부만 나갔거나 나갔는지 모르는 답은 여기 없다. 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이지만,
-// settled_at이 거절한 때라 언제 나갔는지는 모른다. 접수 글(front:)은 안내가 아니라서 보지 않는다. 글 ID를 받은 unknown 안내는 나갔고 확정만 남았다.
+// 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이지만, settled_at이 거절한 때라 언제 나갔는지는 모른다.
 export const WORDS_QUERY = `
   SELECT i.job_id, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, n.id IS NOT NULL AS noticed,
     o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN o.outcome = 'posted' THEN o.settled_at::text END AS settled_at, k.value->>'kind' AS kind, k.value->>'afterStart' AS after_start
   FROM front_input_jobs i
   LEFT JOIN front_input_cancels c ON c.input_job_id = i.job_id
-  LEFT JOIN outbox n ON n.idempotency_key = $3::text || i.message_id AND (n.state = 'sent' OR n.state = 'unknown' AND n.external_id IS NOT NULL)
+  LEFT JOIN outbox n ON n.idempotency_key = $3::text || i.message_id AND ${shownNoticeSql('n')}
   LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'
-    AND (o.outcome = 'posted' OR o.outcome = 'refused' AND o.page_count = (SELECT count(*) FROM front_reply_pages p WHERE p.job_id = o.job_id AND p.state = 'sent'))
+    AND ${shownReplySql('o')}
   LEFT JOIN controls k ON k.key = $4::text || o.job_id
   WHERE i.source = 'admin' AND i.created_at >= $1 AND i.created_at < $2`;
 

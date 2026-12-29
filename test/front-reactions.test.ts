@@ -13,7 +13,7 @@ import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseE
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, ReplyKinds, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
+import { CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontReplySender } from '../src/front-reply-sender.js';
 import type { ReplyChannel } from '../src/front-reply-sender.js';
@@ -21,6 +21,7 @@ import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { digestOf } from '../src/olive-control-canonical.js';
 import { ReactionSync } from '../src/reactions.js';
 import { recordForget } from '../src/front-forgets.js';
+import { CANCELLED_REPLIED_TEXT } from '../src/front-reactions.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
 import { FrontWordOutcomes } from '../src/front-word-outcomes.js';
@@ -34,6 +35,8 @@ const OWNER = 'fixture-owner';
 const CHAT: Scope = { kind: 'channel', guild: 'fixture-guild', channel: 'fixture-chat', parent: null };
 const START = '조사를 시작했습니다. 보통 5분 안에 끝나고 길면 13분쯤 걸려요. 그동안 보낸 다른 말은 조사가 끝난 뒤에 답할게요.';
 const MEMO = '메모리 상한에 걸려 다시 시작됐어요.';
+// 시작 알림의 낱말이 든 결과.
+const RESTORED = '조사를 시작했을 때 이미 복구된 상태였어요.';
 const opened: { pg: PGlite }[] = [];
 afterEach(async () => { for (const d of opened.splice(0)) await d.pg.close(); });
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -114,8 +117,7 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const channel: ReplyChannel = { id: 1, open: () => true, execution: () => ({ known: false }), fetch: async (digest, offset) => ({ answered: true, reply: {
     in_reply_to: randomUUID(), candidate_digest: digest, offset, piece: { state: 'chunk', total: contents.get(digest)!.length, chunk_b64url: contents.get(digest)!.toString('base64url') } } }) };
   const ledger = new FrontReplies({ db, now: f.now, log });
-  const kinds = new ReplyKinds();
-  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, kinds, withoutRef: options.withoutRef });
+  const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, withoutRef: options.withoutRef });
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
@@ -127,7 +129,7 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
     ({ id: String(ids++), actor: OWNER, scope: CHAT, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT, ...options });
   const h = {
-    db, f, api, logs, kicks, front, sender, reactions, boot, say, kinds,
+    db, f, api, logs, kicks, front, sender, reactions, boot, say, desk,
     // 부탁 하나를 받고 감독이 큐에 넣었다고 적는다.
     async ask(text = '배포 하나 봐 줘'): Promise<string> {
       const message = say(text);
@@ -173,6 +175,26 @@ async function setup(options: { withoutRef?: boolean } = {}) {
       assert.equal((await front.receive(message)).outcome, 'cancel');
       return message.id;
     },
+    // 답장으로 단 "취소". Discord 프레임처럼 봇의 글에 단 답장에만 replyTo가 있다.
+    async cancelReply(target: string, extra: Partial<EventInput> = {}): Promise<{ id: string; result: unknown }> {
+      const message = say('취소', { reply: true, replyToMessage: target, ...(api.posted.some(row => row.id === target) ? { replyTo: target } : {}), ...extra });
+      const heard = await front.receive(message);
+      assert.equal(heard.outcome, 'cancel');
+      return { id: message.id, result: (heard as { result: unknown }).result };
+    },
+    // 두 쪽짜리 글이 나갔는지 모른 채 거절됐고, 그 뒤에 앞의 found쪽을 찾았다.
+    async foundLate(message: string, found: number, purpose: 'answer' | 'start' = 'answer'): Promise<void> {
+      const jobId = randomUUID();
+      await db.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,deadline_at,next_attempt_at,page_count,state)'
+        + " VALUES ($1,'reply_candidate',$2,$3,$2,$4,0,3,$5,$6,$5,2,'open')", [jobId, 'b'.repeat(64), (await inputByMessage(db, message))!.jobId, purpose, f.now(), f.now() + 3_600_000]);
+      for (const index of [0, 1]) await db.query("INSERT INTO front_reply_pages(job_id,page_index,delivery_key,page_digest,state,available_at,created_at) VALUES ($1,$2,$3,$4,'pending',$5,$5)",
+        [jobId, index, `olive-reply:${jobId}:${index}`, 'c'.repeat(64), f.now()]);
+      await db.query("UPDATE front_reply_pages SET state = 'unknown' WHERE job_id = $1", [jobId]);
+      await db.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'refused', refusal = 'generation_mismatch', settled_at = $2 WHERE job_id = $1", [jobId, f.now()]);
+      await db.query("UPDATE front_reply_pages SET state = 'sent', external_id = '9' || page_index WHERE job_id = $1 AND page_index < $2", [jobId, found]);
+    },
+    // 취소를 적은 부탁의 글 ID.
+    withdrawn: async () => (await db.query<{ id: string }>('SELECT i.message_id AS id FROM front_input_cancels c JOIN front_input_jobs i ON i.job_id = c.input_job_id ORDER BY i.message_id')).rows.map(row => row.id),
     // 관리자의 화면: 부탁의 반응, 취소 말의 반응, 취소 말에 답장한 글.
     screen: async (asked: string, cancelled: string) => [api.marks(asked), api.marks(cancelled),
       (await db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE payload->>'replyTo' = $1", [cancelled])).rows.map(row => row.content)],
@@ -1209,29 +1231,6 @@ test('답 글의 갈래: 시작 알림과 실패 안내만 가르고 결과를 �
     '대화가 새로 시작돼 이 말의 답을 끝내지 못했어요. 필요하면 다시 부탁해 주세요.', REPLY_NOTICE_TEXT.secret]) assert.equal(replyKind(text), 'failed', text);
 });
 
-test('발송기는 읽은 답의 갈래를 글이 나가기 전에 알리고, 반응 행을 정리한 뒤에도 남는다', async () => {
-  const h = await setup();
-  const kindOf = async (message: string) => h.kinds.of((await h.db.query<{ job_id: string }>('SELECT o.job_id FROM front_output_jobs o JOIN front_input_jobs i ON i.job_id = o.input_job_id'
-    + ' WHERE i.message_id = $1', [message])).rows[0]!.job_id);
-  const failed = '지금은 답하지 못했어요. 모델 사용이 제한돼 있어요.';
-  for (const [text, kind] of [[failed, 'failed'], ['배포는 끝났어요.', 'answer'], [START, 'start'], ['담당자는 someone@example.com 이에요', 'answer']] as const) {
-    const id = await h.ask();
-    await h.offer(id, text);
-    assert.equal(await kindOf(id), undefined, text);
-    let posted: unknown = 'none';
-    h.api.before = async call => { if (call.startsWith('POST')) posted = await kindOf(id); };
-    await h.send();
-    // 공개 검사에 막힌 답은 나가지 않지만 읽은 답이다.
-    assert.equal(posted, text.includes('@') ? 'none' : kind, text);
-    h.api.before = () => {};
-    // 시작 글만 온 부탁은 뒤의 답을 기다리는 동안 반응 행이 남는다.
-    if (kind === 'start') h.f.advance(FOLLOW_UP_MS);
-    await h.settleAll();
-    assert.deepEqual(await h.rows(), [], text);
-    assert.equal(await kindOf(id), kind, text);
-  }
-});
-
 // ---- 취소를 알리는 반응. 기대값은 [부탁의 반응, "취소" 말의 반응, "취소" 말에 온 글]이다.
 
 const CANCELLED = ['🚫', '✅', []];
@@ -1600,4 +1599,160 @@ test('말의 끝은 반응을 정리한 뒤에도 실제로 나간 글과 거둔
   assert.deepEqual(await count(), [line('answered', 0), line('notice', 2), line('cancelled', 3), line('forgotten', 1), line('unanswered', 3), line('unknown', 8)]);
   // 값을 견준다. 말의 번호는 짧은 숫자라 글자로 찾으면 무작위 작업 ID 안에서도 나온다.
   assert.deepEqual(logs.filter(([event, detail]) => !/^front_word_(?:unanswered|unknown)$/.test(event) || Object.keys(detail as object).join() !== 'job' || !names.has((detail as { job: string }).job)), [], '로그에는 작업 ID만 남는다');
+});
+
+// ---- 답장으로 단 "취소"
+
+test('답장으로 단 "취소"는 가리킨 부탁만 거둔다: 부탁에 달든 그 부탁의 시작 알림이나 접수 글에 달든 같고, 뒤에 온 말은 답을 받는다', async () => {
+  for (const where of ['부탁', '시작 알림', '참조 글의 사본이 없는 답장', '접수 글'] as const) {
+    const h = await setup();
+    if (where === '접수 글') h.api.before = call => { if (call.startsWith('PUT 👀')) throw new DiscordRejected(403); };
+    const diagnosis = await h.ask('파드가 왜 죽었는지 봐 줘');
+    await h.react();
+    await h.publish();
+    h.api.before = () => {};
+    await h.reply(diagnosis, START, 'start');
+    h.f.advance(1);
+    const other = await h.ask('다른 것도 봐 줘');
+    await h.react();
+    const own = where === '부탁' || where === '참조 글의 사본이 없는 답장';
+    const target = own ? diagnosis : h.api.posted.find(row => row.content.startsWith(where === '접수 글' ? FRONT_TEXT.accepted : START))!.id;
+    const cancel = await h.cancelReply(target, where === '참조 글의 사본이 없는 답장' ? { replyRef: target } : {});
+    assert.equal(cancel.result, 'marked', where);
+    assert.deepEqual(await h.withdrawn(), [diagnosis], where);
+    await h.react();
+    await h.reply(other, MEMO);
+    await h.react();
+    await h.publish();
+    assert.deepEqual([await h.screen(diagnosis, cancel.id), h.api.marks(other), h.api.posted.at(-1)!.content.split('\n')[0]], [['🚫', '✅', []], '✅', MEMO], where);
+    assert.deepEqual([await h.rows(), await h.cancelRows()], [[], []], where);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('경보가 맡긴 진단의 시작 알림에 답장으로 단 "취소"는 그 진단을 거두고 취소 말에 ✅만 단다', async () => {
+  const h = await setup();
+  const alert = String(ids++);
+  await insertInput(h.db, { messageId: alert, scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, source: 'alert' }, h.f.now());
+  await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, alert))!.jobId, 'queued', h.f.now());
+  await h.reply(alert, START, 'start');
+  h.f.advance(1);
+  const last = await h.ask();
+  await h.react();
+  const cancel = await h.cancelReply(h.api.posted.at(-1)!.id);
+  await h.react();
+  assert.deepEqual([cancel.result, await h.withdrawn(), await h.screen(alert, cancel.id), h.api.marks(last)], ['marked', [alert], ['', '✅', []], '👀']);
+});
+
+test('답장으로 단 "취소"가 가리킨 것이 없거나 이미 끝났으면 아무것도 거두지 않고 거둘 것이 없다고 답한다. 마지막 부탁으로 넘어가지 않는다', async () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const foreign = async (h: Harness, over: { scope?: Scope; actorId?: string }) => {
+    const messageId = String(ids++);
+    await insertInput(h.db, { messageId, scope: CHAT, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: h.f.now(), stopGeneration: 0, ...over }, h.f.now());
+    await settleJob(h.db, 'front_input_jobs', (await inputByMessage(h.db, messageId))!.jobId, 'queued', h.f.now());
+    return messageId;
+  };
+  // 돌려주는 값은 답장이 가리키는 글이다. undefined면 답장인 것만 안다.
+  const cases: [string, (h: Harness) => Promise<string | undefined>, withdrawn?: number][] = [
+    ['이미 거둔 부탁', async h => { const id = await h.ask(); await h.cancelReply(id); await h.react(); return id; }, 1],
+    ['답이 나간 부탁', async h => { const id = await h.ask(); await h.reply(id, MEMO); return id; }],
+    ['그 답 글', async h => { await h.reply(await h.ask(), MEMO); return h.api.posted.at(-1)!.id; }],
+    ['시작 알림 뒤에 답이 나간 부탁의 시작 알림', async h => {
+      const id = await h.ask();
+      await h.reply(id, START, 'start');
+      const start = h.api.posted.at(-1)!.id;
+      await h.reply(id, MEMO);
+      return start;
+    }],
+    ['발송함의 실패 안내가 나간 부탁의 시작 알림', async h => {
+      const id = await h.ask();
+      await h.reply(id, START, 'start');
+      const start = h.api.posted.at(-1)!.id;
+      await h.reply(id, '담당자는 someone@example.com 이에요');
+      await h.publish();
+      return start;
+    }],
+    ['글 ID를 받았지만 확정하지 못한 안내가 있는 부탁', async h => {
+      const id = await h.ask();
+      await h.reply(id, '담당자는 someone@example.com 이에요');
+      await h.db.query("UPDATE outbox SET state = 'unknown', external_id = '9001' WHERE idempotency_key = $1", [`front-refused:${id}`]);
+      return id;
+    }],
+    ['거절한 뒤 답의 쪽을 모두 찾은 부탁', async h => { const id = await h.ask(); await h.foundLate(id, 2); return id; }],
+    ['시작을 알리는 낱말이 든 짧은 답', async h => { await h.reply(await h.ask(), RESTORED); return h.api.posted.at(-1)!.id; }],
+    ['잊은 말', async h => {
+      const id = await h.ask();
+      h.desk.attachForgets(() => true);
+      await recordForget(h.db, { inputJobId: (await inputByMessage(h.db, id))!.jobId, requestMessageId: 'forget-1' }, h.f.now(), async () => {});
+      return id;
+    }],
+    ['만료된 말', async h => { const id = await h.ask(); h.f.advance(168 * 3_600_000); return id; }],
+    ['감독이 거절한 부탁', async h => { const id = await h.open(); await h.link('refused'); return id; }],
+    ['다른 채널의 말', h => foreign(h, { scope: { ...CHAT, channel: 'fixture-notifications' } })],
+    ['다른 사람의 말', h => foreign(h, { actorId: 'someone-else' })],
+    ['다른 채널의 부탁에 낸 시작 알림', async h => { await h.reply(await foreign(h, { scope: { ...CHAT, channel: 'fixture-notifications' } }), START, 'start'); return h.api.posted.at(-1)!.id; }],
+    ['다른 사람의 부탁에 낸 봇의 글', async h => {
+      const id = await foreign(h, { actorId: 'someone-else' });
+      await h.f.store.enqueue({ key: 'front-notice', actor: OWNER, scope: CHAT, revision: 'fixture-v1', payload: { kind: 'message', channel: CHAT.channel, content: '안내', classification: 'safe_summary', replyTo: id } });
+      await h.publish();
+      return h.api.posted.at(-1)!.id;
+    }],
+    ['받은 적 없는 글', async () => '123456789'],
+    ['부탁에 답하지 않은 봇의 글', async h => { await h.cancel(); await h.publish(); return h.api.posted.at(-1)!.id; }],
+    ['참조를 읽지 못한 답장', async () => undefined],
+  ];
+  for (const [name, target, withdrawn = 0] of cases) {
+    const h = await setup();
+    const pointed = await target(h);
+    h.f.advance(1);
+    const last = await h.ask('다른 것도 봐 줘');
+    await h.react();
+    const cancel = pointed === undefined ? await (async () => {
+      const message = h.say('취소', { reply: true });
+      return { id: message.id, result: (await h.front.receive(message) as { result: unknown }).result };
+    })() : await h.cancelReply(pointed);
+    assert.equal(cancel.result, 'none', name);
+    await h.react();
+    await h.publish();
+    assert.deepEqual([await h.screen(last, cancel.id), (await h.withdrawn()).length, await h.cancelRows()], [['👀', '', [FRONT_TEXT.nothingToCancel]], withdrawn, []], name);
+    await h.reply(last, MEMO);
+    await h.react();
+    assert.equal(h.api.marks(last), '✅', name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('보인 답도 안내도 없으면 끝난 부탁이 아니라 답장으로 단 "취소"가 거둔다. 답장이 아닌 "취소"는 안내나 시작 꼴의 글이 나갔어도 전과 같이 적는다', async () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const blocked = (h: Harness, id: string) => h.reply(id, '담당자는 someone@example.com 이에요');
+  const states: [string, (h: Harness, id: string) => Promise<unknown>, reply: boolean][] = [
+    ['안내가 아직 발송함에 있음', blocked, true],
+    ['안내가 막힘', async (h, id) => { await blocked(h, id); await h.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`front-refused:${id}`]); }, true],
+    ['안내가 나갔는지 모름', async (h, id) => { await blocked(h, id); await h.db.query("UPDATE outbox SET state = 'unknown' WHERE idempotency_key = $1", [`front-refused:${id}`]); }, true],
+    ['답의 일부 쪽만 나감', (h, id) => h.foundLate(id, 1), true],
+    ['시작 글의 쪽을 모두 찾음', (h, id) => h.foundLate(id, 2, 'start'), true],
+    ['안내가 나감', async (h, id) => { await blocked(h, id); await h.publish(); }, false],
+    ['시작을 알리는 낱말이 든 짧은 글이 나감', (h, id) => h.reply(id, RESTORED), false],
+  ];
+  for (const [name, reach, reply] of states) {
+    const h = await setup();
+    const id = await h.ask();
+    await reach(h, id);
+    if (reply) assert.equal((await h.cancelReply(id)).result, 'marked', name);
+    else await h.cancel();
+    assert.deepEqual([await h.withdrawn(), (await h.cancelRows()).map(row => row.step)], [[id], ['ack']], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('답장으로 단 "취소"에 ✅를 달지 못하면 마지막 부탁이라고 하지 않는 글로 한 번 알린다', async () => {
+  const h = await setup();
+  const first = await h.ask();
+  h.f.advance(1);
+  const last = await h.ask('다른 것도 봐 줘');
+  await h.react();
+  h.api.before = call => { if (call.startsWith('PUT ✅')) throw new DiscordRejected(403); };
+  const cancel = await h.cancelReply(first);
+  for (let i = 0; i < 2; i++) { await h.react(h.boot()); await h.publish(); }
+  assert.deepEqual([await h.screen(first, cancel.id), h.api.marks(last), await h.withdrawn()], [['', '', [CANCELLED_REPLIED_TEXT]], '👀', [first]]);
 });

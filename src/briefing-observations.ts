@@ -329,6 +329,11 @@ export const DISK_SOON_DAYS = 14;
 const DISK_TREND_DAYS = 7;
 // 증가가 멈춘 것을 알아보는 창. 일곱 날의 평균만 보면 멈춘 뒤에도 며칠 동안 옛 속도로 말한다.
 const DISK_RECENT_DAYS = 2;
+// 어제보다 여유가 이만큼 늘었으면 치운 날로 본다. 그날 최근 이틀의 속도는 치우기 전의 감소와 치운 양의 평균이라 언제 찰지 말해 주지 못한다.
+// 치우지 않은 날에도 여유는 조금씩 늘지만 이보다 작다.
+const DISK_CLEARED = 0.01;
+// 셈이 이 안이면 치운 날에도 경고를 거두지 않는다. 내일 다시 셈하면 늦을 수 있다.
+const DISK_URGENT_DAYS = 2;
 // 한 디스크를 가리키는 라벨. 같은 자리에 다른 기기를 달면 앞 기기의 이력과 섞지 않는다. 수집기가 다시 뜨면 바뀌는 라벨은 넣지 않는다.
 const DISK_KEY = ['instance', 'mountpoint', 'device', 'fstype'] as const;
 const BY_DISK = `by (${DISK_KEY.join(',')})`;
@@ -352,7 +357,8 @@ const DISK_NAMES: Readonly<Record<string, string>> = Object.freeze({ '/': '루�
 const diskName = (mountpoint: string) => Object.hasOwn(DISK_NAMES, mountpoint) ? DISK_NAMES[mountpoint]! : '그 밖의 디스크';
 
 // full은 이미 경보의 기준 아래, soon은 DISK_SOON_DAYS 안에 닿음, far는 줄지 않거나 그보다 멂, unknown은 셈할 자료가 모자람이다.
-export type DiskForecast = { state: 'full' | 'far' | 'unknown' } | { state: 'soon'; days: number };
+// cleared는 셈으로는 soon이지만 막 치워서 그 날수를 말할 수 없음이다. 그 days는 급한 차례를 정하는 데만 쓴다.
+export type DiskForecast = { state: 'full' | 'far' | 'unknown' } | { state: 'soon' | 'cleared'; days: number };
 const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
 // free는 지금 여유의 비율, history[n]은 n일 전 여유의 비율이다. 없는 날은 undefined다.
 export function diskForecast(free: number, history: readonly (number | undefined)[]): DiskForecast {
@@ -375,11 +381,16 @@ export function diskForecast(free: number, history: readonly (number | undefined
   if (!soon(days)) return { state: 'far' };
   // 이은 날은 한 번의 큰 쓰기를 이틀의 증가로 나눠 놓는다. 이은 두 구간을 뺀 날들만으로도 닿을 때만 며칠 뒤인지 말한다.
   if (gap >= 0 && !soon(daysAt(mean(daily.filter((_, day) => day !== gap && day !== gap - 1))))) return { state: 'unknown' };
-  return { state: 'soon', days };
+  // 오늘의 점은 앞선 여섯 시간의 최댓값이라, 치운 뒤 다시 크게 쓴 날에도 늘어난 것으로 보인다. 그래서 지금 여유로 견준다.
+  // 이은 값은 잰 값이 아니라 견주지 않는다. 1e-9는 꼭 1%p와 꼭 이틀이 부동소수점 오차로 넘어가지 않게 한다.
+  const yesterday = history[1];
+  const cleared = yesterday !== undefined && free - yesterday >= DISK_CLEARED - 1e-9;
+  return { state: cleared && days > DISK_URGENT_DAYS + 1e-9 ? 'cleared' : 'soon', days };
 }
-function diskSentence(name: string, free: number, days: number): string {
+function diskSentence(name: string, free: number, { state, days }: Extract<DiskForecast, { days: number }>): string {
   // 90%로 올려 적으면 아직 닿지 않은 기준에 닿은 것처럼 읽힌다.
   const used = Math.floor((1 - free) * 100 + 1e-9), rounded = Math.round(days);
+  if (state === 'cleared') return `${name}가 ${used}% 찼어요. 어제보다 여유가 늘어, 언제 찰지는 내일 다시 셈해요.`;
   const when = days < 1 ? '하루 안에' : rounded === 1 ? '하루쯤 뒤에' : `${rounded}일쯤 뒤에`;
   return `${name}가 ${used}% 찼고, 이 속도면 ${when} 여유가 ${DISK_ALERT_FREE * 100}% 아래로 내려가요.`;
 }
@@ -413,8 +424,8 @@ export function diskSource(metrics: ObservationMetrics, now: Clock): Observation
       const key = keys[index]!, comparable = sameSize.has(key) && keys.indexOf(key) === keys.lastIndexOf(key);
       const forecast = diskForecast(series.value, comparable ? history.get(key) ?? [] : []), name = diskName(series.labels.mountpoint!);
       if (forecast.state === 'unknown') unknown.add(name);
-      if (forecast.state !== 'full' && forecast.state !== 'soon') continue;
-      const found = forecast.state === 'soon' ? { days: forecast.days, text: diskSentence(name, series.value, forecast.days) }
+      if (forecast.state === 'far' || forecast.state === 'unknown') continue;
+      const found = 'days' in forecast ? { days: forecast.days, text: diskSentence(name, series.value, forecast) }
         : { days: -1, text: `${name}의 여유가 ${DISK_ALERT_FREE * 100}% 아래예요.` };
       // 같은 이름으로 부르는 디스크가 여럿이면 가장 급한 것만 말한다.
       if (found.days < (problems.get(name)?.days ?? Infinity)) problems.set(name, found);

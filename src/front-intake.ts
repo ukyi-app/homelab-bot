@@ -149,7 +149,7 @@ export class FrontIntake {
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
     private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
-    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread' | 'owe'>,
+    private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread'>,
     private readonly remembers?: Pick<FrontRemember, 'receive'>) {
     this.lookups = new PlainLookup(reader);
   }
@@ -180,8 +180,11 @@ export class FrontIntake {
     const action = adminRequest(request);
     // 취소 갈래는 정지 안내보다 먼저다: 감독은 접수가 닫혀도(정지 중) 취소를 받는다(v2 input_cancel). 관리 요청 거절은 그보다 앞이다.
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
+    // 답장이면 가리킨 부탁만 거둔다. 답장인 것만 알고 가리킨 글을 모를 때도 마지막 부탁으로 넘어가지 않는다.
+    const replied = input.reply === true || input.replyTo !== undefined;
     const cancel = !action && this.olive && cancelRequest(request)
-      ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor }) : undefined;
+      ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
+        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null } } : {}) }) : undefined;
     if (cancel) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
         payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
@@ -239,7 +242,7 @@ export class FrontIntake {
   }
   // 지난 대화를 다시 읽는다. source는 감독에 넘길 조각이고, stored는 그 조각이 이 입력에 들었는가다. source가 없으면 지금 부탁을 받을 수 없다. ended면 답까지 끝났다.
   // 같은 이벤트 안에서 읽고 넘긴다: 그 사이에 온 취소는 다음 이벤트라, 읽은 뒤에 취소한 말이 넘어가지 않는다.
-  private async readAgain(rereads: Pick<FrontHistory, 'reread' | 'owe'>, olive: OlivePort, input: EventInput, revision: string):
+  private async readAgain(rereads: Pick<FrontHistory, 'reread'>, olive: OlivePort, input: EventInput, revision: string):
     Promise<{ ended: RereadEnd } | { source?: ReturnType<FrontHistory['source']>; stored: () => boolean }> {
     // 다시 온 글을 또 읽으면 안내와 조회가 되풀이된다. 접수가 열렸는지보다 먼저 본다: 이미 접수한 글에 받을 수 없다고 답하게 된다.
     if ((await this.store.db.query(`SELECT 1 WHERE ${handledSql('$1')}`, [input.id])).rows.length) return { ended: 'repeated' };
@@ -256,8 +259,6 @@ export class FrontIntake {
       if (notice) await say(`front:${input.id}`, notice);
       return { ended: result.kind };
     }
-    // 넘기기 전에 적는다. 조각이 빠진 채 접수돼도 다음 말은 최근 앞말을 받아야 한다.
-    rereads.owe(input);
     // 접수한 뒤에 넣으면, 그 사이에 봇이 죽었을 때 안내가 영영 나가지 않는다. 접수하기 전에 죽으면 부탁도 사라진다: 새로 뜬 봇에는 같은 글이 다시 오지 않는다.
     // 함정: 접수의 답이 쓰는 키(front:)로 넣으면 접수하지 않은 글이 다룬 글로 보인다.
     if (notice) await say(`front-reread:${input.id}`, notice);
