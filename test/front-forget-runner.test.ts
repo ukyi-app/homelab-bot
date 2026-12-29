@@ -567,7 +567,8 @@ test('복원: 켠 봇은 원장을 다시 적용할 때까지 앞말을 붙이�
   // 앞말을 읽는 동안 끝난 잊기: 행을 읽기 전에 물은 답을 쓴다.
   const channels: string[] = [];
   let busy = true;
-  assert.equal(await attached({ raw: channel => { channels.push(channel); return busy ? null : bed.desk.source(); }, db: { query: async (sql, params) => { const rows = await bed.db.query(sql, params); if (sql.includes('source_ref')) busy = false; return rows as never; } } }), unread);
+  const query: Database['query'] = async (sql, params) => { const rows = await bed.db.query(sql, params); if (sql.includes('source_ref')) busy = false; return rows as never; };
+  assert.equal(await attached({ raw: channel => { channels.push(channel); return busy ? null : bed.desk.source(); }, db: { query, transaction: fn => fn({ query, transaction: () => { throw new Error('nested'); } }) } }), unread);
   assert.deepEqual([channels, busy], [[chat.channel], false]);
   await bed.desk.stop();
 });

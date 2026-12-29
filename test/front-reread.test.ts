@@ -72,7 +72,7 @@ async function open(replies = false) {
   const held = async (): Promise<boolean> => { throw new Error('held'); };
   const front: { raw: boolean; query: Database['query'] } = { raw: true, query: db.query.bind(db) };
   const logs: string[] = [];
-  const history = new FrontHistory({ db: { query: (sql, params) => front.query(sql, params) }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
+  const history = new FrontHistory({ db: { query: (sql, params) => front.query(sql, params), transaction: db.transaction.bind(db) }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
     raw: () => front.raw ? { held } : null, limits: f.store, replies, now: f.now,
     log: (event, fields) => { logs.push(JSON.stringify([event, fields])); } });
   let seq = 0n;

@@ -5,9 +5,10 @@
 import { createHash } from 'node:crypto';
 import { DiscordRejected, RateLimited } from './contracts.js';
 import type { EventInput } from './contracts.js';
-import type { Database } from './database.js';
+import type { Database, TransactionDeadline } from './database.js';
 import { DISCORD_PAGE_MAX } from './discord-protocol.js';
 import type { DiscordProtocol, PickedMessage, PickedPage } from './discord-protocol.js';
+import { CONTEXT_WAIT_MS } from './front-context.js';
 import type { ContextOrigin, ContextSource, ContextText } from './front-context.js';
 import { inputById, inputByMessage, withdrawnSql } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
@@ -53,11 +54,11 @@ export const HISTORY_TEXT = Object.freeze({
 const UNREAD = `${HISTORY_TEXT.head}\n${HISTORY_TEXT.unread}`;
 
 export interface HistoryPorts {
-  db: Pick<Database, 'query'>;
+  db: Pick<Database, 'query' | 'transaction'>;
   gate: Pick<PolicyGate, 'current'>;
   reader: Pick<DiscordProtocol, 'pickMessages'>;
   // 준비된 원문 보관소. 원문이 남아 있는지만 본다(잊은 말은 원문이 없다). 준비되지 않았거나 그 채널에서 잊는 중이면 null이고, 그때는 앞말을 붙이지 않는다.
-  raw: (channelId: string) => { held(ref: string, expiresAt: number): Promise<boolean> } | null;
+  raw: (channelId: string) => { held(ref: string, expiresAt: number, signal?: AbortSignal): Promise<boolean> } | null;
   limits: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
   // 올리브의 답 글도 붙이는가.
   replies: boolean;
@@ -66,6 +67,8 @@ export interface HistoryPorts {
 }
 type Request = Pick<EventInput, 'id' | 'actor' | 'scope' | 'botUser'>;
 interface Said { jobId: string; messageId: string; createdAt: number }
+// usableUntil: 앞말로 붙여도 되는 끝(나이의 한도와 원문의 만료 가운데 이른 때).
+interface Recent extends Said { usableUntil: number }
 // bare: 보낸 봇이 보일 글의 digest(migrations/040)를 적었다. 그런 쪽은 꼬리의 ref 줄이 없어도 우리가 보낸 모양이다.
 interface ReplyPage { messageId: string | null; state: string; marker: string; bare: boolean }
 interface Reply { outcome: string | null; pages: ReplyPage[] }
@@ -154,7 +157,7 @@ export class FrontHistory {
     if (!wanted.size) return { kind: 'empty' };
     signal.throwIfAborted();
     // 고른 글도 쪽에 들게 그 바로 다음 ID보다 앞을 읽는다. ID는 시각 차례라 그 글이 실제로 없어도 된다.
-    const page = await this.#page(request.scope.channel, String(BigInt(picked.messageId) + 1n), wanted);
+    const page = await this.#page(request.scope.channel, String(BigInt(picked.messageId) + 1n), wanted, signal);
     // 읽는 사이에 잊었거나 취소했을 수 있어, 읽어 온 글은 지금의 기록으로 다시 가른다.
     const now = await this.#places(request, picked);
     let cut = now.cut;
@@ -218,7 +221,11 @@ export class FrontHistory {
   }
 
   async #collect(request: Request, signal: AbortSignal): Promise<ContextText | undefined> {
-    const { said, dropped } = await this.#said(request, signal);
+    // 버린 질의가 풀의 연결을 계속 쥐면 새 말의 저장이 연결을 기다린다. 그래서 표 조회는 앞말을 포기할 즈음 서버가 끊게 한다.
+    const deadline = { expiresAt: performance.now() + CONTEXT_WAIT_MS, now: () => performance.now() };
+    const { said, dropped } = await this.#said(request, signal, deadline);
+    // 이 뒤의 기다림마다 다시 본다. 이미 버려진 읽기가 Discord를 부르거나 "붙였다"고 기록하지 않게 한다.
+    signal.throwIfAborted();
     if (!said.length) {
       if (!dropped) return undefined;
       const text = this.#render([], true);
@@ -226,14 +233,14 @@ export class FrontHistory {
       return { text };
     }
     // 답의 메시지 ID는 답을 붙일 때만 묻는다. 묻지 않으면 읽을 글의 목록에 없어 답 글이 이 모듈에 오지 않는다.
-    const replies = this.ports.replies ? await this.#replies(said) : undefined;
+    const replies = this.ports.replies ? await this.#replies(said, deadline) : undefined;
     const wanted = new Set(said.map(row => row.messageId));
     for (const page of [...replies?.values() ?? []].flat().flatMap(reply => reply.pages)) if (page.messageId) wanted.add(page.messageId);
     signal.throwIfAborted();
-    const page = await this.#page(request.scope.channel, request.id, wanted);
-    // 이미 버려진 읽기가 "붙였다"고 기록하지 않게 한다.
+    const page = await this.#page(request.scope.channel, request.id, wanted, signal);
+    const policy = await this.ports.gate.current();
     signal.throwIfAborted();
-    const scan = discordScan(await this.ports.gate.current());
+    const scan = discordScan(policy);
     let pairs: Pair[] = [];
     let cutOld = dropped;
     let secrets = 0;
@@ -265,8 +272,10 @@ export class FrontHistory {
     const text = this.#render(pairs, cutOld);
     this.ports.log('front_history', { result: 'attached', pairs: attached.length, replies: attached.filter(pair => pair.origin!.withReply).length,
       older: cutOld, secrets, chars: chars(text) });
+    const copied = new Set(attached.map(pair => pair.origin!.inputJobId));
     return { text, from: attached.map(pair => pair.origin!),
-      ...(attached.length ? { receivedAt: Math.min(...attached.map(pair => pair.createdAt)) } : {}) };
+      ...(attached.length ? { receivedAt: Math.min(...attached.map(pair => pair.createdAt)),
+        usableUntil: Math.min(...said.filter(row => copied.has(row.jobId)).map(row => row.usableUntil)) } : {}) };
   }
 
   // 관리자의 말 하나를 옮긴다. 옮길 것이 없으면 undefined다: 그 사람이 직접 쓴 글이 아니거나, 첨부만 있던 말이다.
@@ -286,16 +295,16 @@ export class FrontHistory {
 
   // 붙일 수 있는 앞말, 최근 것부터. 관리자가 쓰고 감독이 받은 말만이고(자동 진단의 입력도 actor_id는 관리자다) 취소했거나 잊은 말은 뺀다. dropped는 더 오래된 말이 있어 뺐다는 뜻이다.
   // 나이는 created_at(실제로 받은 때)으로 잰다. received_at은 붙인 앞말에 맞춰 당겨졌을 수 있다.
-  async #said(request: Request, signal: AbortSignal): Promise<{ said: Said[]; dropped: boolean }> {
+  async #said(request: Request, signal: AbortSignal, deadline: TransactionDeadline): Promise<{ said: Recent[]; dropped: boolean }> {
     if (!isId(request.id)) throw new HistoryUnread({ reason: 'message_id' });
     // 행을 읽기 전에 묻는다. 읽은 뒤에 물으면 그 사이에 끝난 잊기를 놓쳐 잊은 말이 붙는다.
     const raw = this.ports.raw(request.scope.channel);
-    const rows = (await this.ports.db.query<{ job_id: string; message_id: string; source_ref: string; created_at: string; expires_at: string }>(
+    const rows = (await this.ports.db.transaction(tx => tx.query<{ job_id: string; message_id: string; source_ref: string; created_at: string; expires_at: string }>(
       'SELECT job_id, message_id, source_ref, created_at::text AS created_at, expires_at::text AS expires_at FROM front_input_jobs i'
       + " WHERE channel_id = $1 AND actor_id = $2 AND source = 'admin' AND message_id <> $3 AND outcome = 'queued'"
       + ` AND NOT ${withdrawnSql('i.job_id')}`
-      + ' ORDER BY created_at DESC, job_id DESC LIMIT $4', [request.scope.channel, request.actor, request.id, HISTORY_LIMITS.scanRows])).rows;
-    const said: Said[] = [];
+      + ' ORDER BY created_at DESC, job_id DESC LIMIT $4', [request.scope.channel, request.actor, request.id, HISTORY_LIMITS.scanRows]), deadline)).rows;
+    const said: Recent[] = [];
     let dropped = rows.length === HISTORY_LIMITS.scanRows;
     const now = this.ports.now();
     for (const row of rows) {
@@ -309,20 +318,20 @@ export class FrontHistory {
       if (!raw) throw new HistoryUnread({ reason: 'store_not_ready' });
       signal.throwIfAborted();
       // 잊은 말은 보관소에 원문이 없다. Discord에 글이 남아 있어도 붙이지 않는다.
-      if (!await raw.held(row.source_ref, expiresAt)) continue;
-      said.push({ jobId: row.job_id, messageId: row.message_id, createdAt });
+      if (!await raw.held(row.source_ref, expiresAt, signal)) continue;
+      said.push({ jobId: row.job_id, messageId: row.message_id, createdAt, usableUntil: Math.min(createdAt + HISTORY_LIMITS.maxAgeMs, expiresAt) });
     }
     return { said, dropped };
   }
 
   // 말마다 감독이 낸 답 글과 그 Discord 쪽. 시작 글도 고른다: 관리자가 본 말이고, 빼면 맡긴 일이 돌고 있는 부탁이 답을 확인하지 못한 것으로 적힌다.
-  async #replies(said: readonly Said[]): Promise<Map<string, Reply[]>> {
-    const rows = (await this.ports.db.query<{ job_id: string; input_job_id: string; outcome: string | null; state: string | null; external_id: string | null;
+  async #replies(said: readonly Said[], deadline: TransactionDeadline): Promise<Map<string, Reply[]>> {
+    const rows = (await this.ports.db.transaction(tx => tx.query<{ job_id: string; input_job_id: string; outcome: string | null; state: string | null; external_id: string | null;
       delivery_key: string | null; bare: boolean }>(
       'SELECT o.job_id, o.input_job_id, o.outcome, p.state, p.external_id, p.delivery_key, p.shown_digest IS NOT NULL AS bare'
       + ' FROM front_output_jobs o LEFT JOIN front_reply_pages p ON p.job_id = o.job_id'
       + " WHERE o.action = 'reply_candidate' AND o.input_job_id = ANY($1::text[])"
-      + ' ORDER BY o.received_at, o.job_id, p.page_index', [said.map(row => row.jobId)])).rows;
+      + ' ORDER BY o.received_at, o.job_id, p.page_index', [said.map(row => row.jobId)]), deadline)).rows;
     const jobs = new Map<string, Reply>();
     const byInput = new Map<string, Reply[]>();
     for (const row of rows) {
@@ -370,8 +379,10 @@ export class FrontHistory {
     return { text: head + shown(whole) + (sent.length < reply.pages.length ? HISTORY_TEXT.partial : ''), attached: true, secret: false };
   }
 
-  async #page(channel: string, before: string, wanted: ReadonlySet<string>): Promise<PickedPage> {
-    if (await this.ports.limits.discordPauseUntil() > this.ports.now()) throw new HistoryUnread({ reason: 'rate_limited' });
+  async #page(channel: string, before: string, wanted: ReadonlySet<string>, signal: AbortSignal): Promise<PickedPage> {
+    const pausedUntil = await this.ports.limits.discordPauseUntil();
+    signal.throwIfAborted();
+    if (pausedUntil > this.ports.now()) throw new HistoryUnread({ reason: 'rate_limited' });
     let page: PickedPage;
     try { page = await this.ports.reader.pickMessages(channel, before, wanted); }
     catch (error) {

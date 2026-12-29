@@ -98,7 +98,7 @@ async function open(options: { on?: boolean; history?: boolean } = {}) {
   desk.start();
   for (let i = 0; i < 200 && !desk.ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(desk.ready(), true);
-  const history = new FrontHistory({ db: { query: async (sql, params) => { await hooks.read(); return db.query(sql, params); } }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
+  const history = new FrontHistory({ db: { query: async (sql, params) => { await hooks.read(); return db.query(sql, params); }, transaction: async (fn, deadline) => { await hooks.read(); return db.transaction(fn, deadline); } }, gate: f.gate, reader: new DiscordProtocol(api, BOT, f.now),
     raw: () => desk.source(), limits: f.store, replies: false, now: f.now, log });
   // 말 입구가 직접 하는 조회.
   const asked: string[] = [];
