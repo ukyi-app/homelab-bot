@@ -37,12 +37,6 @@ const RESTARTED = /재시작|다시\s*시작(?:됐|되|된|돼)/g;
 const PLEDGE = /^\s*(?:(?:네|예|알겠습니다)[,\s]\s*)?(?:(?:(?!\S*대로\s)[^\s.!?~…]*[은는을를이가로의도]\s+)*기억|(?:(?:앞으로는?|다음에도)\s+)?그렇게 )(?:하겠습니다|할게요)[.!~…]*\s*$/;
 // 숫자는 조사로 끝나지 않아 위의 꼴에 들지 않는다. "숫자 3개를 읽고"처럼 숫자 뒤에 할 일이 오면 결과가 더 올 수 있어, 글 전체가 이 한 문장일 때만 받는다.
 const NUMBER_PLEDGE = /^\s*(?:(?:네|예|알겠습니다)[,.!\s]\s*){0,2}(?:숫자|번호)\s+\d+(?:을|를|은|는|이|가|로|으로|도)?,?\s+기억(?:하겠습니다|할게요)[.!~…]*\s*$/;
-// 진단한 횟수를 물은 말의 답. 꼴은 olive 저장소 src/body/config.ts 의 "몇 번인지 물으면"이 정한다: 그 지시가 바뀌면 여기서는 오류 없이 모름(progress_word)이 는다.
-// "취소한 부탁은 빼고"나 뒤의 "(결과를 낸 것 …)"이 있어야 하고, 글 전체가 이 꼴이어야 한다: "결과를 가져오겠습니다"처럼 PROGRESS에 없는 할 일이 뒤에 붙을 수 있다.
-// 때를 말하는 낱말은 첫 숫자에서만 갈라지게 적는다. 여러 길로 맞으면 숫자가 많은 글에서 발송기가 멈춘다.
-const WHEN = String.raw`(?:(?:[^\s\d.!?~…]*\d[^\s.!?~…]*|오늘은?|어제는?|지난|이번|동안|지금까지)\s+)*`;
-const COUNTS = String.raw`\(결과를 낸 것 \d+번(?:, [^(),.!?~…]*것 \d+번)*\)`;
-const COUNTED = new RegExp(String.raw`^\s*${WHEN}(?:취소한 부탁은 빼고\s+\d+번 진단했어요(?:${COUNTS})?|\d+번 진단했어요${COUNTS})\.?(?:\s+기록은\s+${WHEN}그 앞은 알 수 없어요\.?)?\s*$`);
 // 올리브의 지시가 진단의 답에 늘 넣게 하는 "본 곳: 대상, 시간 범위" 줄. 대상과 시간 범위가 모두 있어야 한다: "본 곳: 아직 없음"은 결과가 아니다.
 const LOOKED = /^\s*본 곳:\s*[^\s,][^,]*,\s*\S/;
 // 시작 알림까지 목적 answer로 보내는 감독의 글은 낱말로만 가를 수 있고, replyKind가 놓친 시작 글은 answer로 온다.
@@ -50,7 +44,7 @@ export function wordKind(text: string): WordKind {
   if (BLANK.test(text)) return 'blank';
   const kind = replyKind(text);
   if (kind !== 'answer' || Array.from(text.trim()).length > START_MAX_CHARS) return kind;
-  if (NUMBER_PLEDGE.test(text) || COUNTED.test(text)) return 'answer';
+  if (NUMBER_PLEDGE.test(text)) return 'answer';
   const rest = text.split(/(?<=[.!~…])\s+|\n/).filter(sentence => !PLEDGE.test(sentence)).join('\n');
   return PROGRESS.test(rest.replace(RESTARTED, '')) ? 'unsure' : 'answer';
 }

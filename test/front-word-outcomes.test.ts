@@ -152,7 +152,8 @@ test('답도 안내도 없는 말과 모르는 말은 프로세스마다 한 번
   // 앞말을 붙인 말은 received_at이 며칠 앞이라, 그때의 대화를 보면 이 말이 없다.
   const lost = await h.word(MIDNIGHT - HOUR, { receivedAt: MIDNIGHT - 4 * DAY });
   const unclear = await h.word(MIDNIGHT - HOUR + 1);
-  await h.posted(unclear, MIDNIGHT - HOUR + 1, 'unsure');
+  // 글이 온 때가 말을 받은 때와 달라야, 글의 때를 적은 기록이 드러난다.
+  await h.posted(unclear, MIDNIGHT - HOUR + 60_000, 'unsure');
   await h.posted(await h.word(MIDNIGHT - HOUR), MIDNIGHT - HOUR, 'answer');
   const bot = h.bot();
   for (let i = 0; i < 3; i++) { await bot.count(); h.clock.at += 300_000; }
@@ -233,22 +234,6 @@ test('지표의 갈래: 기억하겠다거나 그렇게 하겠다는 한 문장�
   const starts = ['진단을 맡길게요.', '그렇게 하겠습니다. 조사를 시작할게요.'];
   assert.deepEqual([...answers, ...unsure, ...starts].map(text => [text, wordKind(text)]),
     [...answers.map(text => [text, 'answer']), ...unsure.map(text => [text, 'unsure']), ...starts.map(text => [text, 'start'])]);
-});
-
-test('지표의 갈래: 진단한 횟수의 답은 글 전체가 올리브의 지시가 정한 꼴일 때만 답이다', () => {
-  const answers = [
-    '3월 5일에 6번 진단했어요(결과를 낸 것 5번, 결과 없이 끝난 것 1번).',
-    '3월 5일에 취소한 부탁은 빼고 6번 진단했어요(결과를 낸 것 5번, 결과 없이 끝난 것 1번).',
-    '3월 4일에 취소한 부탁은 빼고 0번 진단했어요. 기록은 3월 4일 17:00부터라 그 앞은 알 수 없어요.',
-    '오늘은 지금까지 취소한 부탁은 빼고 3번 진단했어요(결과를 낸 것 1번, 결과 없이 끝난 것 1번, 아직 끝나지 않은 것 1번).\n기록은 17:00부터라 그 앞은 알 수 없어요.',
-  ];
-  const unsure = [
-    '6번 진단했어요.', '3월 5일에 6번 진단했어요. 기록은 17:00부터라 그 앞은 알 수 없어요.',
-    // 뒤나 앞, 괄호 안에 할 일이 있다. PROGRESS에 없는 낱말로도 온다.
-    ...answers.flatMap(text => [`${text} 이제 조사하겠습니다.`, `${text} 나머지 결과를 가져오겠습니다.`, `${text}\n지금 상태는 작업자에게 부탁했어요.`, `작업자에게 부탁했고 ${text}`]),
-    '3월 5일에 6번 진단했어요(결과를 낸 것 5번, 나머지는 가져오겠습니다).',
-  ];
-  assert.deepEqual([...answers, ...unsure].map(text => [text, wordKind(text)]), [...answers.map(text => [text, 'answer']), ...unsure.map(text => [text, 'unsure'])]);
 });
 
 const NOTICE = '조사를 시작했어요. 길면 5분쯤 걸려요.';
