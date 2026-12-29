@@ -19,7 +19,7 @@ import type { Policy } from './policy.js';
 export const DISCORD_REST_TIMEOUT_MS = 5000;
 // Gateway dispatch 안에서 부르는 REST(이벤트의 채널 조회, 일반 메시지 👀 리액션과 그 대체 게시)의 제한.
 // dispatch는 이벤트를 하나씩 처리하므로 여기서 오래 기다리면 뒤에 밀린 상호작용이 3초 첫 응답 기한을 놓친다.
-// 실패해도 메시지는 history gap 장벽으로 메우고, 상호작용은 저장 전이라 사용자가 실패를 본다.
+// 실패한 메시지는 되찾지 못한다: 관리자의 말이면 세어 드러내기만 한다(front-dropped-words.ts).
 export const DISCORD_DISPATCH_REST_TIMEOUT_MS = 1000;
 // expiresAt: 상호작용 callback의 절대 기한. 남은 시간 전체가 제한이다(상한 없음, 기한 자체가 상한).
 // timeoutMs: 기한 없는 요청의 짧은 제한. 둘 다 없으면 DISCORD_REST_TIMEOUT_MS.
