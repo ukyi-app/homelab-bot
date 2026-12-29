@@ -157,7 +157,7 @@ test('두 채널의 점검: 일반 채널이면 1, 종류나 서버가 다르거
   assert.deepEqual([asked, same.metrics()], [[`/channels/${CHAT}`],
     'homelab_bot_front_channel_usable{channel="conversation"} 1\nhomelab_bot_front_channel_usable{channel="notification"} 1\n']);
   // 429를 받았으면 새 READY가 와도 그 시간 동안은 묻지 않는다.
-  await ask(new RateLimited(60_000));
+  await ask(new RateLimited(60_000), new RateLimited(0));
   asked.length = 0;
   check.ready();
   await check.step();

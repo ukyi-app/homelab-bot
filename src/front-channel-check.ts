@@ -40,7 +40,7 @@ export class FrontChannelCheck {
       if (answer.type !== 0) return 'type';
       return !answer.guild_id ? undefined : answer.guild_id === this.policy.guild ? 'usable' : 'guild';
     } catch (error) {
-      if (error instanceof RateLimited) this.held = performance.now() + error.retryAfterMs;
+      if (error instanceof RateLimited) this.held = Math.max(this.held, performance.now() + error.retryAfterMs);
       if (!(error instanceof DiscordRejected) || error.status === 400) return undefined;
       return error.status === 403 ? 'forbidden' : 'not_found';
     }
