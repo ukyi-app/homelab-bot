@@ -1,5 +1,5 @@
 // 접수한 관리자의 말이 어떻게 끝났는지의 지표. 접수 표시는 달렸는데 답도 안내도 오지 않은 말을 찾는다. olive 링크를 켰을 때만 만든다(main.ts).
-// 글, 사람, 글 ID는 지표와 기록에 내지 않는다. 답이 없거나 답인지 모르는 말의 작업 ID만 기록에 남긴다.
+// 글, 사람, 글 ID, 채널은 지표와 기록에 내지 않는다. 답이 없거나 답인지 모르는 말은 작업 ID와 받은 때만, 모르는 말은 그 까닭 이름까지 기록에 남긴다.
 import type { Database } from './database.js';
 import { forgottenSql } from './front-input-jobs.js';
 import { replyKind, shownNoticeSql, shownReplySql, START_MAX_CHARS } from './front-reactions.js';
@@ -11,6 +11,11 @@ import { STOP_GATED_KEY } from './store.js';
 // unknown은 글이 나갔지만 답인지 확실하지 않은 말이다. 잃은 말을 답한 말로 세면 아무도 다시 보지 않으므로, 헷갈리면 이쪽으로 센다.
 export const WORD_RESULTS = ['answered', 'notice', 'cancelled', 'forgotten', 'unanswered', 'unknown'] as const;
 export type WordResult = typeof WORD_RESULTS[number];
+// unknown으로 센 까닭. 글마다 다르면 앞의 것 하나만 남긴다: 봇이 갈래를 적지 못한 것은 글의 낱말과 상관없어 먼저 드러나야 한다.
+// cancel_order: 답과 취소 가운데 무엇이 먼저인지 모른다. no_kind: 글의 갈래가 적히지 않았다. looked_no_start: "본 곳:" 줄은 있지만 앞에 시작 글이 없다.
+// after_start: 시작 글이 나갔고, 마지막 시작 글보다 뒤에 온 글에 "본 곳:" 줄이 없다. progress_word: 진행 낱말이 있다.
+export const UNKNOWN_WHYS = ['cancel_order', 'no_kind', 'looked_no_start', 'after_start', 'progress_word'] as const;
+export type UnknownWhy = typeof UNKNOWN_WHYS[number];
 // 받은 지 이만큼 된 말부터, 이만큼 된 말 앞까지 센다. 길이가 하루라 한국 시각 02:00의 창이 앞날 0시부터 24시까지다.
 export const WORDS_FROM_MS = 26 * 3_600_000;
 export const WORDS_UNTIL_MS = 2 * 3_600_000;
@@ -45,6 +50,7 @@ export function wordKind(text: string): WordKind {
 }
 // start나 unsure인 글이, 목적 start의 글이 앞에 따로 있으면 답인가. 목적 칸만으로는 모른다: 올리브의 지시는 분명하지 않으면 start를 넣지 않게 하므로
 // 둘째 알림도 answer로 올 수 있다. 낱말로도 가르지 않는다: "결과를 정리 중이에요" 같은 알림은 결과와 같은 낱말을 쓴다.
+// 시작 글이 없으면 이 줄이 있어도 답으로 보지 않는다: 이 줄은 무엇을 봤는지만 말하고 조사가 끝났는지는 말하지 않는다("조사하고 있어요." 다음 줄에도 올 수 있다).
 // 줄을 먼저 나눈다: 글 전체에 여러 줄 식을 걸면 \s*가 줄을 넘어, 빈 줄이 많은 글에서 발송기가 멈춘다.
 const answersAfterStart = (text: string): boolean => text.split('\n').some(line => LOOKED.test(line));
 
@@ -72,38 +78,42 @@ export class WordKindNotes {
   }
 }
 
-interface Word { forgotten: boolean; cancelledAt: number; noticed: boolean; replies: Reply[]; kinds: Record<string, WordKind>; afterStart: Set<string> }
+interface Word { receivedAt: number; forgotten: boolean; cancelledAt: number; noticed: boolean; replies: Reply[]; kinds: Record<string, WordKind | null>; afterStart: Set<string> }
 
 // 글마다의 갈래. 앞뒤는 봇이 받은 때로 가른다: 올리브가 보낸 차례이고, 게시된 때는 재시도로 뒤바뀔 수 있다. 같은 때면 뒤에 온 것으로 보지 않는다.
 // 시작 글이 여럿이면 마지막 것을 본다: 그 앞의 결과는 앞일의 것이고 뒷일의 답이 더 올 수 있다.
 // 함정: 반응의 kindsOf는 시작 글 뒤의 시작 꼴을 모두 답으로 본다. 여기서 따르면 시작 알림만 두 번 온 말이 answered가 된다.
-function kindIn(word: Word): (reply: Reply) => WordKind {
+function kindIn(word: Word): (reply: Reply) => { kind: Exclude<WordKind, 'unsure'> } | { kind: 'unsure'; why: UnknownWhy } {
   const starts = word.replies.filter(reply => reply.purpose === 'start').map(reply => reply.receivedAt);
   return reply => {
-    if (reply.purpose === 'start') return 'start';
-    const kind = word.kinds[reply.jobId] ?? 'unsure';
-    if (!starts.length || (kind !== 'start' && kind !== 'unsure')) return kind;
-    if (reply.receivedAt > Math.max(...starts) && word.afterStart.has(reply.jobId)) return 'answer';
-    return reply.receivedAt < Math.min(...starts) ? kind : 'unsure';
+    if (reply.purpose === 'start') return { kind: 'start' };
+    const kind = word.kinds[reply.jobId] ?? null;
+    if (kind === null) return { kind: 'unsure', why: 'no_kind' };
+    if (kind !== 'start' && kind !== 'unsure') return { kind };
+    const looked = word.afterStart.has(reply.jobId);
+    if (!starts.length || reply.receivedAt < Math.min(...starts)) return kind === 'start' ? { kind } : { kind, why: looked ? 'looked_no_start' : 'progress_word' };
+    return looked && reply.receivedAt > Math.max(...starts) ? { kind: 'answer' } : { kind: 'unsure', why: 'after_start' };
   };
 }
 
 // 앞의 것이 이긴다. 관리자가 보는 표시와 같게 가른다(front-reactions.ts): 답이 나간 뒤의 취소는 ✅를 그대로 두고, 취소한 뒤에 나간 답에는 ✅를 달지 않는다.
-function resultOf(word: Word): WordResult {
-  if (word.forgotten) return 'forgotten';
+function resultOf(word: Word): { result: Exclude<WordResult, 'unknown'> } | { result: 'unknown'; why: UnknownWhy } {
+  if (word.forgotten) return { result: 'forgotten' };
   const kindOf = kindIn(word);
-  const answers = word.replies.filter(reply => kindOf(reply) === 'answer');
+  const answers = word.replies.filter(reply => kindOf(reply).kind === 'answer');
   const cancelled = word.cancelledAt < Infinity;
-  if (answers.some(reply => !cancelled || (reply.settledAt !== null && reply.settledAt < word.cancelledAt))) return 'answered';
-  if (cancelled) return answers.some(reply => reply.settledAt === null) ? 'unknown' : 'cancelled';
-  if (word.replies.some(reply => kindOf(reply) === 'unsure')) return 'unknown';
-  return word.noticed || word.replies.some(reply => kindOf(reply) === 'failed') ? 'notice' : 'unanswered';
+  if (answers.some(reply => !cancelled || (reply.settledAt !== null && reply.settledAt < word.cancelledAt))) return { result: 'answered' };
+  if (cancelled) return answers.some(reply => reply.settledAt === null) ? { result: 'unknown', why: 'cancel_order' } : { result: 'cancelled' };
+  const whys = new Set(word.replies.map(kindOf).flatMap(seen => seen.kind === 'unsure' ? [seen.why] : []));
+  const why = UNKNOWN_WHYS.find(name => whys.has(name));
+  if (why) return { result: 'unknown', why };
+  return { result: word.noticed || word.replies.some(reply => kindOf(reply).kind === 'failed') ? 'notice' : 'unanswered' };
 }
 
 // 받은 때는 created_at이다. received_at은 붙인 앞말에 맞춰 과거로 당겨질 수 있다.
 // 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이지만, settled_at이 거절한 때라 언제 나갔는지는 모른다.
 export const WORDS_QUERY = `
-  SELECT i.job_id, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, n.id IS NOT NULL AS noticed,
+  SELECT i.job_id, i.created_at::text AS created_at, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, n.id IS NOT NULL AS noticed,
     o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN o.outcome = 'posted' THEN o.settled_at::text END AS settled_at, k.value->>'kind' AS kind, k.value->>'afterStart' AS after_start
   FROM front_input_jobs i
   LEFT JOIN front_input_cancels c ON c.input_job_id = i.job_id
@@ -114,15 +124,15 @@ export const WORDS_QUERY = `
   WHERE i.source = 'admin' AND i.created_at >= $1 AND i.created_at < $2`;
 
 async function readWords(db: Pick<Database, 'query'>, asOf: number): Promise<Map<string, Word>> {
-  const rows = (await db.query<{ job_id: string; forgotten: boolean; cancelled_at: string | null; noticed: boolean; reply: string | null; purpose: string;
+  const rows = (await db.query<{ job_id: string; created_at: string; forgotten: boolean; cancelled_at: string | null; noticed: boolean; reply: string | null; purpose: string;
     outcome: string; received_at: string; settled_at: string | null; kind: WordKind | null; after_start: string | null }>(WORDS_QUERY, [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY])).rows;
   const words = new Map<string, Word>();
   for (const row of rows) {
     let word = words.get(row.job_id);
-    if (!word) words.set(row.job_id, word = { forgotten: row.forgotten, cancelledAt: row.cancelled_at === null ? Infinity : Number(row.cancelled_at), noticed: row.noticed, replies: [], kinds: {}, afterStart: new Set() });
+    if (!word) words.set(row.job_id, word = { receivedAt: Number(row.created_at), forgotten: row.forgotten, cancelledAt: row.cancelled_at === null ? Infinity : Number(row.cancelled_at), noticed: row.noticed, replies: [], kinds: {}, afterStart: new Set() });
     if (row.reply === null) continue;
     word.replies.push({ jobId: row.reply, purpose: row.purpose, state: 'confirmed', outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
-    word.kinds[row.reply] = row.kind ?? 'unsure';
+    word.kinds[row.reply] = row.kind;
     if (row.after_start === 'answer') word.afterStart.add(row.reply);
   }
   return words;
@@ -140,8 +150,11 @@ export class FrontWordOutcomes {
     if (asOf === this.#asOf) return;
     try {
       const words = await readWords(this.ports.db, asOf);
-      const results = [...words].map(([job, word]) => ({ job, result: resultOf(word) }));
-      for (const { job, result } of results) if ((result === 'unanswered' || result === 'unknown') && this.#told.get(job) !== result) this.ports.log(`front_word_${result}`, { job });
+      const results = [...words].map(([job, word]) => ({ job, receivedAt: word.receivedAt, ...resultOf(word) }));
+      for (const word of results) {
+        if ((word.result !== 'unanswered' && word.result !== 'unknown') || this.#told.get(word.job) === word.result) continue;
+        this.ports.log(`front_word_${word.result}`, { job: word.job, ...(word.result === 'unknown' ? { why: word.why } : {}), received_at: new Date(word.receivedAt).toISOString() });
+      }
       // 창을 벗어난 말은 다시 들어오지 않으므로 잊는다.
       this.#told = new Map(results.map(({ job, result }) => [job, result]));
       this.#counts = new Map(WORD_RESULTS.map(name => [name, results.filter(({ result }) => result === name).length]));

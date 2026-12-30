@@ -1281,6 +1281,39 @@ test('연산 줄: 먼저 시작한 낮은 시각의 정리가 멈춰 있어도 �
   });
 });
 
+test('멎은 잊기: 지우기가 디스크에서 오류 없이 멎으면 뒤에 온 정리도 끝나지 않아, 정리를 마친 때의 지표가 멈춘 채 남는다', { timeout: 30_000 }, async () => {
+  await withDirs(async dirs => {
+    const clock = { now: T0 };
+    const entered = gate();
+    const hold = gate();
+    let stuck = false;
+    const raw = store(dirs, { clock, io: { ...SYSTEM,
+      unlink: async path => { if (stuck && !path.endsWith('.tmp')) { entered.open(); await hold.promise; } return unlink(path); } } });
+    const stored = await raw.put(BYTES, T0);
+    assert.equal((await raw.purgeExpired()).complete, true);
+    // 관측 스택의 경보 HomelabBotFrontRawPurgeLagging이 이 값의 나이를 본다. 남은 부탁의 수는 이때 내지 않으므로 그 경보만 운다.
+    const finished = () => Number(/^homelab_bot_front_raw_purge_last_success_seconds (\d+)$/m.exec(raw.metrics())?.[1]);
+    const before = finished();
+    assert.equal(before, Math.floor(T0 / 1000));
+
+    clock.now += 60 * 60_000;
+    stuck = true;
+    const forgetting = raw.forget(stored.ref);
+    let done = false;
+    let purging: Promise<unknown> | undefined;
+    try {
+      await within(entered.promise);
+      purging = raw.purgeExpired().finally(() => { done = true; });
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(done, false);
+      assert.equal(finished(), before);
+    } finally { hold.open(); }
+    assert.equal(await within(forgetting), true);
+    await within(purging);
+    assert.equal(finished(), before + 60 * 60);
+  });
+});
+
 test('같은 장치의 만료 입력: 정상 입력처럼 거절 경로에서도 하한 파일을 만들지 않는다', async () => {
   await withDirs(async dirs => {
     const raw = store(dirs, { clock: { now: END }, device: 'default' });
