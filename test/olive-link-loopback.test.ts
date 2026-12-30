@@ -977,7 +977,7 @@ function knowledgeGitHub(mark: string, fail: () => boolean) {
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.
-async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; gateway?: boolean; github?: (pathname: string) => Response } = {}) {
+async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string) => Response } = {}) {
   const local = await localDatabase();
   const pki = makePki();
   const fake = new FakeSupervisor(pki, pki.supervisor(), Date.now);
@@ -1007,7 +1007,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
   const gw = options.gateway ? new FakeGateway() : undefined;
   await gw?.start();
   const discord = gw && { discord: { request: async () => [] }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
-  const publisher = await startPublisher(config, { db: local.db, send, ...discord, gatewayUrl: gw ? async () => ({ url: gw.url }) : () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
+  const publisher = await startPublisher(options.confirmedAt === undefined ? config : { ...config, policy: { ...config.policy, confirmedAt: options.confirmedAt } }, { db: local.db, send, ...discord, gatewayUrl: gw ? async () => ({ url: gw.url }) : () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
     log: (event, fields = {}) => { logs.push({ event, fields }); },
     oliveLink: { readFile: path => files[path]!, connect: options => tls.connect({ ...options, host: '127.0.0.1', port: fake.port }) } });
   running.push(async () => { await publisher.stop(); await gw?.close(); await fake.close(); await local.pg.close(); });
@@ -1090,6 +1090,23 @@ test('FRONT_BASE_LOOKUP만 켠 봇(진입점)은 쓰는 길을 열지 않는다:
   assert.deepEqual(gateOf(h.logs, 'front_review_gate'), []);
 });
 
+test('게시의 기동 기록(진입점): 올릴 수 있는 저장소가 없거나 정책을 읽지 못하면 그렇다고 한 줄을 내고, 봇은 그대로 뜬다', async () => {
+  const [repoId, fullName] = [...PUBLICATION_REPOSITORIES][0]!;
+  const cases: [name: string, options: Parameters<typeof bootLinked>[1], line: Record<string, unknown>][] = [
+    ['쓰기를 확인하지 않음', { repository: { repoId, fullName, writerAccepted: false } }, { state: 'closed', known: PUBLICATION_REPOSITORIES.size, accepted: 0 }],
+    // 읽은 시각이 지금보다 뒤인 정책은 PolicyGate가 읽지 못한 것으로 본다.
+    ['정책 읽기 실패', { repository: { repoId, fullName }, confirmedAt: Date.now() + 3_600_000 }, { state: 'unknown', reason: 'policy_unavailable' }],
+  ];
+  for (const [name, options, line] of cases) {
+    // bootLinked는 봇이 떠서 감독과 인사를 나눈 뒤에 돌아온다.
+    const h = await bootLinked({ FRONT_PUBLICATION: 'on' }, options);
+    assert.deepEqual(gateOf(h.logs, 'front_publication_gate'), [line], name);
+    assert.equal(JSON.stringify(h.logs).includes(fullName), false, name);
+    // 한 파일이 열어 둘 수 있는 시험 DB의 수에 한도가 있어 바로 닫는다.
+    await running.pop()!();
+  }
+});
+
 test('게시와 옛 변경의 스위치(진입점): 게시만 켠 봇은 쓰기 App으로 후보를 올리러 가고 옛 변경 처리기가 없다. 옛 변경만 켠 봇과 둘 다 끈 봇에는 게시기가 없다', async () => {
   const [repoId, fullName] = [...PUBLICATION_REPOSITORIES][0]!;
   const bytes = bundleOf(new FakeGitHub().commitFiles(BASE_FILES), CHANGES, { repository: repoId });
@@ -1099,6 +1116,8 @@ test('게시와 옛 변경의 스위치(진입점): 게시만 켠 봇은 쓰기 
     const h = await bootLinked({ ...(publication ? { FRONT_PUBLICATION: 'on' } : {}), ...(change ? { CHANGE_PR_ENABLED: 'true' } : {}) }, { repository: { repoId, fullName }, gateway: true });
     assert.equal(h.handlers()!.changes !== undefined, change, name);
     assert.deepEqual(gateOf(h.logs, 'change_gate'), [{ state: 'closed', reason: change ? 'task_lane_closed' : 'switch_off' }], name);
+    assert.deepEqual(gateOf(h.logs, 'front_publication_gate'), publication ? [{ state: 'open', known: PUBLICATION_REPOSITORIES.size, accepted: 1 }] : [], name);
+    assert.equal(JSON.stringify(h.logs).includes(fullName), false, name);
     // 게시를 켜도 기준 조회는 자기 스위치대로다.
     assert.deepEqual((await h.ask('base_lookup', { repository: fullName })).base, { state: 'unavailable', reason: 'not_configured' }, name);
     const offer = await offering(h);

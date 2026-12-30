@@ -130,6 +130,24 @@ export interface PublisherPorts {
   send?: typeof fetch;
 }
 
+// 지금 정책으로 PR을 올릴 수 있는 저장소면 그 정책을, 아니면 null을 준다. 운영에서 실제 쓰기를 확인한 저장소(writerAccepted)만 연다.
+function publishablePolicies(gate: PolicyGate, repositories: ReadonlyMap<number, string>): (repoId: number) => Promise<ChangeRepositoryPolicy | null> {
+  const policies = changeRepositoryPolicies(gate);
+  return async repoId => {
+    const policy = repositories.has(repoId) ? await policies(repoId) : null;
+    return policy && policy.writerAccepted && policy.fullName === repositories.get(repoId) && !isWriteBlocked(policy.fullName, policy.repoId) ? policy : null;
+  };
+}
+// 기동 기록 front_publication_gate의 칸. 정책은 비밀이라 저장소 이름과 정책의 값은 싣지 않고 수만 낸다.
+export type PublicationGate = { state: 'open' | 'closed'; known: number; accepted: number } | { state: 'unknown'; reason: 'policy_unavailable' };
+export async function publicationGate(gate: PolicyGate, repositories: ReadonlyMap<number, string> = PUBLICATION_REPOSITORIES): Promise<PublicationGate> {
+  try {
+    const policyOf = publishablePolicies(gate, repositories);
+    const accepted = (await Promise.all([...repositories.keys()].map(policyOf))).filter(policy => policy !== null).length;
+    return { state: accepted ? 'open' : 'closed', known: repositories.size, accepted };
+  } catch { return { state: 'unknown', reason: 'policy_unavailable' }; }
+}
+
 interface OpenJob {
   jobId: string; inputJobId: string; digest: string; stopGeneration: number; executionGeneration: number; receivedAt: number; deadlineAt: number;
   repo: number | null; startedAt: number | null; headSha: string | null;
@@ -210,12 +228,7 @@ export class FrontPublisher {
   constructor(private readonly ports: PublisherPorts) {
     this.#candidates = new CandidateReader(ports.now);
     this.#repositories = ports.repositories ?? PUBLICATION_REPOSITORIES;
-    const policies = changeRepositoryPolicies(ports.gate);
-    // 운영에서 실제 쓰기를 확인한 저장소(writerAccepted)만 연다.
-    this.#policyOf = async repoId => {
-      const policy = this.#repositories.has(repoId) ? await policies(repoId) : null;
-      return policy && policy.writerAccepted && policy.fullName === this.#repositories.get(repoId) && !isWriteBlocked(policy.fullName, policy.repoId) ? policy : null;
-    };
+    this.#policyOf = publishablePolicies(ports.gate, this.#repositories);
     const io = createGitHubWriter({ app: ports.app, repositories: policyWriterRepositories(this.#policyOf), authorizeWrite: () => this.#authorizeWrite(),
       receipts: this.#receipts, approvedPaths: () => this.#active?.approved?.paths, now: ports.now, ...(ports.send ? { send: ports.send } : {}) });
     this.#writer = io.writer;

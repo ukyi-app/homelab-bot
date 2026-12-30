@@ -10,12 +10,13 @@ import type { Database } from '../src/database.js';
 import { recordForget } from '../src/front-forgets.js';
 import { INPUT_RETENTION_MS, insertCancel, raiseExecutionGeneration } from '../src/front-input-jobs.js';
 import { applyBundle, BundleRejected, readBundle } from '../src/front-publication-bundle.js';
-import { FrontPublisher, PUBLICATION_REFUSALS, PUBLICATION_TEXT, PULL_SETTLE_MS, publicationBranch } from '../src/front-publication.js';
+import { FrontPublisher, PUBLICATION_REFUSALS, PUBLICATION_TEXT, PULL_SETTLE_MS, publicationBranch, publicationGate } from '../src/front-publication.js';
 import type { PublicationRefusal } from '../src/front-publication.js';
 import { FrontReplies, PUBLICATION_WINDOW_MS } from '../src/front-replies.js';
 import { CANDIDATE_CHUNK_MAX_BYTES } from '../src/olive-control-limits.js';
+import { PolicyGate, loadRuntimePolicy } from '../src/policy.js';
 import { STOP_LOCK_WAIT_MS, commitStop, prepareStop } from '../src/stop-ledger.js';
-import { FakeGitHub, FAKE_APP_KEY, REPO } from './change-github-fake.js';
+import { FakeGitHub, FAKE_APP_KEY, REPO, repositoryPolicy } from './change-github-fake.js';
 import type { FaultMode } from './change-github-fake.js';
 import { localDatabase } from './helpers.js';
 import { BASE_FILES, BRANCH_MADE, BRANCH_READ, CHANGES, PULL_MADE, THREAD, WORKFLOW, WORKFLOW_PATH, branches, bundleOf, interrupt, nextMessageId, opened, pullLink, setup, sha256 } from './front-publication-harness.js';
@@ -681,6 +682,21 @@ test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, 쓰기 
   assert.match(main, /new FrontPublisher\(\{[^;]*approval: approvals \}\)/);
   // 둘 다 켜졌을 때만 남은 카드를 그대로 둔다.
   assert.match(main, /!\(config\.frontApproval && config\.frontPublication\) && !stop\.signal\.aborted/);
+});
+test('기동 기록의 수: 아는 저장소 가운데 지금 정책으로 올릴 수 있는 것만 세고, 정책을 읽지 못하면 까닭 이름만 낸다', async () => {
+  const known = new Map([[4242, 'fixture-org/first'], [4343, 'fixture-org/second']]);
+  const [first, second] = [...known].map(([repoId, fullName]) => ({ repoId, fullName })) as [{ repoId: number; fullName: string }, { repoId: number; fullName: string }];
+  const NO_DB = { query: () => assert.fail('DB를 읽지 않는다') } as unknown as Database;
+  const count = (repositories: Parameters<typeof repositoryPolicy>[0][], now = 2_000) => publicationGate(PolicyGate.fixed(loadRuntimePolicy(JSON.stringify({ revision: 'r1', owner: 'fixture-owner', guild: 'fixture-guild',
+    conversationChannel: 'fixture-chat', notificationChannel: 'fixture-notifications', dmEnabled: false, services: [], ...(repositories.length ? { change: { repositories: repositories.map(repositoryPolicy) } } : {}) }), 1_000), NO_DB, () => now), known);
+  assert.deepEqual(await count([first, second]), { state: 'open', known: 2, accepted: 2 });
+  assert.deepEqual(await count([first, { ...second, writerAccepted: false }]), { state: 'open', known: 2, accepted: 1 });
+  assert.deepEqual(await count([first, { ...second, fullName: 'fixture-org/renamed' }]), { state: 'open', known: 2, accepted: 1 });
+  // 정책에만 있는 저장소는 세지 않는다.
+  assert.deepEqual(await count([{ repoId: 4444, fullName: 'fixture-org/third' }]), { state: 'closed', known: 2, accepted: 0 });
+  assert.deepEqual(await count([]), { state: 'closed', known: 2, accepted: 0 });
+  // 읽은 시각이 지금보다 뒤인 정책은 읽지 못한 것이다.
+  assert.deepEqual(await count([first, second], 999), { state: 'unknown', reason: 'policy_unavailable' });
 });
 test('설정 표: 게시와 옛 변경은 서로의 스위치를 보지 않고, 둘 다 꺼져 있으면 쓰기 App 키를 읽지 않으며, 거절에는 이름만 남는다', () => {
   const { pem, env, linked } = configEnv();

@@ -47,7 +47,7 @@ import { FrontIntake } from './front-intake.js';
 import { FrontOliveDesk, openFrontRaw } from './front-olive-desk.js';
 import { FrontReactions } from './front-reactions.js';
 import { FrontReplies } from './front-replies.js';
-import { FrontPublisher } from './front-publication.js';
+import { FrontPublisher, publicationGate } from './front-publication.js';
 import { noticeRefusal } from './front-reply-notice.js';
 import { FrontReviewer } from './front-review.js';
 import { frontReplyMetrics } from './front-reply-metrics.js';
@@ -280,6 +280,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     alerts: config.alertDiagnose ? waitedAlerts({ db: deps.db, now, log, kick: () => oliveLink?.kickInputs() }) : undefined }) : undefined;
   const frontReview = frontReviewPrecondition(config);
   if (config.frontReview) log('front_review_gate', frontReview.open ? { state: 'open' } : { state: 'closed', reason: frontReview.reason });
+  // 뜰 때의 값이다. 정책은 기동 때 한 번 읽으므로(PolicyGate.fixed) 고친 정책은 다시 떠야 여기와 게시에 반영된다.
+  if (config.frontPublication) log('front_publication_gate', await publicationGate(gate));
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
   const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open,
     noticeLimit: (tx, job) => noticeRefusal(tx, store, job, 'open_limit') }) : undefined;
