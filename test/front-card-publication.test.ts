@@ -93,6 +93,18 @@ test('보호 경로: 카드 하나를 띄우고 승인 전에는 GitHub에 쓰�
   assert.equal(s.github.pulls.length, 1);
 });
 
+test('main만 나아가면 카드와 승인은 그대로다: 카드가 뜬 뒤와 "올려" 뒤에 main이 움직여도 다시 묻지 않고, 카드가 보여 준 내용으로 초안 PR 하나를 만든다', async () => {
+  const s = await start();
+  const x = await s.propose();
+  s.github.moveBase();
+  assert.equal(await s.say('올려'), 'approved');
+  s.github.moveBase();
+  assert.equal(await s.step(), true);
+  const [pull] = s.github.pulls;
+  assert.deepEqual([(await s.row(x.id)).outcome, s.github.pulls.length, pull?.draft, await s.states(), s.cards().length], ['posted', 1, true, ['spent'], 1]);
+  assert.deepEqual(s.github.commits.get(pull!.head.sha)!.parents, [s.base.sha]);
+});
+
 test('PR 없이 끝나는 길: 거절, 만료, 늦은 승인, 지워진 카드, 바뀐 후보, 취소, 뜨지 못한 카드, 꺼진 기능, 정지. 저마다 까닭을 한 번 말한다', async () => {
   const s = await start();
   const approve = async () => assert.equal(await s.say('올려'), 'approved');
