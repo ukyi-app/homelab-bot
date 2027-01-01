@@ -255,14 +255,16 @@ export class LearnPull {
     const { writer, target, pulls } = repository;
     // 사람이 같은 브랜치로 연 PR은 바탕이 달라도 그 브랜치를 따라 움직인다. 아직 PR을 만들지 않았으면 다음 바퀴가 다른 이름으로 짓는다.
     const branch = seen ? turn.state.branch : turn.state.next?.branch;
-    const other = (branch ? await writer.findPulls({ target, headBranch: branch }) : []).some(pull => pull.number !== seen?.number && (!seen || pull.state === 'open'));
+    const head = seen && branch ? (await writer.readBranchHead({ target, branch }))?.sha : undefined;
+    // 이 PR과 남의 PR을 목록 한 번으로 함께 보고, 그 목록을 마지막에 읽는다. 나눠 읽으면 그 사이에 닫히거나 열린 것을 모르고 쓴다.
+    const found = branch ? await writer.findPulls({ target, headBranch: branch }) : [];
     if (seen) {
-      // 이 PR을 마지막에 읽는다. 앞에 두면 위의 목록을 읽는 사이에 닫힌 것을 모르고 쓴다.
-      const pull = await this.#known(turn, repository, seen.number);
-      if (pull.kind !== 'open') return AGAIN;
-      return other || pull.head !== seen.head || pull.base !== seen.base ? EDITED : undefined;
+      const pull = found.find(item => item.number === seen.number);
+      if (pull?.state !== 'open') return AGAIN;
+      const other = found.some(item => item.number !== seen.number && item.state === 'open');
+      return other || head !== seen.head || pull.baseBranch !== seen.base ? EDITED : undefined;
     }
-    if (other) return AGAIN;
+    if (found.length) return AGAIN;
     // 관리자가 다시 연 PR은 상태에 적지 않는다. 끝날 때까지 여기서 걸린다.
     const listed = await pulls.open();
     if (listed.pulls.some(pull => mine(pulls, pull) && pull.title === LEARN_PULL_TITLE)) return EDITED;
