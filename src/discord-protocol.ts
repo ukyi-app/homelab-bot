@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import { Denied, DiscordRejected, DiscordUnauthorized, RateLimited } from './contracts.js';
 import type { Clock, EventInput } from './contracts.js';
-import { gatewayMessage, hasMarker } from './discord.js';
+import { ackFailureReason, gatewayMessage, hasMarker } from './discord.js';
 import type { AckOutcome, DiscordRest } from './discord.js';
 import type { RestWatch } from './discord-rest-watch.js';
 import { checkOutbound, finalPayload, openOutbound, OUTBOUND_RULES_REVISION, sendOutbound } from './outbound.js';
 import type { OutboundBytes } from './outbound.js';
+import { parseFrontButton, PRESS_ANSWER_MS, PressUnanswered } from './front-buttons.js';
+import type { Drawn, FrontButtons } from './front-buttons.js';
 import { PROPOSAL_BUTTONS } from './proposals.js';
 import { QUESTION_PICK_BUTTON } from './question-pick.js';
 import { PUBLISH_BUTTON } from './change-commands.js';
@@ -70,12 +72,16 @@ export interface OwnPost { id: string; content: string; repliesTo: string | null
 export interface OwnPosts { complete: boolean; posts: OwnPost[] }
 export const OWN_POST_PAGES = 10;
 const MESSAGE_ID = /^\d{1,20}$/;
+// 버튼 누름(상호작용 종류 3). 어느 버튼인지부터 읽고, 받는 버튼일 때만 토큰과 누른 사람을 읽는다.
+const PressedSchema = z.object({ type: z.literal(3), data: z.object({ custom_id: z.string() }) });
+const PressSchema = z.object({ id: z.string(), token: z.string(), channel_id: z.string(), guild_id: z.string().nullable().optional(),
+  member: z.object({ user: z.object({ id: z.string() }) }).optional(), user: z.object({ id: z.string() }).optional(), message: z.object({ id: z.string() }) });
 const SourceSchema = z.object({ id: z.string(), thread: z.object({ id: z.string() }).nullable().optional() });
 // 버튼 custom_id 허용 목록. custom_id는 `이름` 또는 `이름:대상`이고 parts는 ':'로 나눈 칸 수다(정확히 그 수만 받는다).
 // route는 수신(DiscordIngress.receive)의 처리 분기다: control은 '/' 제어와 같은 경로, proposal은 실행 확인(src/proposals.ts),
 // publish는 변경 게시 승인(src/change-commands.ts, '/change-publish'와 같은 승인 경로),
 // session-key는 세션 연결 "키 보기"(src/external-task-commands.ts), change-question은 변경 질문의 선택지·"직접 답하기"(src/change-question.ts).
-// 뒤 티켓은 줄만 더한다. 게시자도 이 표로 보낼 버튼을 대조한다. Discord custom_id 상한은 100자다.
+// 게시자도 이 표로 보낼 버튼을 대조한다. 누름으로 받는 버튼은 여기가 아니라 front-buttons.ts의 표에 있다. Discord custom_id 상한은 100자다.
 export const BUTTONS = Object.freeze([
   { name: 'list', parts: 1, route: 'control' },
   { name: 'stop', parts: 1, route: 'control' },
@@ -111,16 +117,18 @@ export class DiscordProtocol implements DiscordRest {
     // 자기 글의 이벤트가 실어 온 nonce를 받는 자리. 이벤트 차례 안에서 부르므로 기다리는 일을 하지 않는 것만 넘긴다.
     private readonly own?: { seen(message: { id: string; channel: string; nonce: unknown }): void },
     // 이 서버의 두 채널에 온 말은 Discord에 채널을 묻지 않고 일반 채널로 받는다. 없으면 말마다 묻는다.
-    private readonly policy?: Pick<Policy, 'guild' | 'conversationChannel' | 'notificationChannel'>) {}
+    private readonly policy?: Pick<Policy, 'guild' | 'conversationChannel' | 'notificationChannel'>,
+    // 버튼 누름을 처리하는 쪽과 응답만의 전송. 없으면 상호작용을 모두 닫는다.
+    private readonly buttons?: { desk: FrontButtons; api: DiscordApi }) {}
   private async channel(id: string, options?: DiscordRequestOptions) {
     const c = ChannelSchema.parse(await this.api.request('GET', `/channels/${part(id)}`, undefined, options));
     if (c.id !== id) throw new Denied();
     return { type: c.type, parent_id: c.parent_id ?? undefined, guild_id: c.guild_id };
   }
-  // 현관의 Discord 수신. 메시지만 받고 '/' 명령·버튼 상호작용(INTERACTION_CREATE)은 받지 않는다(D-02, F-7).
-  // 상호작용은 내용·토큰을 읽기 전에 닫아 어느 처리기에도 닿지 않고 응답(callback)도 나가지 않는다.
+  // 현관의 Discord 수신. 메시지와, 스위치를 켰을 때 front-buttons.ts의 표에 있는 버튼의 누름만 받는다.
+  // '/' 명령과 그 밖의 버튼은 토큰을 읽기 전에 닫아 어느 처리기에도 닿지 않고 응답(callback)도 나가지 않는다. 버튼을 켜지 않았으면 내용도 읽지 않는다.
   async gateway(type: 'MESSAGE_CREATE' | 'INTERACTION_CREATE', raw: unknown, intake: { receive(input: EventInput): Promise<unknown> }): Promise<void> {
-    if (type !== 'MESSAGE_CREATE') throw new Denied();
+    if (type !== 'MESSAGE_CREATE') return this.press(raw);
     const frame = MessageSchema.parse(raw);
     if (frame.author.id === this.botId && !frame.webhook_id) this.own?.seen({ id: frame.id, channel: frame.channel_id, nonce: frame.nonce });
     if (!byPerson(frame)) return;
@@ -130,8 +138,33 @@ export class DiscordProtocol implements DiscordRest {
     const known = policy !== undefined && frame.guild_id === policy.guild && [policy.conversationChannel, policy.notificationChannel].includes(frame.channel_id);
     await intake.receive(await gatewayMessage(frame, this.botId, async id => known ? { type: 0, guild_id: policy.guild } : this.channel(id, DISPATCH)));
   }
+  private async press(raw: unknown): Promise<void> {
+    if (!this.buttons) throw new Denied();
+    const receivedAt = this.now();
+    const { desk } = this.buttons;
+    const pressed = PressedSchema.safeParse(raw).data;
+    const button = pressed && parseFrontButton(pressed.data.custom_id, desk.on);
+    const frame = button && PressSchema.safeParse(raw).data;
+    const actorId = frame?.member?.user.id ?? frame?.user?.id;
+    if (!button || !frame || !actorId) throw new Denied();
+    const drawn = await desk.press({ id: frame.id, token: frame.token, actorId, channelId: frame.channel_id, guildId: frame.guild_id ?? null,
+      messageId: frame.message.id, button, receivedAt });
+    try { await this.redraw(frame, drawn, receivedAt + PRESS_ANSWER_MS, this.buttons.api); }
+    catch (error) { throw new PressUnanswered(ackFailureReason(error)); }
+  }
+  // 누른 글을 그 자리에서 다시 그린다. 누름 하나에 한 번만 보내고, 기한이 지났으면 보내지 않는다.
+  // 영속 행이 없는 글이라 묶을 정책 판은 검사 규칙의 판이다. 누른 사람과 글은 처리하는 쪽이 이미 봤다.
+  private async redraw(frame: { id: string; token: string }, drawn: Drawn, expiresAt: number, api: DiscordApi): Promise<void> {
+    const payload = finalPayload({ kind: 'discord-interaction', interaction: frame.id, token: frame.token }, { type: 7, data: drawn.kind === 'buttons'
+      ? { components: drawn.rows } : { content: drawn.content, allowed_mentions: { parse: [] }, components: drawn.rows } });
+    await sendOutbound(payload, checkOutbound(payload, { policyRevision: OUTBOUND_RULES_REVISION }), { revision: () => OUTBOUND_RULES_REVISION,
+      ledger: { admit: async () => true }, wire: { wire: async (method, path, body) => {
+        if (this.now() >= expiresAt) throw new Error('interaction_expired');
+        return api.request(method, path, body, { expiresAt });
+      } } });
+  }
   async acknowledge(event: EventInput, content: string, options: Parameters<DiscordRest['acknowledge']>[2]): Promise<AckOutcome | void> {
-    // 상호작용 응답 경로는 없다. 상호작용을 받지 않으므로 답할 토큰도 없다.
+    // 명령과 옛 버튼은 받지 않으므로 답할 토큰이 없다.
     if (event.kind !== 'message') throw new Denied();
     // 일반 메시지는 원문에 👀만 단다. 텍스트 ACK는 대화를 덮는다. 같은 봇·메시지·emoji의 PUT은 다시 해도 하나다.
     try {

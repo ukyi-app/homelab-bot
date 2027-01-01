@@ -28,7 +28,9 @@ import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, LaneClosed } from './store.js';
+import { buttonRow, isFrontButton, parseFrontButton } from './front-buttons.js';
+import type { FrontButtonSwitches } from './front-buttons.js';
+import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, FEEDBACK_ASK_KEY, LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -38,13 +40,13 @@ export interface AckOutcome { fallback: 403 | 404 }
 // Discord는 parse와 users를 함께 받지만 parse에 'users'가 있으면 거부한다(parse가 비어 있으면 괜찮다).
 export interface AllowedMentions { parse: never[]; users?: [string]; replied_user?: false }
 // 버튼 한 줄(Discord action row type 1, button type 2). style 1 primary, 2 secondary.
-export interface ButtonRow { type: 1; components: { type: 2; style: 1 | 2; label: string; custom_id: string }[] }
+export interface ButtonRow { type: 1; components: { type: 2; style: 1 | 2; label: string; custom_id: string; disabled?: true }[] }
 // 게시자가 만드는 최종 본문의 꼴. 바이트로 굳혀 발송 한 길(src/outbound.ts)로만 보낸다.
 // 메시지에서 여는 스레드(from)는 Discord가 type을 받지 않는다. 그 스레드의 ID는 원 메시지 ID와 같고 한 메시지에 하나만 열린다.
 export type DiscordThreadBody = { name: string; type: 11; auto_archive_duration: 1440 } | { name: string; auto_archive_duration: 1440 };
 export interface DiscordMessageBody { content: string; nonce: string; enforce_nonce: true; allowed_mentions: AllowedMentions;
   message_reference?: { message_id: string; fail_if_not_exists: false }; components?: ButtonRow[] }
-export interface DiscordEditBody { content: string; allowed_mentions: { parse: never[] } }
+export interface DiscordEditBody { content: string; allowed_mentions: { parse: never[] }; components?: [] }
 export interface DiscordRest {
   // update: 버튼 상호작용에 답하며 그 버튼이 달린 글을 content로 바꾸고 버튼을 모두 없앤다(callback type 7). 버튼에만 쓴다.
   // revision: 호출자가 응답 직전에 본 정책 판. 대체 글이 발송 한 길에서 이 판에 묶인다. 없으면 검사 규칙의 판에만 묶인다.
@@ -774,7 +776,9 @@ export class DiscordPublisher {
     // 새 글에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 글을 찾을 길이 없다.
     private readonly withoutRef = false,
     // PR을 닫을지 묻는 글의 답을 받는가(FRONT_CLOSE_PULL).
-    private readonly closeAsks = false) {
+    private readonly closeAsks = false,
+    // 의견 버튼(FRONT_FEEDBACK)과 지우기 확인 버튼(FRONT_ERASE_ASK)의 누름을 받는가.
+    private readonly frontButtons: FrontButtonSwitches = { feedback: false, erase: false }) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -834,11 +838,15 @@ export class DiscordPublisher {
         [row.idempotency_key.slice(APPROVAL_CARD_KEY.length)])).rows.length)) throw new Denied();
       // PR을 닫을지 묻는 글도 같다. 끈 봇에서는 안내대로 "닫아 줘"라고 답해도 보통 말이 된다.
       if (row.idempotency_key.startsWith(CLOSE_ASK_KEY) && !this.closeAsks) throw new Denied();
+      // 버튼이 달린 확인 글과 의견의 물음도 같다.
+      if (row.idempotency_key.startsWith(ERASE_ASK_KEY) && !this.frontButtons.erase) throw new Denied();
+      if (row.idempotency_key.startsWith(FEEDBACK_ASK_KEY) && !this.frontButtons.feedback) throw new Denied();
       // 켜짐 때 저장한 버튼 글을 스위치를 끈 게시 서버가 보낸다(AC-23). 지금 스위치로 다시 고르고, 꺼짐 판이 없는 글은 막는다.
       if (!this.store.colleague) {
         // 여러 쪽 글의 버튼은 마지막 쪽에만 있다. 앞 쪽도 같은 글(message_key)의 버튼으로 판단해야 동료 전용 글의 앞 쪽이 새지 않는다.
         const buttons = row.payload.buttons?.length ? row.payload.buttons : await this.laterPageButtons(row);
-        const payload = buttons?.length ? unbuttoned({ ...row.payload, buttons }) : row.payload;
+        // 의견과 지우기 확인의 버튼은 동료 기능의 것이 아니다.
+        const payload = buttons?.length && !buttons.every(button => isFrontButton(button.id)) ? unbuttoned({ ...row.payload, buttons }) : row.payload;
         if (!payload) {
           await this.blockColleagueOnly(row);
           throw new Denied();
@@ -846,6 +854,7 @@ export class DiscordPublisher {
         // 앞 쪽은 본문을 바꾸지 않는다. 버튼 안내는 마지막 쪽 끝에만 있다.
         if (row.payload.buttons?.length) row = { ...row, payload };
       }
+      row = this.withoutClosedButtons(row);
       const pause = await this.store.discordPauseUntil(row.payload.channel);
       if (pause > this.store.now()) { await this.store.pauseDelivery(row, 'discord_global_pause'); return true; }
       const marker = deliveryMarker(row);
@@ -904,10 +913,18 @@ export class DiscordPublisher {
     }
     return true;
   }
+  // 꺼진 스위치의 버튼은 눌러도 거절되므로 떼고, 글은 그대로 보낸다. PR 링크처럼 버튼 없이도 필요한 글이다.
+  private withoutClosedButtons(row: Delivery): Delivery {
+    const { buttons = [], ...rest } = row.payload;
+    const open = buttons.filter(button => !isFrontButton(button.id) || parseFrontButton(button.id, this.frontButtons));
+    if (open.length === buttons.length) return row;
+    return { ...row, payload: open.length ? { ...rest, buttons: open } : rest };
+  }
   // 봇이 이미 보낸 글을 고친다(카드 상태 표시 등). 같은 채널에 보낸 글(outbox의 sent 메시지)에만 가고, 본문은 발송 한 길의 검사를 지난다.
-  async edit(input: { owner: string; scope: Scope; message: string; content: string }): Promise<void> {
+  // rows를 빈 배열로 주면 버튼을 없애고, 주지 않으면 달린 버튼을 그대로 둔다.
+  async edit(input: { owner: string; scope: Scope; message: string; content: string; rows?: [] }): Promise<void> {
     const policy = await this.gate.authorize(input.owner, input.scope);
-    const body: DiscordEditBody = { content: input.content, allowed_mentions: { parse: [] } };
+    const body: DiscordEditBody = { content: input.content, allowed_mentions: { parse: [] }, ...(input.rows ? { components: input.rows } : {}) };
     const payload = finalPayload({ kind: 'discord-edit', channel: input.scope.channel, message: input.message }, body);
     await sendOutbound(payload, checkOutbound(payload, { policyRevision: policy.revision, scan: discordScan(policy) }), {
       revision: async () => (await this.gate.authorize(input.owner, input.scope)).revision,
@@ -959,12 +976,11 @@ export class DiscordPublisher {
     const reply = first ? row.payload.replyTo : undefined;
     const allowed: AllowedMentions = { parse: [], ...(call ? { users: [row.owner_id] as [string] } : {}), ...(reply ? { replied_user: false as const } : {}) };
     const buttons = row.payload.buttons;
-    if (buttons?.some(button => !buttonAllowed(button.id))) throw new Denied();
+    if (buttons?.some(button => !buttonAllowed(button.id) && !isFrontButton(button.id))) throw new Denied();
     const content = this.bareContent(row);
     return { content: bare ? content : markedContent(content, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
       ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: false as const } } : {}),
-      ...(buttons?.length ? { components: [{ type: 1 as const, components: buttons.map(button => ({ type: 2 as const,
-        style: button.style === 'primary' ? 1 as const : 2 as const, label: button.label, custom_id: button.id })) }] } : {}) };
+      ...(buttons?.length ? { components: [buttonRow(buttons)] } : {}) };
   }
   private async threadBody(row: Delivery, marker: string): Promise<DiscordThreadBody> {
     const name = await this.threadName(row, marker);

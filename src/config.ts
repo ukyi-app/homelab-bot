@@ -103,6 +103,10 @@ export interface PublisherConfig {
   frontLearnPull?: { app: { appId: string; privateKey: KeyObject }; repositoryId: number };
   // 거둔 부탁으로 올린 PR을 닫을지 묻고 "닫아 줘"에 닫는 스위치(FRONT_CLOSE_PULL). 켜지면 frontPublication과 frontWriterApp이 있다.
   frontClosePull?: true;
+  // 결과가 있는 답에 의견 버튼을 달고 누름을 받는 스위치(FRONT_FEEDBACK). 없거나 off면 꺼짐이다. 켜지면 링크가 있다.
+  frontFeedback?: true;
+  // 지우기를 확인 버튼으로 묻는 스위치(FRONT_ERASE_ASK). 없거나 off면 꺼짐이다. 켜지면 frontForget도 켜져 있다.
+  frontEraseAsk?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -178,6 +182,8 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontLearn = frontLearnConfig(env, Boolean(oliveLink), problems);
   const frontLearnPull = frontLearnPullConfig(env, { writer, knowledge: frontKnowledgeLookup }, problems);
   const frontClosePull = frontClosePullConfig(env, Boolean(oliveLink), problems);
+  const frontFeedback = frontFeedbackConfig(env, Boolean(oliveLink), problems);
+  const frontEraseAsk = frontEraseAskConfig(env, problems);
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -189,7 +195,8 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontWriterApp ? { frontPublication: true, frontWriterApp } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontBaseLookup ? { frontBaseLookup } : {}), ...(frontKnowledgeLookup ? { frontKnowledgeLookup } : {}), ...(frontReview ? { frontReview } : {}),
     ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}), ...(frontRemember ? { frontRemember } : {}),
-    ...(frontLearn ? { frontLearn } : {}), ...(frontLearnPull ? { frontLearnPull } : {}), ...(frontClosePull ? { frontClosePull } : {}) };
+    ...(frontLearn ? { frontLearn } : {}), ...(frontLearnPull ? { frontLearnPull } : {}), ...(frontClosePull ? { frontClosePull } : {}),
+    ...(frontFeedback ? { frontFeedback } : {}), ...(frontEraseAsk ? { frontEraseAsk } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -292,6 +299,22 @@ function frontRereadConfig(env: Env, problems: string[]): PublisherConfig['front
   if (raw !== 'on') { problems.push('FRONT_REREAD(invalid)'); return undefined; }
   const missing = (['FRONT_HISTORY', 'FRONT_FORGET'] as const).filter(key => env[key] !== 'on').map(key => `${key}=on`);
   if (missing.length) problems.push(`FRONT_REREAD(on requires ${missing.join(', ')})`);
+  return true;
+}
+// 의견을 다는 답은 올리브의 답뿐이라 링크가 없으면 달 곳이 없다.
+function frontFeedbackConfig(env: Env, link: boolean, problems: string[]): PublisherConfig['frontFeedback'] {
+  const raw = env.FRONT_FEEDBACK;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_FEEDBACK(invalid)'); return undefined; }
+  if (!link) problems.push('FRONT_FEEDBACK(on requires OLIVE_LINK)');
+  return true;
+}
+// 잊기가 꺼진 봇에는 지우는 실행기가 없어, 누르면 적기만 하고 지우지 못한다.
+function frontEraseAskConfig(env: Env, problems: string[]): PublisherConfig['frontEraseAsk'] {
+  const raw = env.FRONT_ERASE_ASK;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_ERASE_ASK(invalid)'); return undefined; }
+  if (env.FRONT_FORGET !== 'on') problems.push('FRONT_ERASE_ASK(on requires FRONT_FORGET=on)');
   return true;
 }
 // 아래 셋은 링크가 꺼져 있어도 값을 본다. 앞 스위치를 끄면서 남겨 둔 것이 조용히 꺼지지 않게 기동을 거절한다.
