@@ -5,6 +5,7 @@ import type { Database } from './database.js';
 import type { DiscordRest } from './discord.js';
 import { createLearnPull } from './front-learn-pull.js';
 import type { LearnPullPorts } from './front-learn-pull.js';
+import { FrontLearnMarks, LEARN_LOOK_MS } from './front-learn-marks.js';
 import type { LearnedPort, LearnedReading } from './front-learn-types.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
@@ -21,7 +22,7 @@ export interface FrontLearnPorts {
   readonly store: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
   readonly gate: PolicyGate;
   // main.ts는 링크를 통째로 준다. 쓰는 면만 여기에 적는다: 링크와 접수대의 모듈은 가져올 수 있는 파일이 정해져 있다(test/olive-link-off.test.ts, test/front-raw-store.test.ts).
-  readonly link: { agreed(): boolean };
+  readonly link: { agreed(): boolean; learnedFetch: LearnedPort['fetch'] };
   // 반응 루프의 전송이다. 답 발송의 것을 쓰면 반응이 받은 401 하나로 답까지 멈춘다.
   readonly discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
   // FRONT_LEARN_PULL이 켜졌을 때만 있다.
@@ -32,9 +33,9 @@ export interface FrontLearnPorts {
   readonly shutdown: AbortSignal;
 }
 export function createFrontLearn(ports: FrontLearnPorts): FrontLearn {
-  const { db, gate, now, log, send, shutdown } = ports;
-  // 묻는 길이 없으면 모르는 것이다. 빈 묶음으로 답하면 하루 차례가 배운 문장이 모두 없어진 것으로 읽는다.
-  const learned: LearnedPort = { fetch: async () => ({ kind: 'unknown' }) };
+  const { db, store, gate, link, discord, now, log, send, shutdown } = ports;
+  const learned: LearnedPort = { fetch: asked => link.learnedFetch(asked) };
+  const marks = new FrontLearnMarks({ db, store, link, learned, discord, now, log, shutdown });
   const pull = ports.pull && createLearnPull({ ...ports.pull, db, gate, learned, now, log, send, shutdown });
-  return { loops: pull?.loops ?? [], note: pull?.note, metrics: () => pull?.metrics() ?? '' };
+  return { loops: [{ name: 'front_learn_mark', everyMs: LEARN_LOOK_MS, step: () => marks.step() }, ...pull?.loops ?? []], note: pull?.note, metrics: () => marks.metrics() + (pull?.metrics() ?? '') };
 }

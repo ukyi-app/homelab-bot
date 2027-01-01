@@ -10,7 +10,7 @@ import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
 import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
-// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 빈 조립. 키와 번호는 꾸며 낸 값이다.
+// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 조립. 배움 표시의 동작은 front-learn-marks.test.ts가 본다. 키와 번호는 꾸며 낸 값이다.
 const pem = (key: KeyObject) => key.export({ type: 'pkcs8', format: 'pem' }) as string;
 const BASE = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
   WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/', WORKER_CONTROL_PRIVATE_KEY: pem(generateKeyPairSync('ed25519').privateKey),
@@ -62,10 +62,11 @@ test('전제가 빠지면 켜지 않고 빠진 것의 이름으로 기동을 거
   for (const [env, problems] of cases) assert.deepEqual(load(env), problems);
 });
 
-test('빈 조립: 하루 PR의 스위치까지 켜도 루프와 하루 글의 원본과 지표가 없다', () => {
+test('조립: 배움 표시의 루프 하나와 그 지표가 있다. 하루 PR의 스위치를 켜도 루프와 하루 글의 원본이 더 없다', () => {
   for (const pull of [undefined, { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 4242 }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } }]) {
     const learn = createFrontLearn({ pull } as unknown as FrontLearnPorts);
-    assert.deepEqual([learn.loops, learn.note, learn.metrics()], [[], undefined, '']);
+    assert.deepEqual([learn.loops.map(loop => loop.name), learn.note], [['front_learn_mark'], undefined]);
+    assert.deepEqual(learn.metrics().split('\n').filter(Boolean).map(line => line.replace(/\{.*/, '')), [...Array(3).fill('homelab_bot_learn_fetch_total'), ...Array(6).fill('homelab_bot_learn_mark_total')]);
   }
 });
 
@@ -101,11 +102,12 @@ async function entry(on: boolean) {
     return { told: await told(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name) };
   } finally { await live.close(); }
 }
-test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받는다. 켠 봇은 둘을 받고 빈 배우기는 지표를 더하지 않는다', async () => {
+test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받는다. 켠 봇은 둘을 받고 배움 표시의 지표만 더한다', async () => {
   const off = await entry(false);
   const on = await entry(true);
   assert.deepEqual([off.events, off.told], [[], ['지금은 부탁을 받을 수 없어요.', '지금은 부탁을 받을 수 없어요.']]);
   assert.deepEqual(on.events, ['front_learn_mode', 'front_learn_pull_mode', 'front_close_pull_mode', 'front_close_pull']);
   assert.deepEqual(on.told, ['무시할 말을 찾지 못했어요. 그 말이나 제 답에 답장으로 다시 보내 주세요.', 'PR을 닫지 못했어요. GitHub에서 직접 닫아 주세요.']);
-  assert.deepEqual(on.metrics, off.metrics);
+  assert.deepEqual(on.metrics.filter(name => !/^homelab_bot_learn_(?:fetch|mark)_total\{/.test(name)), off.metrics);
+  assert.ok(on.metrics.length > off.metrics.length);
 });

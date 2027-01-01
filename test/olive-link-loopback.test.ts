@@ -1074,7 +1074,7 @@ test('배운 문장 묻기: 60초에 여덟 번까지만 싣고, 연결을 바�
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.
-async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string) => Response } = {}) {
+async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string) => Response; discord?: (call: string) => void } = {}) {
   const local = await localDatabase();
   const pki = makePki();
   const fake = new FakeSupervisor(pki, pki.supervisor(), Date.now);
@@ -1103,7 +1103,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
   // 명령 처리기는 첫 READY에서 조립된다. 그것을 보는 시험만 Discord를 붙인다.
   const gw = options.gateway ? new FakeGateway() : undefined;
   await gw?.start();
-  const discord = gw && { discord: { request: async () => [] }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
+  const discord = gw && { discord: { request: async (method: string, path: string) => { options.discord?.(`${method} ${path}`); return []; } }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
   const publisher = await startPublisher(options.confirmedAt === undefined ? config : { ...config, policy: { ...config.policy, confirmedAt: options.confirmedAt } }, { db: local.db, send, ...discord, gatewayUrl: gw ? async () => ({ url: gw.url }) : () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
     log: (event, fields = {}) => { logs.push({ event, fields }); },
     oliveLink: { readFile: path => files[path]!, connect: options => tls.connect({ ...options, host: '127.0.0.1', port: fake.port }) } });
@@ -1122,6 +1122,38 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
   };
   return { ask, side, github, logs, db: local.db, port: publisher.ports.app, handlers: () => publisher.handlers() };
 }
+test('배운 문장(진입점): FRONT_LEARN을 켠 봇만 감독에 묻고 근거가 된 말에 표시를 단다. 끈 봇은 답이 나가도 묻지 않고, 어느 쪽에도 문장이 남지 않는다', async () => {
+  const ADMIN = '100000000000000001', CHANNEL = '100000000000000003';
+  const boot = async (switches: Record<string, string>) => {
+    const discord: string[] = [];
+    const h = await bootLinked(switches, { gateway: true, discord: call => { if (call.includes('/reactions/')) discord.push(decodeURIComponent(call)); } });
+    const at = Date.now();
+    await insertInput(h.db, { messageId: '7501', scope: { kind: 'channel', guild: '100000000000000002', channel: CHANNEL, parent: null }, actorId: ADMIN, sourceRef: `front-raw/${randomUUID()}`,
+      sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at);
+    const input = (await inputByMessage(h.db, '7501'))!;
+    await settleJob(h.db, 'front_input_jobs', input.jobId, 'queued', at);
+    const job = randomUUID();
+    await h.db.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,execution_generation,received_at,deadline_at,next_attempt_at,page_count,state)'
+      + " VALUES ($1,'reply_candidate',$2,$3,$2,'answer',0,1,$4,$5,$5,1,'open')", [job, 'b'.repeat(64), input.jobId, at, at + 3_600_000]);
+    await h.db.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'posted', settled_at = $2 WHERE job_id = $1", [job, at]);
+    return { ...h, discord, job: input.jobId };
+  };
+  const off = await boot({});
+  const on = await boot({ FRONT_LEARN: 'on', FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '4242' });
+  await waitFor(() => learnedAsks(on.side).length > 0, 40_000);
+  const now = Date.now();
+  answerLearned(on.side, learnedAsks(on.side)[0]!.id, learnedBundle({ notes: [{ note_id: idAt(1), input_job_ids: [on.job], said_at: now, expires_at: now + 2_592_000_000, kind: 'rule', grade: 'said', replaces: null, sentence: SENTENCE }] }));
+  await waitFor(() => on.discord.length > 0);
+  assert.deepEqual(on.discord, [`PUT /channels/${CHANNEL}/messages/7501/reactions/\u{1F4DD}/@me`]);
+  assert.deepEqual([learnedAsks(off.side), off.discord], [[], []]);
+  for (const h of [on, off]) {
+    const controls = JSON.stringify((await h.db.query('SELECT key, value FROM controls')).rows);
+    const metrics = await (await fetch(`http://127.0.0.1:${h.port}/metrics`)).text();
+    assert.deepEqual([controls.includes('front-learn'), metrics.includes('homelab_bot_learn_'), h.logs.some(l => l.event.startsWith('front_learn'))], h === on ? [true, true, true] : [false, false, false]);
+    for (const text of [controls, metrics, JSON.stringify(h.logs)]) assert.equal(text.includes('온실'), false);
+  }
+});
+
 // 감독이 큐에 넣은 입력에 후보를 낸다. 모르는 입력의 후보는 게시가 켜져 있어도 not_posted라 닫힌 것을 보이지 못한다.
 async function offering(h: Awaited<ReturnType<typeof bootLinked>>) {
   const at = Date.now();
