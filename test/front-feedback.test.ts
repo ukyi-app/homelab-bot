@@ -434,9 +434,16 @@ test('글 ID가 아직 적히지 않은 물음에 단 답장도 부른 말이면
   const h = await world();
   const { job, message } = await h.answered();
   await h.bot().press(`olive-bad:${job}`, message);
+  const silent = (target: string, copy = true) => h.bot().receive(h.say('', {
+    text: '원인을 더 짧게 써 줘', mention: false, reply: true, replyToMessage: target,
+    ...(copy ? { replyTo: target } : { replyRef: target }),
+  }));
+  assert.equal((await silent(message)).outcome, 'ignored');
   const answered = async (id: string, name: string) => {
     assert.deepEqual((await h.db.query('SELECT state, external_id FROM outbox WHERE idempotency_key = $1', [`front-feedback-ask:${job}`])).rows[0], { state: name, external_id: null });
     const puts = h.puts.length;
+    assert.equal((await silent(message)).outcome, 'ignored', name);
+    assert.equal((await silent('5100', false)).outcome, 'ignored', name);
     // Discord의 기본 답장은 글에 멘션이 없어도 답장의 알림으로 봇을 부른다.
     assert.equal((await h.bot().receive(h.say('', { text: '원인을 더 짧게 써 줘', reply: true, replyTo: id, replyToMessage: id }))).outcome, 'submitted', name);
     assert.deepEqual(h.puts.slice(puts), [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [] }]);
@@ -447,6 +454,8 @@ test('글 ID가 아직 적히지 않은 물음에 단 답장도 부른 말이면
   await h.bot().publish();
   assert.ok(checked);
   await answered(question, 'unknown');
+  await h.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`front-feedback-ask:${job}`]);
+  assert.equal((await silent(question)).outcome, 'ignored');
 });
 
 test('물음인지 찾지 못해도 이미 부른 말은 앞말 없이 받고, 부르지 않은 답장은 실패로 드러낸다', async () => {

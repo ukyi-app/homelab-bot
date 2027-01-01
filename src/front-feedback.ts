@@ -71,7 +71,7 @@ export class FrontFeedback implements ButtonPort {
   }
 
   // 말 입구가 부른다. 이 말이 위의 물음에 단 답장인가. 사람과 채널의 권한은 말 입구가 먼저 본다.
-  // 글 ID가 아직 적히지 않은 물음은 알아보지 못한다. 그때도 알림을 켠 답장(Discord의 기본)은 부름으로 받으므로 말은 남고 앞말 한 줄만 빠진다.
+  // 물음의 글 ID가 적히기 전에는 일반 답장과 같은 기준으로 받는다. 사본이 빠지면 알림을 켜도 인용 속 멘션만으로는 부름을 가릴 수 없다(mentionCall).
   async answers(input: Pick<EventInput, 'actor' | 'scope' | 'replyTo' | 'replyToMessage'>): Promise<boolean> {
     const repliedTo = input.replyToMessage ?? input.replyTo;
     return repliedTo !== undefined && (await this.ports.db.query("SELECT 1 FROM outbox WHERE external_id = $1 AND starts_with(idempotency_key, $2) AND owner_id = $3 AND payload->>'channel' = $4 LIMIT 1",
