@@ -9,6 +9,7 @@ import {
   parsePublicationChanged, parseSourceForgotten,
 } from './olive-control-inputs.js';
 import { chunkAnswersKnowledgeFetch, parseKnowledgeChunk, parseKnowledgeFetch } from './olive-control-knowledge.js';
+import { parseLearnedChunk, parseLearnedFetch } from './olive-control-learned.js';
 import {
   cardResult, parseApprovalCardRequest, parseExecutionGenerationLookup, parseExecutionGenerationReply, parseProgressUpdate,
   parsePublicationCandidate, parseReplyCandidate, progressResult, publicationResult, replyResult,
@@ -26,7 +27,7 @@ import {
 export const PARTIES = ['front-door', 'supervisor'] as const;
 export type Party = (typeof PARTIES)[number];
 export type ActionClass = 'handshake' | 'query' | 'effect';
-export type Bundle = 'common' | 'stop' | 'input' | 'output' | 'candidate' | 'observation' | 'source' | 'base' | 'pull' | 'knowledge';
+export type Bundle = 'common' | 'stop' | 'input' | 'output' | 'candidate' | 'observation' | 'source' | 'base' | 'pull' | 'knowledge' | 'learned';
 
 export interface EffectView {
   readonly from: readonly Party[];
@@ -152,6 +153,9 @@ const ROWS: readonly Row[] = [
   query('pull_reply', 'pull', FD, false, ['pull_lookup'], parsePullReply, pullMatch),
   query('knowledge_fetch', 'knowledge', SV, false, null, parseKnowledgeFetch),
   query('knowledge_chunk', 'knowledge', FD, false, ['knowledge_fetch'], parseKnowledgeChunk, knowledgeMatch),
+  // 답 하나가 묶음의 전부라 이어 붙일 위치가 없다. 그래서 물은 본문을 되풀이하지 않고 기다리는 요청만 가리킨다.
+  query('learned_fetch', 'learned', FD, false, null, parseLearnedFetch),
+  query('learned_chunk', 'learned', SV, false, ['learned_fetch'], parseLearnedChunk),
 ];
 
 // 표의 모양을 만들 때 한 번 확인한다. 어긋나면 모듈을 읽는 순간 던진다. 행과 그 안의 배열·세대 객체는 복사해 동결한다.

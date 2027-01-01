@@ -107,13 +107,13 @@ const listedIn = (re: RegExp) => new Map([...SOURCE_MD.matchAll(re)].map((m) => 
 const signedListed = listedIn(/^([0-9a-f]{64}) {2}((?:accept|reject)\/[a-z0-9-]+\.json)$/gm);
 const unsignedListed = listedIn(/^([0-9a-f]{64}) {2}(content\/[a-z0-9-]+\.json)$/gm);
 
-test('서명 표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 90, 거절 193)', () => {
-  assert.match(SOURCE_MD, /`d173d0fc2235407d96b2ee29478077166816a4a5`/);
-  assert.equal(signedListed.size, 283);
+test('서명 표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 95, 거절 208)', () => {
+  assert.match(SOURCE_MD, /`e94bdd11f82ec247a518d5517fc474b33c9cdb29`/);
+  assert.equal(signedListed.size, 303);
   assert.deepEqual([...signedListed.keys()].sort(), loaded.map((item) => item.rel).sort());
   for (const item of loaded) assert.equal(sha256Of(item.bytes), signedListed.get(item.rel), item.rel);
-  assert.equal(loaded.filter((item) => item.rel.startsWith('accept/')).length, 90);
-  assert.equal(loaded.filter((item) => item.rel.startsWith('reject/')).length, 193);
+  assert.equal(loaded.filter((item) => item.rel.startsWith('accept/')).length, 95);
+  assert.equal(loaded.filter((item) => item.rel.startsWith('reject/')).length, 208);
 });
 
 test('비서명 바이트 벡터 2개는 따로 세고 재생기에 들어가지 않는다: 폴더의 모든 파일이 두 목록 중 하나에만 있다', () => {
@@ -127,7 +127,7 @@ test('비서명 바이트 벡터 2개는 따로 세고 재생기에 들어가지
     .map((entry) => relative(ROOT, join(entry.parentPath, entry.name)))
     .sort();
   assert.deepEqual(everyFile, ['SOURCE.md', ...signedListed.keys(), ...unsignedListed.keys()].sort());
-  assert.equal(new Set([...signedListed.keys(), ...unsignedListed.keys()]).size, 285);
+  assert.equal(new Set([...signedListed.keys(), ...unsignedListed.keys()]).size, 305);
 });
 
 test('표본의 꼴: 후보 표시(status 칸)가 없고, 이름이 파일 이름과 같고, 받는 쪽은 상대 키 하나만 믿는다', () => {
@@ -139,7 +139,7 @@ test('표본의 꼴: 후보 표시(status 칸)가 없고, 이름이 파일 이�
   }
 });
 
-test('독립 정규화가 표본 283개의 서명 입력과 본문 digest를 같은 바이트로 만든다', () => {
+test('독립 정규화가 표본 303개의 서명 입력과 본문 digest를 같은 바이트로 만든다', () => {
   const digestDiffers: string[] = [];
   for (const { rel, fx } of loaded) {
     assert.equal(canonicalJson(fx.message.header), fx.signing_input, rel);
@@ -149,24 +149,24 @@ test('독립 정규화가 표본 283개의 서명 입력과 본문 digest를 같
   assert.deepEqual(digestDiffers, ['reject/body-changed-after-signing.json']);
 });
 
-test('재생 수: 283개 전부가 expect와 같다(통과 90, 거절 193), 남김 0', () => {
-  assert.equal(results.length, 283);
+test('재생 수: 303개 전부가 expect와 같다(통과 95, 거절 208), 남김 0', () => {
+  assert.equal(results.length, 303);
   const mismatched = results.filter((result) => !matches(result)).map((result) => result.rel);
   assert.deepEqual(mismatched, []);
-  assert.equal(results.filter((result) => result.outcome.ok).length, 90);
-  assert.equal(results.filter((result) => !result.outcome.ok).length, 193);
+  assert.equal(results.filter((result) => result.outcome.ok).length, 95);
+  assert.equal(results.filter((result) => !result.outcome.ok).length, 208);
   // 결과는 통과나 거절 사유 둘뿐이다(해석기 없는 동작의 "받지 않음" 갈래가 없다).
   for (const { rel, outcome } of results) assert.ok(outcome.ok || Object.keys(outcome).join() === 'ok,reason', rel);
 });
 
-test('입력·이벤트·출력·후보 내용·관측·입력 원문·저장소 기준·PR 고정·지식 글 묶음의 해석기가 정하는 표본 170개(통과 69, 거절 101), 공통 검사가 정하는 113개(통과 21)', () => {
-  assert.equal(bundled.length, 170);
-  assert.equal(accepts(bundled), 69);
+test('입력·이벤트·출력·후보 내용·관측·입력 원문·저장소 기준·PR 고정·지식 글·배운 문장 묶음의 해석기가 정하는 표본 185개(통과 74, 거절 111), 공통 검사가 정하는 118개(통과 21)', () => {
+  assert.equal(bundled.length, 185);
+  assert.equal(accepts(bundled), 74);
   const reasons: Record<string, number> = {};
   for (const { fx } of bundled) if (!fx.expect.ok) reasons[fx.expect.reason] = (reasons[fx.expect.reason] ?? 0) + 1;
-  assert.deepEqual(reasons, { body_malformed: 55, unknown_field: 26, reply_mismatch: 20 });
+  assert.deepEqual(reasons, { body_malformed: 62, unknown_field: 28, reply_mismatch: 21 });
   for (const result of bundled) assert.ok(matches(result), result.rel);
-  assert.equal(results.length - bundled.length, 113);
+  assert.equal(results.length - bundled.length, 118);
   assert.equal(accepts(results) - accepts(bundled), 21);
 });
 
@@ -223,6 +223,17 @@ test('지식 글 묶음 표본 33개(통과 9, 거절 24): 방향·연결·금�
   // 봇이나 olive가 까닭을 혼자 더하거나 빼면 여기서 갈라진다.
   const sampled = knowledge.filter(({ fx }) => fx.expect.ok).map(({ fx }) => (fx.message.body as { piece?: { reason?: string } }).piece?.reason).filter((reason) => reason !== undefined);
   assert.deepEqual(sampled.sort(), [...KNOWLEDGE_UNAVAILABLE_REASONS].sort());
+});
+
+test('배운 문장 묶음 표본 20개(통과 5, 거절 15): 방향·연결은 공통 검사, 나머지 15개는 두 행의 해석기와 기다림이 정한다', () => {
+  const learned = results.filter(({ fx }) => fx.message.header.action === 'learned_fetch' || fx.message.header.action === 'learned_chunk');
+  assert.equal(learned.length, 20);
+  assert.equal(accepts(learned), 5);
+  const reasons: Record<string, number> = {};
+  for (const { fx } of learned) if (!fx.expect.ok) reasons[fx.expect.reason] = (reasons[fx.expect.reason] ?? 0) + 1;
+  assert.deepEqual(reasons, { wrong_direction: 2, handshake_required: 1, policy_mismatch: 2, unknown_field: 2, body_malformed: 7, reply_mismatch: 1 });
+  assert.equal(learned.filter(needsBundleParsers).length, 15);
+  for (const result of learned) assert.ok(matches(result), result.rel);
 });
 
 for (const { rel, fx, outcome, consumed } of results) {

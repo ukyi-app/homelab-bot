@@ -40,7 +40,7 @@ const CANCEL_KEY = 'front-cancel-mark:';
 // 접수 글과 취소 글의 발송함 키 머리. 말 입구의 고정 안내와 같다(front-intake.ts).
 const ACK_KEY = 'front:';
 // 행 하나를 맞추는 동안 쥐는 시간. 요청 둘의 전송 제한보다 길어야 다른 봇이 같은 행을 함께 바꾸지 않는다.
-const LEASE_MS = 30_000;
+export const LEASE_MS = 30_000;
 // 받은 뒤 이 안에 👀(취소 말이면 ✅)를 달지 못하면 글로 대신한다.
 export const MARK_WITHIN_MS = 30_000;
 // 결과를 모르는 실패를 다시 하는 횟수. 끝의 정리는 더 오래 한다: 놓으면 끝난 부탁에 👀가 남는다.
@@ -49,7 +49,7 @@ export const SETTLE_ATTEMPTS = 16;
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 600_000;
 // 401을 한 번 받은 전송은 다시 뜰 때까지 모든 요청을 거절한다(discordHttpApi). 정리할 행은 그동안 이 간격으로만 다시 본다.
-const UNAUTHORIZED_RETRY_MS = 60_000;
+export const UNAUTHORIZED_RETRY_MS = 60_000;
 // 답 없이 넘어간 부탁을 찾는 간격. 답의 누적 이력 전체를 훑는 조회라 바퀴마다 하지 않는다.
 export const PASSED_OVER_LOOK_MS = 10_000;
 export { FOLLOW_UP_MS };
@@ -214,7 +214,7 @@ async function ackDue(tx: Pick<Database, 'query'>, input: InputJob, now: number)
 }
 
 // 다른 키의 값을 숫자로 바꾸지 않게 형 변환은 CASE 안에서만 한다(실행기는 WHERE의 차례를 보장하지 않는다).
-const DUE = "CASE WHEN jsonb_typeof(value->'next') = 'number' THEN (value->>'next')::bigint <= $1 ELSE false END";
+export const DUE = "CASE WHEN jsonb_typeof(value->'next') = 'number' THEN (value->>'next')::bigint <= $1 ELSE false END";
 const FALLBACK_REASONS = ['forbidden', 'not_found', 'rejected', 'rate_limited', 'unauthorized', 'unknown', 'ended'] as const;
 type FallbackReason = typeof FALLBACK_REASONS[number];
 // 👀는 못 달았어도 끝에 ✅는 달 수 있는 까닭. 그 밖에는 채널이 반응을 거절했거나 이미 끝난 부탁이다.
@@ -232,6 +232,8 @@ export interface FrontReactionPorts {
   discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
   now: () => number;
   log: Log;
+  // 배우기(FRONT_LEARN)를 켰는가.
+  learns?: boolean;
 }
 interface Held<R extends Row | CancelRow = Row> { key: string; message: string; row: R; lease: string }
 type Rest = Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'>;
@@ -349,6 +351,8 @@ export class FrontReactions {
   async #cancelled(rest: Rest, key: string, row: CancelRow): Promise<boolean> {
     const lease = await this.#claim(key, row, row.step === 'ack' ? { maybe: true } : {});
     if (lease === null) return false;
+    // 켜져 있을 때 적힌 취소를 꺼진 봇이 이어받을 수 있다. 행을 쥐는 대조가 저장된 행 전체를 보므로 쥔 뒤에 지운다.
+    if (!this.ports.learns) { delete row.learned; delete row.ignored; }
     const held: Held<CancelRow> = { key, message: key.slice(CANCEL_KEY.length), row, lease };
     try {
       if (row.step === 'retract') {
@@ -472,4 +476,4 @@ export class FrontReactions {
     if (result !== 'ok') this.ports.log('front_reaction_dropped', { op, result });
   }
 }
-const retryAfter = (attempt: number) => Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (attempt - 1));
+export const retryAfter = (attempt: number) => Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (attempt - 1));

@@ -646,7 +646,7 @@ test('확정 결과의 꼴: 갈래가 하나인 정지 결과도 모르는 칸�
 
 // ---- 동작 표 ----
 
-test('동작 표: 서른넷의 분류·방향·접수·정책·세대가 v2 문서의 전체 동작 표와 같다', () => {
+test('동작 표: 서른여섯의 분류·방향·접수·정책·세대가 v2 문서의 전체 동작 표와 같다', () => {
   const NA = 'not_applicable';
   const FD = 'front-door';
   const SV = 'supervisor';
@@ -686,8 +686,10 @@ test('동작 표: 서른넷의 분류·방향·접수·정책·세대가 v2 문�
     ['pull_reply', 'query', [FD], true, false, null, null, true],
     ['knowledge_fetch', 'query', [SV], true, false, null, null, false],
     ['knowledge_chunk', 'query', [FD], true, false, null, null, true],
+    ['learned_fetch', 'query', [FD], true, false, null, null, false],
+    ['learned_chunk', 'query', [SV], true, false, null, null, false],
   ];
-  assert.equal(ACTIONS.size, 34);
+  assert.equal(ACTIONS.size, 36);
   assert.deepEqual([...ACTIONS.keys()], rows.map((row) => row[0]));
   for (const [name, kind, from, closed, policy, stop, execution, matched] of rows) {
     const spec = ACTIONS.get(name)!;
@@ -804,7 +806,7 @@ test('정적: src/olive-control*.ts는 node:crypto와 서로만 읽고 환경·�
   const files = readdirSync(dir).filter((name) => /^olive-control(-[a-z]+)?\.ts$/.test(name)).sort();
   assert.deepEqual(files, ['olive-control-bases.ts', 'olive-control-candidates.ts', 'olive-control-canonical.ts', 'olive-control-common.ts',
     'olive-control-envelope.ts', 'olive-control-forbidden.ts', 'olive-control-generations.ts', 'olive-control-inputs.ts',
-    'olive-control-knowledge.ts', 'olive-control-limits.ts', 'olive-control-nonces.ts', 'olive-control-observations.ts', 'olive-control-outputs.ts',
+    'olive-control-knowledge.ts', 'olive-control-learned.ts', 'olive-control-limits.ts', 'olive-control-nonces.ts', 'olive-control-observations.ts', 'olive-control-outputs.ts',
     'olive-control-pulls.ts', 'olive-control-schema.ts', 'olive-control-sources.ts', 'olive-control-stop.ts', 'olive-control-table.ts', 'olive-control.ts']);
   // 분석기가 아무것도 뽑지 못하면 검사가 헛돈다: import가 없는 파일을 정확히 단언한다.
   const withoutImports: string[] = [];

@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
+import { insertInput } from '../src/front-input-jobs.js';
 import { createFrontLearn } from '../src/front-learn.js';
 import type { FrontLearnPorts } from '../src/front-learn.js';
-import { FAKE_APP_KEY } from './change-github-fake.js';
-import { localDatabase } from './helpers.js';
+import { IGNORED_TEXT, UNLEARNED_TEXT } from '../src/front-reactions.js';
+import { LEARNED_PATH, LEARNED_TOP } from '../src/learned-file.js';
+import { FAKE_APP_KEY, REPO } from './change-github-fake.js';
+import { event, fixture, localDatabase } from './helpers.js';
+import { Knowledge } from './knowledge-github-fake.js';
 import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
 import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
-// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 조립. 키와 번호는 꾸며 낸 값이다.
+// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 조립. 배움 표시의 동작은 front-learn-marks.test.ts가, 아침 PR의 동작은 front-learn-pull.test.ts가 본다. 키와 번호와 문장은 꾸며 낸 값이다.
 const pem = (key: KeyObject) => key.export({ type: 'pkcs8', format: 'pem' }) as string;
 const BASE = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
   WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/', WORKER_CONTROL_PRIVATE_KEY: pem(generateKeyPairSync('ed25519').privateKey),
@@ -62,16 +66,56 @@ test('전제가 빠지면 켜지 않고 빠진 것의 이름으로 기동을 거
   for (const [env, problems] of cases) assert.deepEqual(load(env), problems);
 });
 
-test('조립: 배우기만 켜면 루프와 하루 글의 원본이 없고, 하루 PR의 스위치까지 켜야 둘이 생긴다. 지표는 없다', () => {
-  const pull = { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 4242 }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } };
-  const shape = (ports: unknown) => { const learn = createFrontLearn(ports as FrontLearnPorts); return [learn.loops.map(loop => loop.name), typeof learn.note, learn.metrics()]; };
-  assert.deepEqual([shape({}), shape({ pull })], [[[], 'undefined', ''], [['front_learn_pull'], 'function', '']]);
-});
-
 const opened: { close(): Promise<void> }[] = [];
 afterEach(async () => { for (const db of opened.splice(0)) await db.close(); });
-// 링크를 켠 봇을 띄워 답장 둘을 보낸다. 감독에는 닿지 못하고 GitHub을 부르면 떨어진다. 돌려주는 것은 이 스위치들의 기록, 지표의 이름, 두 말의 답, 발송을 기다리던 물음의 끝이다.
-async function entry(on: boolean) {
+
+const METRICS = [...Array(3).fill('homelab_bot_learn_fetch_total'), ...Array(6).fill('homelab_bot_learn_mark_total')];
+test('조립: 배우기만 켜면 배움 표시의 루프와 지표뿐이고, 하루 PR의 스위치까지 켜면 그 뒤에 아침 PR의 루프와 하루 글의 원본이 더해진다', () => {
+  const pull = { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 4242 }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } };
+  const shape = (ports: unknown) => { const learn = createFrontLearn(ports as FrontLearnPorts); return [learn.loops.map(loop => loop.name), typeof learn.note, learn.metrics().split('\n').filter(Boolean).map(line => line.replace(/\{.*/, ''))]; };
+  assert.deepEqual([shape({}), shape({ pull })], [[['front_learn_mark'], 'undefined', METRICS], [['front_learn_mark', 'front_learn_pull'], 'function', METRICS]]);
+});
+
+test('조립: 아침 PR은 링크의 묻기로 받은 문장을 올리고, 병합하지 않고 닫은 PR의 번호는 아침 PR만 알린다', async () => {
+  const local = await localDatabase();
+  opened.push(local.pg);
+  // 한국 시각 1월 11일 8시 40분.
+  const f = await fixture(local.db, { start: Date.UTC(2027, 0, 10, 23, 40) });
+  const github = new Knowledge();
+  github.refs.set('heads/main', github.commitFiles({ 'INDEX.md': '# 색인\n', [LEARNED_PATH]: LEARNED_TOP }).sha);
+  const id = '00000000-0000-4000-8000-000000000001';
+  const sentence = '온실의 창은 낮에만 연다.';
+  const asked: { rejected: readonly string[]; ask: readonly string[] }[] = [];
+  let silent = false;
+  const learnedFetch: FrontLearnPorts['link']['learnedFetch'] = async ask => {
+    asked.push(ask);
+    return silent ? { kind: 'unknown' } : { kind: 'bundle', bundle: { v: 1, ledger: 'a'.repeat(64), erase: [],
+      notes: [{ note_id: id, input_job_ids: ['00000000-0000-4000-8000-000000000009'], said_at: 1, expires_at: f.now() + 86_400_000, kind: 'rule', grade: 'said', replaces: null, sentence }] } };
+  };
+  const learn = createFrontLearn({ db: local.db, store: f.store, gate: f.gate, link: { agreed: () => true, learnedFetch }, discord: () => undefined,
+    pull: { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } },
+    now: f.now, log: () => {}, send: github.fetch, shutdown: new AbortController().signal });
+  // 루프 하나를 한 바퀴 돌리고, 그 바퀴의 물음에 실린 닫은 번호를 돌려준다.
+  const turn = async (name: string, later = 0) => {
+    f.advance(later);
+    f.policy.confirmedAt = f.now();
+    github.clock = f.now();
+    asked.length = 0;
+    await learn.loops.find(loop => loop.name === name)!.step();
+    return asked.map(ask => ask.rejected);
+  };
+  assert.deepEqual([...new Set((await turn('front_learn_pull')).flat())], []);
+  assert.deepEqual(github.open.map(pull => github.files(pull.head.ref)[LEARNED_PATH]!.includes(sentence)), [true]);
+  github.close(github.open[0]!.number);
+  // 답을 받지 못하면 닫은 번호는 상태에 남는다.
+  silent = true;
+  assert.deepEqual(await turn('front_learn_pull', 600_000), [[id]]);
+  assert.deepEqual(await turn('front_learn_mark', 600_000), [[]]);
+  assert.deepEqual(await turn('front_learn_pull'), [[id]]);
+});
+
+// 링크를 켠 봇을 띄워 답장 둘을 보낸다. 감독에는 닿지 못하고 GitHub은 답하지 않는다. 돌려주는 것은 이 스위치들의 기록, 지표의 이름, 두 말의 답, 발송을 기다리던 물음의 끝, 이어받은 취소의 글이다.
+async function entry(...on: ('learn' | 'pull' | 'close')[]) {
   const local = await localDatabase();
   opened.push(local.pg);
   const trace = new Trace();
@@ -82,8 +126,11 @@ async function entry(on: boolean) {
   const { oliveLink } = loadPublisherConfig({ ...BASE, ...LINK, OLIVE_LINK_FRONT_DOOR_NAMESPACE: FRONT_DOOR_NS }, Date.now());
   const app = { appId: '2', privateKey: FAKE_APP_KEY };
   const bot = '900000000000000001';
-  const live = await boot(local.db, publisherConfig({ oliveLink, frontWriterApp: app, ...(on ? { frontLearn: true as const, frontLearnPull: { app, repositoryId: 4242 }, frontClosePull: true as const } : {}) }), trace, {
-    send: async () => assert.fail('GitHub을 부르지 않는다'), stopTimeoutMs: 20_000,
+  const live = await boot(local.db, publisherConfig({ oliveLink, frontWriterApp: app, ...(on.includes('learn') ? { frontLearn: true as const } : {}),
+    // 0시면 어느 때 돌려도 그날의 아침 차례가 와 있다.
+    ...(on.includes('pull') ? { frontLearnPull: { app, repositoryId: 4242 }, briefing: { time: '00:00', timezone: 'Asia/Seoul' } } : {}),
+    ...(on.includes('close') ? { frontPublication: true as const, frontClosePull: true as const } : {}) }), trace, {
+    send: async () => { throw new Error('fixture_offline'); }, stopTimeoutMs: 20_000,
     oliveLink: { periods: { reconnectMinMs: 60_000, materialReloadMs: 60_000 }, connect: () => { throw new Error('no supervisor in this test'); }, readFile: path => files[path]! } }, { userId: bot });
   try {
     await waitFor(() => trace.count('commands_registered') === 1);
@@ -102,19 +149,35 @@ async function entry(on: boolean) {
     await waitFor(async () => (await told()).length === 2, 20_000);
     const ask = async () => (await local.db.query<{ state: string }>("SELECT state FROM outbox WHERE idempotency_key = 'front-close-ask:800002'")).rows[0]!.state;
     await waitFor(async () => ['sent', 'blocked'].includes(await ask()), 20_000);
+    // 배우기를 켠 봇이 글만 남기고 내려간 취소. 이어받은 봇이 그 글을 낸다.
+    const { actor, scope } = event('800012');
+    const [at, input] = [Date.now(), crypto.randomUUID()];
+    await insertInput(local.db, { messageId: '800012', scope, actorId: actor, sourceRef: 'front-raw/' + crypto.randomUUID(), sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at, input);
+    await local.db.query("INSERT INTO controls(key, value) VALUES ('front-cancel-mark:800013', $1::jsonb)",
+      [JSON.stringify({ channel: scope.channel, input, target: '800012', step: 'text', since: at, next: 0, attempt: 0, replied: true, ignored: true, learned: true })]);
+    const inherited = async () => (await local.db.query<{ body: string }>("SELECT payload->>'content' AS body FROM outbox WHERE idempotency_key = 'front:800013'")).rows[0]?.body;
+    await waitFor(async () => (await inherited()) !== undefined, 20_000);
+    if (on.includes('pull')) await waitFor(() => trace.count('front_learn_pull') === 1, 20_000);
     const metrics = (await (await fetch('http://127.0.0.1:' + live.publisher.ports.app + '/metrics')).text()).split('\n').map(line => line.split(' ')[0]!).filter(name => name && !name.startsWith('#'));
-    return { told: await told(), ask: await ask(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name) };
+    return { told: await told(), ask: await ask(), inherited: await inherited(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name).sort() };
   } finally { await live.close(); }
 }
-test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받고, 발송을 기다리던 물음을 보내지 않는다. 켠 봇은 둘을 받고 빈 배우기는 지표를 더하지 않는다', async () => {
-  const off = await entry(false);
-  const on = await entry(true);
+test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받고, 발송을 기다리던 물음을 보내지 않는다. 배우기만 켠 봇은 아침 PR을 돌리지 않고, 셋을 켠 봇은 둘을 받고 아침 PR까지 돈다. 더하는 지표는 배움 표시의 것뿐이다', async () => {
+  const off = await entry();
+  const learnOnly = await entry('learn');
+  const on = await entry('learn', 'pull', 'close');
   assert.deepEqual([off.events, off.told], [[], ['지금은 부탁을 받을 수 없어요.', '지금은 부탁을 받을 수 없어요.']]);
-  assert.deepEqual(on.events, ['front_learn_mode', 'front_learn_pull_mode', 'front_close_pull_mode', 'front_close_pull']);
+  assert.deepEqual([learnOnly.events, on.events], [['front_learn_mode'], ['front_close_pull', 'front_close_pull_mode', 'front_learn_mode', 'front_learn_pull', 'front_learn_pull_mode']]);
   assert.deepEqual(on.told, ['무시할 말을 찾지 못했어요. 그 말이나 제 답에 답장으로 다시 보내 주세요.', 'PR을 닫지 못했어요. GitHub에서 직접 닫아 주세요.']);
   assert.deepEqual([off.ask, on.ask], ['blocked', 'sent']);
+  // 배우기를 끈 봇이 늘 내던 글이다. 상수를 가져다 쓰면 그 상수가 바뀌어도 통과한다.
+  const plain = '취소를 받았을 때 제 기록의 마지막 부탁은 이미 답이나 안내가 나갔거나 취소한 상태였어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
+  const closeOnly = await entry('close');
+  assert.deepEqual([off.inherited, closeOnly.inherited, on.inherited], [plain, plain, IGNORED_TEXT + ' ' + UNLEARNED_TEXT]);
   // 두 봇에 함께 더해진 지표는 둘을 견줘서는 드러나지 않는다.
   assert.ok(off.metrics.includes('homelab_bot_front_input_cancels_total'));
-  assert.deepEqual(off.metrics.filter(name => /^homelab_bot_front_(?:learn|close)/.test(name)), []);
-  assert.deepEqual(on.metrics, off.metrics);
+  assert.deepEqual(off.metrics.filter(name => /^homelab_bot_(?:front_)?(?:learn|close)/.test(name)), []);
+  assert.deepEqual(on.metrics.filter(name => !/^homelab_bot_learn_(?:fetch|mark)_total\{/.test(name)), off.metrics);
+  assert.ok(on.metrics.length > off.metrics.length);
+  assert.deepEqual(learnOnly.metrics, on.metrics);
 });

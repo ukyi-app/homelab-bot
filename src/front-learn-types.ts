@@ -18,7 +18,7 @@ export interface LearnedPort { fetch(asked: { rejected: readonly string[]; ask: 
 // 함정: 머리를 `front-reaction:`이나 `reaction:`으로 시작하면 다른 루프가 자기 행으로 읽는다.
 export const LEARN_MARK_KEY = 'front-learn-mark:';
 export const LEARN_PULL_KEY = 'front-learn-pull';
-export interface LearnMarkRow { channel: string; notes: string[]; since: number; next: number; attempt: number; step: 'add' | 'on' | 'remove'; maybe?: true }
+export interface LearnMarkRow { channel: string; notes: string[]; since: number; next: number; attempt: number; step: 'add' | 'on'; maybe?: true }
 
 // 하루 PR이 멈추거나 못 한 까닭. 하루 글이 이 이름으로 말한다.
 export type LearnPullProblem = 'ledger_changed' | 'edited_by_hand' | 'file_missing' | 'file_full' | 'failed';

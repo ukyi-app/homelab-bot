@@ -876,7 +876,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
-    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
+    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log, learns: config.frontLearn === true });
     loop('front_reactions', () => reactions.step(), false);
     for (const { name, everyMs, step } of learn?.loops ?? []) every(name, everyMs, step);
     // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
