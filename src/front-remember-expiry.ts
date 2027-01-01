@@ -11,7 +11,7 @@ import { learnPullOwner } from './front-learn-pull-state.js';
 import { codeOf, lockedStop, stopClosed } from './front-remember.js';
 import type { StopClosed } from './front-remember.js';
 import { GitHubApi, GitHubAppAuth } from './github-app.js';
-import type { GitHubAppCredentials } from './github-app.js';
+import type { BoundRepository, GitHubAppCredentials } from './github-app.js';
 import { PublicationStopped, WriterReadError, createGitHubWriter } from './github-writer.js';
 import type { Log } from './log.js';
 import { KNOWLEDGE_REPOSITORY, isMissing, knowledgeRepository } from './repository-knowledge.js';
@@ -33,22 +33,17 @@ const STATE_KEY = 'front-remember-expiry';
 const State = z.object({ pulls: z.array(z.tuple([z.number().int().positive(), z.number()])) });
 
 const Pull = z.object({
-  number: z.number().int().positive(), state: z.enum(['open', 'closed']), created_at: z.string(),
+  number: z.number().int().positive(), state: z.enum(['open', 'closed']), created_at: z.string(), title: z.string(),
   user: z.object({ login: z.string(), type: z.string() }).nullable(),
-  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ repo: z.object({ id: z.number().int() }) }),
+  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ id: z.number().int() }).nullable() }), base: z.object({ ref: z.string(), repo: z.object({ id: z.number().int() }) }),
 });
 type Pull = z.infer<typeof Pull>;
 // 번호로 읽은 답. 병합된 때가 적혀 있으면 state가 아직 open이어도 병합된 PR이다. 때로 읽히지 않는 글은 받지 않는다: 병합된 것으로 보면 번호를 빼고 다시 보지 않는다.
 const PullByNumber = Pull.extend({ merged_at: z.iso.datetime({ offset: true }).nullable() });
 
-// 지식 저장소의 열린 PR과, 그 가운데 "기억해 둬"로 올린 것(ours)을 가르는 규칙. 30일 정리와 하루 글(briefing-remembered.ts)이 함께 쓴다. 읽기만 하고 요청은 다섯이다.
-// 읽지 못하거나 가를 수 없으면 던진다. 빈 목록은 읽었는데 없다는 뜻이다. full이면 목록에 없는 PR이 더 있을 수 있다.
-export async function knowledgePulls(source: RememberExpiryPorts['source'], send: typeof fetch, now: Clock) {
-  const api = new GitHubApi(send, now);
-  const auth = new GitHubAppAuth(source.app, api, now);
-  const { bind, confirm } = knowledgeRepository(source, api, auth, now);
-  const bound = await bind();
-  await confirm(bound);
+// 지식 저장소의 PR을 읽고 이 봇이 만든 것(ours)을 가르는 규칙. 30일 정리, 하루 글(briefing-remembered.ts), 배운 문장의 PR(front-learn-pull.ts)이 함께 쓴다.
+// 저장소는 부르는 쪽이 확인한 것이어야 한다. 읽지 못하거나 가를 수 없으면 던진다.
+export function pullReader(bound: BoundRepository & { appSlug: string | undefined }, api: GitHubApi, auth: GitHubAppAuth) {
   // 이름을 모르면 어느 PR이 이 봇의 것인지 가를 수 없다.
   if (!bound.appSlug) throw new WriterReadError('author_unknown');
   const author = `${bound.appSlug}[bot]`;
@@ -56,9 +51,34 @@ export async function knowledgePulls(source: RememberExpiryPorts['source'], send
   const ours = (pull: Pull) => pull.base.repo.id === bound.id && pull.head.repo?.id === bound.id && isWritableChangeBranch(pull.head.ref)
     && pull.user?.type === 'Bot' && pull.user.login === author && Number.isFinite(Date.parse(pull.created_at));
   const get = (suffix: string) => auth.withToken(bound, 'read', token => api.call('GET', `/repos/${KNOWLEDGE_REPOSITORY}/pulls${suffix}`, token));
-  // 요청 하나로만 읽는다. 오래된 것부터라 닫을 것이 먼저 온다. 목록에 없는 PR은 이 차례에 보지 않을 뿐이다.
-  const open = z.array(Pull).parse(await get(`?state=open&sort=created&direction=asc&per_page=${PAGE}`));
-  return { bound, get, ours, open, full: open.length >= PAGE };
+  return {
+    ours,
+    // 요청 하나로만 읽는다. 오래된 것부터라 닫을 것이 먼저 온다. full이면 목록에 없는 PR이 더 있을 수 있다.
+    async open() {
+      const pulls = z.array(Pull).parse(await get(`?state=open&sort=created&direction=asc&per_page=${PAGE}`));
+      return { pulls, full: pulls.length >= PAGE };
+    },
+    // null은 그 번호의 PR이 없는 것이다.
+    async read(number: number): Promise<z.infer<typeof PullByNumber> | null> {
+      const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
+      if (found === null) return null;
+      const pull = PullByNumber.parse(found);
+      // 다른 PR의 답으로 가르면 물은 번호의 PR을 닫는다.
+      if (pull.number !== number) throw new WriterReadError('read_response_invalid');
+      return pull;
+    },
+  };
+}
+// 저장소를 확인하고 열린 PR을 읽는다. 읽기만 하고 요청은 다섯이다. 빈 목록은 읽었는데 없다는 뜻이다. 목록에 없는 PR은 이 차례에 보지 않을 뿐이다.
+export async function knowledgePulls(source: RememberExpiryPorts['source'], send: typeof fetch, now: Clock) {
+  const api = new GitHubApi(send, now);
+  const auth = new GitHubAppAuth(source.app, api, now);
+  const { bind, confirm } = knowledgeRepository(source, api, auth, now);
+  const bound = await bind();
+  await confirm(bound);
+  const { ours, read, open } = pullReader(bound, api, auth);
+  const { pulls, full } = await open();
+  return { bound, read, ours, open: pulls, full };
 }
 
 export interface RememberExpiryPorts {
@@ -112,16 +132,8 @@ export class FrontRememberExpiry {
     // 읽지 못하거나 가를 수 없으면 여기서 던져 아무것도 건드리지 않는다.
     // 배운 문장의 PR은 그 길이 아침마다 고치고 스스로 닫는다. 여기서 닫으면 아직 기한이 남은 문장까지 관리자가 거절한 것이 된다.
     const learned = await learnPullOwner(this.ports.db);
-    const { bound, get, ours: byBot, open } = await knowledgePulls(source, send, now);
+    const { bound, read, ours: byBot, open } = await knowledgePulls(source, send, now);
     const ours = (pull: Pull) => byBot(pull) && !learned(pull);
-    const read = async (number: number): Promise<z.infer<typeof PullByNumber> | null> => {
-      const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
-      if (found === null) return null;
-      const pull = PullByNumber.parse(found);
-      // 다른 PR의 답으로 가르면 물은 번호의 PR을 닫는다.
-      if (pull.number !== number) throw new WriterReadError('read_response_invalid');
-      return pull;
-    };
 
     const pulls = new Map(state.pulls);
     // 한 번에 다 못 하면 오래된 것부터 한다.

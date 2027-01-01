@@ -19,12 +19,13 @@ export const KNOWLEDGE_FILE_MODE = '100644';
 export async function openKnowledge(ports: { source: { app: GitHubAppCredentials; repositoryId: number }; send: typeof fetch; now: Clock; authorizeWrite: () => Promise<void> }) {
   const { source, send, now } = ports;
   const api = new GitHubApi(send, now);
-  const { bind, confirm, read } = knowledgeRepository(source, api, new GitHubAppAuth(source.app, api, now), now);
+  const auth = new GitHubAppAuth(source.app, api, now);
+  const { bind, confirm, read } = knowledgeRepository(source, api, auth, now);
   const bound = await bind();
   await confirm(bound);
   const receipts = new PublicReceipts();
   const { writer, expiry } = createGitHubWriter({ app: source.app, receipts, send, now, repositories: async () => ({ ...bound, baseBranches: [KNOWLEDGE_BASE] }), authorizeWrite: ports.authorizeWrite });
-  return { bound, read, receipts, writer, expiry };
+  return { bound, api, auth, read, receipts, writer, expiry };
 }
 
 export type TreeLeaf = NonNullable<Awaited<ReturnType<ChangeWriterPort['readTreeLeaves']>>>['leaves'][number];
