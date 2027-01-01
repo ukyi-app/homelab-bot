@@ -64,10 +64,10 @@ test('registry: smoke-unit은 고정 Bun의 bun test src/server.test.ts이고 �
   assert.ok(!smoke.argv.some(arg => /sh$|npm|run/.test(arg)));
 });
 
-// Dockerfile을 명령 단위로 읽는다. 줄 끝 \로 이은 줄은 하나로 합치고 주석 줄은 뺀다. 파일 전체에 대한 포함 검사는
+// Dockerfile을 명령 단위로 읽는다. 줄 끝 \로 이은 줄은 하나로 합치고 주석 줄은 빼며, 소문자로도 쓸 수 있는 명령어는 대문자로 맞춘다. 파일 전체에 대한 포함 검사는
 // 다른 명령에 같은 경로가 남아 있으면 한 명령의 경로가 틀려도 통과하므로, 명령마다 따로 대조한다.
 function dockerInstructions(text: string): string[] {
-  return text.replace(/\\\n/g, ' ').split('\n').map(line => line.trim().replace(/\s+/g, ' ')).filter(line => line !== '' && !line.startsWith('#'));
+  return text.replace(/\\\n/g, ' ').split('\n').map(line => line.trim().replace(/\s+/g, ' ').replace(/^[a-z]+/i, word => word.toUpperCase())).filter(line => line !== '' && !line.startsWith('#'));
 }
 // 기대 이미지는 Dockerfile에서 읽지 않고 따로 적는다. 같은 원천에서 읽으면 Dockerfile이 틀려도 기대값이 함께 바뀐다.
 const VERIFIER_BUN_IMAGE = 'docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643';
