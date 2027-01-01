@@ -1,0 +1,40 @@
+// 올리브가 대화에서 배운 문장을 봇이 다루는 길의 조립. FRONT_LEARN이 켜졌을 때만 main.ts가 부른다.
+// main.ts는 loops를 돌리고, note를 하루 글의 원본에 넣고, metrics를 링크의 지표에 잇는다.
+import type { Clock } from './contracts.js';
+import type { Database } from './database.js';
+import type { DiscordRest } from './discord.js';
+import { createLearnPull } from './front-learn-pull.js';
+import type { LearnPullPorts } from './front-learn-pull.js';
+import type { LearnedPort, LearnedReading } from './front-learn-types.js';
+import type { Log } from './log.js';
+import type { OliveLink } from './olive-link.js';
+import type { PolicyGate } from './policy.js';
+import type { Store } from './store.js';
+
+export interface FrontLearn {
+  readonly loops: readonly { readonly name: string; readonly everyMs: number; readonly step: () => Promise<void> }[];
+  // null은 읽지 못한 것이다. 스위치가 꺼져 실을 것이 없으면 note가 없다.
+  readonly note: (() => Promise<LearnedReading | null>) | undefined;
+  readonly metrics: () => string;
+}
+export interface FrontLearnPorts {
+  readonly db: Pick<Database, 'query' | 'transaction'>;
+  readonly store: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
+  readonly gate: PolicyGate;
+  readonly link: OliveLink;
+  // 반응 루프의 전송이다. 답 발송의 것을 쓰면 반응이 받은 401 하나로 답까지 멈춘다.
+  readonly discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
+  // FRONT_LEARN_PULL이 켜졌을 때만 있다.
+  readonly pull: Pick<LearnPullPorts, 'source' | 'briefing'> | undefined;
+  readonly now: Clock;
+  readonly log: Log;
+  readonly send: typeof fetch;
+  readonly shutdown: AbortSignal;
+}
+export function createFrontLearn(ports: FrontLearnPorts): FrontLearn {
+  const { db, gate, now, log, send, shutdown } = ports;
+  // 묻는 길이 없으면 모르는 것이다. 빈 묶음으로 답하면 하루 차례가 배운 문장이 모두 없어진 것으로 읽는다.
+  const learned: LearnedPort = { fetch: async () => ({ kind: 'unknown' }) };
+  const pull = ports.pull && createLearnPull({ ...ports.pull, db, gate, learned, now, log, send, shutdown });
+  return { loops: pull?.loops ?? [], note: pull?.note, metrics: () => pull?.metrics() ?? '' };
+}

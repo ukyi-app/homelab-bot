@@ -216,6 +216,9 @@ sandbox 작업자는 모델만 실행한다. 대화와 리뷰는 실행 자리 �
 | `FRONT_FORGET` | 늘 | 답장으로 고른 말을 잊는다. 없음·`off` 는 꺼짐이고 "잊어 줘"는 보통 말이다. `on` 은 켜짐, 그 밖은 기동 거절. `OLIVE_LINK`, 원문 보관소의 두 폴더, `MEMORY_LEDGER_DIR` 이 없으면 `on` 도 기동 거절. 켜기 전에 위 "잊어 줘"를 본다 |
 | `FRONT_REMEMBER` | 늘 | `기억해 둬: 문장` 을 지식 저장소의 PR로 올린다. 없음·`off` 는 꺼짐이고 그 말은 보통 말이다. `on` 은 켜짐, 그 밖은 기동 거절. `OLIVE_LINK`, `FRONT_KNOWLEDGE_LOOKUP=on`, 쓰기 App의 두 키가 없거나 틀리면 `on` 도 기동 거절. 켜기 전에 위 "기억해 둬"를 본다 |
 | `FRONT_REREAD` | 늘 | 답장으로 고른 말부터 지난 대화를 다시 읽는다. 없음·`off` 는 꺼짐이고 "이 대화 다시 봐 줘"는 보통 말이다. `on` 은 켜짐, 그 밖은 기동 거절. `FRONT_HISTORY=on` 과 `FRONT_FORGET=on` 이 아니면 `on` 도 기동 거절. 켜기 전에 위 "이 대화 다시 봐 줘"를 본다 |
+| `FRONT_LEARN` | 늘 | 대화에서 배우기. 답이 나간 말도 답장으로 거둔다. 없음·`off` 는 꺼짐, `on` 은 켜짐, 그 밖은 기동 거절. `OLIVE_LINK` 와 `FRONT_KNOWLEDGE_LOOKUP=on` 이 없으면 `on` 도 기동 거절 |
+| `FRONT_LEARN_PULL` | 늘 | 배운 문장을 아침마다 지식 저장소의 PR로 올린다. 없음·`off` 는 꺼짐, `on` 은 켜짐, 그 밖은 기동 거절. `FRONT_LEARN=on`, `BRIEFING_TIME`, 쓰기 App의 두 키, `FRONT_KNOWLEDGE_REPOSITORY_ID` 가 없으면 `on` 도 기동 거절. **이 판에는 올리는 코드가 없어 켜도 PR을 만들지 않는다** |
+| `FRONT_CLOSE_PULL` | 늘 | 거둔 부탁으로 올린 PR을 닫을지 묻고 `닫아 줘` 에 닫는다. 없음·`off` 는 꺼짐, `on` 은 켜짐, 그 밖은 기동 거절. `OLIVE_LINK` 와 `FRONT_PUBLICATION=on` 이 없으면 `on` 도 기동 거절 |
 
 ## 경보 스레드
 

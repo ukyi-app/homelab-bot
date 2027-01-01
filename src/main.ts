@@ -40,6 +40,7 @@ import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
+import { createFrontLearn } from './front-learn.js';
 import { FrontRemember } from './front-remember.js';
 import { EXPIRY_TICK_MS, FrontRememberExpiry } from './front-remember-expiry.js';
 import { FrontHistory } from './front-history.js';
@@ -302,6 +303,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontForget) log('front_forget_mode', { mode: 'on' });
   if (config.frontRemember) log('front_remember_mode', { mode: 'on' });
   if (config.frontReread) log('front_reread_mode', { mode: 'on' });
+  if (config.frontLearn) log('front_learn_mode', { mode: 'on' });
+  if (config.frontLearnPull) log('front_learn_pull_mode', { mode: 'on' });
+  if (config.frontClosePull) log('front_close_pull_mode', { mode: 'on' });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
     const response = await send(config.healthchecksUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -373,6 +377,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (external) health.watchExternalTasks(() => external.receiver.metrics());
   // 기억·브리핑 객체는 만들기만 한다(I/O 없음). 원장 잠금 연결·파일은 첫 READY의 기동 장벽에서 연다.
   // 잠금은 풀과 다른 전용 연결이다. 풀은 연결을 돌려쓰거나 닫아 세션 잠금이 유지되지 않는다(ledger-lock.ts).
+  // 대화에서 배운 문장을 다루는 길. 스위치를 켰을 때만 만든다. 하루 글의 원본이 note를 읽으므로 브리핑보다 먼저 만든다.
+  const learn = config.frontLearn && oliveLink ? createFrontLearn({ db: deps.db, store, gate, link: oliveLink, discord: () => reactionProtocol,
+    pull: config.frontLearnPull && config.briefing ? { source: config.frontLearnPull, briefing: config.briefing } : undefined, now, log, send, shutdown: stop.signal }) : undefined;
   const t20 = config.memory ? (() => {
     const ledger = deps.ledger ?? new FileDeletionLedger({ dir: config.memory.ledgerDir, db: deps.db, now,
       acceptGeneration: config.memory.acceptGeneration ?? undefined,
@@ -387,7 +394,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
     const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, metrics }, now), pulls: pullSources(send),
       alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics),
-      remembered: config.frontRemember && rememberedSource({ source: config.frontRemember, send, now, shutdown: stop.signal }) };
+      remembered: config.frontRemember && rememberedSource({ source: config.frontRemember, send, now, shutdown: stop.signal }), ...(learn?.note ? { learned: learn.note } : {}) };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };
@@ -867,6 +874,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
     const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log });
     loop('front_reactions', () => reactions.step(), false);
+    for (const { name, everyMs, step } of learn?.loops ?? []) every(name, everyMs, step);
     // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
     const words = new FrontWordOutcomes({ db: deps.db, now, log });
     every('front_words', WORDS_TICK_MS, () => words.step());
@@ -883,7 +891,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + words.metrics()
+    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + (learn?.metrics() ?? '') + words.metrics()
       + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();

@@ -1,0 +1,67 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
+import { ConfigError, loadPublisherConfig } from '../src/config.js';
+import { createFrontLearn } from '../src/front-learn.js';
+import type { FrontLearnPorts } from '../src/front-learn.js';
+import { FAKE_APP_KEY } from './change-github-fake.js';
+
+// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 빈 조립. 키와 번호는 꾸며 낸 값이다.
+const pem = (key: KeyObject) => key.export({ type: 'pkcs8', format: 'pem' }) as string;
+const BASE = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
+  WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/', WORKER_CONTROL_PRIVATE_KEY: pem(generateKeyPairSync('ed25519').privateKey),
+  RUNTIME_POLICIES: JSON.stringify({ revision: 'r1', owner: '100000000000000001', guild: '100000000000000002', conversationChannel: '100000000000000003', notificationChannel: '100000000000000004', dmEnabled: false, services: ['homelab-bot'] }) };
+const LINK = { OLIVE_LINK: 'on', OLIVE_LINK_ENVIRONMENT: 'vm', OLIVE_LINK_SUPERVISOR_HOST: 'supervisor.olive-system.svc', OLIVE_LINK_SUPERVISOR_PORT: '8443', OLIVE_LINK_SUPERVISOR_NAMESPACE: 'olive-system',
+  OLIVE_LINK_SUPERVISOR_DNS_NAME: 'supervisor.olive-system.svc', OLIVE_LINK_FRONT_DOOR_NAMESPACE: 'homelab-bot', OLIVE_LINK_POLICY_REVISION: 'policy-7', OLIVE_LINK_TLS_TRUST_FILE: '/t/ca', OLIVE_LINK_TLS_CERT_FILE: '/t/crt',
+  OLIVE_LINK_TLS_KEY_FILE: '/t/key', OLIVE_LINK_SIGNING_KEY_FILE: '/v/sign', OLIVE_LINK_SUPERVISOR_KEY_FILE: '/v/sup' };
+const KNOWLEDGE = { FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '4242', GITHUB_REVIEW_APP_ID: '11', GITHUB_REVIEW_APP_PRIVATE_KEY: pem(FAKE_APP_KEY) };
+const WRITER = { GITHUB_WRITER_APP_ID: '12345', GITHUB_WRITER_APP_PRIVATE_KEY: pem(FAKE_APP_KEY) };
+const BRIEFING = { MEMORY_LEDGER_DIR: '/var/lib/homelab-bot/ledger', BRIEFING_TIME: '08:50', BRIEFING_TIMEZONE: 'Asia/Seoul' };
+const ALL: Record<string, string> = { ...LINK, ...KNOWLEDGE, ...WRITER, ...BRIEFING, FRONT_PUBLICATION: 'on' };
+const KEYS = ['FRONT_LEARN', 'FRONT_LEARN_PULL', 'FRONT_CLOSE_PULL'] as const;
+// 세 스위치의 값이나, 거절이면 그 이름들이다.
+function load(env: Record<string, string>): unknown[] {
+  try {
+    const { frontLearn, frontLearnPull, frontClosePull } = loadPublisherConfig({ ...BASE, ...env }, Date.now());
+    return [frontLearn, frontLearnPull && [frontLearnPull.app.appId, frontLearnPull.repositoryId], frontClosePull];
+  } catch (error) {
+    assert.ok(error instanceof ConfigError);
+    return [...error.problems];
+  }
+}
+const without = (...keys: string[]) => Object.fromEntries(Object.entries(ALL).filter(([key]) => !keys.includes(key)));
+
+test('스위치 셋: 없음과 off는 꺼짐, on은 켜짐이고, 그 밖의 값은 링크가 꺼져 있어도 기동을 거절한다', () => {
+  assert.deepEqual(load(ALL), [undefined, undefined, undefined]);
+  assert.deepEqual(load({ ...ALL, ...Object.fromEntries(KEYS.map(key => [key, 'off'])) }), [undefined, undefined, undefined]);
+  assert.deepEqual(load({ ...ALL, FRONT_LEARN: 'on' }), [true, undefined, undefined]);
+  assert.deepEqual(load({ ...ALL, FRONT_CLOSE_PULL: 'on' }), [undefined, undefined, true]);
+  assert.deepEqual(load({ ...ALL, ...Object.fromEntries(KEYS.map(key => [key, 'on'])) }), [true, ['12345', 4242], true]);
+  for (const key of KEYS) for (const value of ['', 'ON', 'true', ' on']) for (const env of [ALL, {}]) assert.deepEqual(load({ ...env, [key]: value }), [key + '(invalid)'], JSON.stringify([key, value]));
+});
+
+test('전제가 빠지면 켜지 않고 빠진 것의 이름으로 기동을 거절한다', () => {
+  const learn = (...missing: string[]) => 'FRONT_LEARN(on requires ' + missing.join(', ') + ')';
+  const pull = (...missing: string[]) => 'FRONT_LEARN_PULL(on requires ' + missing.join(', ') + ')';
+  const close = (...missing: string[]) => 'FRONT_CLOSE_PULL(on requires ' + missing.join(', ') + ')';
+  const cases: [Record<string, string>, string[]][] = [
+    [{ FRONT_LEARN: 'on' }, [learn('OLIVE_LINK', 'FRONT_KNOWLEDGE_LOOKUP=on')]],
+    [{ ...without('FRONT_KNOWLEDGE_LOOKUP'), FRONT_LEARN: 'on' }, [learn('FRONT_KNOWLEDGE_LOOKUP=on')]],
+    [{ ...ALL, FRONT_LEARN_PULL: 'on' }, [pull('FRONT_LEARN=on')]],
+    [{ ...without('BRIEFING_TIME', 'BRIEFING_TIMEZONE'), FRONT_LEARN: 'on', FRONT_LEARN_PULL: 'on' }, [pull('BRIEFING_TIME')]],
+    [{ ...without('GITHUB_WRITER_APP_ID', 'FRONT_PUBLICATION'), FRONT_LEARN: 'on', FRONT_LEARN_PULL: 'on' }, [pull('GITHUB_WRITER_APP_ID', 'GITHUB_WRITER_APP_PRIVATE_KEY')]],
+    [{ ...without('FRONT_KNOWLEDGE_REPOSITORY_ID'), FRONT_LEARN: 'on', FRONT_LEARN_PULL: 'on' }, ['FRONT_KNOWLEDGE_REPOSITORY_ID(missing)', pull('FRONT_KNOWLEDGE_REPOSITORY_ID')]],
+    [{ ...without('FRONT_PUBLICATION'), FRONT_CLOSE_PULL: 'on' }, [close('FRONT_PUBLICATION=on')]],
+    // 링크가 꺼진 봇은 게시 스위치를 읽지 않으므로 게시도 꺼진 것이다.
+    [{ ...ALL, OLIVE_LINK: 'off', FRONT_CLOSE_PULL: 'on' }, [close('OLIVE_LINK')]],
+  ];
+  for (const [env, problems] of cases) assert.deepEqual(load(env), problems);
+});
+
+test('빈 조립: 하루 PR의 스위치까지 켜도 루프와 하루 글의 원본과 지표가 없다', () => {
+  for (const pull of [undefined, { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 4242 }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } }]) {
+    const learn = createFrontLearn({ pull } as unknown as FrontLearnPorts);
+    assert.deepEqual([learn.loops, learn.note, learn.metrics()], [[], undefined, '']);
+  }
+});
