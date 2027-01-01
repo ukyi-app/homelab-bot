@@ -22,7 +22,7 @@ import { chooseNextAnswer, deferInGap, offerAnswer, pressQuestionPick, sealsNext
 import { CHANGE_DIRECT_BUTTON, pressChangeQuestion } from './change-question.js';
 import type { ChangeQuestionPress } from './change-question.js';
 import { moveReactions, ReactionSync, recordReceived, settleReactions } from './reactions.js';
-import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
+import { checkButtoned, checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import { needsRef, shownDigest } from './sent-lookup.js';
 import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
@@ -30,7 +30,7 @@ import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
 import { buttonRow, isFrontButton, parseFrontButton } from './front-buttons.js';
 import type { FrontButtonSwitches } from './front-buttons.js';
-import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, FEEDBACK_ASK_KEY, LaneClosed } from './store.js';
+import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, FEEDBACK_ASK_KEY, LaneClosed, PUBLICATION_SAY_KEY } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -867,13 +867,17 @@ export class DiscordPublisher {
         ? { kind: 'discord-thread', channel: row.payload.channel, ...(row.payload.fromMessage ? { from: row.payload.fromMessage } : {}) }
         : { kind: 'discord-message', channel: row.payload.channel };
       const bare = this.bare(row);
-      const payload = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker, bare));
+      const made = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker, bare));
+      // PR 글은 버튼 없이도 필요하다. 재시도에도 뺀다: 버튼을 뺀 글이 429로 미뤄진 뒤 다시 버튼에 걸리면 PR 주소를 알리지 못한다.
+      const { buttons, ...plain } = row.payload;
+      const withoutButtons = buttons?.length && row.idempotency_key.startsWith(PUBLICATION_SAY_KEY)
+        ? () => finalPayload(target, this.messageBody({ ...row, payload: plain }, marker, bare)) : undefined;
       const post = this.post(row);
       // 공개 검사는 이 행을 인가한 그 정책의 표식으로 한다. 결과는 같은 판에 묶여, 보내기 전에 판이 바뀌면 다시 검사된다.
       // 저장된 라벨(safe_summary)은 통과 근거가 아니다. 걸리면 blocked이고 사유 코드만 감사에 남는다.
       const pages = await this.storedPages(row);
-      const check = checkOutbound(payload, { policyRevision: row.policy_revision, scan: discordScan(policy, pages.length > 1 ? pages.join('') : undefined,
-        pages.map(stored => ({ stored, shown: shownContent(stored) }))) });
+      const { payload, check } = checkButtoned(made, { policyRevision: row.policy_revision, scan: discordScan(policy, pages.length > 1 ? pages.join('') : undefined,
+        pages.map(stored => ({ stored, shown: shownContent(stored) }))) }, withoutButtons);
       // authorized() 뒤의 대기 사이에 커밋된 /revoke·구독 끄기는 여기서 막힌다(발송 시작 기준점, store.dispatchDelivery).
       const dispatch = await this.store.dispatchDelivery(row);
       if (dispatch === 'gap') throw new HistoryGap();

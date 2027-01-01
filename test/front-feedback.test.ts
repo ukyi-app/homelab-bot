@@ -38,6 +38,7 @@ const THREAD: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread',
 const START = '조사를 시작했습니다. 보통 5분 안에 끝나요.';
 const RESULT = '메모리 상한에 걸려 다시 떴어요.\n본 곳: fixture-api, 최근 1시간';
 const CLOSED = '파일 2개를 고쳤어요. 변경 0123456789ab 는 PR 없이 끝났으니, PR이 필요하면 처음부터 다시 말해 주세요.';
+const HANDED = '파일 2개를 고친 변경 0123456789ab 를 PR로 올려 달라고 했어요.';
 const ASK = '앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.';
 const CONTEXT = '[현관 기록: 관리자가 앞의 답에 "아쉬웠어"를 눌렀고, 이 말은 어떤 점이 아쉬웠는지 물은 글에 대한 답이다]';
 const DRAWN = '{"type":7,"data":{"components":[{"type":1,"components":[{"type":2,"style":2,"label":"고마워요","custom_id":"olive-done","disabled":true}]}]}}';
@@ -55,6 +56,8 @@ class Wire {
   readonly callbacks: string[] = [];
   // 다음 글 하나를 429로 막는다. 막힌 글은 refused에 남는다.
   rate = false;
+  // 다음 글 하나가 Discord에 보인 뒤, 응답이 오기 전에 부른다. 던지면 응답을 잃은 것이다.
+  shown: ((id: string) => Promise<void>) | undefined;
   readonly refused: string[] = [];
   answer: () => Response = () => new Response(null, { status: 204 });
   #ids = 910_000_000_000_000_000n;
@@ -65,6 +68,9 @@ class Wire {
     if (this.rate) { this.rate = false; this.refused.push(bytes); return Response.json({ retry_after: 2, global: false }, { status: 429 }); }
     const post = { ...JSON.parse(bytes) as Omit<Sent, 'id' | 'channel' | 'bytes'>, id: String(this.#ids++), channel: path.split('/')[2]!, bytes };
     this.posts.push(post);
+    const shown = this.shown;
+    this.shown = undefined;
+    await shown?.(post.id);
     return Response.json({ id: post.id });
   }, now);
 }
@@ -152,7 +158,8 @@ const SHAPES: [name: string, start: 'none' | 'posted' | 'refused', text: string,
   ['인사', 'posted', '안녕하세요. 무엇을 볼까요?', false],
   ['되묻는 글', 'posted', '어느 앱을 볼까요? 이름을 알려 주세요.', false],
   ['실패 안내', 'posted', REPLY_NOTICE_TEXT.secret, false],
-  ['PR 글이 따로 나가는 변경', 'posted', '파일 2개를 고친 변경 0123456789ab 를 PR로 올려 달라고 했어요.', false],
+  ['PR 글이 따로 나가는 변경', 'posted', HANDED, false],
+  ['PR 글이 따로 나가는 변경에 본 곳이 적혔다', 'posted', `${HANDED}\n본 곳: fixture-api, 최근 1시간`, false],
 ];
 test('다는 답: 시작 글 뒤에 온 결과의 마지막 쪽에만 달고, 그 밖의 답과 꺼진 봇의 모든 답에는 없다. 버튼을 뺀 본문은 두 봇이 같다', async () => {
   const h = await world();
@@ -228,6 +235,47 @@ test('버튼이 든 채 미룬 쪽은 다시 보낼 때 결과인지 알아보�
   await h.bot(true, { db: breakable(h.db, sql => sql.includes("s.purpose = 'start'"), () => new Error('fixture_query_failed')).db }).send();
   assert.equal(h.wire.posts.at(-1)!.bytes, h.wire.refused.at(-1));
   assert.deepEqual(h.wire.posts.at(-1)!.components, row(job));
+});
+
+// 버튼의 이름이 내부 표식과 겹친 정책이다.
+const MARKED = { internalMarkers: ['olive-good'] };
+test('버튼만 공개 검사에 걸리면 버튼 없이 답이 나가고, 미룬 뒤에도 같은 바이트다. 글이 걸리면 지금처럼 거절한다', async () => {
+  const h = await world();
+  h.f.policy.review = MARKED;
+  for (const rate of [false, true]) {
+    const asked = await h.ask();
+    await h.offer(asked, START, 'start');
+    await h.bot().send();
+    const job = await h.offer(asked, RESULT);
+    h.wire.rate = rate;
+    await h.bot().send();
+    h.f.advance(2_000);
+    await h.bot().send();
+    const post = h.wire.posts.at(-1)!;
+    assert.ok(post.content.startsWith(RESULT));
+    assert.equal(post.components, undefined);
+    if (rate) assert.equal(post.bytes, h.wire.refused.at(-1));
+    assert.deepEqual((await h.db.query('SELECT outcome FROM front_output_jobs WHERE job_id = $1', [job])).rows, [{ outcome: 'posted' }]);
+  }
+  h.f.policy.review = { internalMarkers: ['fixture-api'] };
+  const asked = await h.ask();
+  await h.offer(asked, START, 'start');
+  const job = await h.offer(asked, RESULT);
+  await h.bot().send();
+  assert.deepEqual((await h.db.query('SELECT outcome, refusal FROM front_output_jobs WHERE job_id = $1', [job])).rows, [{ outcome: 'refused', refusal: 'public_check' }]);
+});
+
+test('꺼진 봇이 미룬 답은 ref 설정이 바뀌어도, 보내지 않을 버튼이 공개 검사에 걸리는 정책에서 그대로 나간다', async () => {
+  const h = await world();
+  h.f.policy.review = MARKED;
+  for (const withoutRef of [false, true]) {
+    await h.offer(await h.ask(), RESULT);
+    h.wire.rate = true;
+    await h.bot(false, { withoutRef }).send();
+    h.f.advance(2_000);
+    await h.bot(false, { withoutRef: !withoutRef }).send();
+    assert.equal(h.wire.posts.at(-1)?.bytes, h.wire.refused.at(-1));
+  }
 });
 
 // ---- 누름
@@ -327,6 +375,19 @@ test('PR 글: 켠 봇은 버튼을 달고 누름을 받으며 그 스레드에 �
     assert.deepEqual((await s.db.query("SELECT payload->>'content' AS content, payload->>'replyTo' AS reply FROM outbox WHERE idempotency_key = $1", [`front-feedback-ask:${job}`])).rows, [{ content: ASK, reply: x.input.messageId }]);
   }
 });
+test('PR 글: 버튼만 공개 검사에 걸리면 버튼 없이 나가고, 그 글이 429로 미뤄져도 나간다', async () => {
+  const s = await publication({ feedback: true });
+  await s.ask(bundleOf(s.base, CHANGES));
+  await s.step();
+  s.policy.review = MARKED;
+  const wire = new Wire();
+  wire.rate = true;
+  const publisher = new DiscordPublisher(s.store, s.gate, new DiscordProtocol(wire.transport(s.now), BOT, s.now), s.log, true, false, undefined, false, false, { feedback: true, erase: false });
+  await publisher.deliver();
+  s.clock.t += 2_000;
+  await publisher.deliver();
+  assert.deepEqual(wire.posts.map(post => [post.bytes, post.components, post.content.includes(pullLink(s.github.pulls[0]!.number))]), [[wire.refused[0], undefined, true]]);
+});
 test('PR이 없이 끝난 게시 글에는 버튼이 없다', async () => {
   const s = await publication({ feedback: true });
   await s.ask(bundleOf(s.base, [{ path: '.github/workflows/build.yml', content: 'name: other\n' }]));
@@ -367,6 +428,50 @@ test('물음에 답장한 말은 부르지 않아도 보통 말로 받고 앞말
     assert.equal((await h.bot(false).receive(h.say('원인을 더 짧게 써 줘', { scope, reply: true, replyTo: question.id, replyToMessage: question.id }))).outcome, 'submitted');
     assert.deepEqual(h.puts.at(-1), { v: 1, request: '원인을 더 짧게 써 줘', quoted: [] });
   }
+});
+
+test('물음의 글 ID가 적히기 전에 온 답장도 그 물음의 답으로 받는다. 봇이 아는 글과 남의 글에 단 답장은 아니다', async () => {
+  const h = await world();
+  const { job, message } = await h.answered();
+  await h.bot().receive(h.say('살아 있어'));
+  await h.bot().publish();
+  const other = h.wire.posts.at(-1)!.id;
+  const reply = (target: string, over: Partial<EventInput> = {}) => h.bot().receive(h.say('', { text: '원인을 더 짧게 써 줘', mention: false, reply: true, replyTo: target, replyToMessage: target, ...over }));
+  await h.bot().press(`olive-bad:${job}`, message);
+  const state = async () => (await h.db.query('SELECT state, external_id FROM outbox WHERE idempotency_key = $1', [`front-feedback-ask:${job}`])).rows[0];
+  // 아직 보내지 않은 물음은 아무도 보지 못했다.
+  assert.equal((await reply('5100')).outcome, 'ignored');
+  const answered = async (id: string, name: string) => {
+    assert.deepEqual(await state(), { state: name, external_id: null });
+    const puts = h.puts.length;
+    for (const known of [message, other]) assert.equal((await reply(known)).outcome, 'ignored', name);
+    // 봇의 글이 아니면 replyTo가 없다.
+    assert.equal((await reply(id, { replyTo: undefined })).outcome, 'ignored', name);
+    assert.equal((await reply(id, { scope: { ...CHAT, channel: 'fixture-notifications' } })).outcome, 'ignored', name);
+    assert.equal(h.puts.length, puts);
+    assert.equal((await reply(id)).outcome, 'submitted', name);
+    assert.deepEqual(h.puts.slice(puts), [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [CONTEXT] }]);
+  };
+  let question = '', checked = false;
+  // 여기서 난 단언의 실패는 게시자가 잃은 응답으로 받아 삼킨다. 끝까지 봤는지는 밖에서 본다.
+  h.wire.shown = async id => { question = id; await answered(id, 'sending'); checked = true; throw new Error('fixture_response_lost'); };
+  await h.bot().publish();
+  assert.ok(checked);
+  await answered(question, 'unknown');
+  // 끝내 찾지 못해 닫은 물음은 더 보지 않는다.
+  await h.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`front-feedback-ask:${job}`]);
+  assert.equal((await reply(question)).outcome, 'ignored');
+});
+
+test('물음인지 찾지 못해도 이미 부른 말은 앞말 없이 받고, 부르지 않은 답장은 실패로 드러낸다', async () => {
+  const h = await world();
+  const own = h.bot(true, { db: breakable(h.db, sql => sql.includes('starts_with(a.idempotency_key'), () => new TypeError('fixture_query_failed')).db });
+  const reply = { reply: true as const, replyTo: '5100', replyToMessage: '5100' };
+  assert.equal((await own.receive(h.say('원인을 더 짧게 써 줘', reply))).outcome, 'submitted');
+  assert.deepEqual(h.puts, [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [] }]);
+  assert.deepEqual(h.logs.filter(line => line.event === 'front_context_skipped').map(line => line.fields), [{ kind: 'feedback', reason: 'error', error: 'TypeError' }]);
+  await assert.rejects(own.receive(h.say('', { ...reply, text: '원인을 더 짧게 써 줘', mention: false })), /fixture_query_failed/);
+  assert.equal(h.puts.length, 1);
 });
 
 // ---- 세기와 자리

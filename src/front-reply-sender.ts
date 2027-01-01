@@ -26,7 +26,7 @@ import type { CandidateFetchOutcome } from './olive-control-candidates.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
 import { CANDIDATE_MAX_CHUNKS } from './olive-control-limits.js';
 import { DISCORD_REST_TIMEOUT_MS } from './discord-protocol.js';
-import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
+import { checkButtoned, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { needsRef, shownDigest } from './sent-lookup.js';
 import type { Found, Post, SentLookup } from './sent-lookup.js';
@@ -373,19 +373,18 @@ export class FrontReplySender {
     let wired = false;
     let remoteId: string | null = null;
     try {
-      const sealed = (bare: boolean, buttons: boolean) => {
-        const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body(bare ? text : `${text}\n-# ref:${marker}`, buttons));
-        return { bare, payload, check: checkOutbound(payload, { policyRevision: policy.revision, scan }) };
-      };
+      const shape = (bare: boolean, buttons: boolean) => ({ bare,
+        made: finalPayload({ kind: 'discord-message', channel: input.channelId }, body(bare ? text : `${text}\n-# ref:${marker}`, buttons)) });
       const buttons = last && asks;
-      let { bare, payload, check } = sealed(this.ports.withoutRef === true && !needsRef(text), buttons);
+      const current = shape(this.ports.withoutRef === true && !needsRef(text), buttons);
       // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). 그사이 ref나 의견 버튼의 설정이 바뀌었으면 지금 설정과 달라도
       // 적힌 꼴로 보낸다. 적힌 digest가 다른 꼴의 본문과 같을 때뿐이고, 처음 보내는 쪽은 늘 지금 설정을 따른다.
-      if (claimed.sent_digest !== null && claimed.sent_digest !== check.digest) {
-        const others = [sealed(!bare, buttons), ...(last ? [sealed(bare, !buttons), sealed(!bare, !buttons)] : [])];
-        const other = others.find(shape => shape.check.digest === claimed.sent_digest);
-        if (other) ({ bare, payload, check } = other);
-      }
+      // 바이트로 먼저 고르고 고른 것만 검사한다: 보내지 않을 꼴이 공개 검사에 걸려 답을 막지 않게 한다.
+      const { bare, made } = claimed.sent_digest === null || sha256(current.made.bytes) === claimed.sent_digest ? current
+        : [shape(!current.bare, buttons), ...(last ? [shape(current.bare, !buttons), shape(!current.bare, !buttons)] : [])]
+          .find(other => sha256(other.made.bytes) === claimed.sent_digest) ?? current;
+      const { payload, check } = checkButtoned(made, { policyRevision: policy.revision, scan },
+        claimed.sent_digest === null && buttons ? () => shape(bare, false).made : undefined);
       const response = await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 다음 시도가 새 판으로 다시 검사한다.
         revision: async () => (await this.ports.gate.authorize(input.actorId, scope)).revision,
