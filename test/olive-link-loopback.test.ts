@@ -36,7 +36,7 @@ import type { Policy } from '../src/policy.js';
 import { FAKE_APP_KEY, FakeGitHub, REPO, repositoryPolicy } from './change-github-fake.js';
 import { FakeGateway } from './fake-gateway.js';
 import { BASE_FILES, CHANGES, bundleOf, sha256 } from './front-publication-harness.js';
-import { fixture as botFixture, localDatabase } from './helpers.js';
+import { fixture as botFixture, localDatabase, wireBody } from './helpers.js';
 import { Knowledge } from './knowledge-github-fake.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
@@ -1109,7 +1109,7 @@ test('배운 문장 묻기(조립): 배움 표시와 아침 PR이 이 링크로 
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.
-async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string) => Response; discord?: (call: string) => void } = {}) {
+async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string) => Response; discord?: (call: string, body: unknown) => unknown } = {}) {
   const local = await localDatabase();
   const pki = makePki();
   const fake = new FakeSupervisor(pki, pki.supervisor(), Date.now);
@@ -1138,7 +1138,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
   // 명령 처리기는 첫 READY에서 조립된다. 그것을 보는 시험만 Discord를 붙인다.
   const gw = options.gateway ? new FakeGateway() : undefined;
   await gw?.start();
-  const discord = gw && { discord: { request: async (method: string, path: string) => { options.discord?.(`${method} ${path}`); return []; } }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
+  const discord = gw && { discord: { request: async (method: string, path: string, body?: unknown) => options.discord?.(`${method} ${path}`, body) ?? [] }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
   const publisher = await startPublisher(options.confirmedAt === undefined ? config : { ...config, policy: { ...config.policy, confirmedAt: options.confirmedAt } }, { db: local.db, send, ...discord, gatewayUrl: gw ? async () => ({ url: gw.url }) : () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
     log: (event, fields = {}) => { logs.push({ event, fields }); },
     oliveLink: { readFile: path => files[path]!, connect: options => tls.connect({ ...options, host: '127.0.0.1', port: fake.port }) } });
@@ -1155,7 +1155,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
     await waitFor(() => answer() !== undefined);
     return bodyOf(answer()!);
   };
-  return { ask, side, github, logs, db: local.db, port: publisher.ports.app, handlers: () => publisher.handlers() };
+  return { ask, side, github, logs, db: local.db, port: publisher.ports.app, handlers: () => publisher.handlers(), gw };
 }
 test('배운 문장(진입점): FRONT_LEARN을 켠 봇만 감독에 묻고 근거가 된 말에 표시를 단다. 끈 봇은 답이 나가도 묻지 않고, 어느 쪽에도 문장이 남지 않는다', async () => {
   const ADMIN = '100000000000000001', CHANNEL = '100000000000000003';
@@ -1188,6 +1188,73 @@ test('배운 문장(진입점): FRONT_LEARN을 켠 봇만 감독에 묻고 근�
     const metrics = await (await fetch(`http://127.0.0.1:${h.port}/metrics`)).text();
     assert.deepEqual([controls.includes('front-learn'), metrics.includes('homelab_bot_learn_'), h.logs.some(l => l.event.startsWith('front_learn'))], h === on ? [true, true, true] : [false, false, false]);
     for (const text of [controls, metrics, JSON.stringify(h.logs)]) assert.equal(text.includes('온실'), false);
+  }
+});
+
+test('의견(진입점): FRONT_FEEDBACK을 켠 봇만 결과에 버튼을 달고 누름을 받으며 물음에 단 답장을 듣는다. 누름은 감독에 아무것도 보내지 않고, 끈 봇은 지표도 없다', async () => {
+  const ADMIN = '100000000000000001', GUILD = '100000000000000002', CHANNEL = '100000000000000003';
+  type Post = { id: string; content: string; components?: { components: { custom_id: string }[] }[]; message_reference?: { message_id: string } };
+  for (const on of [true, false]) {
+    const callbacks: unknown[] = [], posts: Post[] = [];
+    const h = await bootLinked(on ? { FRONT_FEEDBACK: 'on' } : {}, { gateway: true, discord: (call, body) => {
+      if (call.includes('/interactions/')) callbacks.push(wireBody(body));
+      if (call !== `POST /channels/${CHANNEL}/messages`) return undefined;
+      const post = { ...wireBody(body) as Omit<Post, 'id'>, id: String(910_000_000_000_000_000n + BigInt(posts.length)) };
+      posts.push(post);
+      return { id: post.id };
+    } });
+    let seq = 1;
+    const press = async (custom_id: string, message: string) => {
+      const [envelopes, before] = [h.side.frames.length, callbacks.length];
+      h.gw!.dispatch(h.gw!.latest, ++seq, 'INTERACTION_CREATE', { id: '9100', token: 'Fixture-Interaction-Token', type: 3, channel_id: CHANNEL, guild_id: GUILD, member: { user: { id: ADMIN } }, message: { id: message }, data: { custom_id, component_type: 2 } });
+      if (on) await waitFor(() => callbacks.length > before);
+      await settle(200);
+      assert.deepEqual(callbacks.slice(before), on ? [{ type: 7, data: { components: [{ type: 1, components: [{ type: 2, style: 2, label: '고마워요', custom_id: 'olive-done', disabled: true }] }] } }] : []);
+      assert.equal(h.side.frames.length, envelopes);
+    };
+    const reply = async (inputJobId: string, purpose: string, text: string) => {
+      const bytes = Buffer.from(JSON.stringify({ v: 1, text })), digest = sha256(bytes), job = randomUUID();
+      const [asked, sent] = [h.side.frames.length, posts.length];
+      assert.deepEqual(await h.ask('reply_candidate', { job_id: job, input_job_id: inputJobId, purpose, candidate_digest: digest, stop_generation: 0, execution_generation: 1 }).then(answer => answer.status), { state: 'pending' });
+      const fetched = () => h.side.frames.slice(asked).find(frame => (frame.header as { action: string }).action === 'candidate_fetch');
+      await waitFor(() => fetched() !== undefined);
+      h.side.send('candidate_chunk', { in_reply_to: (fetched()!.header as { request_id: string }).request_id, candidate_digest: digest, offset: 0, piece: { state: 'chunk', total: bytes.length, chunk_b64url: bytes.toString('base64url') } });
+      await waitFor(() => posts.length > sent);
+      return { job, post: posts.at(-1)! };
+    };
+    // 부탁 하나의 시작 글과 결과. 결과에만 버튼이 있다.
+    const result = async (messageId: string) => {
+      const at = Date.now();
+      await insertInput(h.db, { messageId, scope: { kind: 'channel', guild: GUILD, channel: CHANNEL, parent: null }, actorId: ADMIN, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at);
+      const input = (await inputByMessage(h.db, messageId))!;
+      await settleJob(h.db, 'front_input_jobs', input.jobId, 'queued', at);
+      assert.equal((await reply(input.jobId, 'start', '조사를 시작했습니다. 보통 5분 안에 끝나요.')).post.components, undefined);
+      const { job, post } = await reply(input.jobId, 'answer', '메모리 상한에 걸려 다시 떴어요.\n본 곳: fixture-api, 최근 1시간');
+      assert.deepEqual(post.components?.map(line => line.components.map(button => button.custom_id)), on ? [[`olive-good:${job}`, `olive-bad:${job}`]] : undefined);
+      // 글은 보냈고 그 번호를 적기 전이면 누름이 맞는 글인지 알 수 없다.
+      await settle(200);
+      return { job, post };
+    };
+    const good = await result('7501');
+    await press(`olive-good:${good.job}`, good.post.id);
+    const counts = async () => (await h.db.query('SELECT (SELECT count(*)::int FROM front_input_jobs) AS inputs, (SELECT count(*)::int FROM outbox) AS outbox')).rows[0];
+    assert.deepEqual(await counts(), { inputs: 1, outbox: 0 });
+    const bad = await result('7502'), sent = posts.length;
+    await press(`olive-bad:${bad.job}`, bad.post.id);
+    if (on) await waitFor(() => posts.length > sent);
+    assert.deepEqual(posts.slice(sent).map(post => [post.content.split('\n')[0], post.message_reference?.message_id]), on ? [['앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.', '7502']] : []);
+    await settle(200);
+    // 부르지 않고 물음에 답장한다. 원문 보관소가 없는 봇이라 받은 말에는 지금 받을 수 없다고 답한다.
+    const target = posts.at(-1)!.id;
+    h.gw!.dispatch(h.gw!.latest, ++seq, 'MESSAGE_CREATE', { id: '7503', type: 19, channel_id: CHANNEL, guild_id: GUILD, author: { id: ADMIN }, content: '원인을 더 짧게 써 줘', mentions: [], message_reference: { message_id: target }, referenced_message: { id: target, author: { id: 'fixture-bot' } } });
+    if (on) await waitFor(() => posts.at(-1)!.message_reference?.message_id === '7503');
+    await settle(200);
+    assert.equal(posts.filter(post => post.message_reference?.message_id === '7503').length, on ? 1 : 0);
+    assert.deepEqual((await h.db.query('SELECT verdict FROM front_feedback ORDER BY pressed_at')).rows, on ? [{ verdict: 'good' }, { verdict: 'bad' }] : []);
+    const metrics = await (await fetch(`http://127.0.0.1:${h.port}/metrics`)).text();
+    // 뜨자마자 센 값이다. 누름은 다음에 셀 때 든다.
+    assert.deepEqual(metrics.match(/^homelab_bot_front_feedback.*$/gm), on ? ['homelab_bot_front_feedback_total{verdict="good"} 0', 'homelab_bot_front_feedback_total{verdict="bad"} 0'] : null);
+    await running.pop()!();
   }
 });
 
