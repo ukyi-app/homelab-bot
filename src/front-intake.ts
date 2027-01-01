@@ -206,11 +206,12 @@ export class FrontIntake {
     const ignore = replied && this.olive?.learns === true && ignoreRequest(request) && ignoreRequest(shown);
     const cancel = !action && this.olive && (ignore || cancelRequest(request))
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
+        ...(!replied && this.olive.learns && NO.test(request.trim()) ? { unlessAnswered: true } : {}),
         ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}), ...(CANCEL_ANSWERED.test(request.trim()) && cancelRequest(shown) ? { evenAnswered: true } : {}) } } : {}) }) : undefined;
-    // 답이 나간 말이라 적지 않았다. 답장이나 "아니요"는 그 답에 대한 말이라, 여기서 끝내면 관리자의 대답이 사라진다. 보통 말로 넘긴다.
-    if (cancel && !(cancel === 'answered' && (replied || NO.test(request.trim())))) {
+    // answered는 그 답에 대한 말이라, 여기서 끝내면 관리자의 대답이 사라진다. 보통 말로 넘긴다.
+    if (cancel && cancel !== 'answered') {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' || cancel === 'answered' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
+        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }
