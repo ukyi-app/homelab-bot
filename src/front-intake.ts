@@ -1,7 +1,7 @@
 import { Denied } from './contracts.js';
 import type { EventInput, Scope } from './contracts.js';
 import { carriesContext, handledSql, waitingInputs } from './front-input-jobs.js';
-import { ACCEPTED_TEXT, CANCELLED_AFTER_TEXT } from './front-reactions.js';
+import { ACCEPTED_TEXT, CANCELLED_AFTER_TEXT, cancelledAfterText } from './front-reactions.js';
 import { ALIVE_TEXT, PlainLookup, STATUS_UNREADABLE, plainLookup, statusText } from './plain-lookup.js';
 import type { Lookup, LookupAnswer, LookupView } from './plain-lookup.js';
 import type { PolicyGate } from './policy.js';
@@ -33,15 +33,20 @@ export const FRONT_TEXT = Object.freeze({
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
   cancelled: CANCELLED_AFTER_TEXT,
   nothingToCancel: '취소할 부탁이 없어요.',
+  nothingToIgnore: '무시할 말을 찾지 못했어요. 그 말에 답장으로 다시 보내 주세요.',
   // 조회의 답이 공개 검사에 걸렸을 때 그 답 대신 넣는다. 걸린 값과 사유는 말하지 않는다.
   withheld: '답에 비밀로 보이는 내용이 섞여 있어 보내지 않았어요. 서버에서 직접 확인해 주세요.',
 });
-type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'>;
+type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'> & Partial<Pick<FrontOliveDesk, 'learns'>>;
 
 // 진행 중인 그 대화의 부탁을 거두는 말(discord.md §2: "취소"·"멈춰"·"아니"). 인용 밖 요청 글 전체가 이 낱말일 때만 맞는다:
 // "아니 그게 아니라 상태 알려줘"처럼 문장 속 "아니"는 새 부탁이다. 인용 안의 "아니"는 splitQuotes가 요청에서 뗀다.
 const CANCEL = /^(?:아니(?:야|요)?|멈춰(?:요)?|그만(?:해)?|취소(?:해)?(?:\s*(?:줘|주세요))?)[\s.!~]*$/u;
 export const cancelRequest = (request: string): boolean => CANCEL.test(request.trim());
+
+// 답장으로 고른 말을 앞으로의 답에 쓰지 말라는 말. 취소와 같이 글 전체가 이 꼴일 때만 맞는다: "이 경고는 무시해도 돼?"는 보통 말이다.
+const IGNORE = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:무시(?:해)?(?:\s*(?:줘(?:요)?|주세요))?|없던\s*(?:걸로|일로)(?:\s*해(?:\s*(?:줘(?:요)?|주세요))?)?)[\s.!~]*$/u;
+export const ignoreRequest = (request: string): boolean => IGNORE.test(request.trim());
 
 // 답장으로 고른 말을 잊어 달라는 말. 취소와 같이 인용 밖 요청 글 전체가 이 꼴일 때만 맞는다: 지우면 되돌릴 수 없어, 문장 속의 "잊어"는 보통 말이다.
 const FORGET = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:좀\s*)?잊어(?:\s*(?:줘(?:요)?|주세요|버려(?:요)?))?[\s.!~]*$/u;
@@ -182,12 +187,14 @@ export class FrontIntake {
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
     // 답장이면 가리킨 부탁만 거둔다. 답장인 것만 알고 가리킨 글을 모를 때도 마지막 부탁으로 넘어가지 않는다.
     const replied = input.reply === true || input.replyTo !== undefined;
-    const cancel = !action && this.olive && cancelRequest(request)
+    // "무시해 줘"는 배우기를 켰고 답장일 때만 취소다. 화면의 인용을 먼저 빼고 보는 까닭은 아래 잊기와 같다.
+    const ignore = replied && this.olive?.learns === true && ignoreRequest(request) && ignoreRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser));
+    const cancel = !action && this.olive && (ignore || cancelRequest(request))
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
-        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null } } : {}) }) : undefined;
+        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}) } } : {}) }) : undefined;
     if (cancel) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? FRONT_TEXT.nothingToCancel : FRONT_TEXT.cancelled,
+        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }

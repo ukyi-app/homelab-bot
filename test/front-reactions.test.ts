@@ -10,7 +10,8 @@ import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { inputByMessage, insertCancel, insertInput, PASSED_OVER_AFTER_MS, raiseExecutionGeneration, raiseSent, settleJob } from '../src/front-input-jobs.js';
-import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
+import { FRONT_TEXT, FrontIntake, ignoreRequest } from '../src/front-intake.js';
+import { LEARN_MARK_KEY } from '../src/front-learn-types.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import { CANCELLED_TEXT, FOLLOW_UP_MS, FrontReactions, NOTICE_LOOK_MS, PASSED_OVER_LOOK_MS, replyKind, SETTLE_ATTEMPTS } from '../src/front-reactions.js';
@@ -95,7 +96,7 @@ class FakeDiscord {
   take(): string[] { return this.calls.splice(0); }
 }
 
-async function setup(options: { withoutRef?: boolean } = {}) {
+async function setup(options: { withoutRef?: boolean; learns?: boolean } = {}) {
   const local = await localDatabase();
   opened.push(local);
   const { db } = local;
@@ -105,7 +106,7 @@ async function setup(options: { withoutRef?: boolean } = {}) {
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   const raw: FrontRawPort = { put: async (bytes, receivedAt) => ({ ref: `front-raw/${randomUUID()}`, digest: sha256(Buffer.from(bytes)), expiresAt: receivedAt + 168 * 3_600_000 }),
     forget: async () => true, read: async () => null, held: async () => false, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }), metrics: () => '', close: async () => {} };
-  const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 0, clearInterval: () => {} });
+  const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 0, clearInterval: () => {} }, 1, options.learns);
   const kicks: number[] = [];
   desk.attach({ agreed: () => true, kickInputs: () => { kicks.push(f.now()); } });
   desk.start();
@@ -1760,4 +1761,121 @@ test('답장으로 단 "취소"에 ✅를 달지 못하면 마지막 부탁이�
   const cancel = await h.cancelReply(first);
   for (let i = 0; i < 2; i++) { await h.react(h.boot()); await h.publish(); }
   assert.deepEqual([await h.screen(first, cancel.id), h.api.marks(last), await h.withdrawn()], [['', '', [CANCELLED_REPLIED_TEXT]], '👀', [first]]);
+});
+
+// ---- 배우기를 켰을 때의 "무시해 줘"와 답이 나간 말의 취소
+
+// 관리자가 볼 글. 상수에서 가져오지 않고 적는다: 글이 바뀌면 여기서 드러난다.
+const IGNORED = '이 말은 앞으로의 답에 쓰지 않아요. 이미 나간 답은 그대로 있고, 오늘 대화에는 새벽 4시까지 남을 수 있어요.';
+const UNLEARNED = '그 말에서 배운 문장도 뺐어요.';
+const IGNORE_NONE = '무시할 말을 찾지 못했어요. 그 말에 답장으로 다시 보내 주세요.';
+type Bed = Awaited<ReturnType<typeof setup>>;
+const learnFrom = (h: Bed, message: string) => h.db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb)', [LEARN_MARK_KEY + message,
+  JSON.stringify({ channel: CHAT.channel, notes: ['n-1'], since: 0, next: 0, attempt: 0, step: 'on' })]);
+const answer = (h: Bed, text: string, target: string) => h.say(text, { reply: true, replyToMessage: target });
+
+test('배우기를 켜면 답장으로 단 "무시해 줘"와 "취소"가 답이 나간 말도 거둔다. 나간 답과 그 ✅는 그대로고, 글은 접수대가 죽어 반응 루프가 내도 같으며 한 번만 나간다', async () => {
+  const cases: [string, boolean, string][] = [
+    ['무시해 줘', false, IGNORED], ['무시해 줘', true, `${IGNORED} ${UNLEARNED}`], ['취소', false, FRONT_TEXT.cancelled], ['취소', true, `${FRONT_TEXT.cancelled} ${UNLEARNED}`],
+  ];
+  for (const [text, learned, told] of cases) for (const died of [false, true]) {
+    const name = JSON.stringify([text, learned, died]);
+    const h = await setup({ learns: true });
+    const id = await h.ask();
+    await h.react();
+    await h.reply(id, MEMO);
+    await h.react();
+    if (learned) await learnFrom(h, id);
+    const later = await h.ask('다른 것도 봐 줘');
+    const kicks = h.kicks.length;
+    // 답 글에 단 답장도 그 답이 답한 말을 거둔다.
+    const message = answer(h, text, died ? id : h.api.posted.at(-1)!.id);
+    if (died) await h.desk.cancel({ messageId: message.id, channelId: CHAT.channel, actorId: OWNER, reply: { to: id, ...(text === '취소' ? {} : { ignore: true as const }) } });
+    else await h.front.receive(message);
+    assert.deepEqual([await h.withdrawn(), h.kicks.length], [[id], kicks + 1], name);
+    h.api.take();
+    await h.settleAll();
+    // 같은 이벤트가 다시 와도 글과 취소를 더하지 않는다.
+    await h.front.receive(message);
+    await h.settleAll();
+    assert.deepEqual([await h.screen(id, message.id), await h.cancelRows()], [['✅', '', [told]], []], name);
+    assert.deepEqual(h.api.take().filter(call => !call.includes(later)), [post(told, message.id)], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('배우기를 켜도 하던 일을 거두면 지금처럼 반응으로 알리고, 배운 문장이 있으면 그 한 줄만 글로 낸다. ✅를 달지 못하면 글 하나에 함께 적는다', async () => {
+  for (const learned of [false, true]) for (const refused of [false, true]) {
+    const name = JSON.stringify([learned, refused]);
+    const h = await setup({ learns: true });
+    const id = await h.ask();
+    await h.react();
+    if (learned) await learnFrom(h, id);
+    const message = answer(h, '무시해 줘', id);
+    await h.front.receive(message);
+    if (refused) h.api.before = call => { if (call.startsWith('PUT')) throw new DiscordRejected(403); };
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, message.id), refused ? ['', '', [learned ? `${CANCELLED_REPLIED_TEXT} ${UNLEARNED}` : CANCELLED_REPLIED_TEXT]] : ['🚫', '✅', learned ? [UNLEARNED] : []], name);
+    assert.deepEqual(await h.cancelRows(), [], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('"무시해 줘"가 가리킨 말을 찾지 못했거나 이미 거뒀으면 아무것도 거두지 않고 그 말에 다시 답장해 달라고 답한다', async () => {
+  const h = await setup({ learns: true });
+  const gone = await h.ask();
+  await h.cancelReply(gone);
+  const last = await h.ask('다른 것도 봐 줘');
+  for (const options of [{ reply: true, replyToMessage: gone }, { reply: true, replyToMessage: '6971' }, { reply: true }] as const) {
+    const message = h.say('무시해 줘', options);
+    await h.front.receive(message);
+    assert.deepEqual((await h.screen(last, message.id))[2], [IGNORE_NONE], JSON.stringify(options));
+  }
+  assert.deepEqual(await h.withdrawn(), [gone]);
+});
+
+test('"무시해 줘"는 배우기를 켰고 답장이고 글 전체가 그 꼴일 때만 거두는 말이고, 나머지는 올리브로 간다', async () => {
+  for (const text of ['무시해 줘', '무시해줘요', '이거 무시해 주세요.', '이 말은 무시해', '무시', '그거 없던 걸로 해 줘', '없던 일로']) assert.equal(ignoreRequest(text), true, text);
+  const ordinary = ['이 경고는 무시해도 돼?', '무시하고 계속해 줘', '그 알림은 무시해 줘', '무시해 줘야 할 경고가 뭐야', '무시하지 마', '없던 걸로 하면 어떻게 돼?', '무시해 줘. 그리고 배포해 줘'];
+  for (const text of ordinary) assert.equal(ignoreRequest(text), false, text);
+  const on = await setup({ learns: true });
+  const off = await setup();
+  for (const [h, messages] of [
+    [on, (id: string) => [on.say('무시해 줘'), answer(on, ordinary[0]!, id), answer(on, '무시해 줘\n>>> 이건 빼고', id), on.say('', { text: `무시해 줘\n<@${BOT}> >>> 라고 쓰면 어떻게 돼?`, reply: true, replyToMessage: id })]],
+    [off, (id: string) => [answer(off, '무시해 줘', id)]],
+  ] as const) {
+    const id = await h.ask();
+    await h.reply(id, MEMO);
+    const expected = h === on ? ['submitted', 'submitted', 'cancel', 'submitted'] : ['submitted'];
+    const seen: string[] = [];
+    for (const message of messages(id)) seen.push((await h.front.receive(message)).outcome);
+    assert.deepEqual(seen, expected);
+  }
+  // 켰던 때의 배움 표시가 남아 있어도, 끈 봇의 취소는 글도 행도 배우기가 없던 때와 같다.
+  const answered = await off.ask();
+  await off.reply(answered, MEMO);
+  await learnFrom(off, answered);
+  const replied = await off.cancelReply(answered);
+  assert.deepEqual([replied.result, await off.withdrawn()], ['none', []]);
+  const plain = off.say('취소');
+  await off.front.receive(plain);
+  const working = await off.ask();
+  await learnFrom(off, working);
+  await off.cancelReply(working);
+  assert.deepEqual([(await off.screen(answered, plain.id))[2], (await off.cancelRows()).map(row => Object.keys(row).filter(key => key === 'learned' || key === 'ignored'))], [[FRONT_TEXT.cancelled], [[], []]]);
+});
+
+test('답이 나간 뒤에 거둔 말은 답한 말로, 답 없이 거둔 말은 취소로 센다. 답을 잃은 말로 세지 않는다', async () => {
+  const h = await setup({ learns: true });
+  const answered = await h.ask();
+  await h.reply(answered, MEMO);
+  h.f.advance(1);
+  await h.front.receive(answer(h, '무시해 줘', answered));
+  await h.front.receive(answer(h, '무시해 줘', await h.ask()));
+  h.f.advance(FOLLOW_UP_MS + 300_000);
+  const logs: string[] = [];
+  const words = new FrontWordOutcomes({ db: h.db, now: h.f.now, log: event => { logs.push(event); } });
+  await words.step();
+  assert.deepEqual([words.metrics().split('\n').filter(line => line && !line.endsWith(' 0')), logs],
+    [['homelab_bot_front_words{result="answered"} 1', 'homelab_bot_front_words{result="cancelled"} 1'], []]);
 });

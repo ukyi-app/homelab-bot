@@ -8,6 +8,7 @@ import type { Database } from './database.js';
 import type { DiscordRest } from './discord.js';
 import { FOLLOW_UP_MS, inputById, inputByMessage, inputScope, lockInput, PASSED_OVER_AFTER_MS, withdrawnSql } from './front-input-jobs.js';
 import type { ControlRow, InputJob } from './front-input-jobs.js';
+import { LEARN_MARK_KEY } from './front-learn-types.js';
 import { REPLY_NOTICE_TEXT } from './front-reply-notice.js';
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
@@ -24,6 +25,13 @@ export const CANCELLED_TEXT = '마지막 부탁의 취소를 적었어요.';
 export const CANCELLED_REPLIED_TEXT = '답장하신 부탁의 취소를 적었어요.';
 // 답이나 안내가 이미 나갔거나 전에 취소한 부탁을 취소할 때 내는 글. 보내기가 늦어지는 사이 새 부탁이 올 수 있어 취소를 받은 때의 일로만 말한다. 접수대와 아래 루프가 같은 키로 먼저 넣는 쪽이 이기므로 두 곳의 글이 같아야 한다.
 export const CANCELLED_AFTER_TEXT = '취소를 받았을 때 제 기록의 마지막 부탁은 이미 답이나 안내가 나갔거나 취소한 상태였어요. 남은 일이 있으면 멈추도록 취소를 적었어요.';
+// "무시해 줘"로 답이 이미 나간 말을 거둘 때의 글. 거둬도 이미 나간 답과 지금 대화에 남은 말은 그대로라 그것까지 말한다.
+export const IGNORED_TEXT = '이 말은 앞으로의 답에 쓰지 않아요. 이미 나간 답은 그대로 있고, 오늘 대화에는 새벽 4시까지 남을 수 있어요.';
+// 거둔 말에 배움 표시가 있을 때 위의 글 뒤에 붙인다. 반응으로만 알린 취소에는 이 한 줄이 글이 된다.
+export const UNLEARNED_TEXT = '그 말에서 배운 문장도 뺐어요.';
+// 답이 이미 나간 말을 거둔 글. 접수대와 아래 루프가 이 함수 하나로 짓는다: 같은 키로 먼저 넣는 쪽이 이기므로 따로 지으면 봇이 죽은 때에만 글이 달라진다.
+export const cancelledAfterText = ({ ignored, learned }: { ignored?: boolean | undefined; learned?: boolean | undefined }): string => withUnlearned(ignored ? IGNORED_TEXT : CANCELLED_AFTER_TEXT, learned);
+const withUnlearned = (text: string, learned: boolean | undefined): string => learned ? `${text} ${UNLEARNED_TEXT}` : text;
 
 // 행은 controls에 둔다. 함정: 머리를 `reaction:`으로 시작하면 옛 대화 경로의 동기화(reactions.ts)가 자기 행으로 읽는다.
 const KEY = 'front-reaction:';
@@ -79,7 +87,8 @@ interface Row { channel: string; since: number; next: number; attempt: number; e
 // 취소 말 하나의 행. message는 키에 있고 input은 거둔 부탁의 작업 ID, target은 🚫를 달 말이다. 경보가 맡긴 진단에는 부탁한 말이 없어 null이다.
 // step: text는 글로만 알릴 취소의 글, ack는 취소 말의 ✅, target은 거둔 부탁의 🚫, retract는 글로 대신한 뒤 붙었을 수 있는 ✅를 지우는 것이다. 🚫는 ✅가 붙은 뒤에만 단다:
 // 글로 대신한 취소에 🚫까지 보이면 하나의 취소를 두 번 알린다. maybe는 ✅ 요청을 시작했지만 붙었는지 모른다는 뜻이다. replied는 답장으로 단 취소다.
-interface CancelRow { channel: string; input: string; target: string | null; since: number; next: number; attempt: number; step: 'text' | 'ack' | 'target' | 'retract'; maybe?: boolean; replied?: true }
+// ignored는 "무시해 줘"로 단 취소다. learned는 취소를 적을 때 거둔 말에 배움 표시가 있었다는 뜻이다: 표시의 행은 취소를 본 다른 루프가 지우므로 글을 낼 때 다시 읽으면 늦다.
+interface CancelRow { channel: string; input: string; target: string | null; since: number; next: number; attempt: number; step: 'text' | 'ack' | 'target' | 'retract'; maybe?: boolean; replied?: true; ignored?: true; learned?: true }
 
 // 접수한 말의 첫 행. 입력을 새로 넣는 문장이 함께 넣는다(insertInput). 이미 정리한 말이 다시 와도 새 행이 생기지 않는다.
 export function receivedMark(message: { id: string; channel: string }, now: number): ControlRow {
@@ -168,20 +177,24 @@ async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promi
   return found;
 }
 
-// 취소를 적는 트랜잭션이 취소와 함께 부른다(front-olive-desk.ts). 반응으로 알릴 취소면 true, 답이 이미 나가 글로 알릴 취소면 false다.
+// 취소를 적는 트랜잭션이 취소와 함께 부른다(front-olive-desk.ts). marked는 반응으로 알릴 취소면 true, 답이 이미 나가 글로 알릴 취소면 false다.
 // 글로 알릴 취소도 행을 적는다: 글은 접수대가 바로 넣지만, 그 앞에서 봇이 죽으면 Gateway가 같은 말을 다시 주지 않아 아무것도 남지 않는다.
 // 함정: 반응 행을 잠근 뒤에 답을 읽어야 한다. 아래 루프는 그 행을 쥔 뒤에만 ✅를 단다. 먼저 쥐었으면 게시된 답이 여기서 보이고, 나중이면 ✅ 직전에 취소를 본다.
 // 거꾸로면 ✅가 달린 부탁에 🚫까지 달린다. 입력 행을 잠근 채 불러야 다른 길(#tell, takeBackAck)과 잠그는 차례가 같다.
 // 시작 글이 아닌 게시된 글은 실패 안내여도 나간 답으로 본다: 반응을 정리하면 갈래(kinds)가 행과 함께 사라져, 곧바로 취소했는지에 따라 알리는 꼴이 달라진다.
-export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true }, input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<boolean> {
+// learns는 배우기를 켰는가다. 꺼져 있으면 남은 배움 표시를 읽지 않는다.
+export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true; ignored?: true; learns: boolean },
+  input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<{ marked: boolean; learned: boolean }> {
   const row = (await tx.query<{ value: Row }>('SELECT value FROM controls WHERE key = $1 FOR UPDATE', [KEY + input.messageId])).rows[0]?.value;
   const facts = (await readFacts(tx, [input.messageId])).get(input.messageId);
   if (!facts) throw new Error('front_input_jobs_malformed');
   const { kindOf } = kindsOf(facts, row);
   const answered = cancel.replied ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
-  const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack', ...(cancel.replied ? { replied: true } : {}) };
+  const learned = cancel.learns && (await tx.query('SELECT 1 FROM controls WHERE key = $1', [LEARN_MARK_KEY + input.messageId])).rows.length > 0;
+  const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack',
+    ...(cancel.replied ? { replied: true } : {}), ...(cancel.ignored ? { ignored: true } : {}), ...(learned ? { learned: true } : {}) };
   await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING', [CANCEL_KEY + cancel.id, JSON.stringify(mark)]);
-  return !answered;
+  return { marked: !answered, learned };
 }
 
 // 접수 글을 낼 자리인가. no: 관리자가 이 부탁의 답 글이나 거절 안내를 봤거나 부탁을 거뒀다. 그 뒤에 온 접수 글은 새 부탁을 받은 것처럼 읽힌다.
@@ -357,7 +370,14 @@ export class FrontReactions {
       return;
     }
     this.#count('add_cancelled', 'ok');
-    await this.#write(held, { step: 'target', attempt: 0, next: 0 });
+    const next: Partial<CancelRow> = { step: 'target', attempt: 0, next: 0 };
+    if (!row.learned) { await this.#write(held, next); return; }
+    // ✅가 붙었으므로 이 말에 대신할 글은 더 나가지 않는다. 그래서 대신하는 글과 같은 키를 써도 겹치지 않고, 다시 떠도 한 번만 나간다.
+    await this.ports.db.transaction(async tx => {
+      const input = await inputById(tx, row.input);
+      if (!input) throw new Error('front_input_jobs_malformed');
+      if (await this.#write(held, next, tx)) await this.#enqueue(tx, held.message, input, UNLEARNED_TEXT);
+    });
   }
   // 취소 글을 낸다. 행의 끝과 글을 한 트랜잭션에 적고 키가 접수대의 글과 같아 다시 떠도 한 번만 나간다. reason은 ✅를 대신할 때의 까닭이다.
   async #tellCancelled(held: Held<CancelRow>, reason: FallbackReason | null, maybe: boolean): Promise<void> {
@@ -365,7 +385,7 @@ export class FrontReactions {
       const input = await inputById(tx, held.row.input);
       if (!input) throw new Error('front_input_jobs_malformed');
       if (!await (maybe ? this.#write(held, { step: 'retract', attempt: 0, next: 0 }, tx) : this.#drop(held, tx))) return false;
-      await this.#enqueue(tx, held.message, input, !reason ? CANCELLED_AFTER_TEXT : held.row.replied ? CANCELLED_REPLIED_TEXT : CANCELLED_TEXT);
+      await this.#enqueue(tx, held.message, input, !reason ? cancelledAfterText(held.row) : withUnlearned(held.row.replied ? CANCELLED_REPLIED_TEXT : CANCELLED_TEXT, held.row.learned));
       return true;
     });
     if (told && reason) this.#fellBack(reason);

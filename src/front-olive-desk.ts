@@ -44,15 +44,17 @@ export type SubmitResult = 'accepted' | 'unavailable';
 // 새 부탁을 지금 받을 수 있는가. disconnected: 링크가 인사를 마치고 정책까지 맞은 연결이 없다. unprepared: 원문 보관소가 없거나 준비되지 않았다.
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
 // marked: 적었고 글을 내지 않는다. 알리는 것은 반응 루프의 일이다(front-reactions.ts). recorded: 적었지만 답이 이미 나가 글로 알린다.
-export type CancelResult = 'marked' | 'recorded' | 'already' | 'none';
+// unlearned: recorded와 같고, 거둔 말에 배움 표시가 있어 배운 문장도 빠진다.
+export type CancelResult = 'marked' | 'recorded' | 'unlearned' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
 // reply는 답장으로 단 취소에만 있다. to는 답장한 글의 ID이고, 답장인 것만 알고 그 글을 모르면 null이다.
-export interface DeskCancel extends DeskMessage { reply?: { to: string | null } }
+// ignore는 "무시해 줘"로 단 취소다. 거두는 것은 같고 글만 다르다.
+export interface DeskCancel extends DeskMessage { reply?: { to: string | null; ignore?: true } }
 
 type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
   source?: InputSource; context?: readonly ContextSource[] };
 
-// 답장이 가리킨 부탁은 이미 답이나 실패 안내가 나갔다. 적은 취소를 되돌린다.
+// 답장이 가리킨 부탁은 이미 답이나 실패 안내가 나갔다. 배우기가 꺼져 있으면 거둘 것이 없어 적은 취소를 되돌린다.
 class AlreadyAnswered extends Error {}
 
 export class FrontOliveDesk {
@@ -69,8 +71,9 @@ export class FrontOliveDesk {
 
   // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
   // inputVersion은 새로 저장하는 원문의 판이다. 이미 저장한 원문은 이 값과 상관없이 저장한 바이트 그대로 나간다.
+  // learns는 배우기(FRONT_LEARN)를 켰는가다. 켜지면 답이 나간 말도 답장으로 거둔다: 그 말이 뒤의 답과 배운 문장에 더 쓰이지 않게 한다.
   constructor(private readonly db: Pick<Database, 'query' | 'transaction'>, private readonly store: FrontRawPort | null, private readonly now: () => number,
-    private readonly log: Log, private readonly timers: DeskTimers, private readonly inputVersion: FrontRawBytesVersion = 1) {}
+    private readonly log: Log, private readonly timers: DeskTimers, private readonly inputVersion: FrontRawBytesVersion = 1, readonly learns: boolean = false) {}
 
   // 링크와 접수대는 서로를 가리킨다. 링크를 만든 뒤 한 번 잇는다.
   attach(link: DeskLink): void { this.#link = link; }
@@ -206,7 +209,7 @@ export class FrontOliveDesk {
 
   // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다
   // (행은 지속 기록되고 링크가 인사를 마치면 싣는다). 가리키는 입력의 규칙은 cancelTarget(front-input-jobs.ts).
-  // 답장으로 단 취소는 가리킨 부탁을 찾지 못했거나 그 부탁이 이미 끝났으면(답이 나감, 이미 거둠) none이다. 마지막 부탁으로 넘어가면 관리자가 고르지 않은 일을 거둔다.
+  // 답장으로 단 취소는 가리킨 부탁을 찾지 못했거나 그 부탁이 이미 끝났으면(이미 거둠, 배우기가 꺼졌을 때 답이 나감) none이다. 마지막 부탁으로 넘어가면 관리자가 고르지 않은 일을 거둔다.
   async cancel(message: DeskCancel): Promise<CancelResult> {
     const { reply } = message;
     const existing = await cancelByMessage(this.db, message.messageId);
@@ -228,9 +231,10 @@ export class FrontOliveDesk {
       const now = this.now();
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
       if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : already };
-      const marked = await markCancelled(tx, { id: message.messageId, channel: message.channelId, ...(reply ? { replied: true } : {}) }, target.input, now);
-      if (!marked && reply) throw new AlreadyAnswered();
-      return { result: marked ? 'marked' : 'recorded', inserted: true };
+      const { marked, learned } = await markCancelled(tx, { id: message.messageId, channel: message.channelId, learns: this.learns,
+        ...(reply ? { replied: true } : {}), ...(reply?.ignore ? { ignored: true } : {}) }, target.input, now);
+      if (!marked && reply && !this.learns) throw new AlreadyAnswered();
+      return { result: marked ? 'marked' : learned ? 'unlearned' : 'recorded', inserted: true };
     }).catch((error: unknown): { result: CancelResult; inserted?: true } => {
       if (error instanceof AlreadyAnswered) return { result: 'none' };
       throw error;
