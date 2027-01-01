@@ -1,12 +1,13 @@
 // 접수한 관리자의 말이 어떻게 끝났는지의 지표. 접수 표시는 달렸는데 답도 안내도 오지 않은 말을 찾는다. olive 링크를 켰을 때만 만든다(main.ts).
 // 글, 사람, 글 ID, 채널은 지표와 기록에 내지 않는다. 답이 없거나 답인지 모르는 말은 작업 ID와 받은 때만, 모르는 말은 그 까닭 이름까지 기록에 남긴다.
 import type { Database } from './database.js';
+import { postedAt } from './front-history.js';
 import { forgottenSql } from './front-input-jobs.js';
 import { replyKind, shownNoticeSql, shownReplySql, START_MAX_CHARS } from './front-reactions.js';
 import type { Reply, ReplyKind } from './front-reactions.js';
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
-import { STOP_GATED_KEY } from './store.js';
+import { ERASE_ASK_KEY, ERASE_UNASKED_KEY, STOP_GATED_KEY } from './store.js';
 
 // unknown은 글이 나갔지만 답인지 확실하지 않은 말이다. 잃은 말을 답한 말로 세면 아무도 다시 보지 않으므로, 헷갈리면 이쪽으로 센다.
 export const WORD_RESULTS = ['answered', 'notice', 'cancelled', 'forgotten', 'unanswered', 'unknown'] as const;
@@ -135,29 +136,32 @@ function resultOf(word: Word): { result: Exclude<WordResult, 'unknown'> } | { re
 
 // 받은 때는 created_at이다. received_at은 붙인 앞말에 맞춰 과거로 당겨질 수 있다.
 // 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이지만, settled_at이 거절한 때라 언제 나갔는지는 모른다.
-// erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 켰으면 확인 글을 낸 카드(front_erase_asks)도 나간 답으로 센다: 그 부탁에는 답 글이 따로 없다.
+// erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 켰으면 나간 확인 글도 답으로, 그것을 띄우지 못했다는 안내도 안내로 센다: 그 부탁에는 답 글이 따로 없다.
+// 함정: 확인 행(front_erase_asks)과 카드의 shown은 발송함에 넣을 때 적힌다. 나갔는지는 발송함의 행이, 나간 때는 그 글의 ID(card_message)가 말한다.
 export const WORDS_QUERY = (erases: boolean): string => `
-  SELECT i.job_id, i.created_at::text AS created_at, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, n.id IS NOT NULL AS noticed,
-    o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN ${erases ? "o.outcome IN ('posted','shown')" : "o.outcome = 'posted'"} THEN o.settled_at::text END AS settled_at, ${erases ? "CASE WHEN e.card_job_id = o.job_id THEN 'answer' ELSE k.value->>'kind' END" : "k.value->>'kind'"} AS kind, k.value->>'afterStart' AS after_start,
+  SELECT i.job_id, i.created_at::text AS created_at, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, ${erases ? '(n.id IS NOT NULL OR u.id IS NOT NULL)' : 'n.id IS NOT NULL'} AS noticed,
+    o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN o.outcome = 'posted' THEN o.settled_at::text END AS settled_at, ${erases ? "CASE WHEN e.card_job_id = o.job_id THEN a.external_id END AS card_message, CASE WHEN e.card_job_id = o.job_id THEN 'answer' ELSE k.value->>'kind' END" : "k.value->>'kind'"} AS kind, k.value->>'afterStart' AS after_start,
     CASE WHEN k.value->>'afterStart' ~ '^[0-9a-f]{12}$' THEN EXISTS (SELECT 1 FROM front_output_jobs p WHERE p.input_job_id = i.job_id AND p.action = 'publication_candidate'
       AND p.received_at < o.received_at AND starts_with(p.candidate_digest, k.value->>'afterStart')) ELSE false END AS published
   FROM front_input_jobs i
   LEFT JOIN front_input_cancels c ON c.input_job_id = i.job_id
   LEFT JOIN outbox n ON n.idempotency_key = $3::text || i.message_id AND ${shownNoticeSql('n')}
-${erases ? '  LEFT JOIN front_erase_asks e ON e.input_job_id = i.job_id\n' : ''}  LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'
-    AND ${shownReplySql('o')}${erases ? ' OR o.job_id = e.card_job_id' : ''}
+${erases ? `  LEFT JOIN front_erase_asks e ON e.input_job_id = i.job_id
+  LEFT JOIN outbox a ON a.idempotency_key = $5::text || e.card_job_id
+  LEFT JOIN outbox u ON u.idempotency_key = $6::text || a.id AND ${shownNoticeSql('u')}\n` : ''}  LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'
+    AND ${shownReplySql('o')}${erases ? ` OR o.job_id = e.card_job_id AND ${shownNoticeSql('a')}` : ''}
   LEFT JOIN controls k ON k.key = $4::text || o.job_id
   WHERE i.source = 'admin' AND i.created_at >= $1 AND i.created_at < $2`;
 
 async function readWords(db: Pick<Database, 'query'>, asOf: number, erases: boolean): Promise<Map<string, Word>> {
   const rows = (await db.query<{ job_id: string; created_at: string; forgotten: boolean; cancelled_at: string | null; noticed: boolean; reply: string | null; purpose: string;
-    outcome: string; received_at: string; settled_at: string | null; kind: WordKind | null; after_start: string | null; published: boolean }>(WORDS_QUERY(erases), [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY])).rows;
+    outcome: string; received_at: string; settled_at: string | null; card_message?: string | null; kind: WordKind | null; after_start: string | null; published: boolean }>(WORDS_QUERY(erases), [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY, ...(erases ? [ERASE_ASK_KEY, ERASE_UNASKED_KEY] : [])])).rows;
   const words = new Map<string, Word>();
   for (const row of rows) {
     let word = words.get(row.job_id);
     if (!word) words.set(row.job_id, word = { receivedAt: Number(row.created_at), forgotten: row.forgotten, cancelledAt: row.cancelled_at === null ? Infinity : Number(row.cancelled_at), noticed: row.noticed, replies: [], kinds: {}, looked: new Set(), changed: new Set() });
     if (row.reply === null) continue;
-    word.replies.push({ jobId: row.reply, purpose: row.purpose, state: 'confirmed', outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
+    word.replies.push({ jobId: row.reply, purpose: row.purpose, state: 'confirmed', outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.card_message ? postedAt(row.card_message) : row.settled_at === null ? null : Number(row.settled_at) });
     word.kinds[row.reply] = row.kind;
     if (row.after_start === 'answer') word.looked.add(row.reply);
     if (row.after_start === 'closed' || row.published) word.changed.add(row.reply);

@@ -30,7 +30,7 @@ import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
 import { buttonRow, isFrontButton, parseFrontButton } from './front-buttons.js';
 import type { FrontButtonSwitches } from './front-buttons.js';
-import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, FEEDBACK_ASK_KEY, LaneClosed, PUBLICATION_SAY_KEY } from './store.js';
+import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, ERASE_UNASKED_KEY, FEEDBACK_ASK_KEY, LaneClosed, PUBLICATION_SAY_KEY } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -842,7 +842,14 @@ export class DiscordPublisher {
       // PR을 닫을지 묻는 글도 같다. 끈 봇에서는 안내대로 "닫아 줘"라고 답해도 보통 말이 된다.
       if (row.idempotency_key.startsWith(CLOSE_ASK_KEY) && !this.closeAsks) throw new Denied();
       // 버튼이 달린 확인 글과 의견의 물음도 같다.
-      if (row.idempotency_key.startsWith(ERASE_ASK_KEY) && !this.frontButtons.erase) throw new Denied();
+      if (row.idempotency_key.startsWith(ERASE_ASK_KEY)) {
+        if (!this.frontButtons.erase) throw new Denied();
+        // 발송함에서 기다리는 동안 닫힌 확인(FrontEraseAsks.expire)이다. 보내면 눌러도 끝났다고만 하는 버튼이 뜬다.
+        if (!(await this.store.db.query("SELECT 1 FROM front_erase_asks WHERE card_job_id = $1 AND state = 'waiting'", [row.idempotency_key.slice(ERASE_ASK_KEY.length)])).rows.length) {
+          await this.store.atomic(async store => { await store.deliveryState(row, 'blocked'); await this.eraseUnasked(store, row, ERASE_UNASKED.rejected); });
+          return true;
+        }
+      }
       if (row.idempotency_key.startsWith(FEEDBACK_ASK_KEY) && !this.frontButtons.feedback) throw new Denied();
       // 켜짐 때 저장한 버튼 글을 스위치를 끈 게시 서버가 보낸다(AC-23). 지금 스위치로 다시 고르고, 꺼짐 판이 없는 글은 막는다.
       if (!this.store.colleague) {
@@ -907,9 +914,7 @@ export class DiscordPublisher {
       else if (error instanceof DiscordRejected) await this.store.atomic(async store => {
         await store.deliveryState(row, 'blocked');
         await store.audit('discord_delivery_rejected', row.id, { status: error.status });
-        // 감독은 확인 글을 보내기로 했다는 답(shown)을 이미 받아 더 말하지 않는다. 여기서 알리지 않으면 부탁에 답이 없다.
-        if (row.idempotency_key.startsWith(ERASE_ASK_KEY)) await store.enqueue({ key: `front-erase-unasked:${row.id}`, actor: row.owner_id, scope: row.scope, revision: 'at-send',
-          payload: { kind: 'message', channel: row.payload.channel, content: error.replyGone ? ERASE_UNASKED.gone : ERASE_UNASKED.rejected, classification: 'safe_summary' } });
+        if (row.idempotency_key.startsWith(ERASE_ASK_KEY)) await this.eraseUnasked(store, row, error.replyGone ? ERASE_UNASKED.gone : ERASE_UNASKED.rejected);
       });
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
@@ -922,6 +927,11 @@ export class DiscordPublisher {
       else await this.store.deliveryState(row, 'unknown');
     }
     return true;
+  }
+  // 감독은 확인 글을 보내기로 했다는 답(shown)을 이미 받아 더 말하지 않는다. 띄우지 못한 것을 여기서 알리지 않으면 부탁에 답이 없다.
+  private async eraseUnasked(store: Store, row: Delivery, content: string): Promise<void> {
+    await store.enqueue({ key: ERASE_UNASKED_KEY + row.id, actor: row.owner_id, scope: row.scope, revision: 'at-send',
+      payload: { kind: 'message', channel: row.payload.channel, content, classification: 'safe_summary' } });
   }
   // 꺼진 스위치의 버튼은 눌러도 거절되므로 떼고, 글은 그대로 보낸다. PR 링크처럼 버튼 없이도 필요한 글이다.
   private withoutClosedButtons(row: Delivery): Delivery {

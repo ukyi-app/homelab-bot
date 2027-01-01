@@ -560,7 +560,7 @@ test('고칠 권한이 없어진 확인 글: 두 시간까지는 눈금마다 �
   assert.ok(a.messageId);
 });
 
-test('나가지 못한 확인 글: 두 시간까지는 기다리고, 그 뒤에 행만 닫는다. 늦게 나간 글은 나간 때부터 한 시간이다', async () => {
+test('나가지 못한 확인 글: 두 시간까지는 기다리고, 그 뒤에 행만 닫는다. 닫힌 뒤에는 보내지 않고 띄우지 못했다고 알린다. 늦게 나간 글은 나간 때부터 한 시간이다', async () => {
   const h = await open();
   const target = await h.said(), request = await h.said({ repliedTo: target.messageId });
   await h.card(request.jobId);
@@ -571,6 +571,9 @@ test('나가지 못한 확인 글: 두 시간까지는 기다리고, 그 뒤에 
   h.f.advance(1);
   await h.first.asks.expire();
   assert.deepEqual([await h.state(), h.f.rest.edits], [[['expired', 1]], []]);
+  await h.deliver();
+  assert.deepEqual(h.f.rest.messages.map(m => [m.body.content.split('\n')[0], m.body.components]), [[ERASE_UNASKED.rejected, undefined]]);
+  assert.deepEqual((await h.db.query('SELECT state FROM outbox WHERE idempotency_key LIKE $1', ['front-erase-ask:%'])).rows, [{ state: 'blocked' }]);
 
   const late = await h.said({ repliedTo: target.messageId });
   await h.card(late.jobId);
@@ -605,6 +608,51 @@ test('확인 글을 낸 부탁은 기다리는 말로 세지 않고 하루 세�
   assert.ok(sql.length >= 2 && !sql.some(text => /front_erase_asks|'shown'/.test(text)));
   assert.deepEqual(await counted(true), [['answered', 1], ['unanswered', 1]]);
   assert.ok(a.messageId);
+});
+
+test('하루 세기: 확인 글은 나간 때에만 답이다. 대신 나간 안내는 안내이고, 기다리거나 안내도 막혔거나 응답을 잃었으면 답 없음이다', async () => {
+  const midnight = Date.parse('2027-01-15T00:00:00+09:00');
+  const h = await open({ start: midnight - 3_600_000 });
+  const counted = async () => {
+    const words = new FrontWordOutcomes({ db: h.db, now: () => midnight + 2 * 3_600_000, log: h.log, erases: true });
+    await words.step();
+    return Object.fromEntries([...words.metrics().matchAll(/result="(\w+)"\} ([1-9]\d*)/g)].map(m => [m[1], Number(m[2])]));
+  };
+  // 지울 말은 늘 답 없음 하나다.
+  const ask = async () => {
+    const target = await h.said(), request = await h.said({ repliedTo: target.messageId });
+    assert.deepEqual((await h.card(request.jobId)).status, SHOWN);
+    return request;
+  };
+  const cancel = async (input: InputJob) => { h.f.advance(1_000); await insertCancel(h.db, { messageId: idAt(h.f.now()), inputJobId: input.jobId }, h.f.now()); h.f.advance(1_000); };
+  const send = h.f.rest.sendMessage;
+
+  const shown = await ask();
+  assert.deepEqual(await counted(), { unanswered: 2 }, '발송 대기');
+  await h.deliver();
+  assert.deepEqual(await counted(), { answered: 1, unanswered: 1 }, '나감');
+  await h.db.query("UPDATE outbox SET state = 'unknown' WHERE external_id IS NOT NULL");
+  assert.deepEqual(await counted(), { answered: 1, unanswered: 1 }, '글 ID를 받고 확정만 남음');
+  await cancel(shown);
+  assert.deepEqual(await counted(), { answered: 1, unanswered: 1 }, '나간 뒤의 취소');
+  await cancel(await ask());
+  await h.deliver();
+  assert.deepEqual(await counted(), { answered: 1, cancelled: 1, unanswered: 2 }, '취소한 뒤에 나감');
+
+  h.f.rest.sendMessage = async (channel, body) => { if (body.message_reference) throw new DiscordRejected(403); return send(channel, body); };
+  await ask();
+  await h.publisher.deliver();
+  assert.deepEqual(await counted(), { answered: 1, cancelled: 1, unanswered: 4 }, '거절됐고 안내는 발송 대기');
+  await h.deliver();
+  assert.deepEqual(await counted(), { answered: 1, cancelled: 1, notice: 1, unanswered: 3 }, '안내만 나감');
+  for (const [name, error] of [['안내도 막힘', new DiscordRejected(403)], ['응답을 잃음', new Error('response_lost')]] as const) {
+    const { unanswered, ...rest } = await counted();
+    h.f.rest.sendMessage = async () => { throw error; };
+    await ask();
+    await h.deliver();
+    assert.deepEqual(await counted(), { ...rest, unanswered: unanswered! + 2 }, name);
+  }
+  assert.deepEqual((await h.db.query('SELECT state, count(*)::int AS n FROM outbox GROUP BY state ORDER BY state')).rows, [{ state: 'blocked', n: 3 }, { state: 'sent', n: 2 }, { state: 'unknown', n: 2 }]);
 });
 
 // ---- 말 입구

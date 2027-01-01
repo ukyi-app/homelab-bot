@@ -197,6 +197,14 @@ async function posting(on?: { feedback: boolean; erase: boolean }, colleague = f
     return (await database.db.query<{ state: string }>('SELECT state FROM outbox WHERE message_key = $1 ORDER BY page_index', [key])).rows.map(row => row.state);
   } };
 }
+// 기다리는 확인 행을 적고 그 확인 글의 키를 준다. 게시자는 이 행이 없거나 닫혔으면 확인 글을 보내지 않는다.
+async function waitingAsk(messageId: string): Promise<string> {
+  const card = randomUUID(), input = randomUUID();
+  await insertInput(database.db, { messageId, scope: thread, actorId: OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: 1, stopGeneration: 0 }, 1, input);
+  await database.db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,stop_generation,execution_generation,received_at,state,outcome,settled_at) VALUES ($1,'approval_card_request',$2,0,1,1,'confirmed','shown',1)", [card, 'b'.repeat(64)]);
+  await database.db.query('INSERT INTO front_erase_asks(card_job_id,input_job_id,target_job_id,shown_ids,created_at) VALUES ($1,$2,$2,ARRAY[$2],1)', [card, input]);
+  return `front-erase-ask:${card}`;
+}
 const rowsOf = (h: Awaited<ReturnType<typeof posting>>) => h.f.rest.messages.map(message => message.body.components);
 
 test('새 버튼이 든 글은 동료 기능이 꺼진 봇에서도 나간다. 여러 쪽이면 마지막 쪽에만 버튼이 있다', async () => {
@@ -215,11 +223,11 @@ test('스위치가 꺼진 버튼은 떼고 글은 보낸다. 확인 글과 의�
   const off = await posting();
   assert.deepEqual(await off.post('fixture:answer', '결과가 있는 답', [good, bad]), ['sent']);
   assert.deepEqual([rowsOf(off), off.f.rest.messages[0]!.body.content.split('\n')[0]], [[undefined], '결과가 있는 답']);
-  assert.deepEqual(await off.post('front-erase-ask:1', '지울까요', [eraseButton]), ['blocked']);
+  assert.deepEqual(await off.post(await waitingAsk('5201'), '지울까요', [eraseButton]), ['blocked']);
   assert.deepEqual(await off.post('front-feedback-ask:1', '무엇이 아쉬웠나요'), ['blocked']);
   assert.equal(off.f.rest.messages.length, 1);
   const on = await posting(BOTH);
-  assert.deepEqual([await on.post('front-erase-ask:2', '지울까요', [eraseButton]), await on.post('front-feedback-ask:2', '무엇이 아쉬웠나요')], [['sent'], ['sent']]);
+  assert.deepEqual([await on.post(await waitingAsk('5202'), '지울까요', [eraseButton]), await on.post('front-feedback-ask:2', '무엇이 아쉬웠나요')], [['sent'], ['sent']]);
   assert.deepEqual(rowsOf(on).map(rows => rows?.[0]?.components.map(button => [button.custom_id, button.style])), [[[eraseButton.id, 1]], undefined]);
 });
 
@@ -233,7 +241,7 @@ test('두 표에 없는 버튼이 든 글은 나가지 않고, 동료 기능의 
 
 test('보낸 글 고치기는 버튼을 없앨 수 있고, 말하지 않으면 버튼 칸을 보내지 않는다', async () => {
   const h = await posting(BOTH);
-  await h.post('front-erase-ask:3', '지울까요', [eraseButton]);
+  assert.deepEqual(await h.post(await waitingAsk('5203'), '지울까요', [eraseButton]), ['sent']);
   const { id } = h.f.rest.messages[0]!;
   await h.publisher.edit({ owner: OWNER, scope: thread, message: id, content: '그대로 뒀어요' });
   await h.publisher.edit({ owner: OWNER, scope: thread, message: id, content: '그대로 뒀어요', rows: [] });
