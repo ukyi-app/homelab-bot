@@ -13,7 +13,7 @@ export const WORD_RESULTS = ['answered', 'notice', 'cancelled', 'forgotten', 'un
 export type WordResult = typeof WORD_RESULTS[number];
 // unknown으로 센 까닭. 글마다 다르면 앞의 것 하나만 남긴다: 봇이 갈래를 적지 못한 것은 글의 낱말과 상관없어 먼저 드러나야 한다.
 // cancel_order: 답과 취소 가운데 무엇이 먼저인지 모른다. no_kind: 글의 갈래가 적히지 않았다. looked_no_start: "본 곳:" 줄은 있지만 앞에 시작 글이 없다.
-// after_start: 시작 글이 나갔고, 마지막 시작 글보다 뒤에 온 글에 "본 곳:" 줄이 없다. progress_word: 진행 낱말이 있다.
+// after_start: 시작 글이 나갔고, 마지막 시작 글보다 뒤에 온 글에 "본 곳:" 줄도 변경의 결과라는 단서(changeClue)도 없다. progress_word: 진행 낱말이 있다.
 export const UNKNOWN_WHYS = ['cancel_order', 'no_kind', 'looked_no_start', 'after_start', 'progress_word'] as const;
 export type UnknownWhy = typeof UNKNOWN_WHYS[number];
 // 받은 지 이만큼 된 말부터, 이만큼 된 말 앞까지 센다. 길이가 하루라 한국 시각 02:00의 창이 앞날 0시부터 24시까지다.
@@ -39,6 +39,13 @@ const PLEDGE = /^\s*(?:(?:네|예|알겠습니다)[,\s]\s*)?(?:(?:(?!\S*대로\s
 const NUMBER_PLEDGE = /^\s*(?:(?:네|예|알겠습니다)[,.!\s]\s*){0,2}(?:숫자|번호)\s+\d+(?:을|를|은|는|이|가|로|으로|도)?,?\s+기억(?:하겠습니다|할게요)[.!~…]*\s*$/;
 // 올리브의 지시가 진단의 답에 늘 넣게 하는 "본 곳: 대상, 시간 범위" 줄. 대상과 시간 범위가 모두 있어야 한다: "본 곳: 아직 없음"은 결과가 아니다.
 const LOOKED = /^\s*본 곳:\s*[^\s,][^,]*,\s*\S/;
+// 변경의 digest 앞 12자. 더 긴 16진수나 UUID의 한 토막은 아니다.
+const DIGEST = /(?<![0-9a-z-])[0-9a-f]{12}(?![0-9a-z-])/g;
+const FILES = /파일[^\n.]{0,12}?\d+\s*개|\d+\s*개(?:의)?\s*파일/;
+// PR 없이 끝난 변경의 글에만 넣게 하는 말: 이 변경은 나중에 올릴 수 없으니 PR이 필요하면 처음부터 다시 말해 달라. 리뷰나 PR이 남은 중간 글이 할 말이 아니다.
+const ASK_ANEW = /PR[^.\n]*처음부터[^.\n]*(?:말|적|부탁)/;
+// 남은 일을 말하는 낱말. PROGRESS를 쓰지 않는 까닭: "진단", "점검"은 무엇을 고쳤는지 말하는 글에도 든다.
+const LEFT = /맡(?:겼|았|길|겨)|잠시|잠깐|기다|(?:끝나|마치|오|통과하)면|는 대로|길면|곧\s|이어서|게요|겠|고\s*있|중(?:이|입|[.,)]|$)|는\s*중|착수|시작(?:했|할|하겠|해요|합니다)/m;
 // 시작 알림까지 목적 answer로 보내는 감독의 글은 낱말로만 가를 수 있고, replyKind가 놓친 시작 글은 answer로 온다.
 export function wordKind(text: string): WordKind {
   if (BLANK.test(text)) return 'blank';
@@ -53,6 +60,16 @@ export function wordKind(text: string): WordKind {
 // 시작 글이 없으면 이 줄이 있어도 답으로 보지 않는다: 이 줄은 무엇을 봤는지만 말하고 조사가 끝났는지는 말하지 않는다("조사하고 있어요." 다음 줄에도 올 수 있다).
 // 줄을 먼저 나눈다: 글 전체에 여러 줄 식을 걸면 \s*가 줄을 넘어, 빈 줄이 많은 글에서 발송기가 멈춘다.
 const answersAfterStart = (text: string): boolean => text.split('\n').some(line => LOOKED.test(line));
+// "고쳐 줘"의 결과라는 단서. closed면 글만으로 끝난 일이고, 12자면 봇이 먼저 받은 게시 후보의 digest와 같을 때만 끝난 일이다(WORDS_QUERY): 올리브는 후보를 낸 뒤에는 답만 남는다.
+// 올리브가 적게 되어 있는 것은 olive 저장소 src/body/config.ts 의 "## 변경"과 "## PR" 절이 정한다. 그 글이 바뀌면 단서가 사라져 unknown으로 돌아간다.
+// 함정: digest만으로는 모른다. 시험을 통과하고 자체 리뷰를 기다린다는 중간 글에도 들 수 있다.
+function changeClue(text: string): string | null {
+  const said = text.trim();
+  const digests = new Set(said.match(DIGEST));
+  if (digests.size !== 1 || LEFT.test(said)) return null;
+  return FILES.test(said) && ASK_ANEW.test(said) ? 'closed' : [...digests][0]!;
+}
+const afterStartOf = (text: string): string | null => answersAfterStart(text) ? 'answer' : changeClue(text);
 
 // 답 글마다의 갈래. 반응 행의 kinds는 반응을 정리하면 사라지므로 하루 뒤에 볼 것을 따로 둔다. 아래의 세기가 지운다.
 const REPLY_KIND_KEY = 'front-reply-kind:';
@@ -69,7 +86,8 @@ export class WordKindNotes {
     this.#waiting++;
     const kind = wordKind(text);
     // afterStart는 kind를 바꾸지 않고 곁에 적는다: 이 칸을 모르는 앞 이미지는 kind만 읽어 모름으로 센다.
-    const value = JSON.stringify({ kind, ...((kind === 'unsure' || kind === 'start') && answersAfterStart(text) ? { afterStart: 'answer' } : {}), at: this.ports.now() });
+    const afterStart = kind === 'unsure' || kind === 'start' ? afterStartOf(text) : null;
+    const value = JSON.stringify({ kind, ...(afterStart ? { afterStart } : {}), at: this.ports.now() });
     this.#last = this.#last.then(async () => {
       try {
         await this.ports.db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [REPLY_KIND_KEY + job, value]);
@@ -78,7 +96,7 @@ export class WordKindNotes {
   }
 }
 
-interface Word { receivedAt: number; forgotten: boolean; cancelledAt: number; noticed: boolean; replies: Reply[]; kinds: Record<string, WordKind | null>; afterStart: Set<string> }
+interface Word { receivedAt: number; forgotten: boolean; cancelledAt: number; noticed: boolean; replies: Reply[]; kinds: Record<string, WordKind | null>; looked: Set<string>; changed: Set<string> }
 
 // 글마다의 갈래. 앞뒤는 봇이 받은 때로 가른다: 올리브가 보낸 차례이고, 게시된 때는 재시도로 뒤바뀔 수 있다. 같은 때면 뒤에 온 것으로 보지 않는다.
 // 시작 글이 여럿이면 마지막 것을 본다: 그 앞의 결과는 앞일의 것이고 뒷일의 답이 더 올 수 있다.
@@ -90,9 +108,9 @@ function kindIn(word: Word): (reply: Reply) => { kind: Exclude<WordKind, 'unsure
     const kind = word.kinds[reply.jobId] ?? null;
     if (kind === null) return { kind: 'unsure', why: 'no_kind' };
     if (kind !== 'start' && kind !== 'unsure') return { kind };
-    const looked = word.afterStart.has(reply.jobId);
+    const looked = word.looked.has(reply.jobId);
     if (!starts.length || reply.receivedAt < Math.min(...starts)) return kind === 'start' ? { kind } : { kind, why: looked ? 'looked_no_start' : 'progress_word' };
-    return looked && reply.receivedAt > Math.max(...starts) ? { kind: 'answer' } : { kind: 'unsure', why: 'after_start' };
+    return (looked || word.changed.has(reply.jobId)) && reply.receivedAt > Math.max(...starts) ? { kind: 'answer' } : { kind: 'unsure', why: 'after_start' };
   };
 }
 
@@ -114,7 +132,9 @@ function resultOf(word: Word): { result: Exclude<WordResult, 'unknown'> } | { re
 // 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이지만, settled_at이 거절한 때라 언제 나갔는지는 모른다.
 export const WORDS_QUERY = `
   SELECT i.job_id, i.created_at::text AS created_at, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, n.id IS NOT NULL AS noticed,
-    o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN o.outcome = 'posted' THEN o.settled_at::text END AS settled_at, k.value->>'kind' AS kind, k.value->>'afterStart' AS after_start
+    o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN o.outcome = 'posted' THEN o.settled_at::text END AS settled_at, k.value->>'kind' AS kind, k.value->>'afterStart' AS after_start,
+    CASE WHEN k.value->>'afterStart' ~ '^[0-9a-f]{12}$' THEN EXISTS (SELECT 1 FROM front_output_jobs p WHERE p.input_job_id = i.job_id AND p.action = 'publication_candidate'
+      AND p.received_at < o.received_at AND starts_with(p.candidate_digest, k.value->>'afterStart')) ELSE false END AS published
   FROM front_input_jobs i
   LEFT JOIN front_input_cancels c ON c.input_job_id = i.job_id
   LEFT JOIN outbox n ON n.idempotency_key = $3::text || i.message_id AND ${shownNoticeSql('n')}
@@ -125,15 +145,16 @@ export const WORDS_QUERY = `
 
 async function readWords(db: Pick<Database, 'query'>, asOf: number): Promise<Map<string, Word>> {
   const rows = (await db.query<{ job_id: string; created_at: string; forgotten: boolean; cancelled_at: string | null; noticed: boolean; reply: string | null; purpose: string;
-    outcome: string; received_at: string; settled_at: string | null; kind: WordKind | null; after_start: string | null }>(WORDS_QUERY, [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY])).rows;
+    outcome: string; received_at: string; settled_at: string | null; kind: WordKind | null; after_start: string | null; published: boolean }>(WORDS_QUERY, [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY])).rows;
   const words = new Map<string, Word>();
   for (const row of rows) {
     let word = words.get(row.job_id);
-    if (!word) words.set(row.job_id, word = { receivedAt: Number(row.created_at), forgotten: row.forgotten, cancelledAt: row.cancelled_at === null ? Infinity : Number(row.cancelled_at), noticed: row.noticed, replies: [], kinds: {}, afterStart: new Set() });
+    if (!word) words.set(row.job_id, word = { receivedAt: Number(row.created_at), forgotten: row.forgotten, cancelledAt: row.cancelled_at === null ? Infinity : Number(row.cancelled_at), noticed: row.noticed, replies: [], kinds: {}, looked: new Set(), changed: new Set() });
     if (row.reply === null) continue;
     word.replies.push({ jobId: row.reply, purpose: row.purpose, state: 'confirmed', outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
     word.kinds[row.reply] = row.kind;
-    if (row.after_start === 'answer') word.afterStart.add(row.reply);
+    if (row.after_start === 'answer') word.looked.add(row.reply);
+    if (row.after_start === 'closed' || row.published) word.changed.add(row.reply);
   }
   return words;
 }
