@@ -47,6 +47,11 @@ async function setup() {
           db: { query: async (sql, params) => { const done = await db.query(sql, params); resolve(); return done as never; } } }).note(jobId, text);
       });
     },
+    // 올리브가 낸 초안 PR의 후보.
+    async candidate(inputJobId: string, at: number, digest: string): Promise<void> {
+      await db.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,stop_generation,execution_generation,received_at,deadline_at,next_attempt_at,state)'
+        + " VALUES ($1,'publication_candidate',$2,$3,$4,0,1,$5,$6,$5,'open')", [randomUUID(), 'b'.repeat(64), inputJobId, digest, at, at + 168 * HOUR]);
+    },
     // 쪽의 응답을 잃은 답이 거절로 닫힌 뒤에 그 쪽들을 표식으로 찾은 꼴. found는 찾은 쪽의 수다(둘 가운데).
     async foundLate(inputJobId: string, at: number, found: number, purpose: 'answer' | 'start' = 'answer'): Promise<string> {
       const jobId = randomUUID();
@@ -295,6 +300,49 @@ test('목적 start의 글 뒤에 온 짧은 글에 진행 낱말이 있고 "본 
   const bot = h.bot();
   await bot.count();
   assert.deepEqual(bot.logs.map(([event, detail]) => [event, texts.get((detail as { job: string }).job)]).sort(), [...texts.values()].map(text => ['front_word_unknown', text]).sort());
+});
+
+// 지어낸 변경의 digest와 그 글. 모두 진행 낱말이 있어 단서가 없으면 모름이다.
+const CHANGE = '0123456789ab'.padEnd(64, 'c');
+const DONE = '진단 결과대로 고친 변경이 시험을 통과했어요. 바뀐 파일은 2개, 변경의 digest는 0123456789ab예요.';
+const ANEW = 'PR은 부탁하지 않았고 저장소는 그대로예요. PR이 필요하면 고쳐서 PR로 올려 달라고 처음부터 다시 말해 주세요.';
+const ASKED = `${DONE} 초안 PR을 부탁했어요. 확인 카드가 먼저 뜨면 거기에 답하셔야 올라가요.`;
+
+test('목적 start의 글 뒤에 온 "고쳐 줘"의 결과는 끝난 변경의 글이거나 먼저 받은 게시 후보와 digest가 같으면 답이다', async () => {
+  const h = await setup();
+  const at = MIDNIGHT - HOUR;
+  const word = async (text: string, candidateAt?: number, digest = CHANGE) => {
+    const id = await h.word(at);
+    await h.said(id, at, NOTICE, 'start');
+    if (candidateAt !== undefined) await h.candidate(id, candidateAt, digest);
+    await h.said(id, at + 2, text);
+  };
+  await word(`${DONE} ${ANEW}`);
+  await word(ASKED, at + 1);
+  assert.deepEqual(await h.bot().count(), { ...ZERO, answered: 2 });
+  // 후보가 없거나, 글보다 뒤에 왔거나, 다른 변경의 것이다.
+  await word(ASKED);
+  await word(ASKED, at + 2);
+  await word(ASKED, at + 1, 'd'.repeat(64));
+  assert.deepEqual(await h.bot().count(), { ...ZERO, answered: 2, unknown: 3 });
+});
+
+test('"고쳐 줘"의 결과라는 단서가 시작 글에만 있거나, 글에 남은 일이 있거나, 단서가 없으면 모름이다', async () => {
+  const h = await setup();
+  const at = MIDNIGHT - HOUR;
+  const early = await h.word(at);
+  await h.said(early, at, `${DONE} ${ANEW}`, 'start');
+  await h.said(early, at + 1, '조사를 부탁했어요.');
+  for (const text of [
+    `${DONE} 자체 리뷰를 맡겼어요. 통과하면 PR을 부탁할게요.`,
+    `${DONE} ${ANEW} 이어서 다음 고치기를 맡겼어요.`,
+    '진단 결과대로 고치지 못했어요. 시험 단계에서 멈췄어요.',
+  ]) {
+    const word = await h.word(at);
+    await h.said(word, at, NOTICE, 'start');
+    await h.said(word, at + 1, text);
+  }
+  assert.deepEqual(await h.bot().count(), { ...ZERO, unknown: 4 });
 });
 
 test('모르는 까닭은 글마다 가르고, 여럿이면 갈래가 안 적힌 것을 먼저 말한다', async () => {
