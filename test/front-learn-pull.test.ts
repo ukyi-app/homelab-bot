@@ -287,6 +287,22 @@ test('비운 뒤 닫지 못하고 끊긴 PR: 돌봄 차례가 닫고, 아침에 
   }
 });
 
+test('비운 PR을 닫기 직전에 브랜치를 읽고 나서 사람이 커밋하면 닫지 않는다', async () => {
+  const h = await withPull(note(1));
+  h.olive.erase.add(uuid(1));
+  h.github.before = route => { if (route === 'PATCH /pulls/41') throw new Error('fixture_cut'); };
+  assert.equal((await h.tick(kst(11, 12)))?.result, 'failed');
+  h.restart();
+  let committed = false;
+  h.github.before = route => {
+    if (committed || !route.startsWith('GET /pulls?state=all')) return;
+    committed = true;
+    h.github.put(branchOf(h.github.open[0]!), { 'runbooks/b.md': '사람이 더한 글\n' });
+  };
+  assert.equal((await h.tick(kst(11, 12, 10)))?.result, 'edited_by_hand');
+  assert.deepEqual([committed, h.github.open.length, h.github.writes], [true, 1, []]);
+});
+
 test('main의 배운 글을 사람이 고치면 열린 PR을 옮기지도 고치지도 닫지도 않고 알린다. 그 PR을 닫으면 거절이고, 병합하면 새로 시작한다', async () => {
   const other = note(50, { sentence: '다른 길로 병합된 문장이다.' });
   for (const merged of [false, true]) {

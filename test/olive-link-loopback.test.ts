@@ -1173,8 +1173,10 @@ test('배운 문장(진입점): FRONT_LEARN을 켠 봇만 감독에 묻고 근�
     await h.db.query("UPDATE front_output_jobs SET state = 'confirmed', outcome = 'posted', settled_at = $2 WHERE job_id = $1", [job, at]);
     return { ...h, discord, job: input.jobId };
   };
-  const off = await boot({});
-  const on = await boot({ FRONT_LEARN: 'on', FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '4242' });
+  // 둘의 차이는 FRONT_LEARN 하나다. 전제인 지식 조회만으로는 배우기가 켜지지 않는다.
+  const knowledge = { FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '4242' };
+  const off = await boot(knowledge);
+  const on = await boot({ ...knowledge, FRONT_LEARN: 'on' });
   await waitFor(() => learnedAsks(on.side).length > 0, 40_000);
   const now = Date.now();
   answerLearned(on.side, learnedAsks(on.side)[0]!.id, learnedBundle({ notes: [{ note_id: idAt(1), input_job_ids: [on.job], said_at: now, expires_at: now + 2_592_000_000, kind: 'rule', grade: 'said', replaces: null, sentence: SENTENCE }] }));

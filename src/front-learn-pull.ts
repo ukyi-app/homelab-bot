@@ -262,7 +262,9 @@ export class LearnPull {
       const pull = found.find(item => item.number === seen.number);
       if (pull?.state !== 'open') return AGAIN;
       const other = found.some(item => item.number !== seen.number && item.state === 'open');
-      return other || head !== seen.head || pull.baseBranch !== seen.base ? EDITED : undefined;
+      if (other || head !== seen.head || pull.baseBranch !== seen.base) return EDITED;
+      // 브랜치를 읽은 뒤에 온 커밋은 목록의 끝에만 보인다. 목록이 늦은 것일 수도 있어 다시 읽고 가른다.
+      return pull.headSha === head ? undefined : AGAIN;
     }
     if (found.length) return AGAIN;
     // 관리자가 다시 연 PR은 상태에 적지 않는다. 끝날 때까지 여기서 걸린다.
