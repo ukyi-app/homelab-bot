@@ -154,7 +154,11 @@ export class DiscordProtocol implements DiscordRest {
         throw new Error('front_button_failed');
       });
     try { await this.redraw(frame, drawn, receivedAt + PRESS_ANSWER_MS, this.buttons.api); }
-    catch (error) { throw new PressUnanswered(ackFailureReason(error)); }
+    catch (error) {
+      // 결과는 이미 DB에 있다. 이것까지 실패해도 던지는 것은 응답의 실패 하나다.
+      await drawn.unanswered?.().catch(() => {});
+      throw new PressUnanswered(ackFailureReason(error));
+    }
   }
   // 누른 글을 그 자리에서 다시 그린다. 누름 하나에 한 번만 보내고, 기한이 지났으면 보내지 않는다.
   // 영속 행이 없는 글이라 묶을 정책 판은 검사 규칙의 판이다. 누른 사람과 글은 처리하는 쪽이 이미 봤다.
