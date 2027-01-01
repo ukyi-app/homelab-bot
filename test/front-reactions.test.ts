@@ -1768,7 +1768,7 @@ test('답장으로 단 "취소"에 ✅를 달지 못하면 마지막 부탁이�
 // 관리자가 볼 글. 상수에서 가져오지 않고 적는다: 글이 바뀌면 여기서 드러난다.
 const IGNORED = '이 말은 앞으로의 답에 쓰지 않아요. 이미 나간 답은 그대로 있고, 오늘 대화에는 새벽 4시까지 남을 수 있어요.';
 const UNLEARNED = '그 말에서 배운 문장도 뺐어요.';
-const IGNORE_NONE = '무시할 말을 찾지 못했어요. 그 말에 답장으로 다시 보내 주세요.';
+const IGNORE_NONE = '무시할 말을 찾지 못했어요. 그 말이나 제 답에 답장으로 다시 보내 주세요.';
 type Bed = Awaited<ReturnType<typeof setup>>;
 const learnFrom = (h: Bed, message: string) => h.db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb)', [LEARN_MARK_KEY + message,
   JSON.stringify({ channel: CHAT.channel, notes: ['n-1'], since: 0, next: 0, attempt: 0, step: 'on' })]);
@@ -1790,7 +1790,7 @@ test('배우기를 켜면 답장으로 단 "무시해 줘"와 "취소"가 답이
     const kicks = h.kicks.length;
     // 답 글에 단 답장도 그 답이 답한 말을 거둔다.
     const message = answer(h, text, died ? id : h.api.posted.at(-1)!.id);
-    if (died) await h.desk.cancel({ messageId: message.id, channelId: CHAT.channel, actorId: OWNER, reply: { to: id, ...(text === '취소' ? {} : { ignore: true as const }) } });
+    if (died) await h.desk.cancel({ messageId: message.id, channelId: CHAT.channel, actorId: OWNER, reply: { to: id, ...(text === '취소' ? { evenAnswered: true as const } : { ignore: true as const }) } });
     else await h.front.receive(message);
     assert.deepEqual([await h.withdrawn(), h.kicks.length], [[id], kicks + 1], name);
     h.api.take();
@@ -1801,6 +1801,30 @@ test('배우기를 켜면 답장으로 단 "무시해 줘"와 "취소"가 답이
     assert.deepEqual([await h.screen(id, message.id), await h.cancelRows()], [['✅', '', [told]], []], name);
     assert.deepEqual(h.api.take().filter(call => !call.includes(later)), [post(told, message.id)], name);
     await opened.pop()!.pg.close();
+  }
+});
+
+test('배우기를 켜도 답이 나간 말은 "아니", "멈춰", "그만"으로 거두지 않는다. "아니"는 그 답에 대한 대꾸라 올리브로 가고, 답이 나가지 않은 말은 지금처럼 거둔다', async () => {
+  const h = await setup({ learns: true });
+  const id = await h.ask();
+  await h.reply(id, '같은 설정을 다른 곳에도 넣을까요?');
+  await learnFrom(h, id);
+  const question = h.api.posted.at(-1)!.id;
+  for (const text of ['아니', '아니야', '아니요.']) for (const target of [question, id]) {
+    const message = answer(h, text, target);
+    assert.equal((await h.front.receive(message)).outcome, 'submitted', text);
+    assert.equal((await inputByMessage(h.db, message.id))?.state, 'open', text);
+  }
+  for (const text of ['멈춰', '그만해']) {
+    const message = answer(h, text, question);
+    await h.front.receive(message);
+    assert.deepEqual((await h.screen(id, message.id))[2], ['취소할 부탁이 없어요.'], text);
+  }
+  assert.deepEqual([await h.withdrawn(), await h.cancelRows()], [[], []]);
+  for (const text of ['아니요', '멈춰', '그만']) {
+    const working = await h.ask();
+    await h.front.receive(answer(h, text, working));
+    assert.equal((await h.withdrawn()).includes(working), true, text);
   }
 });
 
@@ -1852,6 +1876,8 @@ test('"무시해 줘"는 배우기를 켰고 답장이고 글 전체가 그 꼴�
     assert.deepEqual(seen, expected);
   }
   // 켰던 때의 배움 표시가 남아 있어도, 끈 봇의 취소는 글도 행도 배우기가 없던 때와 같다.
+  // 같은 때에 받은 부탁 둘은 어느 쪽이 마지막인지 정해지지 않는다.
+  off.f.advance(1);
   const answered = await off.ask();
   await off.reply(answered, MEMO);
   await learnFrom(off, answered);

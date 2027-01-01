@@ -4,6 +4,7 @@ import type { Scope } from './contracts.js';
 import { BRIEFING_TEXT, accountPart, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart, rememberedPart } from './daily-note.js';
 import type { AccountNote, Checked, NightAlerts, OpenPull, PullReading, RememberedReading } from './daily-note.js';
 import type { Database } from './database.js';
+import type { LearnedReading } from './front-learn-types.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { assembledRisk } from './public-check.js';
 import type { Store } from './store.js';
@@ -40,6 +41,8 @@ export interface RememberedSource { read(): Promise<RememberedReading> }
 export interface BriefingSources {
   observations: readonly ObservationSource[]; pulls: readonly PullSource[]; alerts?: AlertSource | undefined; accounts?: AccountSource | undefined;
   remembered?: RememberedSource | undefined;
+  // 대화에서 배운 문장(front-learn.ts의 note). null은 읽지 못한 것이다. 하루 글은 아직 이것을 싣지 않는다.
+  learned?: (() => Promise<LearnedReading | null>) | undefined;
 }
 interface ScheduleRow {
   id: string; owner_id: string; scope: Scope; timezone: string; next_run: string | number;

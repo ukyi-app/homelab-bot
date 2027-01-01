@@ -18,18 +18,8 @@ export interface LearnedPort { fetch(rejected: readonly string[]): Promise<Learn
 export const LEARN_MARK_KEY = 'front-learn-mark:';
 export const LEARN_PULL_KEY = 'front-learn-pull';
 export interface LearnMarkRow { channel: string; notes: string[]; since: number; next: number; attempt: number; step: 'add' | 'on' | 'remove'; maybe?: true }
-export interface LearnPullState {
-  v: 1;
-  // 마지막으로 끝낸 아침 차례의 한국 날짜와, 오늘 해 본 수.
-  date: string | null; attempts: number;
-  // 지금 PR을 만든 장부의 표식, 열려 있다고 아는 PR, 그 브랜치, 봇이 마지막으로 올린 커밋, 그때 main에 있던 글의 blob.
-  ledger: string | null; pull: number | null; branch: string | null; head: string | null; base: string | null;
-  // 그 PR에 든 번호, 오늘 새로 올린 번호, 올리브에 아직 알리는 중인 번호.
-  notes: string[]; added: string[]; rejected: string[];
-  problem: 'ledger_changed' | 'edited_by_hand' | 'file_missing' | 'file_full' | 'failed' | null;
-  // 공개 검사에 걸려 올리지 않은 수.
-  withheld: number;
-}
 
+// 하루 PR이 멈추거나 못 한 까닭. 하루 글이 이 이름으로 말한다.
+export type LearnPullProblem = 'ledger_changed' | 'edited_by_hand' | 'file_missing' | 'file_full' | 'failed';
 // 하루 글이 실을 것. hidden은 오늘 새로 올린 것 가운데 공개 검사에 걸려 글에 싣지 않는 수다.
-export interface LearnedReading { sentences: { text: string; arranged: boolean }[]; hidden: number; pull: number | null; withheld: number; problem: LearnPullState['problem'] }
+export interface LearnedReading { sentences: { text: string; arranged: boolean }[]; hidden: number; pull: number | null; withheld: number; problem: LearnPullProblem | null }

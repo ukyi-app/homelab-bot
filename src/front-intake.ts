@@ -33,7 +33,7 @@ export const FRONT_TEXT = Object.freeze({
   // 취소는 "적었다"까지다. 이미 시작한 일이 멈췄다는 뜻이 아니다(감독의 cancelled도 같은 뜻). 보통은 반응으로 알린다(front-olive-desk.ts의 CancelResult).
   cancelled: CANCELLED_AFTER_TEXT,
   nothingToCancel: '취소할 부탁이 없어요.',
-  nothingToIgnore: '무시할 말을 찾지 못했어요. 그 말에 답장으로 다시 보내 주세요.',
+  nothingToIgnore: '무시할 말을 찾지 못했어요. 그 말이나 제 답에 답장으로 다시 보내 주세요.',
   // 조회의 답이 공개 검사에 걸렸을 때 그 답 대신 넣는다. 걸린 값과 사유는 말하지 않는다.
   withheld: '답에 비밀로 보이는 내용이 섞여 있어 보내지 않았어요. 서버에서 직접 확인해 주세요.',
 });
@@ -43,6 +43,10 @@ type OlivePort = Pick<FrontOliveDesk, 'submit' | 'cancel' | 'intake'> & Partial<
 // "아니 그게 아니라 상태 알려줘"처럼 문장 속 "아니"는 새 부탁이다. 인용 안의 "아니"는 splitQuotes가 요청에서 뗀다.
 const CANCEL = /^(?:아니(?:야|요)?|멈춰(?:요)?|그만(?:해)?|취소(?:해)?(?:\s*(?:줘|주세요))?)[\s.!~]*$/u;
 export const cancelRequest = (request: string): boolean => CANCEL.test(request.trim());
+// 답이 이미 나간 말까지 거두는 낱말. "아니", "멈춰", "그만"은 넣지 않는다: 봇의 물음에 "아니요"라고 답장하면 원래 부탁까지 거슬러 올라가, 답한 말과 거기서 배운 것이 지워진다.
+const CANCEL_ANSWERED = /^취소/u;
+// 답이 나간 말에 단 "아니" 꼴은 취소가 아니라 그 답에 대한 대꾸다.
+const NO = /^아니/u;
 
 // 답장으로 고른 말을 앞으로의 답에 쓰지 말라는 말. 취소와 같이 글 전체가 이 꼴일 때만 맞는다: "이 경고는 무시해도 돼?"는 보통 말이다.
 const IGNORE = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:무시(?:해)?(?:\s*(?:줘(?:요)?|주세요))?|없던\s*(?:걸로|일로)(?:\s*해(?:\s*(?:줘(?:요)?|주세요))?)?)[\s.!~]*$/u;
@@ -191,10 +195,11 @@ export class FrontIntake {
     const ignore = replied && this.olive?.learns === true && ignoreRequest(request) && ignoreRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser));
     const cancel = !action && this.olive && (ignore || cancelRequest(request))
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
-        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}) } } : {}) }) : undefined;
-    if (cancel) {
+        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}), ...(CANCEL_ANSWERED.test(request.trim()) ? { evenAnswered: true } : {}) } } : {}) }) : undefined;
+    // 답이 나간 말에 단 "아니요"는 적지 않았다. 여기서 끝내면 관리자의 대답이 사라지므로 보통 말로 넘긴다.
+    if (cancel && !(cancel === 'answered' && NO.test(request.trim()))) {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
+        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' || cancel === 'answered' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }
