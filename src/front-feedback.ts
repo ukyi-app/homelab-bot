@@ -14,9 +14,8 @@ import type { OutboxButton, Store } from './store.js';
 
 export const FEEDBACK_TEXT = Object.freeze({
   thanks: THANKS_ROW.components[0]!.label,
-  ask: '앗, 어떤 점이 아쉬웠어요? 편하게 말해 주세요.',
-  // 채널에서는 부르지 않은 글을 받지 않으므로 답장으로 쓰게 한다.
-  askChannel: '앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.',
+  // 채널과 올리브가 맡지 않은 스레드에서는 부르지 않은 글을 받지 않으므로 답장으로 쓰게 한다.
+  ask: '앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.',
   context: '[현관 기록: 관리자가 앞의 답에 "아쉬웠어"를 눌렀고, 이 말은 어떤 점이 아쉬웠는지 물은 글에 대한 답이다]',
 });
 // 지표로 낼 수를 다시 세는 간격.
@@ -66,7 +65,7 @@ export class FrontFeedback implements ButtonPort {
       // 먼저 누른 것이 남는다. 다시 누르거나 둘을 함께 눌러도 수 하나, 물음 하나다.
       const first = (await tx.query('INSERT INTO front_feedback(job_id, verdict, pressed_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING job_id', [jobId, kind, press.receivedAt])).rows.length === 1;
       if (first && kind === 'bad') await store.enqueue({ key: FEEDBACK_ASK_KEY + jobId, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
-        payload: { kind: 'message', channel: input.channelId, content: input.scopeKind === 'channel' ? FEEDBACK_TEXT.askChannel : FEEDBACK_TEXT.ask, classification: 'safe_summary', replyTo: input.messageId } }, tx);
+        payload: { kind: 'message', channel: input.channelId, content: FEEDBACK_TEXT.ask, classification: 'safe_summary', replyTo: input.messageId } }, tx);
     }, { expiresAt: press.receivedAt + PRESS_ANSWER_MS, now });
     return { kind: 'buttons', rows: [THANKS_ROW] };
   }

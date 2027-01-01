@@ -38,8 +38,7 @@ const THREAD: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread',
 const START = '조사를 시작했습니다. 보통 5분 안에 끝나요.';
 const RESULT = '메모리 상한에 걸려 다시 떴어요.\n본 곳: fixture-api, 최근 1시간';
 const CLOSED = '파일 2개를 고쳤어요. 변경 0123456789ab 는 PR 없이 끝났으니, PR이 필요하면 처음부터 다시 말해 주세요.';
-const ASK_CHANNEL = '앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.';
-const ASK_THREAD = '앗, 어떤 점이 아쉬웠어요? 편하게 말해 주세요.';
+const ASK = '앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.';
 const CONTEXT = '[현관 기록: 관리자가 앞의 답에 "아쉬웠어"를 눌렀고, 이 말은 어떤 점이 아쉬웠는지 물은 글에 대한 답이다]';
 const DRAWN = '{"type":7,"data":{"components":[{"type":1,"components":[{"type":2,"style":2,"label":"고마워요","custom_id":"olive-done","disabled":true}]}]}}';
 const row = (job: string) => [{ type: 1, components: [{ type: 2, style: 2, label: '도움됐어', custom_id: `olive-good:${job}` }, { type: 2, style: 2, label: '아쉬웠어', custom_id: `olive-bad:${job}` }] }];
@@ -247,17 +246,17 @@ test('"도움됐어": 본문 칸이 없는 응답으로 버튼만 바꾸고 의�
   assert.deepEqual([await h.count('front_input_jobs'), await h.count('outbox'), h.puts.length, h.kicks.length], before);
 });
 
-test('"아쉬웠어": 처음 부탁한 말에 답장으로 한 번 묻는다. 채널에서는 답장으로 써 달라고 하고 스레드에서는 그 말이 없다', async () => {
+test('"아쉬웠어": 처음 부탁한 말에 답장으로 한 번, 이 글에 답장으로 써 달라고 묻는다', async () => {
   const h = await world();
   const told: unknown[] = [];
-  for (const [scope, content] of [[CHAT, ASK_CHANNEL], [THREAD, ASK_THREAD]] as const) {
+  for (const scope of [CHAT, THREAD]) {
     const { asked, job, message } = await h.answered(scope);
     for (let i = 0; i < 2; i++) await h.bot().press(`olive-bad:${job}`, message, { channel_id: scope.channel });
-    told.push({ key: `front-feedback-ask:${job}`, content, reply: asked, channel: scope.channel });
+    told.push({ key: `front-feedback-ask:${job}`, content: ASK, reply: asked, channel: scope.channel });
     assert.deepEqual(await h.asks(), told);
     await h.bot().publish();
     const post = h.wire.posts.at(-1)!;
-    assert.deepEqual([post.content.split('\n')[0], post.channel, post.message_reference?.message_id, post.components], [content, scope.channel, asked, undefined]);
+    assert.deepEqual([post.content.split('\n')[0], post.channel, post.message_reference?.message_id, post.components], [ASK, scope.channel, asked, undefined]);
   }
   // 물음이 나가기 전에 스위치를 껐으면 내지 않는다. 답해도 받을 쪽이 없다.
   const { job, message } = await h.answered();
@@ -325,7 +324,7 @@ test('PR 글: 켠 봇은 버튼을 달고 누름을 받으며 그 스레드에 �
     const press: ButtonPress = { id: '9100', token: 't', actorId: OWNER, channelId: THREAD.channel, guildId: GUILD, messageId: wire.posts[0]!.id, button: { kind: 'bad', jobId: job }, receivedAt: s.now() };
     await assert.rejects(port.press({ ...press, messageId: '5100' }), Denied);
     await port.press(press);
-    assert.deepEqual((await s.db.query("SELECT payload->>'content' AS content, payload->>'replyTo' AS reply FROM outbox WHERE idempotency_key = $1", [`front-feedback-ask:${job}`])).rows, [{ content: ASK_THREAD, reply: x.input.messageId }]);
+    assert.deepEqual((await s.db.query("SELECT payload->>'content' AS content, payload->>'replyTo' AS reply FROM outbox WHERE idempotency_key = $1", [`front-feedback-ask:${job}`])).rows, [{ content: ASK, reply: x.input.messageId }]);
   }
 });
 test('PR이 없이 끝난 게시 글에는 버튼이 없다', async () => {
@@ -422,7 +421,7 @@ test('실제 PostgreSQL: 같은 누름 둘을 동시에, 새로 뜬 봇에서 �
       assert.deepEqual((await h.verdicts()).filter(([id]) => id === job), [[job, 'bad']]);
       assert.equal((await h.asks()).filter(ask => ask.key.endsWith(job)).length, 1);
       await h.bot().publish();
-      assert.equal(h.wire.posts.filter(post => post.content.startsWith(ASK_CHANNEL)).length, fails ? 2 : 1);
+      assert.equal(h.wire.posts.filter(post => post.content.startsWith(ASK)).length, fails ? 2 : 1);
     }
     // 진짜 서버의 시한: 이미 지난 누름은 아무것도 적지 않는다.
     const { job, message } = await h.answered();
