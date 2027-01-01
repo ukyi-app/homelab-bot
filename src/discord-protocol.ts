@@ -148,7 +148,11 @@ export class DiscordProtocol implements DiscordRest {
     const actorId = frame?.member?.user.id ?? frame?.user?.id;
     if (!button || !frame || !actorId) throw new Denied();
     const drawn = await desk.press({ id: frame.id, token: frame.token, actorId, channelId: frame.channel_id, guildId: frame.guild_id ?? null,
-      messageId: frame.message.id, button, receivedAt });
+      messageId: frame.message.id, button, receivedAt }).catch((error: unknown) => {
+        // 처리하는 쪽은 토큰이 든 누름을 받으므로 그 오류를 그대로 내지 않는다.
+        if (error instanceof Denied || error instanceof z.ZodError || error instanceof DiscordRejected) throw new Denied();
+        throw new Error('front_button_failed');
+      });
     try { await this.redraw(frame, drawn, receivedAt + PRESS_ANSWER_MS, this.buttons.api); }
     catch (error) { throw new PressUnanswered(ackFailureReason(error)); }
   }

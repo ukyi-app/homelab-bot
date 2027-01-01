@@ -4,6 +4,7 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspect } from 'node:util';
 import { PGlite } from '@electric-sql/pglite';
+import { z } from 'zod';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
 import { Denied, DiscordRejected, DiscordUnauthorized, RateLimited } from '../src/contracts.js';
 import { MIGRATIONS, migrate, migrationVersion } from '../src/database.js';
@@ -143,6 +144,24 @@ test('응답이 실패하면 다시 보내지 않고, 던지는 오류에는 고
       return true;
     });
     assert.equal(h.requests.length, 1);
+  }
+});
+
+test('처리하는 쪽이 던진 오류도 토큰을 싣지 않는다: 거절은 Denied, 실패는 고정 이름 하나이고 응답이 없다', async () => {
+  const thrown = async (failure: unknown) => {
+    const h = protocol({ feedback: port(async () => { throw failure; }) });
+    const error: unknown = await h.gateway(pressed(`olive-good:${JOB}`)).then(() => assert.fail('던지지 않았다'), (reason: unknown) => reason);
+    assert.ok(!inspect(error, { depth: null, showHidden: true }).includes(TOKEN));
+    assert.deepEqual(h.requests, []);
+    return error;
+  };
+  for (const refusal of [Object.assign(new Denied(), { token: TOKEN }), Object.assign(new DiscordRejected(404), { token: TOKEN }), new z.ZodError([{ code: 'custom', path: [], message: TOKEN, input: TOKEN }])]) {
+    assert.ok(await thrown(refusal) instanceof Denied, refusal.name);
+  }
+  for (const failure of [new Error(TOKEN), Object.assign(new Error('failed'), { name: TOKEN }), new Error('failed', { cause: TOKEN }), new RateLimited(1000, false), TOKEN]) {
+    const error = await thrown(failure);
+    assert.ok(error instanceof Error && !(error instanceof Denied));
+    assert.equal(error.message, 'front_button_failed');
   }
 });
 
@@ -357,7 +376,7 @@ test('앞 말의 처리가 막혀 있어도 누름에 2,500ms 안에 답하고, 
 
 test('토큰은 로그, 지표, DB에 남지 않는다: 답한 누름, 응답이 실패한 누름, 처리가 실패한 누름 모두. 응답의 401은 답 발송을 멈추지 않는다', async () => {
   let broken = false;
-  const h = await open({ feedback: port(async () => { if (broken) throw new Error(`처리하지 못했다 ${TOKEN}`); return { kind: 'buttons', rows: [THANKS_ROW] }; }) });
+  const h = await open({ feedback: port(async () => { if (broken) throw Object.assign(new Error(`처리하지 못했다 ${TOKEN}`), { name: TOKEN }); return { kind: 'buttons', rows: [THANKS_ROW] }; }) });
   const id = `olive-good:${JOB}`;
   const answers: (() => Response)[] = [() => new Response(null, { status: 204 }), () => { throw new TypeError(`fetch failed: ${TOKEN}`); }, () => new Response(TOKEN, { status: 500 }),
     () => Response.json({ message: TOKEN }, { status: 404 }), () => new Response(null, { status: 401 })];
