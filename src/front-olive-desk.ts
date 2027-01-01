@@ -69,6 +69,8 @@ export class FrontOliveDesk {
   #link: DeskLink | null = null;
   // 잊기를 켰을 때만 있다. 삭제 원장을 다시 적용했는가를 답한다.
   #forgets: (() => boolean) | null = null;
+  // 아직 끝나지 않은 접수(submit).
+  readonly #storing = new Set<{ channel: string; done: Promise<unknown> }>();
   readonly #counts = { accepted: 0, unavailable: 0, putFailed: 0, cancels: 0 };
 
   // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
@@ -138,7 +140,19 @@ export class FrontOliveDesk {
   // source는 관리자의 말이 아닐 때만 준다(front-input-jobs.ts).
   // repliedTo는 답장한 글이다(insertInput). 지우기 확인을 켰을 때만 준다.
   // context는 새 말에 붙일 자료를 읽는 쪽이다(front-context.ts). 이미 배정한 메시지와 지금 받을 수 없는 메시지에는 부르지 않는다.
-  async submit(message: DeskSubmit): Promise<SubmitResult> {
+  submit(message: DeskSubmit): Promise<SubmitResult> {
+    const done = this.#submit(message);
+    const entry = { channel: message.scope.channel, done };
+    this.#storing.add(entry);
+    return done.finally(() => { this.#storing.delete(entry); });
+  }
+  // 그 채널에서 이미 시작한 접수가 끝날 때까지 기다린다. 성패는 보지 않는다. 앞말을 읽어 갔지만 아직 행이 없는 말은 잊기가 찾지 못한다.
+  // 부르는 누름은 잠금을 쥐지 않은 채 기다리고, 접수는 누름이 끝나기를 기다리지 않는다(앞말은 busy면 붙이지 않고 넘어간다). 그래서 서로 기다리는 고리가 없다.
+  async settled(channel: string): Promise<void> {
+    await Promise.allSettled([...this.#storing].filter(entry => entry.channel === channel).map(entry => entry.done));
+  }
+
+  async #submit(message: DeskSubmit): Promise<SubmitResult> {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }

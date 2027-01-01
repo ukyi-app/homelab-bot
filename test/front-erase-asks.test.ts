@@ -16,10 +16,12 @@ import { FrontButtons, PRESS_ANSWER_MS, PressUnanswered } from '../src/front-but
 import { ERASE_ASK_MS, ERASE_CLOSED, ERASE_UNSENT_MS, eraseAskText, FrontEraseAsks } from '../src/front-erase-asks.js';
 import { FORGET_TEXT, FrontForgetIntake, recordedText } from '../src/front-forget-intake.js';
 import { FrontForgetRunner } from '../src/front-forget-runner.js';
-import { openForgets, recordForget } from '../src/front-forgets.js';
+import { inheritForget, openForgets, recordForget } from '../src/front-forgets.js';
 import { inputByMessage, insertCancel, insertInput, settleJob, waitingInputs } from '../src/front-input-jobs.js';
 import type { InputJob, InputOutcome, InputSource } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
+import type { ContextSource } from '../src/front-context.js';
+import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
 import { receivedMark } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
@@ -72,8 +74,8 @@ async function open(o: { db?: Database; learns?: boolean; start?: number } = {})
   const unused: DiscordApi = { request: async () => assert.fail('누름이 다른 전송을 썼다') };
   const inbox = { receive: async () => assert.fail('누름이 말 입구에 닿았다') };
   // 부를 때마다 새로 뜬 봇이다. 기억은 DB에만 있다.
-  const bot = (over: Database = db) => {
-    const forgets = new FrontForgetIntake({ db: over, store: f.store, now: f.now, log, kick: () => {}, pause: async () => {}, dropped: () => {} });
+  const bot = (over: Database = db, settled?: (channel: string) => Promise<void>) => {
+    const forgets = new FrontForgetIntake({ db: over, store: f.store, now: f.now, log, kick: () => {}, pause: async () => {}, dropped: () => {}, settled });
     const asks = new FrontEraseAsks({ db: over, store: f.store, gate: f.gate, now: f.now, log, learns: o.learns === true, forgets: () => forgets, edit: input => publisher.edit(input) });
     const protocol = new DiscordProtocol(unused, BOT, f.now, undefined, undefined, { desk: new FrontButtons({ erase: asks }), api });
     return { forgets, asks, replies: new FrontReplies({ db: over, now: f.now, log, eraseAsks: asks }),
@@ -374,6 +376,84 @@ test('누름의 시한은 누름을 받은 때부터 센다: 잊기를 적는 �
   await recordForget(over, spec, 0, undefined, { expiresAt: 1_500, now: () => 1_000 });
   await recordForget(over, spec, 0, undefined, { expiresAt: 9_000, now: () => 1_000 });
   assert.ok(left[0]! > 1_500 && left[0]! <= 2_000 && left[1]! > 0 && left[1]! <= 500 && left[2]! > 1_500 && left[2]! <= 2_000, String(left));
+});
+
+// ---- 누름과 겹친 접수
+
+// 앞말 읽기를 붙잡아 두는 실제 접수대. 그 앞말에는 지울 말이 들어 있다.
+async function storing(h: Harness, erases = true) {
+  const raw: FrontRawPort = { put: async (_bytes, receivedAt) => ({ ref: `front-raw/${randomUUID()}`, digest: 'a'.repeat(64), expiresAt: receivedAt + 168 * 3_600_000 }),
+    forget: async () => true, read: async () => null, held: async () => false, metrics: () => '', close: async () => {}, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }) };
+  const desk = new FrontOliveDesk(h.db, raw, h.f.now, h.log, { setInterval: () => 0, clearInterval: () => {} }, 1, false, erases);
+  desk.attach({ agreed: () => true, kickInputs: () => {} });
+  desk.start();
+  await waitFor(() => desk.ready());
+  const bot = h.bot(h.db, channel => desk.settled(channel));
+  const submit = (scope: Scope, context: ContextSource) => {
+    h.f.advance(1_000);
+    const messageId = idAt(h.f.now());
+    return { messageId, done: desk.submit({ messageId, actorId: OWNER, scope, request: '지어낸 새 부탁', quoted: [], stopGeneration: 0, repliedTo: 'none', context: [context] }) };
+  };
+  // 읽기가 시작된 뒤에 돌아온다. release를 부르면 지울 말이 붙는다. target이 없으면 붙는 것 없이 접수된다.
+  const held = async (target?: InputJob, scope: Scope = chat) => {
+    let started!: () => void, release!: () => void;
+    const began = new Promise<void>(resolve => { started = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+    const sent = submit(scope, { kind: 'history', read: async () => { started(); await gate; return target && { text: '지어낸 앞말', from: [{ inputJobId: target.jobId, withReply: true }], receivedAt: target.receivedAt }; } });
+    await began;
+    return { ...sent, release };
+  };
+  return { desk, bot, submit, held };
+}
+
+test('누름과 겹친 새 말: 먼저 시작한 접수가 끝나기를 기다려 그 말까지 세어 다시 묻는다. 기다리는 동안 온 말은 누름을 기다리지 않고 접수된다', async () => {
+  const h = await open();
+  const s = await storing(h);
+  const a = await h.asked();
+  const early = await s.held(a.target);
+  let pressed = false;
+  const press = s.bot.press(a.erase, a.messageId).then(() => { pressed = true; });
+  await waitFor(() => pressed || s.bot.forgets.busy(chat.channel));
+  // 앞말 읽기(front-history.ts)는 busy면 붙이지 않는다.
+  let busy = false;
+  const late = s.submit(chat, { kind: 'history', read: async () => { busy = s.bot.forgets.busy(chat.channel); return undefined; } });
+  assert.equal(await late.done, 'accepted');
+  assert.deepEqual([busy, pressed, await h.marks()], [true, false, {}]);
+  early.release();
+  assert.equal(await early.done, 'accepted');
+  await press;
+  const word = (await inputByMessage(h.db, early.messageId))!;
+  assert.deepEqual([await h.marks(), await h.state(), last(h)?.content], [{}, [['waiting', 2]], eraseAskText(1, { learns: false, grown: true })]);
+  assert.deepEqual([(await h.asks())[0]!.shown.includes(word.jobId), await inheritForget(h.db, word, h.f.now())], [true, false]);
+  await s.bot.press(`olive-erase:${a.jobId}.2`, a.messageId);
+  assert.deepEqual(Object.keys(await h.marks()).sort(), [a.target.jobId, word.jobId].sort());
+});
+
+test('누름과 겹친 새 말: 기다리다 누름의 시한이 지나면 아무것도 지우지 않고, 다른 채널의 접수는 기다리지 않는다', async () => {
+  const h = await open();
+  const s = await storing(h);
+  const a = await h.asked();
+  const slow = await s.held();
+  let ended = false;
+  const press = s.bot.press(a.erase, a.messageId).then(() => 'answered', () => 'refused').finally(() => { ended = true; });
+  await waitFor(() => ended || s.bot.forgets.busy(chat.channel));
+  h.f.advance(PRESS_ANSWER_MS);
+  slow.release();
+  assert.deepEqual(await Promise.all([press, slow.done]), ['refused', 'accepted']);
+  assert.deepEqual([await h.marks(), await h.state(), await h.keys('front:%'), h.wire.answers], [{}, [['waiting', 1]], [], []]);
+
+  const b = await h.asked();
+  const other = await s.held(b.target, elsewhere);
+  let stored = false;
+  const done = other.done.then(() => { stored = true; });
+  await s.bot.press(b.erase, b.messageId);
+  assert.deepEqual([stored, (await h.state())[1], last(h)?.content], [false, ['erased', 1], ERASE_CLOSED.erased]);
+  other.release();
+  await done;
+});
+
+test('조립: 누름이 기다리는 접수는 말 입구가 쓰는 그 접수대의 것이다', async () => {
+  const main = await readFile('src/main.ts', 'utf8');
+  assert.match(main, /new FrontForgetIntake\(\{[^\n]*settled: channel => desk\.settled\(channel\)/);
 });
 
 // ---- 응답을 못 냈을 때

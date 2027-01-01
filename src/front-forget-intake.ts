@@ -52,6 +52,8 @@ export interface ForgetIntakePorts {
   // 새로 적은 것이 있으니 감독에 알리기와 지우기를 서두르라는 신호. 기다리지 않는다.
   readonly kick: () => void;
   readonly pause: (ms: number) => Promise<unknown>;
+  // 그 채널에서 먼저 시작한 접수가 끝날 때까지 기다린다(front-olive-desk.ts). 누름만 부른다: 누름은 이벤트 차례 밖에서 돌아 먼저 온 말의 접수를 앞지를 수 있다.
+  readonly settled?: (channel: string) => Promise<void>;
   // 마지막 답을 발송함에 적지 못한 채 끝났다. 부른 쪽은 이 일을 기다리지 않아 여기로만 안다.
   readonly dropped: (messageId: string, error: unknown) => void;
 }
@@ -86,6 +88,8 @@ export class FrontForgetIntake {
     const { input, messageId } = ask;
     let end: 'erased' | 'already' = 'already';
     try {
+      // 먼저 온 말이 행이 되어야 그 말까지 세어 다시 물을 수 있다. 기다리는 동안 시작한 접수는 busy라 앞말을 붙이지 않는다. 시한이 지나면 아래 트랜잭션이 적지 않는다.
+      await this.ports.settled?.(input.channelId);
       const { recorded } = await recordForget(this.ports.db, { inputJobId: ask.targetJobId, requestMessageId: messageId }, now, async (tx, written) => {
         if (written.inputJobIds.some(id => !ask.shownIds.includes(id))) throw new AskChanged('grown');
         end = written.kind === 'recorded' ? 'erased' : 'already';

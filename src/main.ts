@@ -418,7 +418,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // "잊어 줘". 스위치를 켰을 때만 만든다. 받는 쪽은 적고 답하며, 실행기는 원문을 지우고 끝을 정한다. 만들기만 하고 I/O는 없다.
   let forgetDue = false;
   const forget = config.frontForget && desk && t20 ? (() => {
-    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, dropped, kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
+    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, dropped, settled: channel => desk.settled(channel), kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
     return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, kick: () => { oliveLink?.kickInputs(); }, finished: (tx, id) => intake.finished(tx, id) }) };
   })() : undefined;
   if (forget) desk?.attachForgets(() => forget.runner.ready());
