@@ -13,7 +13,7 @@ import { Store } from '../src/store.js';
 import { freshIds, NonceBook, seal, verify } from '../src/olive-control.js';
 import type { AwaitedRequest, HandshakeState } from '../src/olive-control.js';
 import { encodeFrame, FrameDecoder } from '../src/olive-framing.js';
-import { LINK_LIMITS, OliveLink } from '../src/olive-link.js';
+import { LEARNED_ASK_RATE, LINK_LIMITS, OliveLink } from '../src/olive-link.js';
 import type { LinkPeriods, LinkTimers } from '../src/olive-link.js';
 import { loadOliveLinkMaterial } from '../src/olive-link-config.js';
 import type { OliveLinkSettings } from '../src/olive-link-config.js';
@@ -125,7 +125,7 @@ type LogLine = { event: string; fields: Record<string, unknown> };
 async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?: (pki: Pki) => Issued; now?: () => number; from?: number;
   supervisorPublic?: KeyObject; ids?: () => { requestId: string; nonce: string }; policy?: string; periods?: Partial<LinkPeriods>;
   timers?: LinkTimers; connect?: (options: tls.ConnectionOptions) => tls.TLSSocket; handlersOff?: readonly string[]; leaf?: (pki: Pki) => Issued; store?: Store;
-  sources?: FrontSourceResponder; bases?: RepositoryBaseReader; pulls?: RepositoryPullReader; knowledge?: RepositoryKnowledgeReader } = {}) {
+  sources?: FrontSourceResponder; bases?: RepositoryBaseReader; pulls?: RepositoryPullReader; knowledge?: RepositoryKnowledgeReader; monotonic?: () => number } = {}) {
   // 시계는 멈춰 둔다. 실제 시계면 바쁜 기계에서 이벤트 루프나 DB가 requestTimeoutMs보다 오래 밀릴 때 링크가 인사 답을 처리하기 전에 연결을 닫는다.
   // 시한을 보는 시험은 now를 넘겨 스스로 민다.
   const started = Date.now();
@@ -143,7 +143,7 @@ async function harness(options: { db?: Pick<Database, 'query'>; supervisorCert?:
   const db = options.db ?? ledger([]);
   const link = new OliveLink(settings, loadOliveLinkMaterial(settings, path => files[path]!, now()), {
     db, store: options.store ?? queryStore(db), log: (event, fields = {}) => { logs.push({ event, fields }); }, now, periods: { ...PERIODS, ...options.periods },
-    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases, pulls: options.pulls, knowledge: options.knowledge });
+    ids: options.ids, timers: options.timers, connect: options.connect, handlersOff: options.handlersOff, sources: options.sources, bases: options.bases, pulls: options.pulls, knowledge: options.knowledge, monotonic: options.monotonic });
   link.start();
   running.push(async () => { await link.stop(500); await fake.close(); });
   return { fake, link, logs, now, side: async (i: number) => { await waitFor(() => fake.sides.length > i && fake.sides[i]!.frames.length > 0); return fake.sides[i]!; } };
@@ -974,6 +974,103 @@ function knowledgeGitHub(mark: string, fail: () => boolean) {
   return (pathname: string) => fail() && pathname.includes('/git/ref/') ? new Response(JSON.stringify({ message: mark }), { status: 500 })
     : pathname in answers ? new Response(JSON.stringify(answers[pathname])) : new Response(JSON.stringify({ message: mark }), { status: 404 });
 }
+
+// ---- 배운 문장 조회: 봇이 묻고 감독이 답한다.
+const idAt = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
+const SENTENCE = '온실의 창은 낮에만 연다.';
+const learnedBundle = (over: Record<string, unknown> = {}) => ({ v: 1, ledger: '5e'.repeat(32), notes: [{ note_id: idAt(1), input_job_ids: [idAt(9)], said_at: 1, expires_at: 2_592_000_001, kind: 'rule', grade: 'said', replaces: null, sentence: SENTENCE }],
+  erase: [] as string[], ...over });
+const learnedAsks = (side: SupervisorSide) => side.frames.flatMap((frame, i) => (frame.header as { action: string }).action === 'learned_fetch' ? [{ i, id: (frame.header as { request_id: string }).request_id, body: bodyOf(frame) }] : []);
+function answerLearned(side: SupervisorSide, id: string, bundle: unknown, digest?: string): void {
+  const bytes = Buffer.from(JSON.stringify(bundle));
+  side.send('learned_chunk', { in_reply_to: id, piece: { state: 'chunk', bundle_digest: digest ?? createHash('sha256').update(bytes).digest('hex'), chunk_b64url: bytes.toString('base64url') } });
+}
+
+test('배운 문장 묻기: 번호를 차례대로 한 번씩 실어 감독의 검증기가 받고, 묶음과 held를 가른다. 어긋난 묶음은 통째로 모름이고 글은 기록에 없다', async () => {
+  const h = await harness();
+  const side = await agreedSide(h);
+  const ask = async (asked: { rejected: string[]; ask: string[] }, answer: (id: string) => void) => {
+    const before = learnedAsks(side).length;
+    const read = h.link.learnedFetch(asked);
+    await waitFor(() => learnedAsks(side).length === before + 1);
+    answer(learnedAsks(side).at(-1)!.id);
+    return await read;
+  };
+  const got = await ask({ rejected: [idAt(7)], ask: [idAt(5), idAt(4), idAt(5)] }, id => { answerLearned(side, id, learnedBundle({ erase: [idAt(4)] })); });
+  const [first] = learnedAsks(side);
+  assert.deepEqual(first!.body, { rejected: [idAt(7)], ask: [idAt(4), idAt(5)] });
+  assert.ok(side.check(first!.i).ok);
+  assert.deepEqual(got, { kind: 'bundle', bundle: learnedBundle({ erase: [idAt(4)] }) });
+  assert.deepEqual(await ask({ rejected: [], ask: [] }, id => { side.send('learned_chunk', { in_reply_to: id, piece: { state: 'unavailable', reason: 'held' } }); }), { kind: 'held' });
+  assert.deepEqual(await ask({ rejected: [], ask: [] }, id => { answerLearned(side, id, learnedBundle(), 'a'.repeat(64)); }), { kind: 'unknown' }, '지문이 다르다');
+  assert.deepEqual(await ask({ rejected: [], ask: [idAt(4)] }, id => { answerLearned(side, id, learnedBundle({ erase: [idAt(6)] })); }), { kind: 'unknown' }, '묻지 않은 번호다');
+  assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_learned').map(l => l.fields), [{ result: 'dropped', cause: 'digest' }, { result: 'dropped', cause: 'not_asked' }]);
+  // 계약에 없는 번호는 싣지 못한다. 그래도 던지지 않고 연결은 그대로다.
+  const sent = learnedAsks(side).length;
+  assert.deepEqual(await h.link.learnedFetch({ rejected: [], ask: ['온실'] }), { kind: 'unknown' });
+  assert.deepEqual(await h.link.learnedFetch({ rejected: [], ask: Array.from({ length: 41 }, (_, at) => idAt(at)) }), { kind: 'unknown' });
+  assert.equal(learnedAsks(side).length, sent);
+  assert.equal(h.link.state(), 'agreed');
+  for (const text of [JSON.stringify(h.logs), h.link.metrics()]) assert.equal(text.includes('온실'), false);
+});
+
+test('배운 문장 묻기: 시한이 지나거나 연결이 닫히면 모름이고, 시한은 연결을 닫지 않는다. 늦은 답과 묻지 않은 답은 버린다', async () => {
+  let clock = Date.now();
+  const h = await harness({ now: () => clock });
+  const side = await agreedSide(h);
+  // 인사 뒤 링크가 스스로 묻는 실행 세대도 같은 시한에 끝난다.
+  const late = h.link.learnedFetch({ rejected: [], ask: [] });
+  await waitFor(() => learnedAsks(side).length === 1);
+  clock += PERIODS.requestTimeoutMs;
+  assert.deepEqual(await late, { kind: 'unknown' });
+  assert.equal(closedWith(h.logs), undefined);
+  answerLearned(side, learnedAsks(side)[0]!.id, learnedBundle());
+  await waitFor(() => h.logs.some(l => l.event === 'olive_link_rejected' && l.fields.reason === 'reply_mismatch'));
+  const cut = h.link.learnedFetch({ rejected: [], ask: [] });
+  await waitFor(() => learnedAsks(side).length === 2);
+  side.socket.destroy();
+  assert.deepEqual(await cut, { kind: 'unknown' });
+  // 새 연결은 앞 연결의 물음을 이어받지 않는다.
+  const next = await agreedSide(h, 1);
+  answerLearned(next, learnedAsks(side)[1]!.id, learnedBundle());
+  await waitFor(() => h.logs.filter(l => l.event === 'olive_link_rejected').length === 2);
+  assert.deepEqual(learnedAsks(next), []);
+});
+
+test('배운 문장 묻기: 인사를 마치기 전, 정책이 어긋난 연결, 멈춘 링크에서는 묻지 않는다', async () => {
+  const h = await harness();
+  const side = await h.side(0);
+  assert.deepEqual(await h.link.learnedFetch({ rejected: [], ask: [] }), { kind: 'unknown' });
+  side.replyHandshake('policy-8');
+  await waitFor(() => h.link.state() === 'policy_mismatch');
+  assert.deepEqual(await h.link.learnedFetch({ rejected: [], ask: [] }), { kind: 'unknown' });
+  assert.deepEqual(learnedAsks(side), []);
+  await h.link.stop(500);
+  assert.deepEqual(await h.link.learnedFetch({ rejected: [], ask: [] }), { kind: 'unknown' });
+});
+
+test('배운 문장 묻기: 60초에 여덟 번까지만 싣고, 연결을 바꿔도 이어서 센다', async () => {
+  let at = 0;
+  const h = await harness({ monotonic: () => at });
+  const side = await agreedSide(h);
+  const waiting = Array.from({ length: LEARNED_ASK_RATE.count }, () => h.link.learnedFetch({ rejected: [], ask: [] }));
+  await waitFor(() => learnedAsks(side).length === 8);
+  // 상한에 걸린 물음은 답을 기다리지 않고 바로 모름이다.
+  const atOnce = () => Promise.race([h.link.learnedFetch({ rejected: [], ask: [] }), settle(500).then(() => 'waiting')]);
+  assert.deepEqual(await atOnce(), { kind: 'unknown' });
+  assert.deepEqual(h.logs.filter(l => l.event === 'olive_link_learned').map(l => l.fields), [{ result: 'busy' }]);
+  side.socket.destroy();
+  await Promise.all(waiting);
+  const next = await agreedSide(h, 1);
+  at = 59_999;
+  assert.deepEqual(await atOnce(), { kind: 'unknown' });
+  assert.deepEqual(learnedAsks(next), []);
+  at = 60_000;
+  const again = h.link.learnedFetch({ rejected: [], ask: [] });
+  await waitFor(() => learnedAsks(next).length === 1);
+  answerLearned(next, learnedAsks(next)[0]!.id, learnedBundle({ notes: [] }));
+  assert.deepEqual(await again, { kind: 'bundle', bundle: learnedBundle({ notes: [] }) });
+});
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.

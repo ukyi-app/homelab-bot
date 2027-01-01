@@ -11,6 +11,8 @@
 // 출력 효과를 검증할 때는 DB에 남은 실행 세대(033·032)를 이 연결의 권위 값에 합친다. 장부가 없으면 출력 효과는 검증만 하고 job_lookup은 unknown이다.
 // 답 글 발송기(front-reply-sender.ts)가 지금 연결로 감독에 답 글 내용을 묻는다(candidate_fetch → candidate_chunk, replyChannel). 링크는 묻고 답을
 // 기다림에 넘기기만 하고, 그 기다림은 받기 줄 밖(발송기)에 있다. Discord에는 링크가 보내지 않는다.
+// 배우기(front-learn.ts)가 지금 연결로 감독에 배운 문장을 묻는다(learned_fetch → learned_chunk, learnedFetch). 묶음을 읽고 버리는 것까지 여기서 하고,
+// 문장의 글은 돌려주기만 한다.
 // 하지 않는 것: 처리기 없는 조회의 답(기록 한 줄), 유휴 중 살아 있음 확인.
 // 링크의 실패는 /readyz를 바꾸지 않는다(Gateway 단절과 같은 원칙). 지표와 기록으로만 드러낸다.
 // node:tls를 가져오는 모듈은 이것 하나다. 조립(main.ts)은 스위치가 켜졌을 때만 이 클래스를 만든다.
@@ -35,6 +37,9 @@ import type { StopChannel, StopCounts } from './olive-link-stop.js';
 import type { Job } from './olive-control.js';
 import type { CandidateChunkReply, CandidateFetchOutcome } from './olive-control-candidates.js';
 import type { KnowledgeFetch } from './olive-control-knowledge.js';
+import { readLearnedBundle } from './olive-control-learned.js';
+import type { LearnedPiece } from './olive-control-learned.js';
+import type { LearnedPort, LearnedRead } from './front-learn-types.js';
 import type { PullLookup } from './olive-control-pulls.js';
 import type { SourceFetch } from './olive-control-sources.js';
 import type { FrontSourceResponder } from './front-source-responder.js';
@@ -97,6 +102,9 @@ export const LINK_LIMITS: { readonly receiveQueue: number; readonly writeBufferB
   // 연결 하나에서 동시에 처리하는 지식 글 조회 수. 넘는 물음은 답하지 않는다. 감독은 조각을 차례로 묻고, 묶음 하나를 만드는 데 글마다 한 번씩 읽는다.
   knowledgeFetches: 1,
 });
+
+// 배운 문장을 묻는 수의 상한. 연결을 바꿔도 이어서 센다. 감독은 60초에 16회까지 답하므로, 배포로 봇 둘이 겹쳐도 그 안에 든다.
+export const LEARNED_ASK_RATE: { readonly count: number; readonly windowMs: number } = Object.freeze({ count: 8, windowMs: 60_000 });
 
 export interface LinkTimers {
   setTimeout(fn: () => void, ms: number): unknown;
@@ -217,6 +225,8 @@ export class OliveLink {
   readonly #stops: StopCounts = { resends: 0, lookupTimeouts: 0, openJobs: 0, lastConfirmedAt: null };
   // rejecting: 마지막 다시 읽기가 바뀐 파일을 받지 않았다. 바꾸거나 파일이 지금 재료로 돌아오면 내린다.
   readonly #reloads = { replaced: 0, rejected: 0, rejecting: false };
+  // LEARNED_ASK_RATE.windowMs 안에 배운 문장을 물은 때(단조 시계).
+  #learnedAsks: number[] = [];
 
   constructor(settings: OliveLinkSettings, material: OliveLinkMaterial, ports: OliveLinkPorts) {
     this.#settings = settings;
@@ -450,6 +460,13 @@ export class OliveLink {
       waiting?.settle?.(body);
       return;
     }
+    if (v.action === 'learned_chunk') {
+      // 배우기가 물은 묶음이다(검증이 기다리는 물음과 대조했다). 묶음은 기다리는 쪽(learnedFetch)이 읽는다.
+      const waiting = conn.awaiting.get(body.in_reply_to as string);
+      conn.awaiting.delete(body.in_reply_to as string);
+      waiting?.settle?.(body);
+      return;
+    }
     if (v.action === 'execution_generation_reply') {
       // 재대조가 물은 실행 세대의 답이다(검증이 기다리는 조회와 대조했다). 기다리는 쪽에 넘기기만 하고 generations에 넣지 않는다.
       const waiting = conn.awaiting.get(body.in_reply_to as string);
@@ -645,6 +662,34 @@ export class OliveLink {
         if (this.#send(conn, 'candidate_fetch', body, { kind: 'fetch', job: null, body, settle }) === null) resolve({ answered: false, cause: 'disconnected' });
       }),
     };
+  }
+  // 배우기가 보는 면. 던지지 않는다. 지금 연결이 agreed가 아니거나, 상한을 넘었거나, 시한이 지났거나, 연결이 닫혔거나, 묶음이 어긋났으면 모두 모름이다.
+  // 배우기를 끈 감독과 이 물음을 모르는 감독도 답하지 않으므로 시한이 연결을 닫지 않는다.
+  async learnedFetch(asked: Parameters<LearnedPort['fetch']>[0]): Promise<LearnedRead> {
+    const unknown = (result?: string, fields: Record<string, unknown> = {}): LearnedRead => {
+      if (result) this.#ports.log('olive_link_learned', { result, ...fields });
+      return { kind: 'unknown' };
+    };
+    const conn = this.#conn;
+    if (this.#stopping || !conn || conn.closed || conn.handshake !== 'agreed') return unknown();
+    const at = this.#ports.monotonic?.() ?? performance.now();
+    this.#learnedAsks = this.#learnedAsks.filter(sent => at - sent < LEARNED_ASK_RATE.windowMs);
+    if (this.#learnedAsks.length >= LEARNED_ASK_RATE.count) return unknown('busy');
+    // 계약은 오름차순이고 거듭되지 않는 목록만 받는다.
+    const ids = (values: readonly string[]) => [...new Set(values)].sort();
+    const body = { rejected: ids(asked.rejected), ask: ids(asked.ask) };
+    let reply: Record<string, unknown> | null | 'lost';
+    try {
+      reply = await new Promise(resolve => {
+        if (this.#send(conn, 'learned_fetch', body, { kind: 'fetch', job: null, settle: resolve }) === null) resolve('lost');
+        else this.#learnedAsks.push(at);
+      });
+    } catch { return unknown('not_sent'); }
+    if (reply === null || reply === 'lost') return unknown();
+    const piece = reply.piece as LearnedPiece;
+    if (piece.state === 'unavailable') return { kind: 'held' };
+    const read = readLearnedBundle(Buffer.from(piece.chunk_b64url, 'base64url'), piece.bundle_digest, body.ask);
+    return read.ok ? { kind: 'bundle', bundle: read.bundle } : unknown('dropped', { cause: read.fault });
   }
   // 새 입력·취소 행이 생겼다. 지금 연결이 agreed면 따라잡기를 깨운다(기다리지 않는다). 아니면 다음 인사 뒤에 실린다.
   // again이면 다음 박자에도 한 번 더 깨운다.

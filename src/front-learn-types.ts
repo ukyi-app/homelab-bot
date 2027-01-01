@@ -11,7 +11,7 @@ export interface LearnedBundle { v: 1; ledger: string; notes: LearnedNote[]; era
 // held는 감독이 지금은 줄 수 없다고 답한 것이고, unknown은 답을 받지 못했거나 읽지 못한 것이다. 둘 다 "문장이 없음"이 아니다.
 export type LearnedRead = { kind: 'bundle'; bundle: LearnedBundle } | { kind: 'held' } | { kind: 'unknown' };
 // 던지지 않는다. rejected는 관리자가 병합하지 않고 닫은 PR의 번호다.
-export interface LearnedPort { fetch(rejected: readonly string[]): Promise<LearnedRead> }
+export interface LearnedPort { fetch(asked: { rejected: readonly string[]; ask: readonly string[] }): Promise<LearnedRead> }
 
 // controls의 키. 배움 표시의 머리 뒤에는 표시를 단 말의 메시지 ID가 온다.
 // 함정: 머리를 `front-reaction:`이나 `reaction:`으로 시작하면 다른 루프가 자기 행으로 읽는다.
