@@ -17,7 +17,6 @@ import { discordScan } from './public-check.js';
 import type { FrontApprovals } from './front-approval.js';
 import type { ForgetHeard, FrontForgetIntake } from './front-forget-intake.js';
 import type { FrontRemember, RememberHeard } from './front-remember.js';
-import { closeRequest } from './front-close-pull.js';
 import type { FrontClosePull } from './front-close-pull.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
@@ -53,6 +52,10 @@ const NO = /^아니/u;
 // 답장으로 고른 말을 앞으로의 답에 쓰지 말라는 말. 취소와 같이 글 전체가 이 꼴일 때만 맞는다: "이 경고는 무시해도 돼?"는 보통 말이다.
 const IGNORE = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:무시(?:해)?(?:\s*(?:줘(?:요)?|주세요))?|없던\s*(?:걸로|일로)(?:\s*해(?:\s*(?:줘(?:요)?|주세요))?)?)[\s.!~]*$/u;
 export const ignoreRequest = (request: string): boolean => IGNORE.test(request.trim());
+
+// 거둔 부탁의 PR을 닫아 달라는 말. 봇의 물음(front-close-pull.ts)에 단 답장일 때만 뜻이 있고, 나머지는 보통 말이다.
+const CLOSE = /^(?:(?:이거|그거|PR)(?:은|을|를)?\s*)?닫아(?:\s*(?:줘(?:요)?|주세요))?[\s.!~]*$/iu;
+export const closeRequest = (request: string): boolean => CLOSE.test(request.trim());
 
 // 답장으로 고른 말을 잊어 달라는 말. 취소와 같이 인용 밖 요청 글 전체가 이 꼴일 때만 맞는다: 지우면 되돌릴 수 없어, 문장 속의 "잊어"는 보통 말이다.
 const FORGET = /^(?:(?:이거|이것|이건|그거|이\s*말|이\s*글)(?:은|을|를|도)?\s*)?(?:좀\s*)?잊어(?:\s*(?:줘(?:요)?|주세요|버려(?:요)?))?[\s.!~]*$/u;

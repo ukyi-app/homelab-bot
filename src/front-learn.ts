@@ -7,7 +7,6 @@ import { createLearnPull } from './front-learn-pull.js';
 import type { LearnPullPorts } from './front-learn-pull.js';
 import type { LearnedPort, LearnedReading } from './front-learn-types.js';
 import type { Log } from './log.js';
-import type { OliveLink } from './olive-link.js';
 import type { PolicyGate } from './policy.js';
 import type { Store } from './store.js';
 
@@ -21,7 +20,8 @@ export interface FrontLearnPorts {
   readonly db: Pick<Database, 'query' | 'transaction'>;
   readonly store: Pick<Store, 'discordPauseUntil' | 'recordRateLimit'>;
   readonly gate: PolicyGate;
-  readonly link: OliveLink;
+  // main.ts는 링크를 통째로 준다. 쓰는 면만 여기에 적는다: 링크와 접수대의 모듈은 가져올 수 있는 파일이 정해져 있다(test/olive-link-off.test.ts, test/front-raw-store.test.ts).
+  readonly link: { agreed(): boolean };
   // 반응 루프의 전송이다. 답 발송의 것을 쓰면 반응이 받은 401 하나로 답까지 멈춘다.
   readonly discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
   // FRONT_LEARN_PULL이 켜졌을 때만 있다.

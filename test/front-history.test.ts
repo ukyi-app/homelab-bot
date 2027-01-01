@@ -310,7 +310,7 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   assert.match(main, /replies: config\.frontHistory\.replies,/);
   // 잊는 중인 채널에서는 앞말을 읽지 않는다.
   assert.match(main, /new FrontHistory\(\{[^}]*raw: channel => forget\?\.intake\.busy\(channel\) \? null : desk\.source\(\),/);
-  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember\)/);
+  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember, closePull\)/);
   assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && /new FrontHistory\(/.test(readFileSync(src + name, 'utf8'))), ['main.ts']);
 });
 

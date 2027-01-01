@@ -36,9 +36,6 @@ export const CLOSE_TEXT = Object.freeze({
 });
 type End = keyof typeof CLOSE_TEXT;
 
-const CLOSE = /^(?:(?:이거|그거|PR)(?:은|을|를)?\s*)?닫아(?:\s*(?:줘(?:요)?|주세요))?[\s.!~]*$/iu;
-export const closeRequest = (request: string): boolean => CLOSE.test(request.trim());
-
 // 취소와 게시 가운데 늦은 때부터 이 안에만 묻는다. 스위치를 처음 켠 날 오래전에 거둔 일까지 묻지 않는다.
 export const ASK_WITHIN_MS = 86_400_000;
 const ASK_BATCH = 5;
