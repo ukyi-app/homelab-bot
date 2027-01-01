@@ -459,6 +459,17 @@ test('물음의 글 ID가 적히기 전에 온 답장도 그 물음의 답으로
   assert.equal((await reply(question)).outcome, 'ignored');
 });
 
+test('물음인지 찾지 못해도 이미 부른 말은 앞말 없이 받고, 부르지 않은 답장은 실패로 드러낸다', async () => {
+  const h = await world();
+  const own = h.bot(true, { db: breakable(h.db, sql => sql.includes('starts_with(a.idempotency_key'), () => new TypeError('fixture_query_failed')).db });
+  const reply = { reply: true as const, replyTo: '5100', replyToMessage: '5100' };
+  assert.equal((await own.receive(h.say('원인을 더 짧게 써 줘', reply))).outcome, 'submitted');
+  assert.deepEqual(h.puts, [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [] }]);
+  assert.deepEqual(h.logs.filter(line => line.event === 'front_context_skipped').map(line => line.fields), [{ kind: 'feedback', reason: 'error', error: 'TypeError' }]);
+  await assert.rejects(own.receive(h.say('', { ...reply, text: '원인을 더 짧게 써 줘', mention: false })), /fixture_query_failed/);
+  assert.equal(h.puts.length, 1);
+});
+
 // ---- 세기와 자리
 
 test('지표: 세기 전과 세지 못한 뒤에는 내지 않고, 세면 두 갈래를 낸다', async () => {

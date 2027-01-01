@@ -192,9 +192,15 @@ export class FrontIntake {
     // 부른 글만 받는다. 멘션으로 부른 글(mentionCall), 스레드·DM에서는 올리브가 맡고 있는 대화(활성 구독)의 글도.
     // 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
     // 봇이 물은 글에 단 답장은 부르지 않아도 받는다. 불렀어도 본다: 그 물음의 답이라는 줄을 붙인다.
-    const feedback = await this.feedback?.answers(input) === true;
-    const called = feedback || mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
-    if (!called) return { outcome: 'ignored' };
+    const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
+    let feedback = false;
+    try { feedback = await this.feedback?.answers(input) === true; }
+    catch (error) {
+      // 이미 부른 말은 그 줄 없이 받는다. 부르지 않은 말은 물음의 답이었는지 알 수 없어 접수 실패로 드러낸다.
+      if (!called) throw error;
+      this.log('front_context_skipped', { kind: 'feedback', reason: 'error', error: error instanceof Error ? error.name : 'unknown' });
+    }
+    if (!called && !feedback) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     // 화면의 인용을 먼저 빼고 멘션을 뗀 글. request는 멘션을 먼저 떼므로 그 뒤의 `>>>` 가 줄 머리로 와서, 화면에 보이는 "실제로는 지우지 마"가 인용으로 빠진다.
     // 되돌릴 수 없거나 답이 나간 말까지 거두는 낱말은 이 글도 그 꼴이어야 받는다.
