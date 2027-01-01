@@ -965,14 +965,13 @@ const KNOWLEDGE = '/repos/ukyi-app/olive-knowledge';
 function knowledgeGitHub(mark: string, fail: () => boolean) {
   const text = Buffer.from(`# ${mark}`);
   const blob = createHash('sha1').update(`blob ${text.length}\0`).update(text).digest('hex');
-  const [head, tree] = ['3c'.repeat(20), '4d'.repeat(20)];
+  const head = '3c'.repeat(20);
   const answers: Record<string, unknown> = {
     [`${KNOWLEDGE}/installation`]: { id: 900 },
     '/app/installations/900/access_tokens': { token: 'ghs_fixture', expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: { contents: 'read', metadata: 'read' }, repositories: [{ id: 5150, full_name: 'ukyi-app/olive-knowledge' }] },
     [KNOWLEDGE]: { id: 5150, full_name: 'ukyi-app/olive-knowledge', private: true, visibility: 'private', description: mark },
     [`${KNOWLEDGE}/git/ref/heads/main`]: { ref: 'refs/heads/main', object: { type: 'commit', sha: head } },
-    [`${KNOWLEDGE}/git/commits/${head}`]: { sha: head, message: mark, tree: { sha: tree } },
-    [`${KNOWLEDGE}/git/trees/${tree}`]: { sha: tree, truncated: false, tree: [{ path: `lessons/${mark}.md`, mode: '100644', type: 'blob', sha: blob, size: text.length }] },
+    [`${KNOWLEDGE}/git/trees/${head}`]: { sha: head, truncated: false, tree: [{ path: `lessons/${mark}.md`, mode: '100644', type: 'blob', sha: blob, size: text.length }] },
     [`${KNOWLEDGE}/git/blobs/${blob}`]: { sha: blob, size: text.length, encoding: 'base64', content: text.toString('base64') },
   };
   return (pathname: string) => fail() && pathname.includes('/git/ref/') ? new Response(JSON.stringify({ message: mark }), { status: 500 })

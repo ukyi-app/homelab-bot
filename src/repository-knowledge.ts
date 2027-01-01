@@ -13,6 +13,7 @@ import { GitHubError } from './review.js';
 
 export const KNOWLEDGE_REPOSITORY = 'ukyi-app/olive-knowledge';
 const MAIN_REF = 'refs/heads/main';
+const MAIN_PATH = '/git/ref/heads/main';
 const FOLDERS = ['lessons/', 'runbooks/', 'skills/'] as const;
 const REGULAR_FILE = '100644';
 // 글 하나의 상한. 유니코드 코드 포인트로 센다.
@@ -79,7 +80,6 @@ const Sha = z.string().regex(/^[0-9a-f]{40}$/);
 const Installation = z.object({ id: z.number().int().positive(), app_slug: z.string().optional().catch(undefined) });
 const Repository = z.object({ id: z.number().int().positive(), full_name: z.string(), private: z.boolean(), visibility: z.string().optional() });
 const Ref = z.object({ ref: z.literal(MAIN_REF), object: z.object({ type: z.literal('commit'), sha: Sha }) });
-const Commit = z.object({ sha: Sha, tree: z.object({ sha: Sha }) });
 const Tree = z.object({ sha: Sha, truncated: z.boolean(),
   tree: z.array(z.object({ path: z.string().min(1), mode: z.string(), type: z.string(), sha: Sha, size: z.number().int().nonnegative().optional() })) });
 const Blob = z.object({ sha: Sha, size: z.number().int().nonnegative(), encoding: z.literal('base64'), content: z.string() });
@@ -146,10 +146,12 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   // 지금 도는 물음의 신호. 물음은 하나씩만 돌고 자기 요청이 모두 끝나야 자리를 내주므로, 요청이 남의 신호를 쓰는 일이 없다.
   let signal: AbortSignal = AbortSignal.abort();
   const refusals = new Set<number>();
+  // main은 저장소 확인과 나란히 읽어서 거절을 따로 모은다. 섞으면 확인의 연결 실패가 main이 받은 거절의 까닭으로 적힌다.
+  const mainRefusals = new Set<number>();
   const api = new GitHubApi(async (url, init) => {
     signal.throwIfAborted();
     const response = await send(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
-    if (!response.ok) refusals.add(Math.floor(response.status / 100));
+    if (!response.ok) (String(url).endsWith(MAIN_PATH) ? mainRefusals : refusals).add(Math.floor(response.status / 100));
     return response;
   }, now);
   const auth = new GitHubAppAuth(source.app, api, now);
@@ -169,10 +171,9 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   };
   // 상한을 넘으면 null이다.
   const build = async (repository: BoundRepository, head: string, cancel: () => void): Promise<Bundle | null> => {
-    const commit = await read(Commit, repository, `/git/commits/${head}`);
-    if (commit.sha !== head) throw new Error('commit_mismatch');
-    const tree = await read(Tree, repository, `/git/trees/${commit.tree.sha}?recursive=1`);
-    if (tree.sha !== commit.tree.sha) throw new Error('tree_mismatch');
+    // 커밋 SHA로 물으면 GitHub은 그 커밋의 목록을 주고, 응답의 sha도 트리가 아니라 물은 커밋의 SHA다.
+    const tree = await read(Tree, repository, `/git/trees/${head}?recursive=1`);
+    if (tree.sha !== head) throw new Error('tree_mismatch');
     // 잘린 응답은 글이 빠진 목록이다.
     if (tree.truncated) throw new KnowledgeFailure('tree_truncated');
     const targets = tree.tree.filter(isTarget);
@@ -191,10 +192,21 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
     const bundle = bundleOf(head, texts);
     return bundle.bytes.length > KNOWLEDGE_MAX_BYTES ? null : bundle;
   };
+  // 저장소를 확인하면서 main의 끝을 함께 읽는다. 둘 다 끝난 뒤에 던진다: 남은 요청이 다음 물음과 겹치지 않게 한다.
+  const confirmedHead = async (repository: BoundRepository, cancel: () => void): Promise<string> => {
+    const [confirmed, main] = await Promise.allSettled([
+      // 확인이 실패하면 main의 답은 쓸 데가 없다. 끊지 않으면 늦은 main이 시한을 넘겨 까닭이 timeout으로 바뀐다.
+      confirm(repository).catch((error: unknown) => { cancel(); throw error; }),
+      read(Ref, repository, MAIN_PATH),
+    ]);
+    if (confirmed.status === 'rejected') throw confirmed.reason;
+    if (main.status === 'fulfilled') return main.value.object.sha;
+    for (const hundreds of mainRefusals) refusals.add(hundreds);
+    throw main.reason;
+  };
   const answer = async ({ commit, offset }: KnowledgeFetch, cancel: () => void): Promise<KnowledgePiece> => {
     bound ??= await bind();
-    await confirm(bound);
-    const head = (await read(Ref, bound, '/git/ref/heads/main')).object.sha;
+    const head = await confirmedHead(bound, cancel);
     if (held?.commit !== head) drop();
     // 물은 커밋은 견주기만 하고 요청에 싣지 않는다. 실으면 main 밖의 커밋을 달라고 할 수 있다.
     if (commit !== null && commit !== head) return refuse('changed');
@@ -223,6 +235,7 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
     const run = last.then(async () => {
       signal = limit;
       refusals.clear();
+      mainRefusals.clear();
       try { return await answer(asked, () => { stop.abort(); }); } catch (error) {
         drop();
         bound = undefined;

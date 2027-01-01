@@ -11,7 +11,7 @@ import type { KnowledgePiece } from '../src/olive-control-knowledge.js';
 import { KNOWLEDGE_FAILURE_CAUSES, repositoryKnowledgeReader } from '../src/repository-knowledge.js';
 import type { KnowledgeFailureCause, RepositoryKnowledgePorts } from '../src/repository-knowledge.js';
 
-// 네트워크를 쓰지 않는다. 글, 번호, 키는 꾸며 낸 값이다. 응답의 모양은 docs.github.com의 "Get a reference", "Get a commit object", "Get a tree",
+// 네트워크를 쓰지 않는다. 글, 번호, 키는 꾸며 낸 값이다. 응답의 모양은 docs.github.com의 "Get a reference", "Get a tree",
 // "Get a blob", "Create an installation access token for an app" 예시를 따른다.
 const NAME = 'ukyi-app/olive-knowledge';
 const ID = 5150;
@@ -26,7 +26,7 @@ type Files = Record<string, string | Buffer | FileSpec>;
 interface Sent { method: string; path: string; authorization: string; body: unknown; signal: AbortSignal }
 type Tree = { sha: string; url: string; truncated: boolean; tree: { path: string; mode: string; type: string; sha: string; size?: number; url: string }[] };
 
-// 커밋마다 트리를 갖고 가지가 커밋을 가리키는 가짜 GitHub. 읽으면 안 되는 가지와 PR에도 답하므로, 읽는 쪽이 넘어가면 표식이 답에 실린다.
+// 커밋마다 트리를 갖고 가지가 커밋을 가리키는 가짜 GitHub. 커밋 SHA로 목록을 물으면 응답의 sha도 그 커밋 SHA다. 읽으면 안 되는 가지와 PR에도 답하므로, 읽는 쪽이 넘어가면 표식이 답에 실린다.
 class FakeGitHub {
   readonly sent: Sent[] = [];
   readonly refs = new Map<string, string>();
@@ -45,7 +45,7 @@ class FakeGitHub {
       return { path, mode: spec.mode ?? '100644', type, sha, ...(type === 'blob' ? { size: spec.bytes.length } : {}), url: 'https://api.github.com/x' };
     });
     const sha = sha1(JSON.stringify([branch, this.commits.size, tree]));
-    this.commits.set(sha, { sha: sha1(sha), url: 'https://api.github.com/x', truncated: false, tree });
+    this.commits.set(sha, { sha, url: 'https://api.github.com/x', truncated: false, tree });
     this.refs.set(branch, sha);
     return sha;
   }
@@ -66,10 +66,7 @@ class FakeGitHub {
     if (path === `/repos/${NAME}`) return json(this.repository);
     const branch = at('/git/ref/heads/');
     if (branch !== undefined && this.refs.has(branch)) return json({ ref: `refs/heads/${branch}`, node_id: 'x', object: { type: 'commit', sha: this.refs.get(branch), url: 'x' } });
-    const commit = at('/git/commits/');
-    if (commit !== undefined && this.commits.has(commit)) return json({ sha: commit, message: '꾸며 낸 커밋', tree: { sha: this.commits.get(commit)!.sha, url: 'x' }, parents: [] });
-    const tree = at('/git/trees/')?.replace('?recursive=1', '');
-    const found = [...this.commits.values()].find(item => item.sha === tree);
+    const found = this.commits.get(at('/git/trees/')?.replace('?recursive=1', '') ?? '');
     if (found) return json(found);
     const blob = this.blobs.get(at('/git/blobs/') ?? '');
     // GitHub은 base64를 60자마다 줄바꿈해 준다.
@@ -130,8 +127,8 @@ test('읽는 곳: main의 커밋 하나만 읽는다. 다른 가지와 닫힌 PR
   assert.deepEqual(value, { v: 1, commit: h.head, files: [{ path: 'INDEX.md', text: '# 색인\n' }, { path: 'lessons/a.md', text: '배운 것\n' }, { path: 'runbooks/deep/er/b.md', text: '절차\r\n끝 개행 없음' }], left_out: [] });
   const tree = h.github.commits.get(h.head)!;
   const repo = `GET /repos/${NAME}`;
-  assert.deepEqual(h.github.paths().slice(0, 6), [`${repo}/installation`, 'POST /app/installations/900/access_tokens', repo, `${repo}/git/ref/heads/main`, `${repo}/git/commits/${h.head}`, `${repo}/git/trees/${tree.sha}?recursive=1`]);
-  assert.deepEqual(h.github.paths().slice(6, -1).sort(), tree.tree.map(entry => `${repo}/git/blobs/${entry.sha}`).sort());
+  assert.deepEqual(h.github.paths().slice(0, 5), [`${repo}/installation`, 'POST /app/installations/900/access_tokens', repo, `${repo}/git/ref/heads/main`, `${repo}/git/trees/${h.head}?recursive=1`]);
+  assert.deepEqual(h.github.paths().slice(5, -1).sort(), tree.tree.map(entry => `${repo}/git/blobs/${entry.sha}`).sort());
   assert.equal(h.github.paths().at(-1), repo);
   assert.deepEqual(h.logs, [{ event: 'olive_link_knowledge', result: 'chunk', files: 3, left_out: 0, bytes: bytes.length }]);
 });
@@ -238,7 +235,7 @@ test('묶음의 상한: 대상 64개와 262,144바이트까지이고, 하나라�
   assert.deepEqual(past.logs, [{ event: 'olive_link_knowledge', result: 'too_large' }]);
 });
 
-test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 트리, 다른 커밋과 트리, 글의 이름, 크기, 내용, 오류와 리다이렉트. 기록에는 정한 까닭 이름 하나만 남는다', async () => {
+test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 트리, 다른 커밋의 트리, 글의 이름, 크기, 내용, 오류와 리다이렉트. 기록에는 정한 까닭 이름 하나만 남는다', async () => {
   const LEAK = 'MARKER-ERROR-BODY';
   const change = (part: string, edit: (value: Record<string, unknown>) => unknown) => (h: ReturnType<typeof setup>) => {
     const plain = h.github.send;
@@ -267,15 +264,14 @@ test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 
     ['읽는 사이 공개로 바뀜', h => { h.github.override = (sent, nth) => sent.path === `/repos/${NAME}` && nth > 1 ? json({ ...h.github.repository, private: false, visibility: 'public' }) : undefined; }, 'repository_public'],
     ['다른 가지의 ref', change('/git/ref/', value => ({ ...value, ref: 'refs/heads/main-old' })), 'unknown'],
     ['커밋이 아닌 ref', change('/git/ref/', value => ({ ...value, object: { ...value.object as object, type: 'tag' } })), 'unknown'],
-    ['다른 커밋', change('/git/commits/', value => ({ ...value, sha: 'e'.repeat(40) })), 'unknown'],
-    ['다른 트리', change('/git/trees/', value => ({ ...value, sha: 'e'.repeat(40) })), 'unknown'],
+    ['다른 커밋의 트리', change('/git/trees/', value => ({ ...value, sha: 'e'.repeat(40) })), 'unknown'],
     ['잘린 트리', change('/git/trees/', value => ({ ...value, truncated: true })), 'tree_truncated'],
     ['글의 SHA가 다름', change('/git/blobs/', value => ({ ...value, sha: 'e'.repeat(40) })), 'blob_mismatch'],
     ['글의 크기가 다름', change('/git/blobs/', value => ({ ...value, size: (value.size as number) + 1 })), 'blob_mismatch'],
     // 길이는 그대로 두고 첫 바이트만 바꾼다. 이름과 크기 칸만 견주면 지나간다.
     ['글의 내용이 다름', change('/git/blobs/', value => { const bytes = Buffer.from(value.content as string, 'base64'); bytes[0]! ^= 1; return { ...value, content: bytes.toString('base64') }; }), 'blob_mismatch'],
     ['base64가 아닌 글', change('/git/blobs/', value => ({ ...value, encoding: 'utf-8' })), 'unknown'],
-    ...['/installation', '/access_tokens', '/git/ref/', '/git/commits/', '/git/trees/', '/git/blobs/'].flatMap(part => [301, 403, 404, 409, 422, 429, 500, 503].map((code): typeof cases[number] =>
+    ...['/installation', '/access_tokens', '/git/ref/', '/git/trees/', '/git/blobs/'].flatMap(part => [301, 403, 404, 409, 422, 429, 500, 503].map((code): typeof cases[number] =>
       [`${part} ${code}`, status(part, code), special[`${part} ${code}`] ?? (code >= 500 ? 'http_5xx' : code >= 400 ? 'http_4xx' : 'unknown')])),
     ['저장소 조회 404', h => { h.github.override = sent => sent.path === `/repos/${NAME}` ? new Response(LEAK, { status: 404 }) : undefined; }, 'repository_not_found'],
     ['토큰의 저장소가 다름', change('/access_tokens', value => ({ ...value, repositories: [{ id: ID + 1, full_name: LEAK }] })), 'repository_mismatch'],
@@ -294,13 +290,67 @@ test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 
   }
   // 끊김의 두 까닭은 아래 "시한과 끊김"이 고정한다.
   assert.deepEqual([...new Set([...cases.map(([, , cause]) => cause), 'timeout', 'closed'])].sort(), [...KNOWLEDGE_FAILURE_CAUSES].sort());
-  // 번호가 다르거나 공개이면 커밋과 글을 읽기 전에 멈춘다.
+  // 번호가 다르거나 공개이면 목록과 글을 읽기 전에 멈춘다.
   for (const over of [{ id: ID + 1 }, { private: false, visibility: 'public' }]) {
     const h = setup();
     repository(over)(h);
     await h.ask();
-    assert.equal(h.github.count('/git/'), 0);
+    assert.deepEqual([h.github.count('/git/trees/'), h.github.count('/git/blobs/')], [0, 0]);
   }
+});
+
+test('걸음: 저장소 확인과 main은 나란히, 목록과 글은 그 뒤에, 마지막 확인은 글을 다 읽은 뒤에 나간다. 첫 토큰은 한 번만 받는다', async () => {
+  const h = setup();
+  // 앞 요청이 하나도 답을 받기 전에 나간 요청들이 한 걸음이다.
+  const steps: string[][] = [];
+  let open: string[] | undefined;
+  h.github.override = async sent => {
+    if (!open) steps.push(open = []);
+    const step = open;
+    step.push(sent.path.replace(`/repos/${NAME}`, '').replace(/^(\/git\/(?:trees|blobs))\/.*$/, '$1'));
+    await new Promise(resolve => { setTimeout(resolve, 20); });
+    if (open === step) open = undefined;
+    return undefined as unknown as Response;
+  };
+  const both = ['', '/git/ref/heads/main'];
+  const read = [both, ['/git/trees'], ['/git/blobs', '/git/blobs', '/git/blobs'], ['']];
+  const first = chunk(await h.ask());
+  assert.deepEqual(steps.splice(0), [['/installation'], ['/app/installations/900/access_tokens'], ...read]);
+  await h.ask(first.commit, 10);
+  assert.deepEqual(steps.splice(0), [both, ['']]);
+  h.github.push('main', { ...FILES, 'INDEX.md': '# 새 색인\n' });
+  await h.ask();
+  assert.deepEqual(steps.splice(0), read);
+});
+
+test('확인과 main이 함께 실패하면 어느 쪽이 먼저 끝나든 확인의 까닭만 남는다', async () => {
+  const lost = () => { throw new Error('연결 끊김'); };
+  const code = (status: number) => () => new Response('x', { status });
+  const open = () => json({ id: ID, full_name: NAME, private: false, visibility: 'public' });
+  const cases: [string, () => Response, () => Response, KnowledgeFailureCause][] = [
+    ['없음과 5xx', code(404), code(500), 'repository_not_found'],
+    ['공개와 4xx', open, code(404), 'repository_public'],
+    ['5xx와 연결 실패', code(500), lost, 'http_5xx'],
+    // 확인은 거절받은 적이 없다. main이 받은 거절을 까닭으로 적으면 안 된다.
+    ['연결 실패와 5xx', lost, code(500), 'unknown'],
+  ];
+  for (const [name, confirm, main, cause] of cases) {
+    for (const late of ['확인', 'main']) {
+      const h = setup();
+      h.github.override = async sent => {
+        const part = sent.path === `/repos/${NAME}` ? '확인' : sent.path.includes('/git/ref/') ? 'main' : undefined;
+        if (part === late) await new Promise(resolve => { setTimeout(resolve, 10); });
+        return part === '확인' ? confirm() : part === 'main' ? main() : undefined as unknown as Response;
+      };
+      assert.deepEqual(await h.ask(), refused('read_failed'), `${name}, 늦은 쪽 ${late}`);
+      assert.deepEqual(h.logs, [failedLog(cause)], `${name}, 늦은 쪽 ${late}`);
+    }
+  }
+  // 답하지 않는 main은 끊는다. 시한까지 기다리면 까닭이 timeout으로 바뀐다.
+  const stuck = setup(FILES, { timeoutMs: 2_000 });
+  stuck.github.override = sent => sent.path === `/repos/${NAME}` ? open() : sent.path.includes('/git/ref/') ? hang(sent.signal) : undefined;
+  assert.deepEqual(await stuck.ask(), refused('read_failed'));
+  assert.deepEqual(stuck.logs, [failedLog('repository_public')]);
 });
 
 test('쥔 묶음도 물을 때마다 저장소를 확인한다: 공개로 바뀌면 답하지 않고 버리며, 되돌아오면 다시 읽는다', async () => {
@@ -325,7 +375,11 @@ test('쥔 묶음에서 이어 줄 때도 보내기 직전에 저장소를 확인
     const h = setup();
     const first = chunk(await h.ask());
     const original = h.github.repository;
-    h.github.override = sent => { if (sent.path.includes('/git/ref/')) h.github.repository = { ...original, ...over }; return undefined; };
+    // 나란히 나간 첫 확인이 먼저 답을 받은 뒤에 바뀐다.
+    h.github.override = async sent => {
+      if (sent.path.includes('/git/ref/')) { await new Promise(resolve => { setTimeout(resolve, 10); }); h.github.repository = { ...original, ...over }; }
+      return undefined as unknown as Response;
+    };
     let before = h.github.sent.length;
     assert.deepEqual(await h.ask(first.commit, 10), refused('read_failed'), name);
     assert.deepEqual(h.logs.at(-1), failedLog(cause), name);
@@ -407,6 +461,24 @@ test('동시에 하나: 앞 물음의 요청이 모두 끝난 뒤에 다음 물�
   const [one, two] = await Promise.all(answers);
   assert.equal(chunk(one!).bundle_digest, chunk(two!).bundle_digest);
   assert.equal(h.github.count('/git/blobs/'), 3);
+
+  // 나란한 둘 가운데 하나가 실패해도 다른 하나가 끝나야 다음 물음이 시작한다. 끊는 신호에 바로 끝나지 않는 요청으로 본다.
+  for (const [failing, slow] of [[`/repos/${NAME}`, `/repos/${NAME}/git/ref/heads/main`], [`/repos/${NAME}/git/ref/heads/main`, `/repos/${NAME}`]] as const) {
+    const pair = setup();
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    pair.github.override = async (sent, nth) => {
+      if (nth === 1 && sent.path === failing) return new Response('x', { status: 500 });
+      if (nth === 1 && sent.path === slow) await held;
+      return undefined as unknown as Response;
+    };
+    const asked = [pair.ask(), pair.ask()];
+    await until(() => pair.github.count(slow) > 0);
+    await new Promise(resolve => { setTimeout(resolve, 20); });
+    assert.equal(pair.github.sent.length, 4, failing);
+    finish();
+    assert.deepEqual((await Promise.all(asked)).map(piece => piece.state), ['unavailable', 'chunk'], failing);
+  }
 
   const many = setup(Object.fromEntries(Array.from({ length: 40 }, (_, n) => [`lessons/${n}.md`, `${n}`])));
   let failed = false;
