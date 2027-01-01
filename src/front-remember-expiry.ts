@@ -7,6 +7,7 @@ import type { ChangeTarget } from './change-contracts.js';
 import { PublicReceipts } from './change-publication.js';
 import type { Clock } from './contracts.js';
 import type { Database } from './database.js';
+import { learnPullOwner } from './front-learn-pull-state.js';
 import { codeOf, lockedStop, stopClosed } from './front-remember.js';
 import type { StopClosed } from './front-remember.js';
 import { GitHubApi, GitHubAppAuth } from './github-app.js';
@@ -109,7 +110,10 @@ export class FrontRememberExpiry {
       return response;
     };
     // 읽지 못하거나 가를 수 없으면 여기서 던져 아무것도 건드리지 않는다.
-    const { bound, get, ours, open } = await knowledgePulls(source, send, now);
+    // 배운 문장의 PR은 그 길이 아침마다 고치고 스스로 닫는다. 여기서 닫으면 아직 기한이 남은 문장까지 관리자가 거절한 것이 된다.
+    const learned = await learnPullOwner(this.ports.db);
+    const { bound, get, ours: byBot, open } = await knowledgePulls(source, send, now);
+    const ours = (pull: Pull) => byBot(pull) && !learned(pull);
     const read = async (number: number): Promise<z.infer<typeof PullByNumber> | null> => {
       const found = await get(`/${number}`).catch((error: unknown) => { if (isMissing(error)) return null; throw error; });
       if (found === null) return null;

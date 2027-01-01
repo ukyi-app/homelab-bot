@@ -10,7 +10,7 @@ import { localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
 import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
-// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 빈 조립. 키와 번호는 꾸며 낸 값이다.
+// 배우기, 배운 문장의 PR, 거둔 부탁의 PR 닫기의 스위치 셋과 배우기의 조립. 키와 번호는 꾸며 낸 값이다.
 const pem = (key: KeyObject) => key.export({ type: 'pkcs8', format: 'pem' }) as string;
 const BASE = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x', GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret',
   WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/', WORKER_CONTROL_PRIVATE_KEY: pem(generateKeyPairSync('ed25519').privateKey),
@@ -62,11 +62,10 @@ test('전제가 빠지면 켜지 않고 빠진 것의 이름으로 기동을 거
   for (const [env, problems] of cases) assert.deepEqual(load(env), problems);
 });
 
-test('빈 조립: 하루 PR의 스위치까지 켜도 루프와 하루 글의 원본과 지표가 없다', () => {
-  for (const pull of [undefined, { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 4242 }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } }]) {
-    const learn = createFrontLearn({ pull } as unknown as FrontLearnPorts);
-    assert.deepEqual([learn.loops, learn.note, learn.metrics()], [[], undefined, '']);
-  }
+test('조립: 배우기만 켜면 루프와 하루 글의 원본이 없고, 하루 PR의 스위치까지 켜야 둘이 생긴다. 지표는 없다', () => {
+  const pull = { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 4242 }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } };
+  const shape = (ports: unknown) => { const learn = createFrontLearn(ports as FrontLearnPorts); return [learn.loops.map(loop => loop.name), typeof learn.note, learn.metrics()]; };
+  assert.deepEqual([shape({}), shape({ pull })], [[[], 'undefined', ''], [['front_learn_pull'], 'function', '']]);
 });
 
 const opened: { close(): Promise<void> }[] = [];
