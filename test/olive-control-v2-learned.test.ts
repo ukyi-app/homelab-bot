@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { LEARNED_ASK_MAX, LEARNED_BUNDLE_FAULTS, LEARNED_MAX_BYTES, LEARNED_NOTES_MAX, readLearnedBundle } from '../src/olive-control.js';
 import type { LearnedBundleFault } from '../src/olive-control.js';
+import { isKnowledgeFile } from '../src/repository-knowledge.js';
 
 // 배운 문장 묶음의 바이트를 읽는 쪽. 봉투의 표본은 olive-control-v2.test.ts가 재생한다. 문장은 모두 꾸며 낸 것이다.
 const idOf = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
@@ -37,6 +38,19 @@ test('가장 큰 묶음이 조각 하나에 들고 읽힌다', () => {
   const text = JSON.stringify(bundleOf({ notes, erase: ask }));
   assert.ok(Buffer.byteLength(text) <= LEARNED_MAX_BYTES, String(Buffer.byteLength(text)));
   assert.equal(readText(text, ask).ok, true);
+});
+
+test('바로잡을 경로는 지식 글 조회의 대상이고, 그 가운데 120자를 넘거나 괄호와 제어 문자가 있거나 폴더를 벗어나는 표기만 더 버린다', () => {
+  const takes = (replaces: string) => read(bundleOf({ notes: [noteOf(1, { replaces })] })).ok;
+  const target = (path: string) => isKnowledgeFile({ path, mode: '100644' });
+  // 한 줄이라는 조건은 문장의 것이다. 줄을 나누는 글자와 보이지 않는 글자는 제어 문자가 아니라 경로에 올 수 있다.
+  const same: [string, boolean][] = [['INDEX.md', true], ['lessons/a.md', true], ['runbooks/a/b/c.md', true], ['skills/.md', true], ['skills/a\u2028b.md', true], ['skills/a\u2029b.md', true], ['lessons/a\u200bb.md', true],
+    ['lessons/..a/b...md', true], ['lessons/온실 창.md', true], [`skills/${'a'.repeat(110)}.md`, true],
+    ['README.md', false], ['a/INDEX.md', false], ['INDEX.md/a.md', false], ['lessons', false], ['lessons/a.txt', false], ['lessons/a.MD', false], ['Lessons/a.md', false], ['notes/lessons/a.md', false], ['lessons.md', false], ['/lessons/a.md', false], ['', false]];
+  for (const [path, ok] of same) assert.deepEqual([takes(path), target(path)], [ok, ok], JSON.stringify(path));
+  // Git 트리의 경로에는 빈 칸과 점 칸이 없어 지식 글 조회는 이런 이름을 볼 일이 없다.
+  for (const path of ['skills/../README.md', 'lessons/../lessons/a.md', 'lessons/./a.md', 'lessons//a.md', 'lessons/a/../../b.md',
+    'runbooks/a(b.md', 'runbooks/a)b.md', 'lessons/a\nb.md', 'lessons/a\tb.md', 'lessons/a\u007fb.md', 'lessons/a\u0085b.md', 'lessons/a\ud800b.md', `skills/${'a'.repeat(111)}.md`]) assert.deepEqual([takes(path), target(path)], [false, true], JSON.stringify(path));
 });
 
 test('어긋난 묶음은 통째로 버리고 까닭의 이름만 준다', () => {

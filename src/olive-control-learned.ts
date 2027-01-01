@@ -43,21 +43,24 @@ const RETENTION_MS = 2_592_000_000;
 // 제어 문자와 줄을 나누는 글자와 짝 없는 서로게이트. 보이지 않는 글자(Cf)는 막지 않는다: 감독이 저장을 허락한 문장 하나로 묶음이 계속 버려진다.
 // 짝 없는 서로게이트의 이스케이프는 JSON.stringify도 같은 표기로 써서 바이트를 견주는 것으로는 걸리지 않는다.
 const NOT_ONE_LINE = /[\p{Cc}\p{Zl}\p{Zp}\p{Cs}]/u;
-const line = (max: number): Parser<string> => (value, path) => {
-  if (typeof value !== 'string' || NOT_ONE_LINE.test(value)) return bad(path);
+const text = (max: number, banned: RegExp): Parser<string> => (value, path) => {
+  if (typeof value !== 'string' || banned.test(value)) return bad(path);
   const length = Array.from(value).length;
   return length >= 1 && length <= max ? value : bad(path);
 };
 // 지식 글 조회의 대상이 되는 경로. 괄호는 지식 글의 줄에서 경로를 감싸는 글자라 경로에 올 수 없다.
+// 한 줄이라는 조건은 문장의 것이다. 경로에도 걸면 저장소에 있을 수 있는 이름 하나로 묶음이 통째로 버려진다.
+const NOT_IN_PATH = /[\p{Cc}\p{Cs}]/u;
 const PATH = /^(?:INDEX\.md|(?:lessons|runbooks|skills)\/[^()]*\.md)$/u;
 const target: Parser<string> = (value, path) => {
-  const text = line(120)(value, path);
-  return UUID.test(text) || PATH.test(text) ? text : bad(path);
+  const name = text(120, NOT_IN_PATH)(value, path);
+  // 빈 칸과 점 칸은 Git 트리의 이름이 될 수 없고, 상위로 가는 표기는 대상 폴더의 밖을 가리킨다.
+  return UUID.test(name) || PATH.test(name) && name.split('/').every(part => part !== '' && part !== '.' && part !== '..') ? name : bad(path);
 };
 // 칸의 차례가 곧 바이트의 차례다. 다시 쓴 바이트를 견주므로 바꾸면 모든 묶음이 버려진다.
 const NOTE = {
   note_id: uuid, input_job_ids: list(uuid, 1, 3), said_at: int(1), expires_at: int(1), kind: oneOf(['fact', 'rule', 'preference', 'cause']), grade: oneOf(['said', 'arranged']),
-  replaces: nullable(target), sentence: line(200),
+  replaces: nullable(target), sentence: text(200, NOT_ONE_LINE),
 };
 const note: Parser<Parsed<typeof NOTE>> = (value, path) => {
   const read = object(NOTE)(value, path);
