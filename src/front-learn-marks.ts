@@ -58,7 +58,8 @@ export class FrontLearnMarks {
   // 나머지 표시를 돌아가며 물을 때 마지막으로 물은 행의 키.
   #cursor = '';
   // 저장하지 못한 묶음의 번호. 다음 물음 전에 병합된 번호는 notes에서 빠져, 이것이 없으면 행에 적힌 번호만 보고 살아 있는 문장의 표시를 뗀다.
-  #unwritten: { ledger: string; byInput: Map<string, string[]> } | undefined;
+  // 그사이 장부가 바뀌어도 버리지 않는다: 새 장부가 모르는 번호는 erase에 오지 않아 표시가 남을 뿐이다.
+  readonly #unwritten = new Map<string, string[]>();
   readonly #counts = new Map<string, number>();
   constructor(private readonly ports: FrontLearnMarksPorts) {}
 
@@ -101,7 +102,7 @@ export class FrontLearnMarks {
     this.#count(`result="${read.kind}"`);
     if (read.kind !== 'bundle') return [];
     const gone = await this.#record(read.bundle);
-    this.#unwritten = undefined;
+    this.#unwritten.clear();
     this.#cursor = cursor;
     return gone;
   }
@@ -131,8 +132,7 @@ export class FrontLearnMarks {
     const { db, now } = this.ports;
     const shown = new Set(bundle.notes.map(note => note.note_id));
     const erased = new Set(bundle.erase);
-    const byInput = this.#unwritten?.ledger === bundle.ledger ? this.#unwritten.byInput : new Map<string, string[]>();
-    this.#unwritten = { ledger: bundle.ledger, byInput };
+    const byInput = this.#unwritten;
     for (const { note_id: id, input_job_ids: [input] } of bundle.notes) byInput.set(input!, [...new Set([...byInput.get(input!) ?? [], id])]);
     return db.transaction(async tx => {
       const at = now();

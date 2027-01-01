@@ -327,6 +327,29 @@ test('첫 문장은 지워지고 둘째 문장을 배운 묶음을 저장하지 
   }
 });
 
+test('둘째 문장의 묶음을 저장하지 못하고 장부까지 바뀌어도, 첫 문장만 지워진 말의 표시는 남는다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  await h.bot.step();
+  h.olive.learn(noteId(2), said.job);
+  let first = true;
+  const again = h.boot({ ...h.db, transaction: (fn, deadline) => {
+    if (!first) return h.db.transaction(fn, deadline);
+    first = false;
+    return Promise.reject(Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
+  } });
+  await again.step();
+  assert.deepEqual([h.api.take(), first, await h.rows()], [[`PUT ${said.message}`], false, [[said.message, 'on', [noteId(1)]]]]);
+  // 둘째는 병합돼 notes에서 빠졌고, 새 장부는 첫째만 기다린다고 답한다.
+  h.olive.notes.delete(noteId(2));
+  h.olive.ledger = 'b2'.repeat(32);
+  await h.next(again);
+  h.olive.erase(noteId(1));
+  await h.next(again);
+  assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], true]);
+});
+
 test('저장하지 못한 번호만으로는 새 표시를 만들지 않는다', async () => {
   const h = await setup();
   const said = await h.said();
@@ -592,7 +615,7 @@ test('요청 앞뒤 어디서 죽어도 다시 떠서 마친다: 단 표시는 �
   }
 });
 
-test('봇 둘이 겹쳐도 요청은 하나다. 보내는 중인 행은 묶음이 바꾸지 않고, 그사이의 지움은 다음 물음이 뗀다', async () => {
+test('봇 둘이 겹쳐도 요청은 하나다. 보내는 중에 지움을 받으면 달기를 멈추고 다음 물음이 뗀다', async () => {
   const h = await setup();
   const said = await h.said();
   h.olive.learn(noteId(1), said.job);
