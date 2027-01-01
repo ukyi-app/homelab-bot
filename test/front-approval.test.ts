@@ -15,7 +15,9 @@ import { DiscordProtocol } from '../src/discord-protocol.js';
 import { APPROVAL, FrontApprovals, approvalMessage, cardWord, closeLeftCards, noteCandidate, spendApproval } from '../src/front-approval.js';
 import type { ApprovalCandidate, ApprovalMessage, CardRequest, CardSeen } from '../src/front-approval.js';
 import { CARD_ANSWERS } from '../src/front-approval-text.js';
-import { insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
+import { authorizePress, FRONT_BUTTONS, FrontButtons } from '../src/front-buttons.js';
+import type { ButtonPort } from '../src/front-buttons.js';
+import { inputById, insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
 import type { InputOutcome } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
@@ -861,6 +863,32 @@ test('꺼진 봇은 켜져 있을 때 발송함에 남긴 카드를 보내지 �
   while (await h.f.publisher.deliver()) { /* 발송함을 비운다 */ }
   assert.deepEqual(h.f.rest.messages.map(m => m.body.content.split('\n')[0]), ['보통 글']);
   assert.deepEqual((await h.db.query("SELECT state, dispatch_started FROM outbox WHERE starts_with(idempotency_key, 'approval-card:')")).rows, [{ state: 'blocked', dispatch_started: false }]);
+});
+
+test('카드의 글에는 버튼이 없고, 카드의 작업 ID를 의견과 지우기 확인의 버튼 이름에 넣어 눌러도 카드는 그대로 기다리며 응답이 없다', async () => {
+  const h = await open();
+  const card = await h.card();
+  assert.equal('components' in (JSON.parse(h.f.rest.wires.at(-1)!.bytes) as object), false);
+  const row = async () => (await h.db.query('SELECT * FROM front_approval_cards')).rows;
+  const before = await row();
+  // 누름을 처리하는 쪽은 그 작업의 입력과 버튼을 단 글을 찾아 견준다. 카드의 작업에는 버튼을 단 글이 없다.
+  const pressed: string[] = [];
+  const port: ButtonPort = { idle: async () => {}, press: async press => {
+    pressed.push(press.button.kind);
+    await authorizePress(h.f.gate, press, await inputById(h.db, card.inputJobId), null);
+    return { kind: 'buttons', rows: [] };
+  } };
+  const api = { request: async () => assert.fail('응답이 나갔다') };
+  const frame = (custom_id: string) => ({ id: '9100', token: 'fixture-token', type: 3, channel_id: thread.channel, guild_id: GUILD, member: { user: { id: OWNER } }, message: { id: card.id }, data: { custom_id } });
+  for (const buttons of [undefined, { desk: new FrontButtons({ feedback: port, erase: port }), api }]) {
+    const protocol = new DiscordProtocol(api, BOT, h.f.now, undefined, undefined, buttons);
+    for (const button of Object.values(FRONT_BUTTONS)) {
+      await assert.rejects(protocol.gateway('INTERACTION_CREATE', frame(`${button.name}:${card.cardJobId}${button.needs === 'erase' ? '.1' : ''}`), h.front()), Denied, button.name);
+    }
+  }
+  assert.deepEqual(pressed, Object.keys(FRONT_BUTTONS));
+  assert.deepEqual(await row(), before);
+  assert.deepEqual(await h.states(), ['waiting']);
 });
 
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
