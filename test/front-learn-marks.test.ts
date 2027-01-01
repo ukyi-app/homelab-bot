@@ -2,7 +2,9 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { PGlite } from '@electric-sql/pglite';
+import pg from 'pg';
 import { RateLimited } from '../src/contracts.js';
+import { migrate, Postgres } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import { inputByMessage, insertCancel, insertInput } from '../src/front-input-jobs.js';
@@ -62,10 +64,10 @@ class Learned {
   };
 }
 
-async function setup() {
-  const local = await localDatabase();
-  opened.push(local);
-  const { db } = local;
+async function setup(given?: Database) {
+  const local = given ? undefined : await localDatabase();
+  if (local) opened.push(local);
+  const db = given ?? local!.db;
   const f = await fixture(db);
   const logs: { event: string; fields: unknown }[] = [];
   const api = new FakeDiscord();
@@ -75,7 +77,7 @@ async function setup() {
   // 부를 때마다 봇이 다시 뜬 것과 같다. 메모리와 전송이 새것이다.
   const boot = (over: Database = db, stop = new AbortController().signal) => {
     const rest = new DiscordProtocol(api.transport(f.now), '900000000000000001', f.now);
-    return new FrontLearnMarks({ db: over, store: f.store, link, learned: olive, discord: () => rest, now: f.now, log: (event, fields) => { logs.push({ event, fields }); }, shutdown: stop });
+    return new FrontLearnMarks({ db: over, store: f.store, gate: f.gate, link, learned: olive, discord: () => rest, now: f.now, log: (event, fields) => { logs.push({ event, fields }); }, shutdown: stop });
   };
   const first = boot();
   const h = {
@@ -191,6 +193,100 @@ test('적어 둔 뒤 보내기 전에 거둔 말에는 달지 않는다', async 
   assert.deepEqual([h.api.take(), await h.rows()], [[], []]);
 });
 
+test('다시 보낼 때마다 거둠과 권한을 본다: 첫 요청 뒤에 거둔 말에는 더 달지 않고, 붙었을 수 있는 행은 남겨 두었다가 번호가 지워지면 뗀다', async () => {
+  for (const how of ['취소', '권한 철회'] as const) {
+    const h = await setup();
+    const said = await h.said();
+    h.olive.learn(noteId(1), said.job);
+    h.api.before = () => { throw new Error('no_connection'); };
+    await h.bot.step();
+    assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${said.message}`], [[said.message, 'add', [noteId(1)]]]], how);
+    h.api.before = () => {};
+    if (how === '취소') assert.ok(await insertCancel(h.db, { messageId: '9001', inputJobId: said.job }, h.f.now()));
+    else await h.db.query("INSERT INTO denied_actors(actor_id, created_at) VALUES ('fixture-owner', 0)");
+    await h.look(5);
+    assert.deepEqual([h.api.take(), await h.rows()], [[], [[said.message, 'on', [noteId(1)]]]], how);
+    h.olive.erase(noteId(1));
+    await h.next();
+    assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []], how);
+  }
+});
+
+test('지금의 관리자가 한 말에만 단다: 앞 관리자의 말은 거부 행이 없어도 달지 않고, 정책을 읽지 못하는 동안에는 보내지 않고 기다린다', async () => {
+  const h = await setup();
+  const [former, said] = [await h.said('admin', 'former-owner'), await h.said()];
+  h.olive.learn(noteId(1), former.job);
+  h.olive.learn(noteId(2), said.job);
+  h.f.setPolicyUnavailable(true);
+  await h.bot.step();
+  assert.deepEqual(h.api.take(), []);
+  h.f.setPolicyUnavailable(false);
+  await h.look(2);
+  assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${said.message}`], [[said.message, 'on', [noteId(2)]]]]);
+});
+
+test('미뤄 둔 떼기는 지금의 장부를 유효한 묶음으로 확인한 뒤에만 보낸다: held와 모름에는 기다리고, 장부가 바뀌었으면 떼지 않는다', async () => {
+  for (const restarted of [true, false]) for (const changed of [true, false]) {
+    const why = JSON.stringify({ restarted, changed });
+    const h = await setup();
+    const said = await h.said();
+    h.olive.learn(noteId(1), said.job);
+    await h.bot.step();
+    h.olive.erase(noteId(1));
+    h.f.advance(LEARN_ASK_MS);
+    await h.f.store.recordRateLimit(new RateLimited(60_000, true));
+    await h.bot.step();
+    assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${said.message}`], [[said.message, 'remove', [noteId(1)]]]], why);
+    const bot = restarted ? h.boot() : h.bot;
+    for (const read of ['held', 'unknown'] as const) {
+      h.olive.instead = read;
+      await h.next(bot);
+      await h.look(2, bot);
+      assert.deepEqual(h.api.take(), [], why + read);
+    }
+    h.olive.instead = undefined;
+    if (changed) h.olive.ledger = 'b2'.repeat(32);
+    await h.next(bot);
+    assert.deepEqual([h.api.take(), await h.rows()], changed ? [[], [[said.message, 'on', [noteId(1)]]]] : [[`DELETE ${said.message}`], []], why);
+    await h.next(bot);
+    assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], changed], why);
+  }
+});
+
+test('연결이 끊기면 미뤄 둔 떼기는 다음 묶음까지 기다린다: 끊긴 사이에 감독의 장부가 바뀔 수 있다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  await h.bot.step();
+  h.olive.erase(noteId(1));
+  h.api.take();
+  h.api.before = () => { throw new Error('no_connection'); };
+  await h.next();
+  assert.deepEqual(h.api.take(), [`DELETE ${said.message}`]);
+  h.api.before = () => {};
+  h.link.on = false;
+  await h.look(3);
+  h.link.on = true;
+  await h.look(3);
+  assert.deepEqual(h.api.take(), []);
+  await h.next();
+  assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []]);
+});
+
+test('묶음을 저장하지 못해도 물은 것이다: 바퀴마다 되묻지 않고 다음 때에 다시 묻는다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  let locked = true;
+  const bot = h.boot({ ...h.db, transaction: (fn, deadline) => locked ? Promise.reject(Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' })) : h.db.transaction(fn, deadline) });
+  await bot.step();
+  await h.look(5, bot);
+  assert.deepEqual([h.olive.asks.length, await h.rows()], [1, []]);
+  locked = false;
+  await h.next(bot);
+  assert.deepEqual([h.olive.asks.length, h.api.take()], [2, [`PUT ${said.message}`]]);
+});
+
 test('묻는 때: 처음, 새 답이 나간 뒤, 10분마다다. 모름에도 그사이 되묻지 않고, 연결이 없으면 묻지 않다가 이어지면 바로 묻는다', async () => {
   const h = await setup();
   const said = await h.said();
@@ -221,7 +317,7 @@ test('묻는 때: 처음, 새 답이 나간 뒤, 10분마다다. 모름에도 �
   assert.equal(asked(), 1);
 });
 
-test('ask의 차례: 열린 PR, 가장 최근의 표시, 나머지는 돌아가며 40개까지다. 한 말의 번호는 나누지 않고 PR의 상태는 읽기만 한다', async () => {
+test('ask의 차례: 열린 PR, 가장 최근의 표시, 나머지는 돌아가며 40개까지다. 한 말의 번호는 나누지 않고, PR의 상태는 읽기만 하며 닫은 번호는 싣지 않는다', async () => {
   const h = await setup();
   const mark = (message: number, notes: number[], since: number) => h.db.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb)', [LEARN_MARK_KEY + message,
     JSON.stringify({ channel: CHAT, notes: notes.map(noteId), since: h.f.now() - since, next: 0, attempt: 0, step: 'on', ledger: h.olive.ledger })]);
@@ -232,7 +328,7 @@ test('ask의 차례: 열린 PR, 가장 최근의 표시, 나머지는 돌아가�
   const pairs = (...marks: number[]) => marks.flatMap(i => [noteId(100 + 2 * i), noteId(101 + 2 * i)]);
   const pull = Array.from({ length: 17 }, (_, at) => noteId(at + 1));
   await h.bot.step();
-  assert.deepEqual(h.olive.asks.at(-1), { rejected: [noteId(90)], ask: [...pull, ...pairs(11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)] });
+  assert.deepEqual(h.olive.asks.at(-1), { rejected: [], ask: [...pull, ...pairs(11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)] });
   // 답을 받지 못한 물음은 차례를 넘기지 않는다.
   h.olive.instead = 'unknown';
   await h.next();
@@ -269,6 +365,18 @@ test('달기의 실패: 거절이면 행을 지우고, 결과를 모르면 세 �
   await h.next();
   assert.deepEqual([h.api.take(), await h.rows()], [[], []]);
   assert.match(h.bot.metrics(), /op="add",result="rejected"\} 1\n[^]*op="add",result="abandoned"\} 1\n/);
+});
+
+test('달기를 놓은 뒤의 떼기는 실패해도 한 번만 한다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  h.api.before = () => { throw new Error('no_connection'); };
+  await h.bot.step();
+  await h.look(2);
+  assert.deepEqual(h.api.take(), Array(3).fill(`PUT ${said.message}`));
+  for (let i = 0; i < 4; i++) await h.next();
+  assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []]);
 });
 
 test('제한과 401은 시도로 세지 않고 그 바퀴를 멈춘다. 떼기는 16회까지 하고, 없는 반응이면 뗀 것이다', async () => {
@@ -352,4 +460,33 @@ test('단 표시의 행은 31일 뒤에 지우고 표시는 그대로 둔다. �
   h.olive.learn(noteId(2), late.job);
   await h.boot(h.db, AbortSignal.abort()).step();
   assert.deepEqual([h.api.take(), (await h.rows())[0]![1]], [[], 'add']);
+});
+
+// ---- 실제 PostgreSQL: 다른 연결이 적는 중인 취소는 연결이 하나인 PGlite로 볼 수 없다.
+const socket = process.env.HOMELAB_TEST_PG_SOCKET;
+test('실제 PostgreSQL: 적히는 중인 취소가 있으면 끝나기를 기다려 보고, 커밋되면 달지 않는다', { skip: socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)' }, async () => {
+  const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `learn_marks_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 4 });
+  try {
+    const db = new Postgres(pool);
+    await migrate(db);
+    const h = await setup(db);
+    const said = await h.said();
+    h.olive.learn(noteId(1), said.job);
+    let step: Promise<void> | undefined;
+    await db.transaction(async tx => {
+      assert.ok(await insertCancel(tx, { messageId: '9001', inputJobId: said.job }, h.f.now()));
+      let done = false;
+      step = h.bot.step().finally(() => { done = true; });
+      while (!done && !(await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [name])).rows.length) await new Promise(resolve => setTimeout(resolve, 2));
+    });
+    await step;
+    assert.deepEqual([h.api.take(), await h.rows(), h.logs], [[], [], []]);
+  } finally {
+    await pool.end();
+    await admin.query(`DROP DATABASE ${name}`);
+    await admin.end();
+  }
 });

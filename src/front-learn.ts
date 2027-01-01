@@ -35,7 +35,7 @@ export interface FrontLearnPorts {
 export function createFrontLearn(ports: FrontLearnPorts): FrontLearn {
   const { db, store, gate, link, discord, now, log, send, shutdown } = ports;
   const learned: LearnedPort = { fetch: asked => link.learnedFetch(asked) };
-  const marks = new FrontLearnMarks({ db, store, link, learned, discord, now, log, shutdown });
+  const marks = new FrontLearnMarks({ db, store, gate, link, learned, discord, now, log, shutdown });
   const pull = ports.pull && createLearnPull({ ...ports.pull, db, gate, learned, now, log, send, shutdown });
   return { loops: [{ name: 'front_learn_mark', everyMs: LEARN_LOOK_MS, step: () => marks.step() }, ...pull?.loops ?? []], note: pull?.note, metrics: () => marks.metrics() + (pull?.metrics() ?? '') };
 }
