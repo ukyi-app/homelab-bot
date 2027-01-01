@@ -3,8 +3,9 @@
 import type { Database } from './database.js';
 import { postedAt } from './front-history.js';
 import { forgottenSql } from './front-input-jobs.js';
-import { replyKind, shownNoticeSql, shownReplySql, START_MAX_CHARS } from './front-reactions.js';
+import { replyKind, shownReplySql, START_MAX_CHARS } from './front-reactions.js';
 import type { Reply, ReplyKind } from './front-reactions.js';
+import { shownNoticeSql } from './front-shown.js';
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
 import { ERASE_ASK_KEY, ERASE_UNASKED_KEY, STOP_GATED_KEY } from './store.js';

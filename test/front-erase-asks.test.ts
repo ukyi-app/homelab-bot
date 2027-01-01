@@ -5,7 +5,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import type { PGlite } from '@electric-sql/pglite';
 import pg from 'pg';
 import { loadPublisherConfig } from '../src/config.js';
-import { Denied, DiscordRejected, PolicyUnavailable } from '../src/contracts.js';
+import { DEFAULTS, Denied, DiscordRejected, PolicyUnavailable } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
@@ -23,7 +23,7 @@ import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import type { ContextSource } from '../src/front-context.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import type { FrontRawPort } from '../src/front-olive-desk.js';
-import { receivedMark } from '../src/front-reactions.js';
+import { ACCEPTED_TEXT, FrontReactions, NOTICE_LOOK_MS, receivedMark } from '../src/front-reactions.js';
 import { FrontReplies } from '../src/front-replies.js';
 import { FrontWordOutcomes } from '../src/front-word-outcomes.js';
 import { digestOf } from '../src/olive-control-canonical.js';
@@ -50,7 +50,7 @@ const elsewhere: Scope = { kind: 'channel', guild: GUILD, channel: 'fixture-noti
 let serial = 0n;
 const idAt = (ms: number) => String((BigInt(ms - 1_420_070_400_000) << 22n) + ++serial);
 
-interface Saying { repliedTo?: string | null; outcome?: InputOutcome | null; copies?: readonly InputJob[]; scope?: Scope; actor?: string; source?: InputSource }
+interface Saying { repliedTo?: string | null; outcome?: InputOutcome | null; copies?: readonly InputJob[]; scope?: Scope; actor?: string; source?: InputSource; marked?: boolean }
 
 async function open(o: { db?: Database; learns?: boolean; start?: number } = {}) {
   let db = o.db!;
@@ -87,7 +87,7 @@ async function open(o: { db?: Database; learns?: boolean; start?: number } = {})
     f.advance(1_000);
     const messageId = idAt(f.now());
     await insertInput(db, { messageId, scope: s.scope ?? chat, actorId: s.actor ?? OWNER, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: f.now(), stopGeneration: 0,
-      source: s.source, repliedTo: s.repliedTo, context: (s.copies ?? []).map(copy => ({ inputJobId: copy.jobId, withReply: true })) }, f.now());
+      source: s.source, repliedTo: s.repliedTo, ...(s.marked ? { mark: receivedMark({ id: messageId, channel: chat.channel }, f.now()) } : {}), context: (s.copies ?? []).map(copy => ({ inputJobId: copy.jobId, withReply: true })) }, f.now());
     if (s.outcome !== null) await settleJob(db, 'front_input_jobs', (await inputByMessage(db, messageId))!.jobId, s.outcome ?? 'queued', f.now());
     return (await inputByMessage(db, messageId))!;
   };
@@ -610,7 +610,16 @@ test('확인 글을 낸 부탁은 기다리는 말로 세지 않고 하루 세�
   assert.ok(a.messageId);
 });
 
-test('하루 세기: 확인 글은 나간 때에만 답이다. 대신 나간 안내는 안내이고, 기다리거나 안내도 막혔거나 응답을 잃었으면 답 없음이다', async () => {
+// 반응 루프와 지금 말마다 달린 반응.
+function reacting(h: Harness) {
+  const on = new Map<string, Set<string>>();
+  const at = (message: string) => on.get(message) ?? on.set(message, new Set()).get(message)!;
+  const rest = { addReaction: async (_channel: string, message: string, emoji: string) => { at(message).add(emoji); }, removeOwnReaction: async (_channel: string, message: string, emoji: string) => { at(message).delete(emoji); } };
+  const reactions = new FrontReactions({ db: h.db, store: h.f.store, discord: () => rest, now: h.f.now, log: h.log, erases: true });
+  return async (input: InputJob) => { while (await reactions.step()) { /* 한 바퀴씩 */ } return [...at(input.messageId)].join(''); };
+}
+
+test('하루 세기: 확인 글은 나간 때에만 답이다. 대신 나간 안내는 안내이고, 기다리거나 안내도 막혔거나 응답을 잃었으면 답 없음이다. 반응과 기다리는 말의 수도 같은 것을 본다', async () => {
   const midnight = Date.parse('2027-01-15T00:00:00+09:00');
   const h = await open({ start: midnight - 3_600_000 });
   const counted = async () => {
@@ -618,21 +627,33 @@ test('하루 세기: 확인 글은 나간 때에만 답이다. 대신 나간 안
     await words.step();
     return Object.fromEntries([...words.metrics().matchAll(/result="(\w+)"\} ([1-9]\d*)/g)].map(m => [m[1], Number(m[2])]));
   };
-  // 지울 말은 늘 답 없음 하나다.
+  const mark = reacting(h);
+  // 지울 말은 늘 답 없음 하나이고 기다리는 말 하나다. 기다리는 말의 수에서는 뺀다.
+  let targets = 0;
   const ask = async () => {
-    const target = await h.said(), request = await h.said({ repliedTo: target.messageId });
+    targets++;
+    const target = await h.said(), request = await h.said({ repliedTo: target.messageId, marked: true });
     assert.deepEqual((await h.card(request.jobId)).status, SHOWN);
     return request;
   };
   const cancel = async (input: InputJob) => { h.f.advance(1_000); await insertCancel(h.db, { messageId: idAt(h.f.now()), inputJobId: input.jobId }, h.f.now()); h.f.advance(1_000); };
   const send = h.f.rest.sendMessage;
+  // 부탁에 달린 반응, 기다리는 부탁의 수, 그 가운데 답이 도착해 보내는 중인 것.
+  const seen = async (request: InputJob) => {
+    const { requests, arrived, unconfirmed, passedOver } = await waitingInputs(h.db, { actorId: OWNER, channelId: chat.channel }, h.f.now(), true);
+    assert.deepEqual([unconfirmed, passedOver], [0, null]);
+    return [await mark(request), requests - targets, arrived];
+  };
 
   const shown = await ask();
   assert.deepEqual(await counted(), { unanswered: 2 }, '발송 대기');
+  assert.deepEqual(await seen(shown), ['👀', 1, 1], '발송 대기');
   await h.deliver();
   assert.deepEqual(await counted(), { answered: 1, unanswered: 1 }, '나감');
+  assert.deepEqual(await seen(shown), ['✅', 0, 0], '나감');
   await h.db.query("UPDATE outbox SET state = 'unknown' WHERE external_id IS NOT NULL");
   assert.deepEqual(await counted(), { answered: 1, unanswered: 1 }, '글 ID를 받고 확정만 남음');
+  assert.deepEqual(await seen(shown), ['✅', 0, 0], '글 ID를 받고 확정만 남음');
   await cancel(shown);
   assert.deepEqual(await counted(), { answered: 1, unanswered: 1 }, '나간 뒤의 취소');
   await cancel(await ask());
@@ -640,19 +661,46 @@ test('하루 세기: 확인 글은 나간 때에만 답이다. 대신 나간 안
   assert.deepEqual(await counted(), { answered: 1, cancelled: 1, unanswered: 2 }, '취소한 뒤에 나감');
 
   h.f.rest.sendMessage = async (channel, body) => { if (body.message_reference) throw new DiscordRejected(403); return send(channel, body); };
-  await ask();
+  const noticed = await ask();
+  assert.equal(await mark(noticed), '👀');
   await h.publisher.deliver();
   assert.deepEqual(await counted(), { answered: 1, cancelled: 1, unanswered: 4 }, '거절됐고 안내는 발송 대기');
+  assert.deepEqual(await seen(noticed), ['', 1, 1], '거절됐고 안내는 발송 대기');
   await h.deliver();
   assert.deepEqual(await counted(), { answered: 1, cancelled: 1, notice: 1, unanswered: 3 }, '안내만 나감');
-  for (const [name, error] of [['안내도 막힘', new DiscordRejected(403)], ['응답을 잃음', new Error('response_lost')]] as const) {
+  assert.deepEqual(await seen(noticed), ['', 0, 0], '안내만 나감');
+  let lost!: InputJob;
+  for (const [name, error, screen] of [['안내도 막힘', new DiscordRejected(403), ['', 0, 0]], ['응답을 잃음', new Error('response_lost'), ['👀', 1, 1]]] as const) {
     const { unanswered, ...rest } = await counted();
     h.f.rest.sendMessage = async () => { throw error; };
-    await ask();
+    lost = await ask();
+    assert.equal(await mark(lost), '👀');
     await h.deliver();
     assert.deepEqual(await counted(), { ...rest, unanswered: unanswered! + 2 }, name);
+    assert.deepEqual(await seen(lost), screen, name);
   }
   assert.deepEqual((await h.db.query('SELECT state, count(*)::int AS n FROM outbox GROUP BY state ORDER BY state')).rows, [{ state: 'blocked', n: 3 }, { state: 'sent', n: 2 }, { state: 'unknown', n: 2 }]);
+  // 결과를 모르는 확인 글은 발송함이 하루 뒤에 닫는다.
+  h.f.advance(DEFAULTS.unknownDeliveryMs);
+  await h.f.store.retireUnknownDeliveries();
+  assert.deepEqual(await seen(lost), ['', 0, 0], '끝내 모름');
+});
+
+test('접수 표시를 달기 전에 확인 글이 막히고 안내가 나갔으면 접수 글을 더 내지 않는다. 안내도 막혔으면 접수 글을 낸다', async () => {
+  for (const blocked of [false, true]) {
+    const h = await open();
+    const send = h.f.rest.sendMessage, mark = reacting(h);
+    h.f.rest.sendMessage = async (channel, body) => { if (blocked || body.message_reference) throw new DiscordRejected(403); return send(channel, body); };
+    const target = await h.said(), request = await h.said({ repliedTo: target.messageId, marked: true });
+    await h.card(request.jobId);
+    await h.publisher.deliver();
+    assert.equal(await mark(request), '', '안내는 발송 대기');
+    assert.deepEqual(await h.keys('front:%'), [], '안내는 발송 대기');
+    await h.deliver();
+    h.f.advance(NOTICE_LOOK_MS);
+    assert.equal(await mark(request), '');
+    assert.deepEqual((await h.db.query("SELECT payload->>'content' AS text FROM outbox WHERE idempotency_key LIKE 'front:%'")).rows, blocked ? [{ text: ACCEPTED_TEXT }] : []);
+  }
 });
 
 // ---- 말 입구

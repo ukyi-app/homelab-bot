@@ -233,23 +233,40 @@ test('접수는 원래 말의 👀이고 글은 없다. 답의 마지막 쪽이 
   assert.deepEqual(h.api.take(), []);
 });
 
-test('지우기 확인 글을 낸 부탁은 답 글이 없어도 👀가 ✅로 바뀌고, 그 뒤의 취소는 이미 답한 부탁의 취소다. 스위치를 끄면 그 기록을 읽지 않는다', async () => {
-  for (const erases of [true, false]) {
-    const h = await setup({ erases });
-    const target = await h.ask();
-    h.f.advance(1_000);
-    const id = await h.ask('이 말은 지워 줄래');
-    await h.react();
-    // 접수대가 답장한 글을 입력과 함께 적는다.
-    assert.deepEqual((await h.db.query('SELECT reply_to_message_id AS id FROM front_input_jobs WHERE message_id = $1', [id])).rows, [{ id: erases ? 'none' : null }]);
-    const [card, asked, chosen] = [randomUUID(), (await inputByMessage(h.db, id))!.jobId, (await inputByMessage(h.db, target))!.jobId];
-    await h.db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,stop_generation,execution_generation,received_at,state,outcome,settled_at) VALUES ($1,'approval_card_request',$2,0,3,$3,'confirmed','shown',$3)", [card, 'b'.repeat(64), h.f.now()]);
-    await h.db.query('INSERT INTO front_erase_asks(card_job_id,input_job_id,target_job_id,shown_ids,created_at) VALUES ($1,$2,$3,ARRAY[$3],$4)', [card, asked, chosen, h.f.now()]);
-    await h.react();
-    assert.deepEqual([h.api.marks(target), h.api.marks(id)], ['👀', erases ? '✅' : '👀']);
-    const cancelled = await h.cancel();
-    await h.settleAll();
-    assert.deepEqual(await h.screen(id, cancelled), erases ? ['✅', '', [cancelledAfterText({})]] : ['🚫', '✅', []]);
+test('지우기 확인 글이 나간 부탁은 답 글이 없어도 👀가 ✅로 바뀌고, 그 뒤의 취소는 이미 답한 부탁의 취소다. 아직 못 나갔거나 안내만 나갔으면 아니다. 스위치를 끄면 그 기록을 읽지 않는다', async () => {
+  const taken = ['🚫', '✅', []], answered = ['✅', '', [cancelledAfterText({})]];
+  // 확인 글의 발송함 상태와 대신 낸 안내의 상태, 취소 전의 반응, "취소"의 화면, 답장으로 단 "취소"의 결과.
+  for (const [erases, asked, notice, mark, screen, replied] of [
+    [true, 'sent', null, '✅', answered, 'none'], [true, 'unknown', null, '👀', taken, 'marked'], [true, 'blocked', 'sent', '', taken, 'none'], [true, 'blocked', 'blocked', '', taken, 'marked'],
+    [false, 'sent', null, '👀', taken, 'marked']] as const) {
+    for (const reply of [false, true]) {
+      const name = JSON.stringify([erases, asked, notice, reply]);
+      const h = await setup({ erases });
+      const target = await h.ask();
+      h.f.advance(1_000);
+      const id = await h.ask('이 말은 지워 줄래');
+      await h.react();
+      // 접수대가 답장한 글을 입력과 함께 적는다.
+      assert.deepEqual((await h.db.query('SELECT reply_to_message_id AS id FROM front_input_jobs WHERE message_id = $1', [id])).rows, [{ id: erases ? 'none' : null }]);
+      const [card, input, chosen] = [randomUUID(), (await inputByMessage(h.db, id))!.jobId, (await inputByMessage(h.db, target))!.jobId];
+      await h.db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,stop_generation,execution_generation,received_at,state,outcome,settled_at) VALUES ($1,'approval_card_request',$2,0,3,$3,'confirmed','shown',$3)", [card, 'b'.repeat(64), h.f.now()]);
+      await h.db.query('INSERT INTO front_erase_asks(card_job_id,input_job_id,target_job_id,shown_ids,created_at) VALUES ($1,$2,$3,ARRAY[$3],$4)', [card, input, chosen, h.f.now()]);
+      const put = async (key: string, state: string) => {
+        await h.f.store.enqueue({ key, actor: OWNER, scope: CHAT, revision: 'at-send', payload: { kind: 'message', channel: CHAT.channel, content: '지어낸 글', classification: 'safe_summary' } });
+        return (await h.db.query<{ id: string }>('UPDATE outbox SET state = $2 WHERE idempotency_key = $1 RETURNING id', [key, state])).rows[0]!.id;
+      };
+      const row = await put(`front-erase-ask:${card}`, asked);
+      if (notice) await put(`front-erase-unasked:${row}`, notice);
+      await h.react();
+      assert.deepEqual([h.api.marks(target), h.api.marks(id)], ['👀', mark], name);
+      if (reply) assert.equal((await h.cancelReply(id)).result, replied, name);
+      else {
+        const cancelled = await h.cancel();
+        await h.settleAll();
+        assert.deepEqual(await h.screen(id, cancelled), screen, name);
+      }
+      await opened.pop()!.pg.close();
+    }
   }
 });
 

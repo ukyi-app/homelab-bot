@@ -10,6 +10,8 @@ import { FOLLOW_UP_MS, inputById, inputByMessage, inputScope, lockInput, PASSED_
 import type { ControlRow, InputJob } from './front-input-jobs.js';
 import { LEARN_MARK_KEY } from './front-learn-types.js';
 import { REPLY_NOTICE_TEXT } from './front-reply-notice.js';
+import { eraseAskSql, eraseNoticeKeySql, shownNoticeSql } from './front-shown.js';
+import type { EraseAskState } from './front-shown.js';
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
 import { REACTIONS } from './reactions.js';
@@ -112,8 +114,8 @@ export async function noteReplyKind(db: Pick<Database, 'query'>, message: string
 }
 
 export interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
-// eraseAsked: 지우기 확인 글을 낸 부탁이다. 그 글은 답 글의 표에 없지만 나간 답으로 본다.
-interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; eraseAsked: boolean; replies: Reply[] }
+// erase: 지우기 확인 글이 어디까지 갔는가. 그 글은 답 글의 표에 없지만, 나갔으면 나간 답으로, 막혔으면 막힌 답으로 본다.
+interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; erase: EraseAskState | null; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.
 // quiet는 👀만 지우고 행은 남긴다: 목적 칸이 start인 글이 나간 부탁은 두 시간 뒤에도, 답 하나가 막힌 뒤에도 답이 더 올 수 있고, 그때 행이 없으면 ✅를 달 자리가 없다.
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
@@ -134,12 +136,13 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
   const { announcedAt, kindOf } = kindsOf(facts, row);
   const open = facts.replies.some(reply => reply.state === 'open');
   // posted는 마지막 쪽까지 sent일 때만 적힌다(front-reply-sender.ts).
-  if (!open && (facts.eraseAsked || facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) === 'answer'))) return 'answered';
+  if (!open && (facts.erase === 'asked' || facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) === 'answer'))) return 'answered';
   if (facts.ended) return 'cleared';
   if (open) return 'waiting';
   if (now >= facts.expiresAt) return 'cleared';
+  if (facts.erase === 'asking') return 'waiting';
   const over = announcedAt < Infinity ? 'quiet' : 'cleared';
-  if (facts.replies.some(reply => kindOf(reply) !== 'start')) return over;
+  if (facts.erase || facts.replies.some(reply => kindOf(reply) !== 'start')) return over;
   if (!facts.replies.length) return passedOver ? 'cleared' : 'waiting';
   // 뒤의 답을 기다릴 까닭은 관리자가 본 시작 알림뿐이다. 게시가 거절된 시작 알림은 막힌 답과 같다.
   const started = facts.replies.filter(reply => reply.outcome === 'posted').map(reply => reply.settledAt ?? 0);
@@ -150,10 +153,9 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
 // posted는 마지막 쪽까지 sent일 때만 적히므로 일부만 나갔거나 나갔는지 모르는 답은 아니다. 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이다.
 export const shownReplySql = (o: string): string =>
   `(${o}.outcome = 'posted' OR ${o}.outcome = 'refused' AND ${o}.page_count = (SELECT count(*) FROM front_reply_pages p WHERE p.job_id = ${o}.job_id AND p.state = 'sent'))`;
-// 발송함의 실패 안내(STOP_GATED_KEY). 글 ID를 받은 unknown은 나갔고 확정만 남았다. 접수 글(front:)은 안내가 아니다.
-export const shownNoticeSql = (n: string): string => `(${n}.state = 'sent' OR ${n}.state = 'unknown' AND ${n}.external_id IS NOT NULL)`;
 // 답장으로 단 취소와 배우기를 켰을 때의 새 글 "아니" 꼴이 볼 끝: 답이나 실패 안내가 보였다. 함정: 목적 칸이 answer면 낱말로 시작 알림인지 가리지 않는다(replyKind). 답장은 부탁 하나를 고른 것이라,
 // "조사를 시작했을 때 이미 복구된 상태였어요" 같은 답을 시작 알림으로 읽으면 끝난 부탁을 거둔다. 대가로 시작 알림까지 answer로 보내는 감독의 부탁은 답장으로 거둘 수 없다.
+// 실패 안내는 발송함의 STOP_GATED_KEY 글이다. 접수 글(front:)은 안내가 아니다.
 async function endingShown(tx: Pick<Database, 'query'>, input: Pick<InputJob, 'jobId' | 'messageId'>): Promise<boolean> {
   return (await tx.query(`SELECT 1 WHERE EXISTS (SELECT 1 FROM front_output_jobs o WHERE o.input_job_id = $1 AND o.action = 'reply_candidate' AND o.purpose = 'answer' AND ${shownReplySql('o')})`
     + ` OR EXISTS (SELECT 1 FROM outbox n WHERE n.idempotency_key = $2 AND ${shownNoticeSql('n')})`, [input.jobId, STOP_GATED_KEY + input.messageId])).rows.length > 0;
@@ -161,19 +163,19 @@ async function endingShown(tx: Pick<Database, 'query'>, input: Pick<InputJob, 'j
 
 // 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다. erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 꺼져 있으면 그 표를 읽지 않는다.
 async function readFacts(db: Pick<Database, 'query'>, messages: string[], erases = false): Promise<Map<string, Facts>> {
-  const rows = (await db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean; erase_asked?: boolean;
+  const rows = (await db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean; erase?: EraseAskState | null;
     reply: string | null; purpose: string; state: string; outcome: string | null; received_at: string; settled_at: string | null }>(
     "SELECT i.message_id, i.expires_at::text AS expires_at, (i.outcome IS NOT NULL AND i.outcome <> 'queued') AS ended,"
     + ` ${withdrawnSql('i.job_id')} AS withdrawn,`
     + ' EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id = i.actor_id) AS revoked,'
-    + (erases ? ' EXISTS (SELECT 1 FROM front_erase_asks e WHERE e.input_job_id = i.job_id) AS erase_asked,' : '')
+    + (erases ? ` ${eraseAskSql('i.job_id')} AS erase,` : '')
     + ' o.job_id AS reply, o.purpose, o.state, o.outcome, o.received_at::text AS received_at, o.settled_at::text AS settled_at FROM front_input_jobs i'
     + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'"
     + ' WHERE i.message_id = ANY($1::text[])', [messages])).rows;
   const found = new Map<string, Facts>();
   for (const row of rows) {
     let facts = found.get(row.message_id);
-    if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, eraseAsked: row.erase_asked === true, replies: [] });
+    if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, erase: row.erase ?? null, replies: [] });
     if (row.reply !== null) facts.replies.push({ jobId: row.reply, purpose: row.purpose, state: row.state, outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
   }
   return found;
@@ -191,7 +193,7 @@ export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: s
   const facts = (await readFacts(tx, [input.messageId], cancel.erases)).get(input.messageId);
   if (!facts) throw new Error('front_input_jobs_malformed');
   const { kindOf } = kindsOf(facts, row);
-  const answered = facts.eraseAsked || (cancel.replied || cancel.unlessAnswered ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start'));
+  const answered = facts.erase === 'asked' || (cancel.replied || cancel.unlessAnswered ? facts.erase === 'noticed' || await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start'));
   const learned = cancel.learns && (await tx.query('SELECT 1 FROM controls WHERE key = $1', [LEARN_MARK_KEY + input.messageId])).rows.length > 0;
   const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack',
     ...(cancel.replied ? { replied: true } : {}), ...(cancel.ignored ? { ignored: true } : {}), ...(learned ? { learned: true } : {}) };
@@ -203,11 +205,12 @@ export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: s
 // later: 거절 안내가 발송함에서 끝나지 않았다. 지금 접수 글을 내면 둘 다 나갈 수 있고, 안내를 본 것으로 치면 안내가 막혔을 때 아무것도 남지 않는다.
 // 막힌 안내(blocked)는 다시 나가지 않으므로 없는 것과 같다. 기다릴 만큼 기다린 안내는 바깥 글 ID로 가른다: 있으면 게시됐고 확정만 못 한 것이다.
 // 없으면 보였는지 알 수 없어 접수 글을 낸다. 안내가 실제로는 나갔거나 뒤늦게 나가 둘 다 보일 수 있지만, 아무것도 남지 않는 것보다 낫다.
-async function ackDue(tx: Pick<Database, 'query'>, input: InputJob, now: number): Promise<'yes' | 'no' | 'later'> {
+// 지우기 확인을 켰으면(erases) 확인 글도 답 글로, 그것을 띄우지 못했다는 안내도 거절 안내로 본다.
+async function ackDue(tx: Pick<Database, 'query'>, input: InputJob, now: number, erases = false): Promise<'yes' | 'no' | 'later'> {
   const { closed, state, posted, created_at: created } = (await tx.query<{ closed: boolean; state: string | null; posted: boolean; created_at: string | null }>(
     `SELECT (${withdrawnSql('$1')} OR EXISTS (SELECT 1 FROM denied_actors WHERE actor_id = $3)`
-    + " OR EXISTS (SELECT 1 FROM front_output_jobs o JOIN front_reply_pages p ON p.job_id = o.job_id WHERE o.input_job_id = $1 AND p.state = 'sent')) AS closed,"
-    + ' n.state, n.external_id IS NOT NULL AS posted, n.created_at::text AS created_at FROM (SELECT 1) one LEFT JOIN outbox n ON n.idempotency_key = $2',
+    + " OR EXISTS (SELECT 1 FROM front_output_jobs o JOIN front_reply_pages p ON p.job_id = o.job_id WHERE o.input_job_id = $1 AND p.state = 'sent')" + (erases ? ` OR ${eraseAskSql('$1')} IS NOT DISTINCT FROM 'asked'` : '') + ') AS closed,'
+    + ` n.state, n.external_id IS NOT NULL AS posted, n.created_at::text AS created_at FROM (SELECT 1) one LEFT JOIN outbox n ON n.idempotency_key = ${erases ? `COALESCE(${eraseNoticeKeySql('$1')}, $2)` : '$2'}`,
     [input.jobId, STOP_GATED_KEY + input.messageId, input.actorId])).rows[0]!;
   if (closed || state === 'sent') return 'no';
   if (state === null || state === 'blocked') return 'yes';
@@ -423,7 +426,7 @@ export class FrontReactions {
       // 잠그기 전에 읽은 input에서는 바뀌지 않는 칸만 쓴다.
       await lockInput(tx, input.jobId);
       const now = this.ports.now();
-      const due = await ackDue(tx, input, now);
+      const due = await ackDue(tx, input, now, this.ports.erases);
       if (due === 'later') {
         // 끝난 부탁은 까닭을 적지 않는다: 그사이 새 답이 열리면 👀를 다시 단다.
         await this.#write(held, { eyes, next: now + NOTICE_LOOK_MS, ...(reason === 'ended' ? {} : { owed: reason }) }, tx);
