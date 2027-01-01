@@ -192,6 +192,17 @@ export function checkOutbound(payload: OutboundPayload, options: { policyRevisio
   return check;
 }
 
+// 버튼이 든 본문이 공개 검사에 걸리면 버튼을 뺀 본문을 같은 기준으로 한 번 더 본다: 버튼 때문에 글을 잃지 않게 한다.
+// 글 자체가 걸린 것이면 둘째 검사도 거절한다. unbuttoned가 없으면 checkOutbound와 같다.
+export function checkButtoned(payload: OutboundPayload, options: Parameters<typeof checkOutbound>[1], unbuttoned?: () => OutboundPayload): { payload: OutboundPayload; check: OutboundCheck } {
+  try { return { payload, check: checkOutbound(payload, options) }; }
+  catch (error) {
+    if (!unbuttoned || !(error instanceof OutboundRefused) || error.reason !== 'public_check') throw error;
+    const plain = unbuttoned();
+    return { payload: plain, check: checkOutbound(plain, options) };
+  }
+}
+
 // 한 길의 끝. payload와 check는 각각 한 번만 읽고, 보내는 바이트는 digest를 계산한 그 문자열이다.
 // 대조가 하나라도 어긋나면 아무것도 보내지 않는다. 포트가 던지면 그대로 올라가고 그 뒤 효과는 없다.
 export async function sendOutbound(payload: OutboundPayload, check: OutboundCheck, ports: OutboundPorts): Promise<unknown> {

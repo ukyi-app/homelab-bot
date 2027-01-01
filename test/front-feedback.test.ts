@@ -230,6 +230,47 @@ test('버튼이 든 채 미룬 쪽은 다시 보낼 때 결과인지 알아보�
   assert.deepEqual(h.wire.posts.at(-1)!.components, row(job));
 });
 
+// 버튼의 이름이 내부 표식과 겹친 정책이다.
+const MARKED = { internalMarkers: ['olive-good'] };
+test('버튼만 공개 검사에 걸리면 버튼 없이 답이 나가고, 미룬 뒤에도 같은 바이트다. 글이 걸리면 지금처럼 거절한다', async () => {
+  const h = await world();
+  h.f.policy.review = MARKED;
+  for (const rate of [false, true]) {
+    const asked = await h.ask();
+    await h.offer(asked, START, 'start');
+    await h.bot().send();
+    const job = await h.offer(asked, RESULT);
+    h.wire.rate = rate;
+    await h.bot().send();
+    h.f.advance(2_000);
+    await h.bot().send();
+    const post = h.wire.posts.at(-1)!;
+    assert.ok(post.content.startsWith(RESULT));
+    assert.equal(post.components, undefined);
+    if (rate) assert.equal(post.bytes, h.wire.refused.at(-1));
+    assert.deepEqual((await h.db.query('SELECT outcome FROM front_output_jobs WHERE job_id = $1', [job])).rows, [{ outcome: 'posted' }]);
+  }
+  h.f.policy.review = { internalMarkers: ['fixture-api'] };
+  const asked = await h.ask();
+  await h.offer(asked, START, 'start');
+  const job = await h.offer(asked, RESULT);
+  await h.bot().send();
+  assert.deepEqual((await h.db.query('SELECT outcome, refusal FROM front_output_jobs WHERE job_id = $1', [job])).rows, [{ outcome: 'refused', refusal: 'public_check' }]);
+});
+
+test('꺼진 봇이 미룬 답은 ref 설정이 바뀌어도, 보내지 않을 버튼이 공개 검사에 걸리는 정책에서 그대로 나간다', async () => {
+  const h = await world();
+  h.f.policy.review = MARKED;
+  for (const withoutRef of [false, true]) {
+    await h.offer(await h.ask(), RESULT);
+    h.wire.rate = true;
+    await h.bot(false, { withoutRef }).send();
+    h.f.advance(2_000);
+    await h.bot(false, { withoutRef: !withoutRef }).send();
+    assert.equal(h.wire.posts.at(-1)?.bytes, h.wire.refused.at(-1));
+  }
+});
+
 // ---- 누름
 
 test('"도움됐어": 본문 칸이 없는 응답으로 버튼만 바꾸고 의견 하나만 적는다. 입력도 물음도 생기지 않고 올리브를 깨우지 않는다', async () => {
@@ -326,6 +367,19 @@ test('PR 글: 켠 봇은 버튼을 달고 누름을 받으며 그 스레드에 �
     await port.press(press);
     assert.deepEqual((await s.db.query("SELECT payload->>'content' AS content, payload->>'replyTo' AS reply FROM outbox WHERE idempotency_key = $1", [`front-feedback-ask:${job}`])).rows, [{ content: ASK, reply: x.input.messageId }]);
   }
+});
+test('PR 글: 버튼만 공개 검사에 걸리면 버튼 없이 나가고, 그 글이 429로 미뤄져도 나간다', async () => {
+  const s = await publication({ feedback: true });
+  await s.ask(bundleOf(s.base, CHANGES));
+  await s.step();
+  s.policy.review = MARKED;
+  const wire = new Wire();
+  wire.rate = true;
+  const publisher = new DiscordPublisher(s.store, s.gate, new DiscordProtocol(wire.transport(s.now), BOT, s.now), s.log, true, false, undefined, false, false, { feedback: true, erase: false });
+  await publisher.deliver();
+  s.clock.t += 2_000;
+  await publisher.deliver();
+  assert.deepEqual(wire.posts.map(post => [post.bytes, post.components, post.content.includes(pullLink(s.github.pulls[0]!.number))]), [[wire.refused[0], undefined, true]]);
 });
 test('PR이 없이 끝난 게시 글에는 버튼이 없다', async () => {
   const s = await publication({ feedback: true });
