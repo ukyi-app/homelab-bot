@@ -429,7 +429,9 @@ test('하루 글의 원본: 읽기 다섯으로 봇의 열린 PR만 번호와 �
   const github = new Knowledge();
   github.clock = START;
   const stopping = new AbortController();
-  const source = rememberedSource({ source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, send: github.fetch, now: () => START, shutdown: stopping.signal });
+  const local = await localDatabase();
+  opened.push(local.pg as PGlite);
+  const source = rememberedSource({ db: local.db, source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, send: github.fetch, now: () => START, shutdown: stopping.signal });
   assert.deepEqual(await source.read(), { pulls: [], more: false });
   const mine = [github.plant(29 * DAY, { title: CANARY }), github.plant(DAY)];
   const human = github.plant(DAY, { user: { id: 1, login: 'fixture-human', type: 'User' } });

@@ -397,7 +397,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       ? { series: grafanaSeries({ base: config.grafana.url, token: config.grafana.token, send }), datasource } : undefined;
     const sources: BriefingSources = { observations: deps.observations ?? briefingSources({ kubernetes, metrics }, now), pulls: pullSources(send),
       alerts: metrics && alertSource(metrics), accounts: metrics && accountSource(metrics),
-      remembered: config.frontRemember && rememberedSource({ source: config.frontRemember, send, now, shutdown: stop.signal }), learned: learn?.note };
+      remembered: config.frontRemember && rememberedSource({ db: deps.db, source: config.frontRemember, send, now, shutdown: stop.signal }), learned: learn?.note };
     const briefing = new BriefingScheduler(store, gate, sources,
       { time: config.briefing?.time ?? null, timezone: config.briefing?.timezone ?? null });
     return { ledger, memory, briefing };

@@ -1,4 +1,5 @@
 import type { RememberedSource } from './briefing.js';
+import { learnPullOwner } from './front-learn-pull-state.js';
 import { EXPIRY_AGE_MS, knowledgePulls } from './front-remember-expiry.js';
 import type { RememberExpiryPorts } from './front-remember-expiry.js';
 
@@ -8,14 +9,16 @@ import type { RememberExpiryPorts } from './front-remember-expiry.js';
 // 글의 원본 시간 제한(BRIEFING.sourceTimeoutMs)보다 짧게 끊어 늦은 요청이 뒤에 남지 않게 한다. 요청 하나가 아니라 읽기 전체의 시한이다.
 const READ_TIMEOUT_MS = 8000;
 
-export function rememberedSource({ source, send, now, shutdown }: Pick<RememberExpiryPorts, 'source' | 'send' | 'now' | 'shutdown'>): RememberedSource {
+export function rememberedSource({ db, source, send, now, shutdown }: Pick<RememberExpiryPorts, 'db' | 'source' | 'send' | 'now' | 'shutdown'>): RememberedSource {
   return { async read() {
     const cut = AbortSignal.any([shutdown, AbortSignal.timeout(READ_TIMEOUT_MS)]);
     const { open, ours, full } = await knowledgePulls(source, async (target, init) => {
       cut.throwIfAborted();
       return send(target, { ...init, signal: init?.signal ? AbortSignal.any([cut, init.signal]) : cut });
     }, now);
-    const pulls = open.filter(ours).map(pull => {
+    // 배운 문장의 PR은 자기 줄이 따로 있고 30일이 지나도 통째로 닫히지 않는다.
+    const learned = await learnPullOwner(db);
+    const pulls = open.filter(pull => ours(pull) && !learned(pull)).map(pull => {
       const openedAt = Date.parse(pull.created_at);
       return { number: pull.number, openedAt, closesAt: openedAt + EXPIRY_AGE_MS };
     });

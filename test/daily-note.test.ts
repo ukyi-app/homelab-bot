@@ -6,8 +6,9 @@ import { ALERT_LABELS, alertSource, alertsQuery } from '../src/briefing-alerts.j
 import { PULL_REPOSITORIES, pullSources } from '../src/briefing-pulls.js';
 import { BRIEFING, BriefingScheduler, NOTHING_TO_TELL } from '../src/briefing.js';
 import type { BriefingConfig, BriefingSources, Observation } from '../src/briefing.js';
-import { accountPart, alertPart, checkedPart, dailyNote, deliveryPart, pullPart, rememberedPart } from '../src/daily-note.js';
+import { accountPart, alertPart, checkedPart, dailyNote, deliveryPart, learnedPart, pullPart, rememberedPart } from '../src/daily-note.js';
 import type { AccountNote, NightAlerts, OpenPull, RememberedPull } from '../src/daily-note.js';
+import type { LearnPullProblem, LearnedReading } from '../src/front-learn-types.js';
 import { DiscordRejected } from '../src/contracts.js';
 import { DiscordPublisher } from '../src/discord.js';
 import { PAGE_SIZE } from '../src/format.js';
@@ -38,7 +39,7 @@ after(async () => { await database.pg.close(); });
 // 원본이 모두 정상인 하루. 시험마다 바꿀 것만 덮어쓴다.
 type World = { pulls: Record<string, OpenPull[] | Error>; night: NightAlerts | Error; accounts: AccountNote | Error; observed: Record<string, Omit<Observation, 'observedAt'> | Error>; reads: number;
   // 없으면 스위치가 꺼진 봇이다.
-  remembered?: RememberedPull[] | Error };
+  remembered?: RememberedPull[] | Error; learned?: LearnedReading | null | Error };
 const fine = (): World => ({ pulls: { homelab: [], 'homelab-bot': [] }, night: quietNight, accounts: { picked: false, expiring: false, unknown: false },
   observed: { backup: { status: 'ok', summary: '' }, certificate: { status: 'ok', summary: '' },
     disk: { status: 'ok', summary: '' }, scheduled_job: { status: 'ok', summary: '' } }, reads: 0 });
@@ -50,6 +51,7 @@ function sourcesOf(world: World): BriefingSources {
     alerts: { read: async () => give(world.night) },
     accounts: { read: async () => give(world.accounts) },
     ...(world.remembered ? { remembered: { read: async () => ({ pulls: give(world.remembered!), more: false }) } } : {}),
+    ...(world.learned === undefined ? {} : { learned: async () => give(world.learned!) }),
     observations: [observed('backup', '백업'), observed('certificate', '인증서'), observed('disk', '디스크'), observed('scheduled_job', '예약 작업')] };
 }
 const at = (ts: number) => { f.advance(ts - f.now()); f.policy.confirmedAt = f.now(); };
@@ -331,6 +333,101 @@ test('배운 것: 다섯 개까지 번호를 적고 나머지는 수로 적으�
   assert.ok(note(0).includes('#105, 그 밖에 3개)'));
   assert.ok(note(1400).length <= PAGE_SIZE && note(1400).includes(`PR 8개(#101, #102, 그 밖에 6개). ${tail}`), note(1400));
   assert.ok(note(1600).length <= PAGE_SIZE && note(1600).includes(`PR 8개. ${tail}`), note(1600));
+});
+
+// --- 대화에서 배운 것 ---
+// 문장과 작업 ID는 지어낸 것이다.
+const inputId = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+const learnt = (extra: Partial<LearnedReading> = {}): LearnedReading => ({ sentences: [], hidden: 0, pull: null, withheld: 0, problem: null, ...extra });
+const CRON = { text: '크론잡은 5분 늦게 시작해도 정상이다.', arranged: false, inputs: [inputId(1)] };
+const NIGHTLY = { text: '백업은 주말에도 새벽 3시에 돈다.', arranged: true, inputs: [inputId(2), inputId(3)] };
+const PULL = 'https://github.com/' + KNOWLEDGE_REPOSITORY + '/pull/12';
+const copies = async () => (await database.db.query<{ message_key: string; memory_ids: string[] }>('SELECT message_key,memory_ids FROM briefing_copies ORDER BY created_at,message_key')).rows.map(row => [row.message_key, row.memory_ids]);
+
+test('대화에서 배운 것: 오늘 더한 문장을 다섯까지 싣고 나머지는 수로 적으며, 맨 앞 줄에 PR의 주소와 함께 나간다', async () => {
+  const world = fine();
+  world.learned = learnt({ sentences: [CRON, NIGHTLY], hidden: 3, pull: 12 });
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'enqueued');
+  const text = ['→ 🌱 이런 걸 새로 배웠어요. 병합하면 계속 기억해요.', '- 크론잡은 5분 늦게 시작해도 정상이다.', '- 백업은 주말에도 새벽 3시에 돈다. (제가 정리한 말)', '- 그 밖에 3개', PULL].join('\n');
+  assert.deepEqual(await notes(), ['**봐 주실 PR이 1개 있어요.**\n\n' + text + '\n\n→ 살펴본 것: 백업, 인증서, 디스크, 예약 작업은 정상이에요.']);
+  // 발송함의 사본에는 실은 문장의 근거가 된 말이 모두 있다.
+  assert.deepEqual(await copies(), [['briefing:daily-briefing:2027-01-16', [inputId(1), inputId(2), inputId(3)]]]);
+  assert.ok(await f.publisher.deliver());
+  assert.equal(f.rest.messages.length, 1);
+
+  const many = Array.from({ length: 7 }, (_, n) => ({ text: '문장 ' + n, arranged: false, inputs: [inputId(10 + n)] }));
+  const part = learnedPart(learnt({ sentences: many, pull: 12 }));
+  assert.deepEqual([part.text!.split('\n').slice(5), part.inputs], [['- 문장 4', '- 그 밖에 2개', PULL], many.slice(0, 5).map(item => item.inputs[0])]);
+  // 꾸밈과 링크로 읽히지 않는다.
+  assert.ok(learnedPart(learnt({ sentences: [{ ...CRON, text: '*굵게* https://example.com' }] })).text!.includes('- \\*굵게\\* https:// example.com'));
+  const fixed = { review: 0, check: 0, unread: 0, told: false, text: 'x'.repeat(PAGE_SIZE - 150) };
+  assert.equal(dailyNote(shown => [learnedPart(learnt({ sentences: many.map(item => ({ ...item, text: '가'.repeat(100) })), pull: 12 }), shown), fixed])!.split('\n\n')[1],
+    '→ 🌱 새로 배운 것이 7개 있어요. 병합하면 계속 기억해요.\n' + PULL);
+});
+
+test('대화에서 배운 것: 기다리는 PR뿐인 날은 보내지 않고, 문제가 있는 날은 보낸다. 꺼진 봇에는 줄이 없고 읽지 못한 것만으로는 보내지 않는다', async () => {
+  assert.deepEqual(learnedPart(undefined), { review: 0, check: 0, unread: 0, told: false, text: null });
+  const line = (extra: Partial<LearnedReading>) => { const { review, told, text } = learnedPart(learnt(extra)); return [review, told, text]; };
+  assert.deepEqual(line({}), [0, false, null]);
+  assert.deepEqual(line({ pull: 12 }), [1, false, '→ 배운 것: 병합을 기다리는 PR이 있어요. ' + PULL]);
+  const problems: Record<LearnPullProblem, string> = {
+    ledger_changed: '올리브의 기록이 새것으로 바뀌어 열린 PR은 그대로 두었어요. 쓸 문장이 있으면 병합하고, 없으면 닫아 주세요.',
+    edited_by_hand: 'PR이나 배운 글을 직접 고치신 것이 있어 새 문장을 더하지 않았어요. 병합하거나 닫아 주시면 새로 시작해요.',
+    file_missing: '지식 저장소에 lessons/learned.md 파일이 없어 올리지 못했어요.',
+    file_full: '배운 글이 가득 차 다 올리지 못했어요. 글을 나누거나 줄여 주세요.',
+    failed: '배운 문장을 PR로 올리지 못했어요. 내일 아침에 다시 해요.' };
+  for (const [problem, text] of Object.entries(problems) as [LearnPullProblem, string][]) {
+    assert.deepEqual([line({ problem }), line({ problem, pull: 12, withheld: 2 })], [[0, true, '→ 배운 것: ' + text], [1, true, '→ 배운 것: ' + text + ' 개인 정보로 보여 올리지 않은 문장이 2개 있어요. ' + PULL]]);
+    assert.equal(assembledRisk(line({ problem, pull: 12 })[2] as string, f.policy), null);
+  }
+  const world = fine();
+  world.learned = learnt({ pull: 12 });
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'quiet');
+  world.learned = new Error('fixture_unreadable');
+  at(SLOT + DAY); assert.equal(await scheduler.tick(), 'quiet');
+  world.learned = learnt({ problem: 'failed' });
+  at(SLOT + 2 * DAY); assert.equal(await scheduler.tick(), 'enqueued');
+});
+
+// 그 말을 거둔다. 입력 표는 비울 수 없어 시험마다 다른 번호를 쓴다.
+async function withdraw(n: number) {
+  await database.db.query("INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,scope_kind,actor_id,source,source_ref,source_digest,received_at,expires_at,stop_generation,request_digest,state,created_at) VALUES ($1,$2,'g','c','channel','a','admin',$3,$4,0,604800000,0,$4,'open',0)",
+    [inputId(n), 'm' + n, 'front-raw/' + inputId(n), 'a'.repeat(64)]);
+  await database.db.query("INSERT INTO front_input_forgets(job_id,input_job_id,request_message_id,cause,request_digest,state,created_at) VALUES ($1,$2,'f','asked',$3,'open',0)", [inputId(n + 500), inputId(n), 'a'.repeat(64)]);
+}
+test('대화에서 배운 것: 보내기 전에 거둔 말이면 그 글을 막고 지운 뒤, 문장 없이 다시 지어 한 통만 보낸다', async () => {
+  // 게시자가 먼저 막은 것과, 게시자보다 먼저 예약 쪽이 찾은 것.
+  for (const [day, first] of [[0, 'publisher'], [1, 'scheduler']] as const) {
+    const gone = 101 + day;
+    const world = fine();
+    world.learned = learnt({ sentences: [{ ...CRON, inputs: [inputId(gone)] }, NIGHTLY], pull: 12 });
+    const scheduler = await start(world);
+    const sent = f.rest.messages.length, before = (await notes()).length;
+    at(SLOT + day * DAY); assert.equal(await scheduler.tick(), 'enqueued');
+    await withdraw(gone);
+    if (first === 'publisher') { await f.publisher.deliver(); assert.equal(f.rest.messages.length, sent, '거둔 말의 글은 나가지 않는다'); }
+    // 올리브가 아직 몰라 같은 문장을 다시 주어도 싣지 않는다.
+    assert.equal(await scheduler.tick(), 'enqueued', first);
+    const [old, fresh] = (await notes()).slice(before);
+    assert.ok(!old!.includes('크론잡') && !old!.includes('새벽 3시'), old);
+    assert.equal(fresh!.split('\n\n')[1], '→ 🌱 새로 배운 것이 1개 있어요. 병합하면 계속 기억해요.\n' + PULL);
+    assert.deepEqual((await copies()).at(-1), ['briefing:daily-briefing:2027-01-' + (16 + day) + ':r1', []]);
+    while (await f.publisher.deliver());
+    assert.deepEqual(f.rest.messages.slice(sent).map(item => (item.body as unknown as { content: string }).content.includes('크론잡')), [false]);
+    assert.equal(await scheduler.tick(), 'idle');
+  }
+});
+test('대화에서 배운 것: 이미 보낸 글은 그 뒤에 거둬도 다시 보내지 않는다', async () => {
+  const world = fine();
+  world.learned = learnt({ sentences: [{ ...CRON, inputs: [inputId(110)] }], pull: 12 });
+  const scheduler = await start(world);
+  at(SLOT); assert.equal(await scheduler.tick(), 'enqueued');
+  while (await f.publisher.deliver());
+  await withdraw(110);
+  assert.equal(await scheduler.tick(), 'idle');
+  assert.equal(f.rest.messages.length, 1);
 });
 
 // --- 계정 안내 ---

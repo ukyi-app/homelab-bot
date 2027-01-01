@@ -53,6 +53,8 @@ export const APPROVAL_CARD_KEY = 'approval-card:';
 export const CLOSE_ASK_KEY = 'front-close-ask:';
 // "잊어 줘"의 끝 알림(front-forget-intake.ts)의 키 머리. 뒤에 그 글의 ID가 붙는다.
 export const FORGET_DONE_KEY = 'front-forget-done:';
+// 하루 글(briefing.ts)의 키 머리. 담은 말의 작업 ID는 briefing_copies에 있다.
+export const BRIEFING_KEY = 'briefing:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.
 // lost: lease를 잃었다(행을 건드리지 않았다).
 export type DispatchOutcome = 'dispatched' | 'blocked' | 'gap' | 'lost';
@@ -739,13 +741,19 @@ export class Store {
   // STOP_GATED_KEY 글은 정지 원장의 마지막 행도 본다. 조건은 intakeOpen(stop-ledger.ts)과 같아야 한다(시험이 단계마다 견준다).
   // REVIEW_SAY_KEY 글은 부탁을 거뒀는지(취소와 잊기)를, REVIEW_POSTED_KEY 글은 만료까지 본다. 못 단 까닭은 만료 뒤에도 말해야 하므로 만료를 보지 않는다.
   // APPROVAL_CARD_KEY 글은 파일 이름을 싣고 있어 부탁한 말을 잊었는지를 본다.
+  // BRIEFING_KEY 글은 배운 문장의 근거가 된 말 가운데 하나라도 거뒀는지를 본다. 막힌 글은 briefing.ts가 문장 없이 다시 짓는다.
   // FORGET_DONE_KEY 글은 첫 답이 나갔을 때만 보낸다. claimDelivery의 after는 첫 답이 막혀 끝난 것도 끝으로 본다.
   // 거둠을 보는 글은 그 입력을 먼저 잠근다(lockInput). 이 UPDATE가 시작된 뒤 커밋하기 전에 끝난 잊기를 놓치지 않는다. 그 밖의 글은 한 문장 그대로다.
   // 행이 없으면 lease를 잃었다(다른 상태로 옮겨졌거나 만료). 예약 끄기는 state를 바꿔 여기서 lost가 된다.
   async dispatchDelivery(row: Pick<Delivery, 'id' | 'lease_token' | 'idempotency_key'>): Promise<DispatchOutcome> {
     const key = row.idempotency_key;
-    if (!key.startsWith(REVIEW_SAY_KEY) && !key.startsWith(APPROVAL_CARD_KEY)) return this.#dispatch(this.db, row);
+    if (![REVIEW_SAY_KEY, APPROVAL_CARD_KEY, BRIEFING_KEY].some(head => key.startsWith(head))) return this.#dispatch(this.db, row);
     return this.db.transaction(async tx => {
+      if (key.startsWith(BRIEFING_KEY)) {
+        for (const { id } of (await tx.query<{ id: string }>(`SELECT DISTINCT m.id FROM outbox o JOIN briefing_copies c ON c.message_key=o.message_key
+          CROSS JOIN LATERAL jsonb_array_elements_text(c.memory_ids) AS m(id) WHERE o.id=$1 ORDER BY m.id`, [row.id])).rows) await lockInput(tx, id);
+        return this.#dispatch(tx, row);
+      }
       const input = key.startsWith(REVIEW_SAY_KEY) ? key.split(':')[2]
         : (await tx.query<{ input_job_id: string }>('SELECT input_job_id FROM front_approval_cards WHERE card_job_id=$1', [key.slice(APPROVAL_CARD_KEY.length)])).rows[0]?.input_job_id;
       if (input) await lockInput(tx, input);
@@ -761,6 +769,8 @@ export class Store {
         WHEN starts_with(o.idempotency_key,$7) AND ${forgottenSql('(SELECT a.input_job_id FROM front_approval_cards a WHERE a.card_job_id=substr(o.idempotency_key,length($7)+1))')} THEN 'withdrawn'
         WHEN starts_with(o.idempotency_key,$6) AND NOT EXISTS (SELECT 1 FROM front_input_jobs i WHERE i.job_id=split_part(o.idempotency_key,':',3) AND i.expires_at>$3) THEN 'withdrawn'
         WHEN starts_with(o.idempotency_key,$8) AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.message_key=o.payload->>'after' AND p.state='sent') THEN 'withdrawn'
+        WHEN starts_with(o.idempotency_key,$9) AND EXISTS (SELECT 1 FROM briefing_copies c CROSS JOIN LATERAL jsonb_array_elements_text(c.memory_ids) AS m(id)
+          WHERE c.message_key=o.message_key AND ${withdrawnSql('m.id')}) THEN 'withdrawn'
         WHEN o.scope->>'kind'='channel' THEN 'ok'
         WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id=s.id AND c.owner_id<>o.owner_id) THEN 'conversation'
         WHEN o.conversation_id IS NULL THEN 'ok'
@@ -772,7 +782,7 @@ export class Store {
     UPDATE outbox o SET dispatch_started=(gate.reason='ok'),
       state=CASE WHEN gate.reason IN ('revoked','stopped','withdrawn','conversation') THEN 'blocked' ELSE o.state END
     FROM gate WHERE o.id=gate.id AND o.lease_token=$2 AND o.state='sending' AND o.lease_until>$3
-    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY])).rows[0];
+    RETURNING gate.reason`, [row.id, row.lease_token, this.now(), STOP_GATED_KEY, REVIEW_SAY_KEY, REVIEW_POSTED_KEY, APPROVAL_CARD_KEY, FORGET_DONE_KEY, BRIEFING_KEY])).rows[0];
     if (!result) return 'lost';
     return result.reason === 'ok' ? 'dispatched' : result.reason === 'gap' ? 'gap' : 'blocked';
   }
