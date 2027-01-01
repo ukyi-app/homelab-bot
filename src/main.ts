@@ -428,10 +428,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const rememberExpiry = config.frontRemember && new FrontRememberExpiry({ db: deps.db, source: config.frontRemember, now, log, send, shutdown: stop.signal });
   // 버튼 누름을 처리하는 쪽. 켠 스위치의 것만 받는다. 둘 다 꺼졌으면 만들지 않아 상호작용을 내용도 읽지 않고 닫는다.
   // 의견은 올리브의 답에만 달리므로 링크가 있을 때만 만든다.
-  const feedback = config.frontFeedback && oliveLink ? new FrontFeedback({ db: deps.db, store, gate, now, messageStands: async (channel, message) => {
-    if (!protocol) throw new Error('discord_not_ready');
-    return protocol.messageStands(channel, message);
-  } }) : undefined;
+  const feedback = config.frontFeedback && oliveLink ? new FrontFeedback({ db: deps.db, store, gate, now }) : undefined;
   const feedbackPort = deps.frontButtons?.feedback ?? feedback;
   const buttonPorts: FrontButtonPorts = { ...(config.frontFeedback && feedbackPort ? { feedback: feedbackPort } : {}),
     ...(config.frontEraseAsk && (deps.frontButtons?.erase || forget) ? { erase: deps.frontButtons?.erase ?? eraseAsks } : {}) };

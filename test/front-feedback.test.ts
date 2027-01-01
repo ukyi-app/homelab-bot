@@ -59,8 +59,6 @@ class Wire {
   // 다음 글 하나가 Discord에 보인 뒤, 응답이 오기 전에 부른다. 던지면 응답을 잃은 것이다.
   shown: ((id: string) => Promise<void>) | undefined;
   readonly refused: string[] = [];
-  // 답장한 글의 사본이 없을 때 그 글이 이 봇의 것인가.
-  own: (id: string) => boolean = () => assert.fail('글의 주인을 물었다');
   answer: () => Response = () => new Response(null, { status: 204 });
   #ids = 910_000_000_000_000_000n;
   readonly transport = (now: () => number) => discordHttpApi('fixture-token', async (url, init = {}) => {
@@ -98,7 +96,7 @@ async function world(database?: Database) {
   // 부를 때마다 새 봇이다. 기억은 DB에만 있다.
   const bot = (on = true, options: { withoutRef?: boolean; db?: Database } = {}) => {
     const own = options.db ?? db;
-    const feedback = on ? new FrontFeedback({ db: own, store: f.store, gate: f.gate, now: f.now, messageStands: async (_channel, id) => wire.own(id) }) : undefined;
+    const feedback = on ? new FrontFeedback({ db: own, store: f.store, gate: f.gate, now: f.now }) : undefined;
     const buttons = feedback && new FrontButtons({ feedback });
     const api = wire.transport(f.now);
     const protocol = new DiscordProtocol(api, BOT, f.now, undefined, undefined, buttons && { desk: buttons, api });
@@ -370,7 +368,7 @@ test('PR 글: 켠 봇은 버튼을 달고 누름을 받으며 그 스레드에 �
     assert.ok(wire.posts[0]!.content.includes(pullLink(s.github.pulls[0]!.number)));
     assert.deepEqual(wire.posts[0]!.components, feedback && sendsOn ? row(job) : undefined);
     if (!feedback || !sendsOn) continue;
-    const port = new FrontFeedback({ db: s.db, store: s.store, gate: s.gate, now: s.now, messageStands: async () => assert.fail('글의 주인을 물었다') });
+    const port = new FrontFeedback({ db: s.db, store: s.store, gate: s.gate, now: s.now });
     const press: ButtonPress = { id: '9100', token: 't', actorId: OWNER, channelId: THREAD.channel, guildId: GUILD, messageId: wire.posts[0]!.id, button: { kind: 'bad', jobId: job }, receivedAt: s.now() };
     await assert.rejects(port.press({ ...press, messageId: '5100' }), Denied);
     await port.press(press);
@@ -432,38 +430,16 @@ test('물음에 답장한 말은 부르지 않아도 보통 말로 받고 앞말
   }
 });
 
-test('물음의 글 ID가 적히기 전에 온 답장도 그 물음의 답으로 받는다. 봇이 아는 글과 남의 글에 단 답장은 아니다', async () => {
+test('글 ID가 아직 적히지 않은 물음에 단 답장도 부른 말이면 받는다. 앞말만 빠진다', async () => {
   const h = await world();
   const { job, message } = await h.answered();
-  await h.bot().receive(h.say('살아 있어'));
-  await h.bot().publish();
-  const other = h.wire.posts.at(-1)!.id;
-  const reply = (target: string, over: Partial<EventInput> = {}) => h.bot().receive(h.say('', { text: '원인을 더 짧게 써 줘', mention: false, reply: true, replyTo: target, replyToMessage: target, ...over }));
   await h.bot().press(`olive-bad:${job}`, message);
-  const state = async () => (await h.db.query('SELECT state, external_id FROM outbox WHERE idempotency_key = $1', [`front-feedback-ask:${job}`])).rows[0];
-  // 아직 보내지 않은 물음은 아무도 보지 못했다.
-  assert.equal((await reply('5100')).outcome, 'ignored');
   const answered = async (id: string, name: string) => {
-    assert.deepEqual(await state(), { state: name, external_id: null });
+    assert.deepEqual((await h.db.query('SELECT state, external_id FROM outbox WHERE idempotency_key = $1', [`front-feedback-ask:${job}`])).rows[0], { state: name, external_id: null });
     const puts = h.puts.length;
-    for (const known of [message, other]) assert.equal((await reply(known)).outcome, 'ignored', name);
-    // 봇의 글이 아니면 replyTo가 없다.
-    assert.equal((await reply(id, { replyTo: undefined })).outcome, 'ignored', name);
-    assert.equal((await reply(id, { scope: { ...CHAT, channel: 'fixture-notifications' } })).outcome, 'ignored', name);
-    assert.equal(h.puts.length, puts);
-    assert.equal((await reply(id)).outcome, 'submitted', name);
-    assert.deepEqual(h.puts.slice(puts), [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [CONTEXT] }]);
-    // Discord가 답장한 글의 사본을 주지 않은 답장. 이 봇의 글일 때만 받고, 확인하지 못하면 없음으로 답하지 않는다.
-    const copyless = () => reply(id, { replyTo: undefined, replyRef: id });
-    h.wire.own = () => false;
-    assert.equal((await copyless()).outcome, 'ignored', name);
-    h.wire.own = () => { throw new Error('fixture_lookup_failed'); };
-    await assert.rejects(copyless(), /fixture_lookup_failed/);
-    assert.equal(h.puts.length, puts + 1);
-    h.wire.own = asked => asked === id;
-    assert.equal((await copyless()).outcome, 'submitted', name);
-    assert.deepEqual(h.puts.at(-1), { v: 1, request: '원인을 더 짧게 써 줘', quoted: [CONTEXT] });
-    h.wire.own = () => assert.fail('글의 주인을 물었다');
+    // Discord의 기본 답장은 글에 멘션이 없어도 답장의 알림으로 봇을 부른다.
+    assert.equal((await h.bot().receive(h.say('', { text: '원인을 더 짧게 써 줘', reply: true, replyTo: id, replyToMessage: id }))).outcome, 'submitted', name);
+    assert.deepEqual(h.puts.slice(puts), [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [] }]);
   };
   let question = '', checked = false;
   // 여기서 난 단언의 실패는 게시자가 잃은 응답으로 받아 삼킨다. 끝까지 봤는지는 밖에서 본다.
@@ -471,14 +447,11 @@ test('물음의 글 ID가 적히기 전에 온 답장도 그 물음의 답으로
   await h.bot().publish();
   assert.ok(checked);
   await answered(question, 'unknown');
-  // 끝내 찾지 못해 닫은 물음은 더 보지 않는다.
-  await h.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`front-feedback-ask:${job}`]);
-  assert.equal((await reply(question)).outcome, 'ignored');
 });
 
 test('물음인지 찾지 못해도 이미 부른 말은 앞말 없이 받고, 부르지 않은 답장은 실패로 드러낸다', async () => {
   const h = await world();
-  const own = h.bot(true, { db: breakable(h.db, sql => sql.includes('starts_with(a.idempotency_key'), () => new TypeError('fixture_query_failed')).db });
+  const own = h.bot(true, { db: breakable(h.db, sql => sql.includes('starts_with(idempotency_key, $2) AND owner_id'), () => new TypeError('fixture_query_failed')).db });
   const reply = { reply: true as const, replyTo: '5100', replyToMessage: '5100' };
   assert.equal((await own.receive(h.say('원인을 더 짧게 써 줘', reply))).outcome, 'submitted');
   assert.deepEqual(h.puts, [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [] }]);

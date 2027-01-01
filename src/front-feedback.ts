@@ -39,8 +39,6 @@ export interface FeedbackPorts {
   readonly gate: Pick<PolicyGate, 'authorize'>;
   // 누름을 받은 때를 잰 시계와 같아야 한다.
   readonly now: Clock;
-  // 이 봇이 쓴 그 글이 아직 있는가(discord-protocol.ts).
-  readonly messageStands: (channel: string, message: string) => Promise<boolean>;
 }
 export class FrontFeedback implements ButtonPort {
   // 아직 세지 못했으면 null이고 지표를 내지 않는다. 0으로 내면 아무도 누르지 않았다는 뜻이 된다.
@@ -73,16 +71,11 @@ export class FrontFeedback implements ButtonPort {
   }
 
   // 말 입구가 부른다. 이 말이 위의 물음에 단 답장인가. 사람과 채널의 권한은 말 입구가 먼저 본다.
-  async answers(input: Pick<EventInput, 'actor' | 'scope' | 'replyTo' | 'replyToMessage' | 'replyRef'>): Promise<boolean> {
+  // 글 ID가 아직 적히지 않은 물음은 알아보지 못한다. 그때도 알림을 켠 답장(Discord의 기본)은 부름으로 받으므로 말은 남고 앞말 한 줄만 빠진다.
+  async answers(input: Pick<EventInput, 'actor' | 'scope' | 'replyTo' | 'replyToMessage'>): Promise<boolean> {
     const repliedTo = input.replyToMessage ?? input.replyTo;
-    if (repliedTo === undefined) return false;
-    // 물음은 글 ID가 적히기 전에 관리자에게 보일 수 있다. 그때는 보냈지만 ID를 모르는 물음이 있고, 답장한 글이 ID를 아는 글이 아닌 봇의 글이면 그 물음으로 본다.
-    // Discord가 답장한 글의 사본을 주지 않으면(replyRef) 쓴 사람을 모르므로, 그때만 이 봇의 글인지 물어본다.
-    const hit = (await this.ports.db.query<{ external_id: string | null }>("SELECT a.external_id FROM outbox a WHERE starts_with(a.idempotency_key, $2) AND a.owner_id = $3 AND a.payload->>'channel' = $4"
-      + " AND (a.external_id = $1 OR (a.external_id IS NULL AND a.dispatch_started AND a.state IN ('sending', 'unknown') AND $5::boolean"
-      + ' AND NOT EXISTS (SELECT 1 FROM outbox b WHERE b.external_id = $1) AND NOT EXISTS (SELECT 1 FROM front_reply_pages p WHERE p.external_id = $1))) LIMIT 1',
-    [repliedTo, FEEDBACK_ASK_KEY, input.actor, input.scope.channel, input.replyTo === repliedTo || input.replyRef === repliedTo])).rows[0];
-    return hit !== undefined && (hit.external_id !== null || input.replyTo === repliedTo || await this.ports.messageStands(input.scope.channel, repliedTo));
+    return repliedTo !== undefined && (await this.ports.db.query("SELECT 1 FROM outbox WHERE external_id = $1 AND starts_with(idempotency_key, $2) AND owner_id = $3 AND payload->>'channel' = $4 LIMIT 1",
+      [repliedTo, FEEDBACK_ASK_KEY, input.actor, input.scope.channel])).rows.length > 0;
   }
 
   async measure(): Promise<void> {
