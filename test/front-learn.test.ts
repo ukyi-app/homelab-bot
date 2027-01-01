@@ -71,7 +71,7 @@ test('빈 조립: 하루 PR의 스위치까지 켜도 루프와 하루 글의 �
 
 const opened: { close(): Promise<void> }[] = [];
 afterEach(async () => { for (const db of opened.splice(0)) await db.close(); });
-// 링크를 켠 봇을 띄워 답장 둘을 보낸다. 감독에는 닿지 못하고 GitHub을 부르면 떨어진다. 돌려주는 것은 이 스위치들의 기록, 지표의 이름, 두 말의 답이다.
+// 링크를 켠 봇을 띄워 답장 둘을 보낸다. 감독에는 닿지 못하고 GitHub을 부르면 떨어진다. 돌려주는 것은 이 스위치들의 기록, 지표의 이름, 두 말의 답, 발송을 기다리던 물음의 끝이다.
 async function entry(on: boolean) {
   const local = await localDatabase();
   opened.push(local.pg);
@@ -91,21 +91,31 @@ async function entry(on: boolean) {
     // 물음은 나갔지만 그 물음이 가리키는 부탁은 기록에 없다.
     await local.db.query(`INSERT INTO outbox(id, owner_id, scope, policy_revision, idempotency_key, payload, available_at, created_at, service_ids, message_key, page_index, state, external_id)
       VALUES ('00000000-0000-4000-8000-000000000001', 'fixture-owner', '{}', 'r1', 'front-close-ask:800001', '{"kind":"message","channel":"fixture-chat","content":"물음"}', 0, 0, '[]', 'front-close-ask:800001', 0, 'sent', '800009')`);
+    // 켜져 있을 때 남긴 물음이 아직 나가지 않았다.
+    await local.db.query(`INSERT INTO outbox(id, owner_id, scope, policy_revision, idempotency_key, payload, available_at, created_at, service_ids, message_key, page_index)
+      VALUES ('00000000-0000-4000-8000-000000000002', 'fixture-owner', '{"kind":"channel","guild":"fixture-guild","channel":"fixture-chat","parent":null}', 'r1', 'front-close-ask:800002',
+        '{"kind":"message","channel":"fixture-chat","content":"물음","classification":"safe_summary"}', 0, 0, '[]', 'front-close-ask:800002', 0)`);
     const say = (id: string, text: string, to: string) => live.gw.dispatch(live.gw.latest, Number(id) - 800_000, 'MESSAGE_CREATE', { id, type: 19, channel_id: 'fixture-chat', guild_id: 'fixture-guild', author: { id: 'fixture-owner' },
       content: '<@' + bot + '> ' + text, mentions: [{ id: bot }], message_reference: { type: 0, message_id: to, channel_id: 'fixture-chat', guild_id: 'fixture-guild' } });
     say('800010', '무시해 줘', '800005');
     say('800011', '닫아 줘', '800009');
     const told = async () => (await local.db.query<{ content: string }>("SELECT payload->>'content' AS content FROM outbox WHERE idempotency_key IN ('front:800010', 'front:800011') ORDER BY idempotency_key")).rows.map(row => row.content);
     await waitFor(async () => (await told()).length === 2, 20_000);
+    const ask = async () => (await local.db.query<{ state: string }>("SELECT state FROM outbox WHERE idempotency_key = 'front-close-ask:800002'")).rows[0]!.state;
+    await waitFor(async () => ['sent', 'blocked'].includes(await ask()), 20_000);
     const metrics = (await (await fetch('http://127.0.0.1:' + live.publisher.ports.app + '/metrics')).text()).split('\n').map(line => line.split(' ')[0]!).filter(name => name && !name.startsWith('#'));
-    return { told: await told(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name) };
+    return { told: await told(), ask: await ask(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name) };
   } finally { await live.close(); }
 }
-test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받는다. 켠 봇은 둘을 받고 빈 배우기는 지표를 더하지 않는다', async () => {
+test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받고, 발송을 기다리던 물음을 보내지 않는다. 켠 봇은 둘을 받고 빈 배우기는 지표를 더하지 않는다', async () => {
   const off = await entry(false);
   const on = await entry(true);
   assert.deepEqual([off.events, off.told], [[], ['지금은 부탁을 받을 수 없어요.', '지금은 부탁을 받을 수 없어요.']]);
   assert.deepEqual(on.events, ['front_learn_mode', 'front_learn_pull_mode', 'front_close_pull_mode', 'front_close_pull']);
   assert.deepEqual(on.told, ['무시할 말을 찾지 못했어요. 그 말이나 제 답에 답장으로 다시 보내 주세요.', 'PR을 닫지 못했어요. GitHub에서 직접 닫아 주세요.']);
+  assert.deepEqual([off.ask, on.ask], ['blocked', 'sent']);
+  // 두 봇에 함께 더해진 지표는 둘을 견줘서는 드러나지 않는다.
+  assert.ok(off.metrics.includes('homelab_bot_front_input_cancels_total'));
+  assert.deepEqual(off.metrics.filter(name => /^homelab_bot_front_(?:learn|close)/.test(name)), []);
   assert.deepEqual(on.metrics, off.metrics);
 });

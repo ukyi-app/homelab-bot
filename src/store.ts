@@ -49,6 +49,8 @@ export const REVIEW_SAY_KEY = `${STOP_GATED_KEY}review-`;
 export const REVIEW_POSTED_KEY = `${REVIEW_SAY_KEY}posted:`;
 // 확인 카드 글(front-approval.ts)의 키 머리. 뒤에 card_job_id가 붙는다.
 export const APPROVAL_CARD_KEY = 'approval-card:';
+// 거둔 부탁의 PR을 닫을지 묻는 글(front-close-pull.ts)의 키 머리. 뒤에 거둔 말의 메시지 ID가 온다.
+export const CLOSE_ASK_KEY = 'front-close-ask:';
 // "잊어 줘"의 끝 알림(front-forget-intake.ts)의 키 머리. 뒤에 그 글의 ID가 붙는다.
 export const FORGET_DONE_KEY = 'front-forget-done:';
 // dispatched: 발송을 시작해도 된다. blocked: 철회·대화 거부·정지로 막았다(행은 blocked). gap: 대화가 history gap이라 미룬다.

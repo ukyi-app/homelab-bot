@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
+import pg from 'pg';
 import { PublicReceipts } from '../src/change-publication.js';
 import type { EventInput } from '../src/contracts.js';
+import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
 import { CLOSE_WITHIN_MS, FrontClosePull } from '../src/front-close-pull.js';
 import { FrontIntake, closeRequest } from '../src/front-intake.js';
@@ -10,6 +13,7 @@ import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import { publicationBranch } from '../src/front-publication.js';
 import { CLOSE_PUBLISHED_ROUTE, WRITER_ROUTES, createGitHubWriter, writerRouteAllowed } from '../src/github-writer.js';
 import type { ReadAdapter } from '../src/read.js';
+import { dropDatabase } from './drop-database.js';
 import { BOT_USER, FAKE_APP_KEY, FakeGitHub, REPO } from './change-github-fake.js';
 import { NOW, OWNER, THREAD, bundleOf, nextMessageId, opened, setup as published } from './front-publication-harness.js';
 
@@ -24,8 +28,8 @@ const REFUSED = 'PR을 닫지 못했어요. GitHub에서 직접 닫아 주세요
 const UNSURE = '닫혔는지 확인하지 못했어요. GitHub에서 봐 주세요.';
 type Pull = FakeGitHub['pulls'][number];
 
-async function setup() {
-  const s = await published({ policy: { fullName: NAME } });
+async function setup(database?: Database) {
+  const s = await published({ policy: { fullName: NAME }, ...(database ? { database } : {}) });
   const { db, github, gate, store, log, now, clock } = s;
   github.repoFullName = NAME;
   // after는 GitHub이 처리한 뒤 답이 닿기 전이다. 던지면 답을 잃는다.
@@ -48,6 +52,8 @@ async function setup() {
   const boot = (over: Pick<Database, 'query' | 'transaction'> = db) => new FrontClosePull({ db: over, store, gate, app: { appId: '12345', privateKey: FAKE_APP_KEY }, now, log, send, repositories: new Map([[REPO.id, NAME]]) });
   const closes = boot();
   const desk = new FrontOliveDesk(db, null, now, log, { setInterval: () => 0, clearInterval: () => {} });
+  // 보통 말은 올리브가 받았다고 답한다. 받지 못하는 접수대면 건네지 않은 것과 가를 수 없다.
+  desk.submit = async () => 'accepted';
   const intake = (on = true) => new FrontIntake(store, gate, {} as Pick<ReadAdapter, 'recent'>, undefined, log, desk, undefined, undefined, undefined, undefined, undefined, undefined, on ? closes : undefined);
   const say = (text: string, replyTo?: string, extra: Partial<EventInput> = {}): EventInput => ({ id: nextMessageId(), actor: OWNER, scope: THREAD, kind: 'message', text: `<@${BOT}> ${text}`, mention: true, botUser: BOT,
     ...(replyTo === undefined ? {} : { reply: true, replyToMessage: replyTo }), ...extra });
@@ -191,17 +197,27 @@ test('물은 뒤 닫기 직전까지 바뀐 것을 다시 본다: 하나라도 �
     ['권한 철회', h => deny(h)],
     ['저장소의 쓰기 승인', h => { h.policy.change!.repositories[0]!.writerAccepted = false; }],
     ['다른 부탁도 가리킴', shared],
+    ['2분이 지남', h => { h.clock.t += CLOSE_WITHIN_MS; }],
   ];
-  for (const [name, edit, told = REFUSED] of cases) for (const late of [false, true]) {
-    // PR 자체의 바뀜은 읽은 뒤에는 알 수 없다. 봇의 기록과 권한은 보내기 직전에 한 번 더 본다.
-    if (late && !['정지', '권한 철회', '다른 부탁도 가리킴'].includes(name)) continue;
+  for (const [name, edit, told = REFUSED] of cases) for (const when of ['처음', 'PR을 읽은 뒤', '정지 원장의 잠금을 기다리는 사이'] as const) {
+    // PR 자체의 바뀜은 읽은 뒤에는 알 수 없다. 봇의 기록과 권한과 시한은 보내기 직전에 한 번 더 본다.
+    if (when !== '처음' && !['정지', '권한 철회', '다른 부탁도 가리킴', '2분이 지남'].includes(name)) continue;
     const h = await setup();
     const made = await h.asked();
     const message = await h.close(made.question);
-    if (late) h.hook.after = async route => { if (route === `GET /repos/${NAME}/pulls/${made.pull.number}`) await edit(h, made); };
-    else await edit(h, made);
-    await h.closes.step();
-    assert.deepEqual([h.writes, await h.texts(message.id), await h.pending()], [[], [told], 0], `${name} ${late}`);
+    let closes = h.closes;
+    if (when === '처음') await edit(h, made);
+    else if (when === 'PR을 읽은 뒤') h.hook.after = async route => { if (route === `GET /repos/${NAME}/pulls/${made.pull.number}`) await edit(h, made); };
+    else {
+      // 허가 트랜잭션의 첫 문장이 잠금이다. 그 앞의 확인은 모두 지난 뒤다.
+      let waited = false;
+      closes = h.boot({ query: h.db.query, transaction: async (fn, deadline) => {
+        if (!waited) { waited = true; await edit(h, made); }
+        return h.db.transaction(fn, deadline);
+      } });
+    }
+    await closes.step();
+    assert.deepEqual([h.writes, await h.texts(message.id), await h.pending()], [[], [told], 0], `${name} ${when}`);
     await done();
   }
 });
@@ -221,10 +237,10 @@ test('"닫아 줘"는 봇의 그 물음에 같은 사람이 같은 대화에서 
     ['멘션을 떼면 인용이 되는 글', h.say('', made.question, { text: `닫아 줘\n<@${BOT}> >>> 라고 쓰면 어떻게 돼?` })],
     ['꺼진 봇', h.say('닫아 줘', made.question), false],
   ];
-  for (const [name, message, on = true] of ordinary) assert.equal((await h.intake(on).receive(message)).outcome, 'unavailable', name);
+  for (const [name, message, on = true] of ordinary) assert.equal((await h.intake(on).receive(message)).outcome, 'submitted', name);
   // 관리자가 바뀐 뒤 새 관리자가 옛 관리자의 물음에 답장했다.
   h.policy.owner = 'another-owner';
-  assert.equal((await h.intake().receive(h.say('닫아 줘', made.question, { actor: 'another-owner' }))).outcome, 'unavailable');
+  assert.equal((await h.intake().receive(h.say('닫아 줘', made.question, { actor: 'another-owner' }))).outcome, 'submitted');
   await h.closes.step();
   assert.deepEqual([h.writes, await h.pending()], [[], 0]);
 });
@@ -275,6 +291,49 @@ test('닫기의 답을 잃거나 보낸 뒤 봇이 죽으면 다시 보내지 �
     h.clock.t += recovers ? 5_000 : CLOSE_WITHIN_MS;
     await h.closes.step();
     assert.deepEqual([h.writes.length, await h.texts(asked.id), await h.pending()], recovers ? [1, [CLOSED], 0] : [0, [REFUSED], 0]);
+  }
+});
+
+// HOMELAB_TEST_PG_SOCKET(유닉스 소켓 디렉터리)이 없으면 건너뛴다.
+const socket = process.env.HOMELAB_TEST_PG_SOCKET;
+const skip = socket ? false : 'HOMELAB_TEST_PG_SOCKET 없음(로컬 PostgreSQL 필요)';
+
+test('실제 PostgreSQL 두 연결: 한 봇이 닫기의 답을 커밋하는 사이 같은 "닫아 줘"가 다른 봇에 다시 들어와도 닫기는 한 번만 보낸다', { skip, timeout: 60_000 }, async () => {
+  const admin = new pg.Pool({ host: socket, user: 'postgres', database: 'postgres', max: 1 });
+  const name = `close_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  const pool = new pg.Pool({ host: socket, user: 'postgres', database: name, max: 6 });
+  try {
+    const db = new Postgres(pool);
+    await migrate(db);
+    const h = await setup(db);
+    const made = await h.asked();
+    const message = await h.close(made.question);
+    // 첫 닫기는 답을 잃고 PR은 열린 채다. 다시 보내면 쓰기가 둘이 된다.
+    h.hook.before = route => route.startsWith('PATCH') ? new Response('{}', { status: 502 }) : undefined;
+    let reached!: () => void;
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { reached = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    // 행을 지우고 답을 적은 트랜잭션을 커밋 앞에서 멈춘다.
+    const first = h.boot({ query: (sql, params) => db.query(sql, params), transaction: (fn, deadline) => db.transaction(async tx => {
+      const value = await fn(tx);
+      if ((await tx.query('SELECT 1 FROM outbox WHERE idempotency_key = $1', [`front:${message.id}`])).rows.length) { reached(); await gate; }
+      return value;
+    }, deadline) }).step();
+    await paused;
+    const again = h.intake().receive(message);
+    while (!(await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [name])).rows.length) await new Promise(resolve => setTimeout(resolve, 10));
+    release();
+    await first;
+    assert.equal((await again).outcome, 'close_pull');
+    assert.equal(await h.pending(), 1, '다시 들어온 말의 행이 지운 자리에 생긴다');
+    await h.boot().step();
+    assert.deepEqual([h.writes.length, await h.texts(message.id), await h.pending()], [1, [UNSURE], 0]);
+  } finally {
+    await pool.end();
+    await dropDatabase(admin, name);
+    await admin.end();
   }
 });
 

@@ -18,11 +18,10 @@ import { PublicationStopped, createGitHubWriter, policyWriterRepositories } from
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
+import { CLOSE_ASK_KEY } from './store.js';
 import type { Store } from './store.js';
 
 export const CLOSE_PULL_TICK_MS = 5_000;
-// 물음의 발송함 키. 뒤에 거둔 말의 메시지 ID가 온다.
-export const CLOSE_ASK_KEY = 'front-close-ask:';
 // "닫아 줘" 하나의 controls 행. 뒤에 그 말의 메시지 ID가 온다.
 const CLOSE_KEY = 'front-close-pull:';
 // 말 입구의 답과 같은 키라 이 말의 답은 하나뿐이다.
@@ -80,7 +79,8 @@ export interface ClosePullPorts {
 
 export class FrontClosePull {
   // 게시 행마다 다음에 물을지 볼 때와 지금까지 실패한 수. 다 본 것은 Infinity다. 다시 뜨면 비지만 물음의 키가 하나라 두 번 묻지 않는다.
-  readonly #looked = new Map<string, { next: number; failed: number }>();
+  // until이 지나면 질의가 그 행을 고르지 않으므로 버린다. 남겨 두면 눈금마다 DB에 보내는 목록이 계속 는다.
+  readonly #looked = new Map<string, { next: number; failed: number; until: number }>();
   readonly #repositories: ReadonlyMap<number, string>;
   constructor(private readonly ports: ClosePullPorts) { this.#repositories = ports.repositories ?? PUBLICATION_REPOSITORIES; }
 
@@ -108,18 +108,20 @@ export class FrontClosePull {
   async #askDue(): Promise<void> {
     const { db, now, log } = this.ports;
     const at = now();
+    for (const [job, { until }] of this.#looked) if (until <= at) this.#looked.delete(job);
     const waiting = [...this.#looked].filter(([, { next }]) => next > at).map(([job]) => job);
     const due = (await db.query<Record<string, unknown>>(`${PUBLISHED} AND GREATEST(c.created_at, o.settled_at) > $1::bigint AND NOT (o.job_id = ANY($2::text[]))`
       + ' AND NOT EXISTS (SELECT 1 FROM outbox a WHERE a.idempotency_key = $3::text || i.message_id) ORDER BY o.settled_at DESC, o.job_id LIMIT $4', [at - ASK_WITHIN_MS, waiting, CLOSE_ASK_KEY, ASK_BATCH])).rows.map(publishedOf);
     // 정지 중에는 묻지 않는다. 풀린 뒤의 눈금이 묻는다.
     if (!due.length || await stopClosed(db)) return;
+    const until = at + ASK_WITHIN_MS;
     for (const pull of due) {
       const failed = this.#looked.get(pull.job)?.failed ?? 0;
       try {
         if (await this.#open(pull)) await this.#ask(pull);
-        this.#looked.set(pull.job, { next: Infinity, failed: 0 });
+        this.#looked.set(pull.job, { next: Infinity, failed: 0, until });
       } catch (error) {
-        this.#looked.set(pull.job, { next: now() + Math.min(ASK_RETRY_MAX_MS, ASK_RETRY_MIN_MS * 2 ** failed), failed: failed + 1 });
+        this.#looked.set(pull.job, { next: now() + Math.min(ASK_RETRY_MAX_MS, ASK_RETRY_MIN_MS * 2 ** failed), failed: failed + 1, until });
         log('front_close_ask_failed', errorInfo(error));
       }
     }
@@ -153,6 +155,10 @@ export class FrontClosePull {
   }
   async #settle(held: Held): Promise<void> {
     const { db, store, now, log } = this.ports;
+    // 이미 답한 말의 행은 지우기만 한다. 다른 봇이 답을 커밋하는 사이 같은 말이 다시 들어오면 receive의 NOT EXISTS는 그 답을 보지 못하고, 행이 지워진 자리에 새 행을 넣는다.
+    // 그 행은 커밋 뒤에야 생기므로 쥔 뒤의 이 문장에는 답이 보인다.
+    if ((await db.query("DELETE FROM controls WHERE key = $1 AND value->>'lease' = $2 AND EXISTS (SELECT 1 FROM outbox WHERE idempotency_key = $3) RETURNING key",
+      [held.key, held.lease, ANSWER_KEY + held.message])).rows.length) return;
     let end: { end: End; code?: string } | { end: null; code: string };
     // 보내기 시작한 뒤 답을 적지 못하고 끊겼다.
     if (held.row.sending) end = { end: 'unknown', code: 'interrupted' };
@@ -179,8 +185,9 @@ export class FrontClosePull {
   }
   // end가 null이면 아직 보내지 않았고 다시 해도 되는 것이다. 던진 오류도 보내기 전의 것이다.
   async #close(held: Held): Promise<{ end: End; code?: string } | { end: null; code: string }> {
-    const { db, gate } = this.ports;
+    const { db, gate, now } = this.ports;
     const { row } = held;
+    let expired = false;
     const refused = (code: string) => ({ end: 'refused' as const, code });
     const published = await this.#askedPull(db, row);
     if (!published) return refused('pull_unmatched');
@@ -188,10 +195,15 @@ export class FrontClosePull {
     const policy = await this.#policy(published.repo);
     if (!policy) return refused('repository_denied');
     // 쓰기 기관이 닫기를 보내기 직전에 부른다. 앞의 읽기를 기다리는 사이 바뀔 수 있는 것을 다시 본다.
+    // 정책은 파일이나 네트워크에서 읽으므로 잠금을 잡기 전에 본다. 잠금을 기다리는 사이 거둔 권한은 트랜잭션 안에서, 지난 시한은 그 뒤에 본다.
     const { writer, expiry } = this.#writer(async () => {
       await gate.authorize(row.actor, row.scope);
-      const closed = await lockedStop(db, Infinity, async tx => { if ((await this.#askedPull(tx, row))?.job !== published.job) throw new PublicationStopped(); });
-      if (closed) throw new PublicationStopped();
+      const closed = await lockedStop(db, Infinity, async tx => {
+        if ((await tx.query('SELECT 1 FROM denied_actors WHERE actor_id = $1', [row.actor])).rows.length) throw new Denied();
+        if ((await this.#askedPull(tx, row))?.job !== published.job) throw new PublicationStopped();
+      });
+      expired = now() - row.since >= CLOSE_WITHIN_MS;
+      if (closed || expired) throw new PublicationStopped();
     }, true);
     const target = this.#target(published);
     const pull = await writer.readPull({ target, number: published.number });
@@ -202,6 +214,7 @@ export class FrontClosePull {
     const outcome = await expiry.closePull({ target, number: published.number }).catch((error: unknown) => ({ kind: 'unknown' as const, code: errorInfo(error).error ?? 'error' }));
     if (outcome.kind === 'confirmed') return { end: 'closed' };
     if (outcome.kind === 'unknown') return { end: 'unknown', code: outcome.code };
+    if (expired) return refused('expired');
     return outcome.kind === 'rejected' || FINAL.has(outcome.code) ? refused(outcome.code) : { end: null, code: outcome.code };
   }
   // 물음이 가리킨 그 PR. 한 말의 일로 PR이 둘 이상 생겼을 수 있어, 보낸 물음의 글과 똑같은 글이 나오는 행만 고른다.
