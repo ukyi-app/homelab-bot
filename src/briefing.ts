@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Scope } from './contracts.js';
-import { BRIEFING_TEXT, accountPart, alertPart, checkedPart, clip, dailyNote, deliveryPart, pullPart, rememberedPart } from './daily-note.js';
+import { BRIEFING_TEXT, accountPart, alertPart, checkedPart, clip, dailyNote, deliveryPart, learnedPart, pullPart, rememberedPart } from './daily-note.js';
 import type { AccountNote, Checked, NightAlerts, OpenPull, PullReading, RememberedReading } from './daily-note.js';
 import type { Database } from './database.js';
+import { withdrawnOf, withdrawnSql } from './front-input-jobs.js';
 import type { LearnedReading } from './front-learn-types.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { assembledRisk } from './public-check.js';
+import { BRIEFING_KEY } from './store.js';
 import type { Store } from './store.js';
 import { pastTime } from './whole-reading.js';
 import { hourMinute, localDate, parts, zonedTime } from './zoned-time.js';
@@ -21,6 +23,9 @@ export const BRIEFING = Object.freeze({
 });
 // 전할 것이 없어 보내지 않은 회차의 사유. 상태는 missed지만 못 보낸 날이 아니므로 다음 글에 적지 않는다.
 export const NOTHING_TO_TELL = 'nothing_to_tell';
+// 배운 문장의 근거가 된 말을 거둬 다시 짓는 회차의 사유. 이 회차의 글에는 배운 문장을 싣지 않고 수만 적는다.
+const LEARNED_WITHDRAWN = 'learned_withdrawn';
+const REDACTED = '[거둔 말에서 배운 문장이 있어 로컬 사본을 지웠습니다]';
 // 시각·시간대는 실제 설정에서만 온다. 비어 있으면 자동 발송하지 않는다.
 export interface BriefingConfig { time: string | null; timezone: string | null }
 // summary는 그대로 글에 실리는 해요체 문장이고, 정상(ok)이면 빈 글이다. unsure는 읽었지만 정상인지 가를 수 없는 것이다.
@@ -37,18 +42,18 @@ export interface AccountSource { read(at: number): Promise<AccountNote> }
 // 읽지 못하면 던진다. 빈 목록은 읽었는데 없다는 뜻이다.
 export interface RememberedSource { read(): Promise<RememberedReading> }
 // 없는 원본은 읽지 못한 것으로 말한다. 빼면 연결하지 않은 것까지 정상처럼 읽힌다.
-// remembered만 다르다: 스위치가 꺼진 봇에는 기다리는 것이 없으므로, 없으면 아무 말도 하지 않는다.
+// remembered와 learned만 다르다: 스위치가 꺼진 봇에는 기다리는 것이 없으므로, 없으면 아무 말도 하지 않는다.
 export interface BriefingSources {
   observations: readonly ObservationSource[]; pulls: readonly PullSource[]; alerts?: AlertSource | undefined; accounts?: AccountSource | undefined;
   remembered?: RememberedSource | undefined;
-  // 대화에서 배운 문장(front-learn.ts의 note). null은 읽지 못한 것이다. 하루 글은 아직 이것을 싣지 않는다.
+  // 대화에서 배운 문장(front-learn.ts의 note). null은 읽지 못한 것이다. 없으면 스위치가 꺼진 것이라 아무 말도 하지 않는다.
   learned?: (() => Promise<LearnedReading | null>) | undefined;
 }
 interface ScheduleRow {
   id: string; owner_id: string; scope: Scope; timezone: string; next_run: string | number;
   payload: { kind?: string; time?: string }; enabled: boolean;
 }
-interface Claim { schedule: ScheduleRow; slot: number; date: string; token: string; time: string; revision: number }
+interface Claim { schedule: ScheduleRow; slot: number; date: string; token: string; time: string; revision: number; plain: boolean }
 // quiet: 전할 것이 없어 보내지 않고 회차를 끝냈다.
 export type BriefingOutcome = 'idle' | 'enqueued' | 'quiet' | 'blocked' | 'deferred';
 
@@ -195,13 +200,27 @@ export class BriefingScheduler {
           WHERE schedule_id=$1 AND slot_date=$2 AND state='composing'`, [schedule.id, date, now]);
         return;
       }
+      await this.recall(tx, schedule.id, date, now);
       // 같은 회차를 두 인스턴스가 함께 만들지 않게 lease를 잡는다. 만료된 composing은 재시작 뒤 다시 잡는다.
       const token = randomUUID();
-      const held = (await tx.query<{ revision: number }>(`UPDATE briefing_runs SET lease_token=$3,lease_until=$4,updated_at=$5
-        WHERE schedule_id=$1 AND slot_date=$2 AND state='composing' AND (lease_until IS NULL OR lease_until<=$5) RETURNING revision`,
+      const held = (await tx.query<{ revision: number; reason: string | null }>(`UPDATE briefing_runs SET lease_token=$3,lease_until=$4,updated_at=$5
+        WHERE schedule_id=$1 AND slot_date=$2 AND state='composing' AND (lease_until IS NULL OR lease_until<=$5) RETURNING revision,reason`,
       [schedule.id, date, token, now + BRIEFING.leaseMs, now])).rows[0];
-      return held ? { schedule, slot, date, token, time, revision: Number(held.revision) } : undefined;
+      return held ? { schedule, slot, date, token, time, revision: Number(held.revision), plain: held.reason === LEARNED_WITHDRAWN } : undefined;
     });
+  }
+  // 오늘 글에 실은 배운 문장의 말을 거뒀는데 발송을 시작하지 않았으면 그 사본을 막고 지운 뒤 다시 짓게 한다.
+  // 게시자가 먼저 막은 사본도 여기서 찾는다(store.ts의 dispatchDelivery). 발송을 시작한 글은 Discord에 닿았을 수 있어 그대로 둔다.
+  private async recall(tx: Database, schedule: string, date: string, now: number): Promise<void> {
+    const key = (await tx.query<{ outbox_key: string }>(`SELECT r.outbox_key FROM briefing_runs r JOIN briefing_copies c ON c.message_key=r.outbox_key
+      WHERE r.schedule_id=$1 AND r.slot_date=$2 AND r.state='enqueued'
+        AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.memory_ids) AS m(id) WHERE ${withdrawnSql('m.id')}) FOR UPDATE OF r`, [schedule, date])).rows[0]?.outbox_key;
+    if (key === undefined) return;
+    await tx.query(`UPDATE outbox SET state='blocked' WHERE message_key=$1 AND (state='pending' OR (state='sending' AND dispatch_started=false))`, [key]);
+    if ((await tx.query("SELECT 1 FROM outbox WHERE message_key=$1 AND (state<>'blocked' OR dispatch_started)", [key])).rows.length) return;
+    await tx.query(`UPDATE outbox SET payload=jsonb_set(jsonb_set(payload,'{content}',to_jsonb($2::text)),'{classification}','"redacted"') WHERE message_key=$1`, [key, REDACTED]);
+    await tx.query(`UPDATE briefing_runs SET state='composing',revision=revision+1,outbox_key=NULL,reason=$3,lease_token=NULL,lease_until=NULL,updated_at=$4
+      WHERE schedule_id=$1 AND slot_date=$2`, [schedule, date, LEARNED_WITHDRAWN, now]);
   }
   private async compose(claim: Claim): Promise<BriefingOutcome> {
     const { schedule } = claim;
@@ -218,7 +237,7 @@ export class BriefingScheduler {
         });
       }
       // 원본을 함께 읽어 작성 시간이 원본 수에 비례해 lease를 넘지 않게 한다.
-      const [remembered, pulls, night, checked, accounts, failures] = await Promise.all([this.remembered(claim.slot), this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
+      const [read, remembered, pulls, night, checked, accounts, failures] = await Promise.all([this.learned(claim.slot), this.remembered(claim.slot), this.pulls(), this.night(claim.slot), this.checked(), this.accounts(claim.slot), this.failures(claim)]);
       return await this.db.transaction(async tx => {
         // 예약 끄기(ensure)와 줄 세운다. 끄기가 먼저 끝났으면 이 회차의 lease가 이미 지워졌거나 여기서 막는다.
         // 큐 확정이 먼저 끝났으면 끄기가 이 잠금을 기다렸다가 방금 넣은 사본을 막는다.
@@ -241,19 +260,28 @@ export class BriefingScheduler {
         // 원본을 읽는 동안 기한이 지날 수 있다.
         if (this.expired(claim.slot)) { await skip('too_late'); return 'idle'; }
         const yesterday = shift(claim.slot, -1, claim.time, zone);
-        const note = dailyNote(shown => [rememberedPart(remembered, yesterday, this.store.now(), zone, shown), pullPart(pulls, current, this.store.now(), zone, shown), alertPart(night, zone, shown), checkedPart(checked, zone),
-          accountPart(accounts), deliveryPart(failures, this.late(claim))]);
+        const learned = read && await this.unwithdrawn(tx, read, claim.plain);
+        let inputs: string[] = [];
+        const note = dailyNote(shown => {
+          const first = learnedPart(learned, shown);
+          // 글이 길면 더 적은 문장으로 다시 부른다. 마지막에 부른 것이 실린 것이다.
+          inputs = first.inputs ?? [];
+          return [first, rememberedPart(remembered, yesterday, this.store.now(), zone, shown), pullPart(pulls, current, this.store.now(), zone, shown), alertPart(night, zone, shown), checkedPart(checked, zone),
+            accountPart(accounts), deliveryPart(failures, this.late(claim))];
+        });
         if (note === null) return await skip(NOTHING_TO_TELL) ? 'quiet' : 'idle';
         // 표식을 읽지 못하면 PolicyUnavailable로 미룬다(작성한 글을 검사 없이 넣지 않는다).
-        const content = assembledRisk(note, current) === null ? note : BRIEFING_TEXT.withheld;
+        const safe = assembledRisk(note, current) === null;
+        const content = safe ? note : BRIEFING_TEXT.withheld;
         // 다시 작성한 회차(기억이 든 옛 사본을 memory.ts가 막은 경우)는 새 멱등 키를 쓴다. 막은 이전 사본과 겹치지 않게 한다.
-        const key = `briefing:${schedule.id}:${claim.date}${claim.revision ? `:r${claim.revision}` : ''}`;
+        const key = `${BRIEFING_KEY}${schedule.id}:${claim.date}${claim.revision ? `:r${claim.revision}` : ''}`;
         const held = (await tx.query(`UPDATE briefing_runs SET state='enqueued',outbox_key=$4,lease_token=NULL,lease_until=NULL,updated_at=$5
           WHERE schedule_id=$1 AND slot_date=$2 AND lease_token=$3 AND state='composing' AND lease_until>$5 RETURNING slot_date`,
         [schedule.id, claim.date, claim.token, key, this.store.now()])).rows.length;
         if (!held) return 'idle';
-        // 이 글에는 기억을 싣지 않아 담은 기억이 늘 비어 있다. 행은 예약을 끌 때 막을 사본을 찾는 데 쓴다.
-        await tx.query('INSERT INTO briefing_copies VALUES ($1,$2,$3,$4,$5)', [key, schedule.id, claim.date, '[]', this.store.now()]);
+        // 이 글에는 기억을 싣지 않는다. 담은 것의 칸에는 배운 문장의 근거가 된 말의 작업 ID를 적어, 보내기 전에 거둔 말이면 막는다.
+        // 행은 예약을 끌 때 막을 사본을 찾는 데도 쓰므로 담은 것이 없어도 적는다.
+        await tx.query('INSERT INTO briefing_copies VALUES ($1,$2,$3,$4,$5)', [key, schedule.id, claim.date, JSON.stringify(safe ? [...new Set(inputs)] : []), this.store.now()]);
         await this.store.enqueue({ key, actor: owner, scope, revision: current.revision,
           services: [], payload: { kind: 'message', channel: scope.channel, content, classification: 'safe_summary' } }, tx);
         return 'enqueued';
@@ -309,6 +337,16 @@ export class BriefingScheduler {
   private async remembered(slot: number): Promise<RememberedReading | null | undefined> {
     const { remembered } = this.sources;
     return remembered && this.inTime(slot, () => remembered.read());
+  }
+  private async learned(slot: number): Promise<LearnedReading | null | undefined> {
+    const { learned } = this.sources;
+    return learned && this.inTime(slot, learned);
+  }
+  // 읽은 뒤에 거둔 말의 문장은 세지도 않는다. 한 번 막힌 회차와 그사이 거둔 말이 있는 글에는 남은 문장도 수로만 적는다.
+  private async unwithdrawn(tx: Database, reading: LearnedReading, plain: boolean): Promise<LearnedReading> {
+    const gone = await withdrawnOf(tx, reading.sentences.flatMap(item => item.inputs));
+    if (!plain && !gone.size) return reading;
+    return { ...reading, sentences: [], hidden: reading.hidden + reading.sentences.filter(item => !item.inputs.some(id => gone.has(id))).length };
   }
   private pulls(): Promise<PullReading[]> {
     return Promise.all(this.sources.pulls.map(async source => ({ repository: source.repository, pulls: await attempt(() => source.read()) ?? null })));
