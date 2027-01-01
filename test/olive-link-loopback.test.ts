@@ -23,6 +23,8 @@ import { PUBLICATION_REPOSITORIES } from '../src/front-publication.js';
 import { FrontSourceResponder } from '../src/front-source-responder.js';
 import type { SourceReader } from '../src/front-source-responder.js';
 import { FRONT_RAW_RETENTION_MS } from '../src/front-raw-store.js';
+import { createFrontLearn } from '../src/front-learn.js';
+import { LEARNED_PATH, LEARNED_TOP } from '../src/learned-file.js';
 import { repositoryBaseReader } from '../src/repository-base.js';
 import type { RepositoryBaseReader } from '../src/repository-base.js';
 import { repositoryKnowledgeReader } from '../src/repository-knowledge.js';
@@ -34,7 +36,8 @@ import type { Policy } from '../src/policy.js';
 import { FAKE_APP_KEY, FakeGitHub, REPO, repositoryPolicy } from './change-github-fake.js';
 import { FakeGateway } from './fake-gateway.js';
 import { BASE_FILES, CHANGES, bundleOf, sha256 } from './front-publication-harness.js';
-import { localDatabase } from './helpers.js';
+import { fixture as botFixture, localDatabase } from './helpers.js';
+import { Knowledge } from './knowledge-github-fake.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
 // O08 F3a 가짜 감독 루프백: 127.0.0.1 임시 포트의 실제 TLS 1.3 위에서 링크의 인사·조회 답·틀 거절·재연결·옛 기다림 버림·감독 신원 거절.
@@ -1070,6 +1073,38 @@ test('배운 문장 묻기: 60초에 여덟 번까지만 싣고, 연결을 바�
   await waitFor(() => learnedAsks(next).length === 1);
   answerLearned(next, learnedAsks(next)[0]!.id, learnedBundle({ notes: [] }));
   assert.deepEqual(await again, { kind: 'bundle', bundle: learnedBundle({ notes: [] }) });
+});
+
+test('배운 문장 묻기(조립): 배움 표시와 아침 PR이 이 링크로 묻고 60초에 여덟 번을 함께 쓴다. 상한에 걸린 아침은 쓰지 않고, 풀리면 감독이 준 문장을 올린다', async () => {
+  let at = 0;
+  const h = await harness({ monotonic: () => at });
+  const side = await agreedSide(h);
+  const local = await localDatabase();
+  const f = await botFixture(local.db, { start: Date.UTC(2027, 0, 10, 22) });
+  const github = new Knowledge();
+  github.refs.set('heads/main', github.commitFiles({ 'INDEX.md': '# 색인\n', [LEARNED_PATH]: LEARNED_TOP }).sha);
+  const notes = [{ note_id: idAt(1), input_job_ids: [idAt(9)], said_at: f.now(), expires_at: f.now() + 2_592_000_000, kind: 'rule', grade: 'said', replaces: null, sentence: SENTENCE }];
+  const answered = new Set<string>();
+  const serving = setInterval(() => { for (const { id } of learnedAsks(side)) if (!answered.has(id)) { answered.add(id); answerLearned(side, id, learnedBundle({ notes })); } }, 5);
+  running.push(async () => { clearInterval(serving); await local.pg.close(); });
+  const results: unknown[] = [];
+  const learn = createFrontLearn({ db: local.db, store: f.store, gate: f.gate, link: h.link, discord: () => undefined, now: f.now, send: github.fetch, shutdown: new AbortController().signal,
+    pull: { source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, briefing: { time: '08:50', timezone: 'Asia/Seoul' } },
+    log: (event, fields) => { if (event === 'front_learn_pull') results.push(fields?.result); } });
+  const turn = async (name: string, later: number) => {
+    f.advance(later);
+    f.policy.confirmedAt = f.now();
+    github.clock = f.now();
+    await learn.loops.find(loop => loop.name === name)!.step();
+  };
+  // 한국 시각 7시 10분부터 8시 10분까지 표시가 일곱 번 묻는다. 8시 40분의 아침은 처음과 첫 blob 직전에 한 번씩 물어야 한다.
+  for (let i = 0; i < LEARNED_ASK_RATE.count - 1; i++) await turn('front_learn_mark', 600_000);
+  assert.equal(learnedAsks(side).length, 7);
+  await turn('front_learn_pull', 1_800_000);
+  assert.deepEqual([learnedAsks(side).length, results, github.writes], [8, ['failed'], []]);
+  at = LEARNED_ASK_RATE.windowMs;
+  await turn('front_learn_pull', 180_000);
+  assert.deepEqual([results.at(-1), github.open.map(pull => github.files(pull.head.ref)[LEARNED_PATH]!.includes(SENTENCE))], ['opened', [true]]);
 });
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.

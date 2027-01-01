@@ -108,7 +108,7 @@ const signedListed = listedIn(/^([0-9a-f]{64}) {2}((?:accept|reject)\/[a-z0-9-]+
 const unsignedListed = listedIn(/^([0-9a-f]{64}) {2}(content\/[a-z0-9-]+\.json)$/gm);
 
 test('서명 표본 사본은 SOURCE.md의 목록·SHA-256과 같다(통과 95, 거절 208)', () => {
-  assert.match(SOURCE_MD, /`e94bdd11f82ec247a518d5517fc474b33c9cdb29`/);
+  assert.match(SOURCE_MD, /`0e6b48fb573d57d5e5c9b1910a8e84ff356f0167`/);
   assert.equal(signedListed.size, 303);
   assert.deepEqual([...signedListed.keys()].sort(), loaded.map((item) => item.rel).sort());
   for (const item of loaded) assert.equal(sha256Of(item.bytes), signedListed.get(item.rel), item.rel);
