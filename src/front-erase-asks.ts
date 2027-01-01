@@ -32,7 +32,7 @@ export type EraseEnd = keyof typeof ERASE_CLOSED;
 
 // 확인 글이 나간 때부터 누를 수 있는 시간. 수가 늘어 다시 그려도 늘지 않는다.
 export const ERASE_ASK_MS = 3_600_000;
-// 나가지 못한 확인 글의 행을 닫을 때까지의 시간.
+// 나가지 못했거나 고칠 권한이 없어진 확인 글의 행을 닫을 때까지의 시간.
 export const ERASE_UNSENT_MS = 2 * 3_600_000;
 
 // shownIds는 관리자에게 마지막으로 보여 준 회차에서 함께 지워질 입력이고 대상도 든다. messageId는 확인 글의 ID이며 아직 나가지 않았으면 null이다.
@@ -189,9 +189,9 @@ export class FrontEraseAsks implements ButtonPort {
     if (postedAt(ask.messageId) > over) return false;
     const input = await inputById(this.ports.db, ask.inputJobId);
     if (!input) throw new Error('input_row_malformed');
-    // 글이 지워졌거나 채널을 고칠 수 없으면 다시 해도 같다.
+    // 글이 지워졌거나 채널을 고칠 수 없으면 다시 해도 같다. 이 봇의 거절(Denied)은 정책이 막 바뀐 잠깐의 것일 수 있어 ERASE_UNSENT_MS까지는 다시 한다.
     try { await this.#settle(input, ask.messageId, ERASE_CLOSED.expired); }
-    catch (error) { if (!(error instanceof DiscordRejected)) throw error; }
+    catch (error) { if (!(error instanceof DiscordRejected || error instanceof Denied && at - ask.createdAt >= ERASE_UNSENT_MS)) throw error; }
     return true;
   }
 }

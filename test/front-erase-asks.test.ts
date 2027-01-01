@@ -5,7 +5,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import type { PGlite } from '@electric-sql/pglite';
 import pg from 'pg';
 import { loadPublisherConfig } from '../src/config.js';
-import { Denied, DiscordRejected } from '../src/contracts.js';
+import { Denied, DiscordRejected, PolicyUnavailable } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
@@ -544,6 +544,20 @@ test('누르지 않은 확인: 눈금이 글을 고쳐 버튼을 없앤 뒤에 �
     await h.first.asks.expire();
     assert.deepEqual((await h.state()).at(-1), ['expired', 1], String(status));
   }
+});
+
+test('고칠 권한이 없어진 확인 글: 두 시간까지는 눈금마다 다시 고치고 그 뒤에 행만 닫는다. 정책을 읽지 못한 것은 두 시간이 지나도 다시 한다', async () => {
+  const h = await open();
+  const a = await h.asked();
+  const made = Number((await h.db.query<{ at: string }>('SELECT created_at::text AS at FROM front_erase_asks')).rows[0]!.at);
+  const failures = () => h.logs.filter(line => line.event === 'front_erase_ask_expire_failed').length;
+  const at = async (ms: number, error: Error) => { h.f.advance(made + ms - h.f.now()); h.f.gate.authorize = async () => { throw error; }; await h.first.asks.expire(); return [(await h.state())[0]![0], failures()]; };
+  assert.deepEqual(await at(ERASE_ASK_MS + PRESS_ANSWER_MS + 1_000, new Denied()), ['waiting', 1]);
+  assert.deepEqual(await at(ERASE_UNSENT_MS - 1, new Denied()), ['waiting', 2]);
+  assert.deepEqual(await at(ERASE_UNSENT_MS, new PolicyUnavailable()), ['waiting', 3]);
+  assert.deepEqual(await at(ERASE_UNSENT_MS, new Denied()), ['expired', 3]);
+  assert.deepEqual([h.f.rest.edits, await h.marks()], [[], {}]);
+  assert.ok(a.messageId);
 });
 
 test('나가지 못한 확인 글: 두 시간까지는 기다리고, 그 뒤에 행만 닫는다. 늦게 나간 글은 나간 때부터 한 시간이다', async () => {
