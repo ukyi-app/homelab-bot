@@ -452,9 +452,11 @@ test('물음의 글 ID가 적히기 전에 온 답장도 그 물음의 답으로
     assert.equal((await reply(id)).outcome, 'submitted', name);
     assert.deepEqual(h.puts.slice(puts), [{ v: 1, request: '원인을 더 짧게 써 줘', quoted: [CONTEXT] }]);
   };
-  let question = '';
-  h.wire.shown = async id => { question = id; await answered(id, 'sending'); throw new Error('fixture_response_lost'); };
+  let question = '', checked = false;
+  // 여기서 난 단언의 실패는 게시자가 잃은 응답으로 받아 삼킨다. 끝까지 봤는지는 밖에서 본다.
+  h.wire.shown = async id => { question = id; await answered(id, 'sending'); checked = true; throw new Error('fixture_response_lost'); };
   await h.bot().publish();
+  assert.ok(checked);
   await answered(question, 'unknown');
   // 끝내 찾지 못해 닫은 물음은 더 보지 않는다.
   await h.db.query("UPDATE outbox SET state = 'blocked' WHERE idempotency_key = $1", [`front-feedback-ask:${job}`]);
