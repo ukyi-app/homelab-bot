@@ -182,14 +182,15 @@ async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promi
 // 함정: 반응 행을 잠근 뒤에 답을 읽어야 한다. 아래 루프는 그 행을 쥔 뒤에만 ✅를 단다. 먼저 쥐었으면 게시된 답이 여기서 보이고, 나중이면 ✅ 직전에 취소를 본다.
 // 거꾸로면 ✅가 달린 부탁에 🚫까지 달린다. 입력 행을 잠근 채 불러야 다른 길(#tell, takeBackAck)과 잠그는 차례가 같다.
 // 시작 글이 아닌 게시된 글은 실패 안내여도 나간 답으로 본다: 반응을 정리하면 갈래(kinds)가 행과 함께 사라져, 곧바로 취소했는지에 따라 알리는 꼴이 달라진다.
-// learns는 배우기를 켰는가다. 꺼져 있으면 남은 배움 표시를 읽지 않는다.
+// learns는 배우기를 켰는가다. 꺼져 있으면 남은 배움 표시를 읽지 않는다. 켜져 있으면 답장이 아닌 취소도 답장과 같은 끝(endingShown)을 본다: 거두면 배운 문장까지 빠지므로,
+// 시작 꼴의 낱말이 든 답을 아직 답이 나가지 않은 것으로 읽으면 안 된다.
 export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true; ignored?: true; learns: boolean },
   input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<{ marked: boolean; learned: boolean }> {
   const row = (await tx.query<{ value: Row }>('SELECT value FROM controls WHERE key = $1 FOR UPDATE', [KEY + input.messageId])).rows[0]?.value;
   const facts = (await readFacts(tx, [input.messageId])).get(input.messageId);
   if (!facts) throw new Error('front_input_jobs_malformed');
   const { kindOf } = kindsOf(facts, row);
-  const answered = cancel.replied ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
+  const answered = cancel.replied || cancel.learns ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
   const learned = cancel.learns && (await tx.query('SELECT 1 FROM controls WHERE key = $1', [LEARN_MARK_KEY + input.messageId])).rows.length > 0;
   const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack',
     ...(cancel.replied ? { replied: true } : {}), ...(cancel.ignored ? { ignored: true } : {}), ...(learned ? { learned: true } : {}) };

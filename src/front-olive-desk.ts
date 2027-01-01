@@ -210,7 +210,7 @@ export class FrontOliveDesk {
 
   // 취소 하나를 적는다. 접수가 닫혀도(정지 중) 받는다: 감독이 정지 중에도 받고 일을 줄이기만 한다. 링크의 인사·보관소와도 무관하다
   // (행은 지속 기록되고 링크가 인사를 마치면 싣는다). 가리키는 입력의 규칙은 cancelTarget(front-input-jobs.ts).
-  // 답장으로 단 취소는 가리킨 부탁을 찾지 못했거나 그 부탁이 이미 끝났으면(이미 거둠, 배우기가 꺼졌을 때 답이 나감) none이다. 배우기를 켰을 때 답이 나간 말은 낱말에 따라 거두거나 answered다. 마지막 부탁으로 넘어가면 관리자가 고르지 않은 일을 거둔다.
+  // 답장으로 단 취소는 가리킨 부탁을 찾지 못했거나 그 부탁이 이미 끝났으면(이미 거둠, 배우기가 꺼졌을 때 답이 나감) none이다. 배우기를 켰을 때 답이 나간 말은 답장 "취소"와 "무시해 줘"만 거두고, 답장이 아니어도 나머지는 answered다. 마지막 부탁으로 넘어가면 관리자가 고르지 않은 일을 거둔다.
   async cancel(message: DeskCancel): Promise<CancelResult> {
     const { reply } = message;
     const existing = await cancelByMessage(this.db, message.messageId);
@@ -226,6 +226,8 @@ export class FrontOliveDesk {
       if (picked === null) return { result: 'none' };
       const target = await cancelTarget(tx, who, this.now(), this.#forgets !== null, picked);
       if (target === null) throw new Error('front_input_jobs_malformed');
+      // 보통 말로 넘긴 "아니요"는 그 자체가 입력이다. 겹쳐 뜬 봇에 같은 말이 다시 오면 마지막 부탁이 그 "아니요"이거나 그 뒤의 부탁이라, 여기서 멈추지 않으면 그것을 거둔다.
+      if (this.learns && await inputByMessage(tx, message.messageId) !== undefined) return { result: 'answered' };
       if (target.kind === 'none') return { result: 'none' };
       // 앞에서 찾지 못한 이 말의 취소가 입력 행을 기다리는 사이 적혔을 수 있다.
       if (target.kind === 'cancelled') return { result: target.cancel.messageId === message.messageId ? 'marked' : already };
@@ -234,7 +236,7 @@ export class FrontOliveDesk {
       if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : already };
       const { marked, learned } = await markCancelled(tx, { id: message.messageId, channel: message.channelId, learns: this.learns,
         ...(reply ? { replied: true } : {}), ...(reply?.ignore ? { ignored: true } : {}) }, target.input, now);
-      if (!marked && reply && !(this.learns && (reply.ignore || reply.evenAnswered))) throw new AlreadyAnswered();
+      if (!marked && (this.learns ? !(reply?.ignore || reply?.evenAnswered) : reply)) throw new AlreadyAnswered();
       return { result: marked ? 'marked' : learned ? 'unlearned' : 'recorded', inserted: true };
     }).catch((error: unknown): { result: CancelResult; inserted?: true } => {
       if (error instanceof AlreadyAnswered) return { result: this.learns ? 'answered' : 'none' };
