@@ -207,7 +207,7 @@ export class FrontIntake {
     const cancel = !action && this.olive && (ignore || cancelRequest(request))
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
         ...(!replied && this.olive.learns && NO.test(request.trim()) ? { unlessAnswered: true } : {}),
-        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}), ...(CANCEL_ANSWERED.test(request.trim()) && cancelRequest(shown) ? { evenAnswered: true } : {}) } } : {}) }) : undefined;
+        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}), ...(this.olive.learns && CANCEL_ANSWERED.test(request.trim()) && cancelRequest(shown) ? { evenAnswered: true } : {}) } } : {}) }) : undefined;
     // answered는 그 답에 대한 말이라, 여기서 끝내면 관리자의 대답이 사라진다. 보통 말로 넘긴다.
     if (cancel && cancel !== 'answered') {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
