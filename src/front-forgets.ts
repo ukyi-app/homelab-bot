@@ -8,6 +8,7 @@ import type { Database, TransactionDeadline } from './database.js';
 import { forgottenSql, inputById, inputByMessage } from './front-input-jobs.js';
 import type { ForgetOutcome, InputJob } from './front-input-jobs.js';
 import { digestOf } from './olive-control-canonical.js';
+import { ERASE_ASK_KEY } from './store.js';
 
 type Db = Pick<Database, 'query'>;
 
@@ -69,14 +70,16 @@ export async function forgetTarget(db: Db, who: { channelId: string; actorId: st
 
 // 답장으로 단 "취소"가 거둘 입력의 작업 ID. 대상의 판정은 forgetTarget이고, 잊기와 달리 봇의 글이면 그 글이 답한 말로 넘어간다: 진단을 멈추려는 관리자는
 // 바로 앞에 보이는 시작 알림에 답장한다. 취소는 일을 멈출 뿐이라 가리킨 글과 거두는 말이 달라도 잃는 말이 없다.
+// erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 확인 글은 지울 말에 답장으로 달려 있어도 그 말의 답이 아니므로 넘어가지 않는다: 지우기를 그만두려는 "취소"가 그 말의 일을 멈춘다.
 // 경보 글은 그 경보가 맡긴 진단이다. 찾지 못했거나 하나로 정해지지 않으면 null이다. 대화와 사람은 cancelTarget이 입력 행을 잠그며 본다.
-export async function repliedInput(db: Db, who: { channelId: string; actorId: string; messageId: string }): Promise<string | null> {
+export async function repliedInput(db: Db, who: { channelId: string; actorId: string; messageId: string }, erases = false): Promise<string | null> {
   const target = await forgetTarget(db, who);
   if (target.kind === 'input') return target.input.jobId;
   if (target.kind === 'none') return null;
   const rows = (await db.query<{ job_id: string }>('SELECT job_id FROM front_input_jobs WHERE message_id = $1'
     + ' UNION SELECT o.input_job_id FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id WHERE p.external_id = $1'
-    + " UNION SELECT i.job_id FROM outbox b JOIN front_input_jobs i ON i.message_id = b.payload->>'replyTo' WHERE b.external_id = $1", [who.messageId])).rows;
+    + " UNION SELECT i.job_id FROM outbox b JOIN front_input_jobs i ON i.message_id = b.payload->>'replyTo' WHERE b.external_id = $1" + (erases ? ' AND NOT starts_with(b.idempotency_key, $2)' : ''),
+  [who.messageId, ...(erases ? [ERASE_ASK_KEY] : [])])).rows;
   return rows.length === 1 ? rows[0]!.job_id : null;
 }
 

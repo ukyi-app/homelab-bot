@@ -456,6 +456,31 @@ test('조립: 누름이 기다리는 접수는 말 입구가 쓰는 그 접수�
   assert.match(main, /new FrontForgetIntake\(\{[^\n]*settled: channel => desk\.settled\(channel\)/);
 });
 
+// ---- 확인 글에 답장한 "취소"
+
+test('확인 글에 답장한 "취소"는 지울 말의 일을 멈추지 않고 확인도 그대로다. 봇의 다른 글에 답장한 취소와 스위치를 끈 봇의 질의는 지금 그대로다', async () => {
+  for (const erases of [true, false]) {
+    const h = await open();
+    const sql: { text: string; params: unknown[] | undefined }[] = [];
+    const over: Database = { ...h.db, transaction: (fn, deadline) => h.db.transaction(tx => fn({ ...tx, query: (text, params) => { sql.push({ text, params }); return tx.query(text, params); } }), deadline) };
+    const s = await storing({ ...h, db: over }, erases);
+    const a = await h.asked();
+    const cancel = (to: string) => { h.f.advance(1_000); return s.desk.cancel({ messageId: idAt(h.f.now()), channelId: chat.channel, actorId: OWNER, reply: { to } }); };
+    const cancelled = async () => (await h.db.query<{ id: string }>('SELECT input_job_id AS id FROM front_input_cancels')).rows.map(row => row.id);
+    const result = await cancel(a.messageId);
+    const asked = sql.find(({ text }) => text.includes('FROM outbox b JOIN front_input_jobs'))!;
+    if (!erases) {
+      assert.deepEqual([await cancelled(), asked.text.endsWith(" WHERE b.external_id = $1"), asked.params], [[a.target.jobId], true, [a.messageId]]);
+      continue;
+    }
+    assert.deepEqual([result, await cancelled(), await h.state()], ['none', [], [['waiting', 1]]]);
+    await h.f.store.enqueue({ key: 'fixture:notice', actor: OWNER, scope: chat, revision: 'at-send', payload: { kind: 'message', channel: chat.channel, content: '지어낸 안내', classification: 'safe_summary', replyTo: a.target.messageId } });
+    await h.deliver();
+    await cancel(h.f.rest.messages.at(-1)!.id);
+    assert.deepEqual(await cancelled(), [a.target.jobId]);
+  }
+});
+
 // ---- 응답을 못 냈을 때
 
 test('응답이 실패하면 끝난 확인만 글을 고쳐 버튼을 없앤다. 다시 물은 글은 고치지 않고, 고치기까지 실패해도 까닭은 응답의 것 하나다', async () => {

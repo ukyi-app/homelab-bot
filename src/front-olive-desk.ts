@@ -240,7 +240,7 @@ export class FrontOliveDesk {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);
       const who = { channelId: message.channelId, actorId: message.actorId };
-      const picked = reply ? reply.to === null ? null : await repliedInput(tx, { ...who, messageId: reply.to }) : undefined;
+      const picked = reply ? reply.to === null ? null : await repliedInput(tx, { ...who, messageId: reply.to }, this.erases) : undefined;
       if (picked === null) return { result: 'none' };
       const target = await cancelTarget(tx, who, this.now(), this.#forgets !== null, picked);
       if (target === null) throw new Error('front_input_jobs_malformed');
