@@ -18,6 +18,8 @@ import type { FrontApprovals } from './front-approval.js';
 import type { ForgetHeard, FrontForgetIntake } from './front-forget-intake.js';
 import type { FrontRemember, RememberHeard } from './front-remember.js';
 import type { FrontClosePull } from './front-close-pull.js';
+import { FEEDBACK_TEXT } from './front-feedback.js';
+import type { FrontFeedback } from './front-feedback.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -162,12 +164,14 @@ export class FrontIntake {
   // rereads: "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   // remembers: "기억해 둬: 문장"을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   // closes: 봇의 물음에 답장으로 온 "닫아 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
+  // feedback: "아쉬웠어" 뒤의 물음에 단 답장을 알아보는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 부르지 않은 답장은 버린다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
     private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
     private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread'>,
-    private readonly remembers?: Pick<FrontRemember, 'receive'>, private readonly closes?: Pick<FrontClosePull, 'receive'>) {
+    private readonly remembers?: Pick<FrontRemember, 'receive'>, private readonly closes?: Pick<FrontClosePull, 'receive'>,
+    private readonly feedback?: Pick<FrontFeedback, 'answers'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -187,7 +191,9 @@ export class FrontIntake {
     if (card) return { outcome: 'card', result: card };
     // 부른 글만 받는다. 멘션으로 부른 글(mentionCall), 스레드·DM에서는 올리브가 맡고 있는 대화(활성 구독)의 글도.
     // 인용은 옮겨 온 자료라 그 속의 멘션은 부름이 아니다.
-    const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
+    // 봇이 물은 글에 단 답장은 부르지 않아도 받는다. 불렀어도 본다: 그 물음의 답이라는 줄을 붙인다.
+    const feedback = await this.feedback?.answers(input) === true;
+    const called = feedback || mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
     if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
     // 화면의 인용을 먼저 빼고 멘션을 뗀 글. request는 멘션을 먼저 떼므로 그 뒤의 `>>>` 가 줄 머리로 와서, 화면에 보이는 "실제로는 지우지 마"가 인용으로 빠진다.
@@ -245,7 +251,8 @@ export class FrontIntake {
     const alertOf = input.scope.kind === 'thread' ? this.alertOf : undefined;
     // 다시 읽은 글은 앞말 대신 넣는다. 함께 넣으면 같은 말이 두 벌 붙는다.
     const past = reread?.source ?? this.history?.source(input);
-    const context = [...(alertOf ? [{ kind: 'alert' as const, read: () => alertOf(input.scope) }] : []), ...(past ? [past] : [])];
+    const context = [...(alertOf ? [{ kind: 'alert' as const, read: () => alertOf(input.scope) }] : []),
+      ...(feedback ? [{ kind: 'feedback' as const, read: async () => FEEDBACK_TEXT.context }] : []), ...(past ? [past] : [])];
     // 감독 갈래: 접수대가 있고, 관리 요청·조회가 아니고, 원장이 열렸을 때만. 링크 인사·보관소 준비는 접수대가 본다.
     // 본문의 정지 세대는 열린 원장의 세대다(기록 없음이면 0, 풀린 세대면 그 세대).
     const submitted = !action && !closed && !lookup && !(reread && !reread.source) && this.olive && ledger && ledger.state !== 'unreadable'

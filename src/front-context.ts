@@ -4,8 +4,8 @@ import { FrontRawBytesError, frontRawBytes } from './front-raw-bytes.js';
 import type { FrontRawBytesVersion, FrontRawMessage } from './front-raw-bytes.js';
 import type { Log } from './log.js';
 
-// 앞에 놓는 차례다. 넘칠 때는 뒤에서부터 버린다(경보 줄이 마지막까지 남는다).
-export const CONTEXT_KINDS = Object.freeze(['alert', 'history'] as const);
+// 앞에 놓는 차례다. 넘칠 때는 뒤에서부터 버린다(경보 줄이 마지막까지 남는다). feedback은 한 줄이라 긴 앞말보다 앞에 둔다.
+export const CONTEXT_KINDS = Object.freeze(['alert', 'feedback', 'history'] as const);
 export type ContextKind = (typeof CONTEXT_KINDS)[number];
 // 다른 입력의 말을 옮긴 조각의 출처. 글은 담지 않는다.
 export interface ContextOrigin { inputJobId: string; withReply: boolean }
