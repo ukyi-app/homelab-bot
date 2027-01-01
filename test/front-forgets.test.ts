@@ -64,8 +64,10 @@ test('이관 041: 040까지 있는 DB에 표 하나와 그 트리거만 더하�
     (await db.query("SELECT tgrelid::regclass::text AS t, tgname FROM pg_trigger WHERE NOT tgisinternal AND tgrelid::regclass::text <> 'front_input_forgets' ORDER BY 1, 2")).rows,
     (await db.query('SELECT * FROM front_input_jobs ORDER BY created_at, job_id')).rows, (await db.query('SELECT * FROM front_input_context')).rows]);
   const before = await shape();
-  assert.deepEqual((await migrate(db)).slice(0, 1), [41]);
+  await pglite.exec(await readFile('migrations/041_front_input_forgets.sql', 'utf8'));
   assert.equal(await shape(), before);
+  // 뒤 번호의 이관은 다른 표에도 칸을 더하므로 모양을 견준 뒤에 돌린다.
+  assert.ok(!(await migrate(db)).includes(41));
   assert.deepEqual(await rows(db), []);
   await forget(db, first);
   const recorded = await rows(db);

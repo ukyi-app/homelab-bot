@@ -97,8 +97,8 @@ test('이관 034: 033까지 있는 DB에 034만 더하고 두 표는 비어 있�
     const d: Database = { query: async <T>(sql: string, params: unknown[] = []) => params.length ? pg.query<T>(sql, params) : { rows: ((await pg.exec(sql)).at(-1)?.rows ?? []) as T[] },
       transaction: fn => pg.transaction(tx => fn({ query: (sql, params = []) => tx.query(sql, params), transaction: () => { throw new Error('nested'); } })) };
     const before = (await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.length;
-    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39, 40, 41]);
-    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 13);
+    assert.deepEqual(await migrate(d), [34, 35, 36, 37, 38, 39, 40, 41, 42]);
+    assert.equal((await d.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.length, before + 15);
     for (const table of ['front_output_jobs', 'front_reply_pages']) assert.equal(await count(d, table), 0, table);
     assert.deepEqual(await migrate(d), []);
     await pg.exec(await readFile('migrations/034_front_output_jobs.sql', 'utf8'));
@@ -270,12 +270,12 @@ test('이관 034 작업 행 CHECK: 동작별 결과, 답 글만의 칸, refusal�
   const { db: d } = await db();
   const confirmed = (action: string, outcome: string, extra: Body = {}) => ({ action, state: 'confirmed', outcome, settled_at: NOW, input_job_id: null, candidate_digest: null,
     purpose: null, next_attempt_at: null, deadline_at: null, ...extra });
-  for (const [action, outcome] of [['reply_candidate', 'posted'], ['reply_candidate', 'refused'], ['approval_card_request', 'refused'], ['progress_update', 'refused'],
+  for (const [action, outcome] of [['reply_candidate', 'posted'], ['reply_candidate', 'refused'], ['approval_card_request', 'shown'], ['approval_card_request', 'refused'], ['progress_update', 'refused'],
     ['publication_candidate', 'not_posted']] as const) {
     const extra = action === 'reply_candidate' ? { input_job_id: randomUUID(), candidate_digest: 'c'.repeat(64), purpose: 'answer', next_attempt_at: NOW } : {};
     await insertJob(d, confirmed(action, outcome, extra));
   }
-  for (const [action, outcome] of [['reply_candidate', 'shown'], ['approval_card_request', 'shown'], ['progress_update', 'superseded'], ['publication_candidate', 'posted'],
+  for (const [action, outcome] of [['reply_candidate', 'shown'], ['approval_card_request', 'posted'], ['progress_update', 'shown'], ['progress_update', 'superseded'], ['publication_candidate', 'posted'],
     ['publication_candidate', 'refused']] as const) {
     const extra = action === 'reply_candidate' ? { input_job_id: randomUUID(), candidate_digest: 'c'.repeat(64), purpose: 'answer', next_attempt_at: NOW } : {};
     await assert.rejects(insertJob(d, confirmed(action, outcome, extra)), /check/i, `${action}/${outcome}`);
@@ -803,7 +803,7 @@ test('실제 PostgreSQL: 034 이관, 두 연결이 같은 답 글을 동시에 �
   await withRealPg(async pool => {
     const a = new Postgres(pool());
     const b = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 41);
+    assert.equal((await migrate(a)).at(-1), 42);
     assert.match((await a.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     const ra = new FrontReplies({ db: a, now: () => NOW + 1_000, log: () => {} });
     const rb = new FrontReplies({ db: b, now: () => NOW + 1_000, log: () => {} });
@@ -835,7 +835,7 @@ test('실제 PostgreSQL: 034 쪽 행 상태 기계(429 꼴 되돌림 포함)·�
   const { Postgres } = await import('../src/database.js');
   await withRealPg(async pool => {
     const a = new Postgres(pool());
-    assert.equal((await migrate(a)).at(-1), 41);
+    assert.equal((await migrate(a)).at(-1), 42);
     await openRefusalRejected(a);
     await pageMachine(a);
     await rateLimitedRetry(a);
