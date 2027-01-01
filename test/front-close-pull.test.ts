@@ -270,7 +270,8 @@ test('닫기의 답을 잃거나 보낸 뒤 봇이 죽으면 다시 보내지 �
     h.hook.before = route => route.startsWith('GET') ? new Response('{}', { status: 503 }) : undefined;
     await h.closes.step();
     assert.deepEqual([h.writes, await h.texts(asked.id), await h.pending()], [[], [], 1]);
-    if (recovers) h.hook.before = () => {};
+    // 늦게 되살아나면 GitHub이 멀쩡해도 닫지 않는다.
+    h.hook.before = () => {};
     h.clock.t += recovers ? 5_000 : CLOSE_WITHIN_MS;
     await h.closes.step();
     assert.deepEqual([h.writes.length, await h.texts(asked.id), await h.pending()], recovers ? [1, [CLOSED], 0] : [0, [REFUSED], 0]);

@@ -156,16 +156,16 @@ export class FrontClosePull {
     let end: { end: End; code?: string } | { end: null; code: string };
     // 보내기 시작한 뒤 답을 적지 못하고 끊겼다.
     if (held.row.sending) end = { end: 'unknown', code: 'interrupted' };
+    // 봇이 오래 꺼졌다 뜬 것도 여기서 끝난다.
+    else if (now() - held.row.since >= CLOSE_WITHIN_MS) end = { end: 'refused', code: 'expired' };
     else try { end = await this.#close(held); } catch (error) {
       if (error instanceof Denied) end = { end: 'refused', code: 'authorization_revoked' };
       else { log('front_close_pull_failed', errorInfo(error)); end = { end: null, code: 'unavailable' }; }
     }
     if (end.end === null) {
-      if (now() - held.row.since < CLOSE_WITHIN_MS) {
-        await db.query("UPDATE controls SET value = (value - 'lease' - 'sending') || $3::jsonb WHERE key = $1 AND value->>'lease' = $2", [held.key, held.lease, JSON.stringify({ next: now() + CLOSE_RETRY_MS })]);
-        return;
-      }
-      end = { end: 'refused', code: end.code };
+      log('front_close_pull_retry', { code: end.code });
+      await db.query("UPDATE controls SET value = (value - 'lease' - 'sending') || $3::jsonb WHERE key = $1 AND value->>'lease' = $2", [held.key, held.lease, JSON.stringify({ next: now() + CLOSE_RETRY_MS })]);
+      return;
     }
     const { end: result, code } = end;
     // 행의 끝과 답을 한 트랜잭션에 적는다. 따로 적으면 그 사이에 끊겼을 때 답이 없거나 다시 닫는다.
