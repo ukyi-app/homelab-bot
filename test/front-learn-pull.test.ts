@@ -31,6 +31,8 @@ const note = (n: number, extra: Partial<LearnedNote> = {}): LearnedNote => {
 };
 const textOf = (...notes: LearnedNote[]) => LEARNED_TOP + notes.map(item => learnedLine(item)!.text + '\n').join('');
 
+const BOT = { id: 777, login: 'fixture-writer[bot]', type: 'Bot' };
+const HUMAN = { id: 5, login: 'fixture-owner', type: 'User' };
 class Knowledge extends FakeGitHub {
   override repoFullName = NAME;
   before: (route: string) => Promise<Response | void> | Response | void = () => {};
@@ -61,6 +63,8 @@ class Knowledge extends FakeGitHub {
     }
     return undefined;
   }
+  // 만든 이는 쓰기 App의 봇이다.
+  override addPull(values: Parameters<FakeGitHub['addPull']>[0]) { return super.addPull({ user: BOT, created_at: new Date(this.clock).toISOString(), ...values } as typeof values); }
   get writes() { return this.mutations().map(item => item.method + ' ' + item.path.slice(R.length)); }
   files(ref: string): Record<string, string> { return Object.fromEntries(this.leaves(this.commits.get(this.refs.get('heads/' + ref)!)!.tree).map(leaf => [leaf.path, this.blobs.get(leaf.blobSha)!.toString()])); }
   put(ref: string, change: Record<string, string>, drop: string[] = []) {
@@ -111,9 +115,10 @@ async function setup(main: string | null = LEARNED_TOP) {
   const olive = new Olive(f.now);
   const logs: Record<string, unknown>[] = [];
   const stopping = new AbortController();
-  // DB에 적기 직전과 직후에 끼어든다.
-  const hooks: { save: (when: 'before' | 'after') => void } = { save: () => {} };
+  // 상태를 적기 직전과 직후에 끼어든다. 죽은 봇은 DB에도 아무것도 하지 못한다.
+  const hooks: { save: (when: 'before' | 'after') => void; any: () => void } = { save: () => {}, any: () => {} };
   const query: Database['query'] = async (sql, params) => {
+    hooks.any();
     const saving = sql.startsWith('UPDATE controls');
     if (saving) hooks.save('before');
     const result = await local.db.query(sql, params);
@@ -164,7 +169,7 @@ test('첫 아침: 8시 40분에 문장 둘을 PR 하나로 올린다. 바뀐 파
   assert.deepEqual(h.github.files(ref), { ...h.github.files('main'), [LEARNED_PATH]: textOf(...h.olive.notes) });
   assert.deepEqual(h.github.commits.get(h.github.refs.get('heads/' + ref)!)!.parents, [h.github.refs.get('heads/main')]);
   const state = (await h.state())!;
-  assert.deepEqual({ ...state, base: null }, { v: 1, date: '2027-01-11', day: '2027-01-11', attempts: 1, ledger: h.olive.ledger, pull: pull!.number, branch: ref, head: pull!.head.sha, base: null, notes: [uuid(1), uuid(2)],
+  assert.deepEqual({ ...state, base: null }, { v: 1, date: '2027-01-11', day: '2027-01-11', attempts: 1, ledger: h.olive.ledger, pull: pull!.number, branch: ref, head: pull!.head.sha, base: null, notes: [uuid(1), uuid(2)], ledgerChanged: false,
     added: [uuid(1), uuid(2)], rejected: [], ...clean, problem: null, withheld: 0 });
   assert.ok(!JSON.stringify([h.logs, (await h.db.query('SELECT * FROM controls')).rows, (await h.db.query('SELECT * FROM audit')).rows]).includes(CANARY));
   // 그날은 다시 하지 않는다.
@@ -284,14 +289,14 @@ test('관리자가 닫은 PR: 아침을 기다리지 않고 그 번호를 알리
   const h = await withPull(note(1), note(2));
   h.github.close(h.github.open[0]!.number);
   // 모름과 대조 중은 확인이 아니다.
-  h.olive.answer = at => at === 2 ? { kind: 'held' } : undefined;
+  h.olive.answer = () => ({ kind: 'held' });
   assert.equal((await h.tick(kst(11, 9)))?.code, 'unknown');
   assert.deepEqual([(await h.state())!.rejected, (await h.state())!.pull], [[uuid(1), uuid(2)], null]);
   // 하루 글이 방금 닫은 문장을 새로 배운 것으로 세지 않는다.
   assert.deepEqual(await h.note(), { sentences: [], hidden: 0, pull: null, withheld: 0, problem: null });
   h.olive.answer = () => undefined;
   assert.equal((await h.tick(kst(11, 9, 10)))?.result, 'kept');
-  assert.deepEqual([h.olive.asked.map(item => item.rejected), (await h.state())!.rejected], [[[], [uuid(1), uuid(2)]], []]);
+  assert.deepEqual([h.olive.asked.map(item => item.rejected), (await h.state())!.rejected], [[[uuid(1), uuid(2)]], []]);
   // 알릴 것도 열린 PR도 없으면 아무것도 묻지 않는다.
   assert.deepEqual([await h.tick(kst(11, 12)), h.github.sent, h.olive.asked], [undefined, [], []]);
   h.olive.notes.push(note(3));
@@ -305,7 +310,7 @@ test('관리자가 닫은 PR: 올리브가 그 번호를 아직 묶음에 실어
   h.github.put('main', { [LEARNED_PATH]: textOf(note(2)) });
   h.olive.answer = () => ({ kind: 'bundle', bundle: { v: 1, ledger: h.olive.ledger, notes: [note(1), note(2)], erase: [] } });
   assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'nothing');
-  assert.deepEqual([h.github.writes, h.olive.asked[1]!.rejected, (await h.state())!.rejected], [[], [uuid(1)], [uuid(1)]]);
+  assert.deepEqual([h.github.writes, h.olive.asked[0]!.rejected, (await h.state())!.rejected], [[], [uuid(1)], [uuid(1)]]);
 });
 
 test('봇이 닫은 PR은 거절이 아니다: 남은 문장이 없으면 닫고, 같은 문장이 다시 오면 새 PR로 올린다', async () => {
@@ -356,6 +361,210 @@ test('봇이 닫으려던 PR이라도 그사이 사람이 커밋을 더했으면
   h.github.put(pull!.head.ref, { 'runbooks/b.md': '사람이 더한 글\n' });
   assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'edited_by_hand');
   assert.deepEqual([h.github.writes, pull!.state], [[], 'open']);
+});
+
+// ---- 사람이 그사이 바꾼 PR
+
+const READ_MAIN = 'GET /git/ref/heads/main';
+// 그 요청이 처음 끝난 때 한 번만 끼어든다.
+function once(h: World, route: string, act: () => void | Promise<void>) {
+  let done = false;
+  h.github.after = async seen => { if (!done && seen.startsWith(route)) { done = true; await act(); } };
+}
+const branchOf = (pull: { head: { ref: string } }) => pull.head.ref;
+
+test('사람이 봇의 브랜치로 연 PR은 봇의 것이 아니다: 잇지도 고치지도 닫지도 않고 다른 브랜치로 새 PR을 올린다', async () => {
+  // PR을 만들지 못하고 끊긴 사이, 그리고 만들기를 보내는 사이.
+  for (const late of [false, true]) {
+    const h = await setup();
+    h.olive.notes = [note(1)];
+    const human = async () => {
+      const ref = (await h.state())!.next!.branch;
+      h.github.addPull({ user: HUMAN, title: '사람이 연 PR', head: { ref, sha: h.github.refs.get('heads/' + ref)!, repo: { id: REPO.id } }, base: { ref: 'main', repo: { id: REPO.id } } } as never);
+    };
+    if (late) once(h, 'POST /git/refs', human);
+    else h.github.before = route => { if (route === 'POST /pulls') throw new Error('fixture_cut'); };
+    assert.equal((await h.tick(kst(11, 8, 40)))?.result, 'failed');
+    h.github.before = () => {};
+    if (!late) await human();
+    const [theirs] = h.github.open;
+    assert.equal((await h.tick(kst(11, 8, 43)))?.result, 'opened');
+    const own = h.github.open[1]!;
+    assert.deepEqual([h.github.open.length, (await h.state())!.pull, h.github.files(branchOf(own))[LEARNED_PATH]], [2, own.number, textOf(note(1))]);
+    assert.notEqual(branchOf(own), branchOf(theirs!));
+    h.olive.erase.add(uuid(1));
+    const head = h.github.refs.get('heads/' + branchOf(theirs!));
+    assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'closed');
+    assert.deepEqual([theirs!.state, h.github.refs.get('heads/' + branchOf(theirs!)), own.state], ['open', head, 'closed']);
+  }
+});
+
+test('옮기기: 앞 PR에 사람이 커밋했으면 새 PR을 열지 않는다. 다시 뜬 뒤에도, PR을 만들기 직전에도 본다', async () => {
+  for (const late of [false, true]) {
+    const h = await withPull(note(1));
+    const [pull] = h.github.open;
+    const touch = () => h.github.put(branchOf(pull!), { 'runbooks/b.md': '사람이 더한 글\n' });
+    h.github.put('main', { [LEARNED_PATH]: textOf(note(50)) });
+    if (late) once(h, 'POST /git/refs', touch);
+    else h.github.before = route => { if (route === 'POST /pulls') throw new Error('fixture_cut'); };
+    assert.equal((await h.tick(kst(12, 8, 40)))?.result, late ? 'edited_by_hand' : 'failed');
+    h.github.before = () => {};
+    if (!late) touch();
+    for (const at of [kst(12, 8, 43), kst(12, 9), kst(13, 8, 40)]) await h.tick(at);
+    assert.deepEqual([h.github.pulls.length, pull!.state, (await h.state())!.problem], [1, 'open', 'edited_by_hand']);
+  }
+});
+
+test('닫기와 커밋 더하기: 읽은 뒤에 사람이 커밋하거나 바탕을 바꾸면 보내지 않는다. 다시 뜬 닫기도 같다', async () => {
+  const touches: ((h: World) => void)[] = [
+    h => h.github.put(branchOf(h.github.open[0]!), { 'runbooks/b.md': '사람이 더한 글\n' }),
+    h => { h.github.open[0]!.base.ref = 'draft'; },
+  ];
+  for (const touch of touches) {
+    for (const closing of [true, false]) {
+      const h = await withPull(note(1));
+      const [pull] = h.github.open;
+      if (closing) h.olive.erase.add(uuid(1)); else h.olive.notes.push(note(2));
+      once(h, closing ? READ_MAIN : 'POST /git/commits', () => touch(h));
+      assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'edited_by_hand');
+      assert.deepEqual([pull!.state, h.github.writes.filter(route => route.startsWith('PATCH'))], ['open', []]);
+      h.restart();
+      assert.equal((await h.tick(kst(12, 9)))?.result, 'edited_by_hand');
+      assert.deepEqual([pull!.state, h.github.writes], ['open', []]);
+      await opened.pop()!.close();
+    }
+  }
+});
+
+test('커밋 더하기: 읽은 뒤에 관리자가 닫으면 ref를 옮기지 않고, 관리자가 보지 못한 문장은 거절로 알리지 않는다', async () => {
+  const h = await withPull(note(1));
+  const [pull] = h.github.open;
+  h.olive.notes.push(note(2));
+  once(h, 'POST /git/commits', () => h.github.close(pull!.number));
+  assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'opened');
+  assert.deepEqual([h.github.writes.filter(route => route.startsWith('PATCH')), [...h.olive.refused], h.shown()], [[], [uuid(1)], [textOf(note(2))]]);
+});
+
+test('거절은 닫힌 PR의 파일에서 읽는다: 올리고 적지 못한 문장도 들고, main에 이미 있는 것은 빠지고, 읽지 못하면 그대로 둔다', async () => {
+  const h = await withPull(note(1));
+  const [pull] = h.github.open;
+  h.olive.notes.push(note(2));
+  // 커밋을 옮긴 뒤 상태를 적지 못하고 끊겼다. 그 뒤에 사람이 다른 글을 고치고, 줄의 꼴까지 깬 채 닫았다.
+  once(h, 'PATCH /git/refs', () => { h.hooks.any = () => { throw new Error('fixture_died'); }; });
+  await assert.rejects(h.tick(kst(12, 8, 40)));
+  h.hooks.any = () => {};
+  h.restart();
+  h.github.put(branchOf(pull!), { 'runbooks/b.md': '사람이 더한 글\n', [LEARNED_PATH]: textOf(note(1), note(2)) + '손으로 적은 줄\n' });
+  const touched = pull!.head.sha;
+  assert.equal((await h.tick(kst(12, 8, 43)))?.result, 'edited_by_hand');
+  h.github.close(pull!.number);
+  // 닫힌 PR의 머리는 브랜치를 따라가지 않는다.
+  h.github.put(branchOf(pull!), { [LEARNED_PATH]: LEARNED_TOP });
+  assert.equal(pull!.head.sha, touched);
+  const before = (await h.state())!;
+  h.github.before = route => route === 'GET /git/commits/' + touched ? json({}, 500) : undefined;
+  assert.equal((await h.tick(kst(12, 9)))?.result, 'failed');
+  assert.deepEqual([await h.state(), h.olive.asked], [before, []]);
+  h.github.before = () => {};
+  await h.tick(kst(12, 9, 10));
+  assert.deepEqual([[...h.olive.refused].sort(), (await h.state())!.pull, (await h.state())!.next], [[uuid(1), uuid(2)], null, null]);
+  await h.tick(kst(13, 8, 40));
+  assert.deepEqual([h.shown(), h.github.pulls.length], [[], 1]);
+
+  // 옮기던 중에 닫힌 앞 PR도 같다. 2번은 그사이 main에 들었다.
+  const moving = await withPull(note(1), note(2));
+  moving.github.put('main', { [LEARNED_PATH]: textOf(note(2)) });
+  once(moving, 'POST /pulls', () => { moving.hooks.any = () => { throw new Error('fixture_died'); }; });
+  await assert.rejects(moving.tick(kst(12, 8, 40)));
+  moving.hooks.any = () => {};
+  moving.github.close(41);
+  await settle(moving);
+  assert.deepEqual([[...moving.olive.refused], moving.shown(), (await moving.state())!.pull], [[uuid(1)], [], null]);
+});
+
+test('장부가 바뀌어도 이미 본 거절은 버리지 않는다. 열린 동안 바뀐 것을 본 PR만 끝날 때까지 예외다', async () => {
+  const h = await withPull(note(1));
+  h.github.close(41);
+  h.olive.answer = () => ({ kind: 'held' });
+  await h.tick(kst(11, 9));
+  assert.deepEqual((await h.state())!.rejected, [uuid(1)]);
+  h.olive.answer = () => undefined;
+  h.olive.ledger = 'b'.repeat(64);
+  await h.tick(kst(11, 9, 10));
+  assert.deepEqual([[...h.olive.refused], (await h.state())!.rejected], [[uuid(1)], []]);
+  assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'nothing');
+
+  // 닫힌 것과 바뀐 표식을 함께 처음 보았다.
+  const both = await withPull(note(1));
+  both.github.close(41);
+  both.olive.ledger = 'b'.repeat(64);
+  await both.tick(kst(12, 8, 40));
+  assert.deepEqual([[...both.olive.refused], both.github.pulls.length], [[uuid(1)], 1]);
+
+  // 돌봄 차례에 보았고, 아침이 실패하고 표식이 되돌아와도 그 사실은 남는다.
+  const open = await withPull(note(1));
+  open.olive.ledger = 'b'.repeat(64);
+  assert.equal((await open.tick(kst(11, 12)))?.result, 'ledger_changed');
+  open.olive.answer = () => ({ kind: 'unknown' });
+  assert.equal((await open.tick(kst(12, 8, 40)))?.result, 'failed');
+  open.olive.answer = () => undefined;
+  open.olive.ledger = 'a'.repeat(64);
+  open.olive.notes.push(note(2));
+  assert.equal((await open.tick(kst(12, 8, 43)))?.result, 'ledger_changed');
+  assert.deepEqual(open.github.writes, []);
+  open.github.close(41);
+  assert.equal((await open.tick(kst(13, 8, 40)))?.result, 'opened');
+  assert.deepEqual([open.olive.refused.size, open.shown(), (await open.state())!.ledgerChanged], [0, [textOf(note(1), note(2))], false]);
+});
+
+test('병합 여부를 읽지 못하면 PR과 상태를 그대로 둔다', async () => {
+  for (const change of [{ state: 'open', merged_at: 'bad-date' }, { state: 'closed', merged_at: 'bad-date' }, { state: 'closed', merged_at: undefined }, { user: HUMAN }]) {
+    const h = await withPull(note(1));
+    h.olive.notes.push(note(2));
+    const before = (await h.state())!;
+    h.github.before = route => route === 'GET /pulls/41' ? json({ ...h.github.pulls[0]!, ...change }) : undefined;
+    assert.equal((await h.tick(kst(11, 12)))?.result, 'failed');
+    assert.deepEqual([h.github.writes, await h.state(), h.olive.asked], [[], before, []], JSON.stringify(change));
+    await opened.pop()!.close();
+  }
+});
+
+test('관리자가 다시 연 PR: 그대로 두고 새로 열지 않으며, 30일 정리도 닫지 않는다. 끝나면 새로 시작한다', async () => {
+  const reopen = (h: World) => { h.github.pulls[0]!.state = 'open'; };
+  const h = await withPull(note(1));
+  h.github.close(41);
+  await h.tick(kst(11, 9));
+  assert.deepEqual([(await h.state())!.pull, [...h.olive.refused]], [null, [uuid(1)]]);
+  reopen(h);
+  const expiry = new FrontRememberExpiry({ db: h.db, source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: REPO.id }, now: () => h.f.now() + late, log: () => {}, send: h.github.fetch, shutdown: h.stopping.signal });
+  let late = 0;
+  await expiry.step();
+  late = 31 * DAY;
+  h.github.clock += late;
+  await expiry.step();
+  assert.equal(h.github.pulls[0]!.state, 'open');
+  h.olive.notes.push(note(2));
+  for (const day of [12, 13]) {
+    assert.equal((await h.tick(kst(day, 8, 40)))?.result, 'edited_by_hand');
+    assert.deepEqual([h.github.writes, h.github.open.map(pull => pull.number), (await h.state())!.pull], [[], [41], 41]);
+  }
+  h.github.merge(41);
+  assert.equal((await h.tick(kst(14, 8, 40)))?.result, 'opened');
+  assert.deepEqual(h.shown(), [textOf(note(1), note(2))]);
+
+  // 브랜치를 만드는 사이에 다시 열었다.
+  const race = await withPull(note(1));
+  race.github.close(41);
+  race.olive.notes.push(note(2));
+  once(race, 'POST /git/refs', () => reopen(race));
+  assert.equal((await race.tick(kst(12, 8, 40)))?.result, 'edited_by_hand');
+  assert.deepEqual([race.github.pulls.length, (await race.state())!.next], [1, null]);
+
+  // 목록이 가득 차면 없다고 말할 수 없다.
+  const full = await setup();
+  full.olive.notes = [note(1)];
+  full.github.before = route => route.startsWith('GET /pulls?state=open') ? json(Array.from({ length: 100 }, (_, n) => ({ ...full.github.addPull({ user: HUMAN, head: { ref: 'bot/change/c' + String(n).padStart(24, '0'), sha: '0'.repeat(40), repo: { id: REPO.id } }, base: { ref: 'main', repo: { id: REPO.id } } } as never) }))) : undefined;
+  assert.deepEqual([(await full.tick(kst(11, 8, 40)))?.code, full.github.writes], ['pull_list_incomplete', []]);
 });
 
 // ---- 빼기 차례
@@ -410,6 +619,15 @@ test('묶음이 쓰기 직전에 달라지면 아무것도 보내지 않고 처�
   h.olive.answer = at => { if (at === 2) { sent = h.github.writes.length; h.olive.notes = [note(2)]; } return undefined; };
   await h.tick(kst(11, 8, 40));
   assert.deepEqual([sent, h.olive.asked.length, h.shown()], [0, 4, [textOf(note(2))]]);
+});
+
+test('브랜치 이름을 찾는 사이에 올리브가 뺀 문장은 blob에 들지 않는다', async () => {
+  const h = await setup();
+  h.olive.notes = [note(1), note(2)];
+  once(h, 'GET /pulls?state=all', () => { h.olive.notes = [note(2)]; });
+  await h.tick(kst(11, 8, 40));
+  const blobs = h.github.mutations(/blobs$/).map(item => Buffer.from((item.body as { content: string }).content, 'base64').toString());
+  assert.deepEqual([blobs, h.olive.asked.length, h.shown()], [[textOf(note(2))], 4, [textOf(note(2))]]);
 });
 
 test('공개 검사: 걸린 문장만 빼고 올리고 수를 남긴다. 파일이 없으면 만들지 않고, 가득 차면 넘는 문장부터 미룬다', async () => {
@@ -467,6 +685,31 @@ test('한 번에 한 실행만 돈다. 봇 둘이 함께 떠 있어도 열린 PR
   assert.deepEqual([two.shown(), two.olive.refused.size], [[textOf(note(1))], 0]);
 });
 
+test('시차를 두고 뜬 봇: 실행권이 살아 있으면 둘째는 아무것도 하지 않고, 시한이 지나 이어받으면 첫째가 더 쓰지 않는다', async () => {
+  for (const route of ['POST /git/blobs', 'POST /git/commits', 'POST /git/refs']) for (const expired of [false, true]) {
+    const h = await setup();
+    h.olive.notes = [note(1)];
+    h.go(kst(11, 8, 40));
+    const [one, two] = [h.make(), h.make()];
+    let after = -1, left: unknown;
+    once(h, route, async () => {
+      const seen = [await h.state(), h.github.sent.length];
+      if (expired) h.go(h.f.now() + 3 * MINUTE);
+      await two.loops[0]!.step();
+      if (!expired) assert.deepEqual([await h.state(), h.github.sent.length], seen, route);
+      after = h.github.mutations().length;
+      left = await h.state();
+    });
+    await Promise.allSettled([one.loops[0]!.step()]);
+    assert.ok(after > 0, route);
+    if (expired) assert.deepEqual([h.github.mutations().length, await h.state()], [after, left], route);
+    await h.tick(kst(11, 9));
+    assert.deepEqual([h.github.pulls.length, h.shown(), (await h.state())!.pull, h.olive.refused.size], [1, [textOf(note(1))], 41, 0], route + ' ' + expired);
+    assert.equal((await h.db.query("SELECT 1 FROM controls WHERE key = 'front-learn-pull-run'")).rows.length, 0);
+    await opened.pop()!.close();
+  }
+});
+
 // ---- 걸음마다 끊기
 
 // 이 길이 밖이나 DB에 남기는 걸음(GitHub 쓰기와 상태 저장)을 차례로 세어, cut번째의 직전이나 직후에 봇이 죽은 것으로 만든다. 죽은 뒤로는 아무것도 나가지 않는다.
@@ -478,8 +721,9 @@ function arm(h: World, cut: number, when: 'before' | 'after') {
   h.github.before = route => { if (dead) die(); if (write(route)) pass('before'); };
   h.github.after = route => { if (write(route)) pass('after'); };
   h.hooks.save = pass;
+  h.hooks.any = () => { if (dead) die(); };
   h.olive.answer = () => { if (dead) die(); return undefined; };
-  return { steps: () => step, revive: () => { h.github.before = () => {}; h.github.after = () => {}; h.hooks.save = () => {}; h.olive.answer = () => undefined; h.restart(); } };
+  return { steps: () => step, revive: () => { h.github.before = () => {}; h.github.after = () => {}; h.hooks.save = () => {}; h.hooks.any = () => {}; h.olive.answer = () => undefined; h.restart(); } };
 }
 const other = note(50, { sentence: '다른 길로 병합된 문장이다.' });
 const SCENES: [string, (h: World) => void, LearnedNote[]][] = [
@@ -490,7 +734,7 @@ const SCENES: [string, (h: World) => void, LearnedNote[]][] = [
 ];
 // 한 DB를 이어 쓴다. 장면마다 상태 행과 GitHub과 올리브를 새로 둔다.
 async function scene(base: World, name: string): Promise<World> {
-  await base.db.query("DELETE FROM controls WHERE key = 'front-learn-pull'");
+  await base.db.query("DELETE FROM controls WHERE starts_with(key, 'front-learn-pull')");
   base.github.before = () => {}; base.github.after = () => {}; base.hooks.save = () => {};
   base.github.pulls = [];
   base.github.faults = [];
@@ -501,8 +745,8 @@ async function scene(base: World, name: string): Promise<World> {
   base.go(kst(name === '첫 PR' ? 11 : 12, 8, 40));
   return base;
 }
-// 다시 뜬 봇이 아침의 남은 시도와 돌봄 차례를 마칠 때까지.
-const settle = async (h: World) => { for (let n = 0; n < 5; n++) { await h.tick(); h.go(h.f.now() + 11 * MINUTE); } };
+// 다시 뜬 봇이 아침의 남은 시도와 돌봄 차례를 마칠 때까지. 죽은 봇이 쥔 실행권이 풀리기를 기다리는 눈금 하나가 더 든다.
+const settle = async (h: World) => { for (let n = 0; n < 6; n++) { await h.tick(); h.go(h.f.now() + 11 * MINUTE); } };
 
 test('걸음마다 끊기: 어느 쓰기나 저장의 앞뒤에서 죽어도 다시 뜬 뒤 PR은 하나이고 문장이 그대로이며, 봇이 닫은 것을 거절로 알리지 않는다', async () => {
   const h = await setup();
@@ -569,6 +813,15 @@ test('답을 잃은 쓰기: 쓰기마다 답만 사라져도 다음 시도가 �
   }
 });
 
+test('답을 잃은 쓰기: 닫기의 답이 사라져도 다시 읽어 닫힌 것을 알고, 거절로 알리지 않는다', async () => {
+  const h = await withPull(note(1));
+  h.olive.erase.add(uuid(1));
+  let lost = false;
+  h.github.after = route => { if (!lost && /^PATCH \/pulls\/\d+$/.test(route)) { lost = true; throw new Error('fixture_response_lost'); } };
+  assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'closed');
+  assert.deepEqual([lost, h.github.open.length, (await h.state())!.closing, h.olive.refused.size], [true, 0, null, 0]);
+});
+
 test('하려는 쓰기를 적기 전에는 브랜치도 PR도 만들지 않는다', async () => {
   const h = await setup();
   for (const [name, change] of SCENES.slice(0, 3)) {
@@ -623,4 +876,22 @@ test('하루 글의 원본: 오늘 올린 문장과 근거의 작업 ID를 주�
   for (const minute of [40, 43, 46]) await h.tick(kst(12, 8, minute));
   h.go(kst(12, 8, 50));
   assert.deepEqual(await h.note(), { ...base, sentences: [], problem: 'failed' });
+});
+
+test('하루 글의 원본: 짓기 직전에 PR을 읽어, 닫힌 PR의 문장은 싣지 않고 모르면 수만 싣고 병합됐으면 주소를 뺀다', async () => {
+  const none = { sentences: [], hidden: 0, pull: null, withheld: 0, problem: null };
+  const h = await withPull(note(1));
+  h.go(kst(11, 8, 50));
+  for (const break_ of [() => json({}, 500), () => json({ ...h.github.pulls[0]!, merged_at: 'bad-date' })]) {
+    h.github.before = route => route === 'GET /pulls/41' ? break_() : undefined;
+    assert.deepEqual(await h.note(), { ...none, hidden: 1, pull: 41 });
+  }
+  h.github.before = () => {};
+  h.github.sent = [];
+  h.github.close(41);
+  assert.deepEqual([await h.note(), h.github.writes], [none, []]);
+  const merged = await withPull(note(1));
+  merged.github.merge(41);
+  merged.go(kst(11, 8, 50));
+  assert.deepEqual(await merged.note(), { ...none, sentences: [{ text: note(1).sentence, arranged: false, inputs: [job(1)] }] });
 });
