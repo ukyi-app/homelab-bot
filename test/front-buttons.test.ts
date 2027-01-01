@@ -427,22 +427,42 @@ test('이관 042: 041까지의 DB에 행을 그대로 두고 적용되며, 다�
   } finally { await pg.close(); }
 });
 
-test('이관 042의 잠금: 읽기까지 막는 트랜잭션은 행을 검증하거나 다시 쓰지 않고, 검증하는 트랜잭션은 읽기와 쓰기를 막지 않는다', async () => {
+test('이관 042의 잠금: 한 트랜잭션은 입력 표와 출력 표 가운데 하나만 잠근다. 읽기까지 막는 동안 행을 검증하거나 다시 쓰지 않고, 검증은 읽기와 쓰기를 막지 않는다. 어디서 멈춰도 다시 돌리면 같은 모양이다', async () => {
   const { pg } = await localDatabase();
   try {
-    await pg.exec('ALTER TABLE front_input_jobs DROP COLUMN reply_to_message_id');
-    const [first, second, rest] = (await readFile('migrations/042_front_buttons.sql', 'utf8')).split(/^COMMIT;$/m);
-    assert.equal(rest!.trim(), '');
-    const validated = async () => (await pg.query<{ v: boolean }>("SELECT convalidated AS v FROM pg_constraint WHERE conname = 'front_output_jobs_outcomes'")).rows.map(row => row.v);
+    const sql = await readFile('migrations/042_front_buttons.sql', 'utf8');
+    const steps = sql.split(/^COMMIT;$/m);
+    assert.equal(steps.pop()!.trim(), '');
+    const undo = () => pg.exec('DROP TABLE IF EXISTS front_erase_asks, front_feedback; ALTER TABLE front_input_jobs DROP COLUMN IF EXISTS reply_to_message_id');
+    const validated = async () => (await pg.query<{ v: boolean }>("SELECT convalidated AS v FROM pg_constraint WHERE conname = 'front_output_jobs_outcomes'")).rows[0]!.v;
     const files = async () => (await pg.query("SELECT relname, relfilenode FROM pg_class WHERE relname IN ('front_input_jobs','front_output_jobs') ORDER BY 1")).rows;
+    const locks = async () => (await pg.query<{ name: string; mode: string }>("SELECT relation::regclass::text AS name, mode FROM pg_locks WHERE pid = pg_backend_pid() AND granted AND relation IN ('front_input_jobs'::regclass,'front_output_jobs'::regclass)")).rows;
+    const shape = async () => (await pg.query(`SELECT conrelid::regclass::text AS name, conname AS part, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = ANY($1::regclass[])
+      UNION ALL SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) || attnotnull FROM pg_attribute WHERE attrelid = ANY($1::regclass[]) AND attnum > 0 AND NOT attisdropped
+      UNION ALL SELECT tablename, indexname, indexdef FROM pg_indexes WHERE tablename = ANY($1::text[]) ORDER BY 1, 2, 3`, [['front_input_jobs', 'front_output_jobs', 'front_feedback', 'front_erase_asks']])).rows;
+    const whole = await shape();
     const before = await files();
-    await pg.exec(first!);
-    assert.deepEqual([await validated(), await files()], [[false], before]);
-    await pg.exec('COMMIT');
-    await pg.exec(second!);
-    const held = (await pg.query<{ mode: string }>("SELECT mode FROM pg_locks WHERE relation = 'front_output_jobs'::regclass AND granted")).rows.map(row => row.mode);
-    assert.ok(held.includes('ShareUpdateExclusiveLock') && !held.some(mode => ['AccessExclusiveLock', 'ExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock'].includes(mode)), held.join());
-    await pg.exec('COMMIT');
-    assert.deepEqual(await validated(), [true]);
+
+    await undo();
+    // 둘째 바퀴는 끝까지 돈 뒤 버전을 남기지 못해 처음부터 다시 도는 이관이다.
+    for (const round of ['처음', '다시']) for (const [index, step] of steps.entries()) {
+      const where = `${round} ${index + 1}번째`;
+      const was = await validated();
+      await pg.exec(step);
+      const held = await locks();
+      assert.ok(new Set(held.map(lock => lock.name)).size <= 1, `${where}: ${JSON.stringify(held)}`);
+      assert.deepEqual(await files(), before, where);
+      if (held.some(lock => lock.name === 'front_output_jobs' && lock.mode === 'AccessExclusiveLock')) assert.equal(await validated(), false, where);
+      if (!was && await validated()) assert.ok(held.every(lock => ['AccessShareLock', 'RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'].includes(lock.mode)), `${where}: ${JSON.stringify(held)}`);
+      await pg.exec('COMMIT');
+    }
+    assert.equal(await validated(), true);
+
+    for (let done = 0; done <= steps.length; done++) {
+      await undo();
+      for (const step of steps.slice(0, done)) await pg.exec(`${step}COMMIT`);
+      await pg.exec(sql);
+      assert.deepEqual(await shape(), whole, `${done}번째 뒤에 멈춤`);
+    }
   } finally { await pg.close(); }
 });
