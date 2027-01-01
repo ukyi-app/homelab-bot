@@ -122,9 +122,9 @@ async function setup(options: { withoutRef?: boolean; learns?: boolean } = {}) {
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
   const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
-  const boot = (over: Database = db) => {
+  const boot = (over: Database = db, learns = options.learns === true) => {
     const own = connect();
-    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log });
+    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log, learns });
   };
   const reactions = boot();
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
@@ -159,7 +159,7 @@ async function setup(options: { withoutRef?: boolean; learns?: boolean } = {}) {
     },
     outcome: async (message: string) => (await inputByMessage(db, message))!.outcome,
     // 게시와 반응 정리를 안내의 끝을 다시 볼 만큼 되풀이한다.
-    async settleAll(): Promise<void> { for (let i = 0; i < 4; i++) { await h.publish(); await h.react(h.boot()); f.advance(NOTICE_LOOK_MS); } await h.publish(); },
+    async settleAll(learns?: boolean): Promise<void> { for (let i = 0; i < 4; i++) { await h.publish(); await h.react(h.boot(db, learns)); f.advance(NOTICE_LOOK_MS); } await h.publish(); },
     // 감독이 답 글 하나를 냈다. 보내지는 않는다.
     async offer(message: string, text: string, purpose: 'answer' | 'start' = 'answer'): Promise<void> {
       const bytes = Buffer.from(JSON.stringify({ v: 1, text }));
@@ -1892,6 +1892,24 @@ test('배우기를 켜도 하던 일을 거두면 지금처럼 반응으로 알�
     await h.settleAll();
     assert.deepEqual(await h.screen(id, message.id), refused ? ['', '', [learned ? `${CANCELLED_REPLIED_TEXT} ${UNLEARNED}` : CANCELLED_REPLIED_TEXT]] : ['🚫', '✅', learned ? [UNLEARNED] : []], name);
     assert.deepEqual(await h.cancelRows(), [], name);
+    await opened.pop()!.pg.close();
+  }
+});
+
+test('배우기를 켰을 때 적힌 취소를 끈 봇이 이어받으면 배우기가 없던 때의 글만 낸다', async () => {
+  for (const [how, screen] of [['반응', ['🚫', '✅', []]], ['반응 거절', ['', '', [CANCELLED_REPLIED_TEXT]]], ['답이 나간 말', ['✅', '', [FRONT_TEXT.cancelled]]]] as const) {
+    const h = await setup({ learns: true });
+    const id = await h.ask();
+    await h.react();
+    if (how === '답이 나간 말') { await h.reply(id, MEMO); await h.react(); }
+    await learnFrom(h, id);
+    const message = answer(h, '무시해 줘', id);
+    // 접수대가 글을 넣기 전에 죽었다.
+    await h.desk.cancel({ messageId: message.id, channelId: CHAT.channel, actorId: OWNER, reply: { to: id, ignore: true } });
+    assert.deepEqual((await h.cancelRows()).map(row => [row.learned, row.ignored]), [[true, true]], how);
+    if (how === '반응 거절') h.api.before = call => { if (call.startsWith('PUT')) throw new DiscordRejected(403); };
+    await h.settleAll(false);
+    assert.deepEqual([await h.screen(id, message.id), await h.cancelRows()], [screen, []], how);
     await opened.pop()!.pg.close();
   }
 });

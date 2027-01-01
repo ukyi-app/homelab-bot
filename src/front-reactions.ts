@@ -232,6 +232,8 @@ export interface FrontReactionPorts {
   discord: () => Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'> | undefined;
   now: () => number;
   log: Log;
+  // 배우기(FRONT_LEARN)를 켰는가.
+  learns?: boolean;
 }
 interface Held<R extends Row | CancelRow = Row> { key: string; message: string; row: R; lease: string }
 type Rest = Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'>;
@@ -349,6 +351,8 @@ export class FrontReactions {
   async #cancelled(rest: Rest, key: string, row: CancelRow): Promise<boolean> {
     const lease = await this.#claim(key, row, row.step === 'ack' ? { maybe: true } : {});
     if (lease === null) return false;
+    // 켜져 있을 때 적힌 취소를 꺼진 봇이 이어받을 수 있다. 행을 쥐는 대조가 저장된 행 전체를 보므로 쥔 뒤에 지운다.
+    if (!this.ports.learns) { delete row.learned; delete row.ignored; }
     const held: Held<CancelRow> = { key, message: key.slice(CANCEL_KEY.length), row, lease };
     try {
       if (row.step === 'retract') {
