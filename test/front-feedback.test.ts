@@ -38,6 +38,7 @@ const THREAD: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread',
 const START = '조사를 시작했습니다. 보통 5분 안에 끝나요.';
 const RESULT = '메모리 상한에 걸려 다시 떴어요.\n본 곳: fixture-api, 최근 1시간';
 const CLOSED = '파일 2개를 고쳤어요. 변경 0123456789ab 는 PR 없이 끝났으니, PR이 필요하면 처음부터 다시 말해 주세요.';
+const HANDED = '파일 2개를 고친 변경 0123456789ab 를 PR로 올려 달라고 했어요.';
 const ASK = '앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.';
 const CONTEXT = '[현관 기록: 관리자가 앞의 답에 "아쉬웠어"를 눌렀고, 이 말은 어떤 점이 아쉬웠는지 물은 글에 대한 답이다]';
 const DRAWN = '{"type":7,"data":{"components":[{"type":1,"components":[{"type":2,"style":2,"label":"고마워요","custom_id":"olive-done","disabled":true}]}]}}';
@@ -157,7 +158,8 @@ const SHAPES: [name: string, start: 'none' | 'posted' | 'refused', text: string,
   ['인사', 'posted', '안녕하세요. 무엇을 볼까요?', false],
   ['되묻는 글', 'posted', '어느 앱을 볼까요? 이름을 알려 주세요.', false],
   ['실패 안내', 'posted', REPLY_NOTICE_TEXT.secret, false],
-  ['PR 글이 따로 나가는 변경', 'posted', '파일 2개를 고친 변경 0123456789ab 를 PR로 올려 달라고 했어요.', false],
+  ['PR 글이 따로 나가는 변경', 'posted', HANDED, false],
+  ['PR 글이 따로 나가는 변경에 본 곳이 적혔다', 'posted', `${HANDED}\n본 곳: fixture-api, 최근 1시간`, false],
 ];
 test('다는 답: 시작 글 뒤에 온 결과의 마지막 쪽에만 달고, 그 밖의 답과 꺼진 봇의 모든 답에는 없다. 버튼을 뺀 본문은 두 봇이 같다', async () => {
   const h = await world();
