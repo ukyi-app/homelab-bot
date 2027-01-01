@@ -11,7 +11,6 @@ import { inputByMessage, insertCancel, insertInput } from '../src/front-input-jo
 import { FrontLearnMarks, LEARN_ASK_MS, LEARN_LOOK_MS, LEARN_MARK, LEARN_MARK_KEEP_MS } from '../src/front-learn-marks.js';
 import { LEARN_MARK_KEY, LEARN_PULL_KEY } from '../src/front-learn-types.js';
 import type { LearnedNote, LearnedRead } from '../src/front-learn-types.js';
-import { SETTLE_ATTEMPTS } from '../src/front-reactions.js';
 import { fixture, localDatabase } from './helpers.js';
 
 // 배움 표시. 단언은 Discord로 나간 요청과 관리자의 화면에 남은 반응, 감독에 간 물음, 남은 행으로 한다. 문장은 모두 꾸며 낸 것이다.
@@ -108,6 +107,8 @@ async function setup(given?: Database) {
   };
   return h;
 }
+// 요청이 나간 뒤 결과를 적는 문장에서 죽는 봇의 DB다.
+const dying = (db: Database): Database => ({ query: (sql: string, params?: unknown[]) => /AND value = \$2/.test(sql) ? Promise.reject(new Error('gone')) : db.query(sql, params), transaction: db.transaction.bind(db) }) as Database;
 
 test('배운 말에 표시를 하나 달고, 다시 떠도 또 달지 않으며, 번호가 지워지면 떼고 행을 지운다. 문장은 DB와 기록과 지표에 없다', async () => {
   const h = await setup();
@@ -225,7 +226,7 @@ test('지금의 관리자가 한 말에만 단다: 앞 관리자의 말은 거�
   assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${said.message}`], [[said.message, 'on', [noteId(2)]]]]);
 });
 
-test('미뤄 둔 떼기는 지금의 장부를 유효한 묶음으로 확인한 뒤에만 보낸다: held와 모름에는 기다리고, 장부가 바뀌었으면 떼지 않는다', async () => {
+test('떼기는 묶음을 받은 바퀴에만 보낸다: 그때 보내지 못했으면 held와 모름에는 기다리고, 다음 묶음의 장부가 다르면 그 번호가 erase에 있어도 떼지 않는다', async () => {
   for (const restarted of [true, false]) for (const changed of [true, false]) {
     const why = JSON.stringify({ restarted, changed });
     const h = await setup();
@@ -236,41 +237,90 @@ test('미뤄 둔 떼기는 지금의 장부를 유효한 묶음으로 확인한 
     h.f.advance(LEARN_ASK_MS);
     await h.f.store.recordRateLimit(new RateLimited(60_000, true));
     await h.bot.step();
-    assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${said.message}`], [[said.message, 'remove', [noteId(1)]]]], why);
+    const kept = [[said.message, 'on', [noteId(1)]]];
+    assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${said.message}`], kept], why);
     const bot = restarted ? h.boot() : h.bot;
     for (const read of ['held', 'unknown'] as const) {
       h.olive.instead = read;
       await h.next(bot);
-      await h.look(2, bot);
+      await h.look(5, bot);
       assert.deepEqual(h.api.take(), [], why + read);
     }
     h.olive.instead = undefined;
     if (changed) h.olive.ledger = 'b2'.repeat(32);
     await h.next(bot);
-    assert.deepEqual([h.api.take(), await h.rows()], changed ? [[], [[said.message, 'on', [noteId(1)]]]] : [[`DELETE ${said.message}`], []], why);
+    assert.deepEqual([h.api.take(), await h.rows()], changed ? [[], kept] : [[`DELETE ${said.message}`], []], why);
     await h.next(bot);
     assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], changed], why);
   }
 });
 
-test('연결이 끊기면 미뤄 둔 떼기는 다음 묶음까지 기다린다: 끊긴 사이에 감독의 장부가 바뀔 수 있다', async () => {
+test('떼지 못한 사이 다시 이어진 감독이 그 문장이 살아 있는 장부로 돌아왔으면 표시는 남는다. 끊긴 것을 보지 못했어도 같다', async () => {
+  for (const merged of [false, true]) {
+    const h = await setup();
+    const said = await h.said();
+    h.olive.learn(noteId(1), said.job);
+    await h.bot.step();
+    h.olive.erase(noteId(1));
+    h.api.take();
+    h.api.before = () => { throw new Error('no_connection'); };
+    await h.next();
+    assert.deepEqual(h.api.take(), [`DELETE ${said.message}`]);
+    h.api.before = () => {};
+    h.olive.ledger = 'b2'.repeat(32);
+    h.olive.removed.clear();
+    // 병합된 문장은 살아 있어도 notes에 없다.
+    if (!merged) h.olive.learn(noteId(1), said.job);
+    await h.look(3);
+    await h.next();
+    assert.deepEqual([h.api.take(), h.api.marked(said.message), (await h.rows()).length], [[], true, 1], String(merged));
+  }
+});
+
+test('떼는 요청을 보내다 죽은 사이 장부가 바뀌었으면, 쥐는 시간이 끝난 뒤에도 표시는 남는다', async () => {
   const h = await setup();
   const said = await h.said();
   h.olive.learn(noteId(1), said.job);
   await h.bot.step();
   h.olive.erase(noteId(1));
-  h.api.take();
+  h.api.before = () => { throw new Error('no_connection'); };
+  await h.boot(dying(h.db)).step();
+  assert.deepEqual(h.api.take(), [`PUT ${said.message}`, `DELETE ${said.message}`]);
+  h.api.before = () => {};
+  h.olive.ledger = 'b2'.repeat(32);
+  h.olive.removed.clear();
+  const next = h.boot();
+  await next.step();
+  await h.look(3, next);
+  await h.next(next);
+  assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], true]);
+});
+
+test('첫 문장은 지워지고 둘째 문장을 배운 묶음을 저장하지 못해도 표시는 남고, 둘째까지 지워지면 뗀다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  await h.bot.step();
+  h.olive.erase(noteId(1));
   h.api.before = () => { throw new Error('no_connection'); };
   await h.next();
-  assert.deepEqual(h.api.take(), [`DELETE ${said.message}`]);
   h.api.before = () => {};
-  h.link.on = false;
-  await h.look(3);
-  h.link.on = true;
-  await h.look(3);
-  assert.deepEqual(h.api.take(), []);
-  await h.next();
-  assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []]);
+  assert.deepEqual(h.api.take(), [`PUT ${said.message}`, `DELETE ${said.message}`]);
+  h.olive.learn(noteId(2), said.job);
+  let first = true;
+  const again = h.boot({ ...h.db, transaction: (fn, deadline) => {
+    if (!first) return h.db.transaction(fn, deadline);
+    first = false;
+    return Promise.reject(Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
+  } });
+  await again.step();
+  await h.look(5, again);
+  assert.deepEqual([h.api.take(), await h.rows()], [[], [[said.message, 'on', [noteId(1)]]]]);
+  await h.next(again);
+  assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[], true, [[said.message, 'on', [noteId(1), noteId(2)]]]]);
+  h.olive.erase(noteId(2));
+  await h.next(again);
+  assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[`DELETE ${said.message}`], false, []]);
 });
 
 test('묶음을 저장하지 못해도 물은 것이다: 바퀴마다 되묻지 않고 다음 때에 다시 묻는다', async () => {
@@ -345,41 +395,77 @@ test('ask의 차례: 열린 PR, 가장 최근의 표시, 나머지는 돌아가�
   assert.equal(h.olive.asks.at(-1)!.ask.includes(noteId(1)), false);
 });
 
-test('달기의 실패: 거절이면 행을 지우고, 결과를 모르면 세 번까지 하고 붙었을 수 있는 것을 떼고 놓는다. 놓은 문장은 물을 때마다 다시 달지 않는다', async () => {
+test('달기의 실패: 거절이거나 세 번 모두 결과를 모르면 행을 단 것으로 두고 다시 떠도 더 달지 않는다. 말이 없다는 답이면 행을 지운다', async () => {
   const h = await setup();
-  const [refused, lost] = [await h.said(), await h.said()];
+  const [refused, lost, missing] = [await h.said(), await h.said(), await h.said()];
   h.olive.learn(noteId(1), refused.job);
   h.api.before = () => new Response(null, { status: 403 });
   await h.bot.step();
-  assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${refused.message}`], []]);
+  assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${refused.message}`], [[refused.message, 'on', [noteId(1)]]]]);
   h.olive.learn(noteId(2), lost.job);
   h.api.before = () => {};
   h.api.lose = true;
   await h.next();
   await h.look(2);
   assert.deepEqual(h.api.take(), Array(3).fill(`PUT ${lost.message}`));
-  assert.equal(h.api.marked(lost.message), true);
   h.api.lose = false;
-  await h.look();
-  assert.deepEqual([h.api.take(), h.api.marked(lost.message), await h.rows()], [[`DELETE ${lost.message}`], false, []]);
-  await h.next();
-  assert.deepEqual([h.api.take(), await h.rows()], [[], []]);
+  const given = [[refused.message, 'on', [noteId(1)]], [lost.message, 'on', [noteId(2)]]];
+  for (const bot of [h.bot, h.boot()]) {
+    await h.next(bot);
+    await h.look(3, bot);
+    assert.deepEqual([h.api.take(), h.api.marked(lost.message), await h.rows()], [[], true, given]);
+  }
   assert.match(h.bot.metrics(), /op="add",result="rejected"\} 1\n[^]*op="add",result="abandoned"\} 1\n/);
+  h.olive.learn(noteId(3), missing.job);
+  h.api.before = () => new Response(null, { status: 404 });
+  await h.next();
+  assert.deepEqual([h.api.take(), await h.rows()], [[`PUT ${missing.message}`], given]);
 });
 
-test('달기를 놓은 뒤의 떼기는 실패해도 한 번만 한다', async () => {
+test('달기의 응답을 모두 잃은 뒤 거둔 말의 표시는 묶음이 지우라고 할 때 떼고, 떼지 못하면 다음 물음에서 다시 뗀다', async () => {
   const h = await setup();
   const said = await h.said();
   h.olive.learn(noteId(1), said.job);
-  h.api.before = () => { throw new Error('no_connection'); };
+  h.api.lose = true;
   await h.bot.step();
   await h.look(2);
   assert.deepEqual(h.api.take(), Array(3).fill(`PUT ${said.message}`));
-  for (let i = 0; i < 4; i++) await h.next();
-  assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []]);
+  h.api.lose = false;
+  assert.ok(await insertCancel(h.db, { messageId: '9001', inputJobId: said.job }, h.f.now()));
+  await h.look(3);
+  assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], true]);
+  h.olive.erase(noteId(1));
+  h.api.before = () => { throw new Error('no_connection'); };
+  await h.next();
+  await h.look(3);
+  assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[`DELETE ${said.message}`], true]);
+  h.api.before = () => {};
+  await h.next();
+  assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[`DELETE ${said.message}`], false, []]);
 });
 
-test('제한과 401은 시도로 세지 않고 그 바퀴를 멈춘다. 떼기는 16회까지 하고, 없는 반응이면 뗀 것이다', async () => {
+test('달던 말의 문장이 지워지면 더 달지 않는다: 보낸 적이 없으면 행만 지우고, 붙었을 수 있으면 다음 묶음에서라도 뗀다', async () => {
+  const h = await setup();
+  const [sent, unsent] = [await h.said(), await h.said()];
+  h.olive.learn(noteId(1), sent.job);
+  h.api.lose = true;
+  await h.bot.step();
+  h.api.lose = false;
+  assert.deepEqual([h.api.take(), (await h.rows())[0]![1]], [[`PUT ${sent.message}`], 'add']);
+  await h.f.store.recordRateLimit(new RateLimited(2 * LEARN_ASK_MS + 60_000, true));
+  h.olive.learn(noteId(2), unsent.job);
+  await h.next();
+  assert.deepEqual((await h.rows()).map(row => row[1]), ['add', 'add']);
+  h.olive.erase(noteId(1), noteId(2));
+  await h.next();
+  assert.deepEqual(await h.rows(), [[sent.message, 'on', [noteId(1)]]]);
+  await h.look(8);
+  assert.deepEqual([h.api.take(), h.api.marked(sent.message)], [[], true]);
+  await h.next();
+  assert.deepEqual([h.api.take(), h.api.marked(sent.message), await h.rows()], [[`DELETE ${sent.message}`], false, []]);
+});
+
+test('제한과 401은 시도로 세지 않고 그 바퀴를 멈춘다. 떼기는 물음마다 한 번이고, 실패하면 행이 남고, 없는 반응이면 뗀 것이다', async () => {
   const h = await setup();
   const [one, two] = [await h.said(), await h.said()];
   h.olive.learn(noteId(1), one.job);
@@ -397,16 +483,22 @@ test('제한과 401은 시도로 세지 않고 그 바퀴를 멈춘다. 떼기�
   await h.look(6, again);
   assert.deepEqual(h.api.take().sort(), [`PUT ${one.message}`, `PUT ${two.message}`]);
   h.olive.erase(noteId(1), noteId(2));
+  const three = await h.said();
+  h.olive.learn(noteId(3), three.job);
+  h.api.before = () => Response.json({ retry_after: 1, global: false }, { status: 429 });
+  await h.next(again);
+  assert.deepEqual([h.api.take(), (await h.rows()).map(row => row[1])], [[`DELETE ${one.message}`], ['on', 'on', 'add']], '나머지 떼기도 달기도 그만둔다');
+  h.api.before = () => {};
+  await h.look(1, again);
+  assert.deepEqual(h.api.take(), [`PUT ${three.message}`]);
   h.api.before = call => { if (call.endsWith(two.message)) return new Response(null, { status: 404 }); throw new Error('no_connection'); };
-  for (let i = 0; i < 2 * SETTLE_ATTEMPTS; i++) await h.next(again);
-  assert.deepEqual(h.api.take().sort(), [...Array(SETTLE_ATTEMPTS).fill(`DELETE ${one.message}`), `DELETE ${two.message}`]);
-  assert.deepEqual(await h.rows(), []);
-  assert.match(again.metrics(), /op="remove",result="ok"\} 1\n[^]*op="remove",result="abandoned"\} 1\n/);
+  for (let i = 0; i < 3; i++) { await h.next(again); await h.look(3, again); }
+  assert.deepEqual(h.api.take().sort(), [...Array(3).fill(`DELETE ${one.message}`), `DELETE ${two.message}`]);
+  assert.deepEqual((await h.rows()).map(row => row[0]), [one.message, three.message]);
+  assert.match(again.metrics(), /op="remove",result="ok"\} 1\n[^]*op="remove",result="abandoned"\} 3\n/);
 });
 
 test('요청 앞뒤 어디서 죽어도 다시 떠서 마친다: 단 표시는 하나이고, 그사이 지워진 문장의 표시는 떼진다', async () => {
-  // 요청이 나간 뒤 결과를 적는 문장에서 죽는다.
-  const dying = (db: Database): Database => ({ query: (sql: string, params?: unknown[]) => /value->>'lease' = \$2/.test(sql) ? Promise.reject(new Error('gone')) : db.query(sql, params), transaction: db.transaction.bind(db) }) as Database;
   for (const erased of [false, true]) {
     const h = await setup();
     const said = await h.said();

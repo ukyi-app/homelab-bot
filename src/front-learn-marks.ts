@@ -1,5 +1,5 @@
 // 배움 표시. 감독에 배운 문장을 물어, 근거가 된 관리자의 말에 📝를 단다. 그 말에서 배운 문장이 모두 지워지면 뗀다.
-// 행은 controls에 말마다 하나(LEARN_MARK_KEY)이고 번호와 걸음만 적는다. 문장은 묶음과 함께 메모리에서 버린다.
+// 행은 controls에 말마다 하나(LEARN_MARK_KEY)이고 번호와, 달 것인지(add) 달기를 마쳤는지(on)만 적는다. 문장은 묶음과 함께 메모리에서 버린다.
 // 떼는 근거는 묶음의 erase뿐이다. 모름과 held는 물론이고, notes에서 빠진 것도 기한이 지났거나 병합된 것일 수 있어 지운 것으로 읽지 않는다.
 import { randomUUID } from 'node:crypto';
 import { Denied, DiscordRejected, DiscordUnauthorized, RateLimited } from './contracts.js';
@@ -9,7 +9,7 @@ import type { DiscordRest } from './discord.js';
 import { holdInput, inputByMessage, inputScope, withdrawnSql } from './front-input-jobs.js';
 import { LEARN_MARK_KEY, LEARN_PULL_KEY } from './front-learn-types.js';
 import type { LearnedBundle, LearnedPort, LearnedRead, LearnMarkRow } from './front-learn-types.js';
-import { ADD_ATTEMPTS, DUE, LEASE_MS, retryAfter, SETTLE_ATTEMPTS, UNAUTHORIZED_RETRY_MS } from './front-reactions.js';
+import { ADD_ATTEMPTS, DUE, LEASE_MS, retryAfter, UNAUTHORIZED_RETRY_MS } from './front-reactions.js';
 import { errorInfo } from './log.js';
 import type { Log } from './log.js';
 import { LEARNED_ASK_MAX } from './olive-control-limits.js';
@@ -32,6 +32,7 @@ type Db = Pick<Database, 'query'>;
 type Row = { key: string; value: MarkRow };
 
 const OPS = ['add', 'remove'] as const;
+type Op = typeof OPS[number];
 const RESULTS = ['ok', 'rejected', 'abandoned'] as const;
 const READS = ['bundle', 'held', 'unknown'] as const satisfies readonly LearnedRead['kind'][];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -54,19 +55,24 @@ export interface FrontLearnMarksPorts {
 export class FrontLearnMarks {
   #posted: string | null | undefined;
   #askedAt = -Infinity;
-  // 마지막 물음의 답이 유효한 묶음이면 그 장부의 표식이다. 감독의 장부는 봇이 꺼졌거나 연결이 끊긴 사이에도 바뀌므로 메모리에만 둔다.
-  #ledger: string | undefined;
   // 나머지 표시를 돌아가며 물을 때 마지막으로 물은 행의 키.
   #cursor = '';
-  // 달기를 포기한 문장. 행을 지우므로 여기에 없으면 물을 때마다 처음 본 문장으로 읽어 다시 단다. 다시 뜨면 한 번 더 해 본다.
-  #gaveUp = new Set<string>();
   readonly #counts = new Map<string, number>();
   constructor(private readonly ports: FrontLearnMarksPorts) {}
 
   async step(): Promise<void> {
-    // 묻기가 실패해도 적어 둔 표시는 달고 뗀다.
-    try { await this.#look(); } catch (error) { this.ports.log('front_learn_mark_failed', errorInfo(error)); }
-    await this.#apply();
+    const { db, store, now, log, shutdown } = this.ports;
+    await db.query(`DELETE FROM controls WHERE ${MARKS} AND CASE WHEN value->>'step' = 'on' THEN (value->>'since')::numeric <= $1 ELSE false END`, [now() - LEARN_MARK_KEEP_MS]);
+    // 묻기가 실패해도 적어 둔 표시는 단다.
+    let gone: Row[] = [];
+    try { gone = await this.#look(); } catch (error) { log('front_learn_mark_failed', errorInfo(error)); }
+    const due = (await db.query<Row>(`SELECT key, value FROM controls WHERE ${MARKS} AND value->>'step' = 'add' AND ${DUE} ORDER BY (value->>'next')::bigint, key`, [now()])).rows;
+    const rest = this.ports.discord();
+    if (!rest || !gone.length && !due.length || await store.discordPauseUntil() > now()) return;
+    for (const [op, rows] of [['remove', gone], ['add', due]] as const) for (const row of rows) {
+      if (shutdown.aborted) return;
+      try { if (!await this.#send(rest, op, row)) return; } catch (error) { log('front_learn_mark_failed', errorInfo(error)); }
+    }
   }
 
   metrics(): string {
@@ -75,13 +81,14 @@ export class FrontLearnMarks {
       + OPS.flatMap(op => RESULTS.map(result => line('homelab_bot_learn_mark_total', `op="${op}",result="${result}"`))).join('');
   }
 
-  async #look(): Promise<void> {
+  // 물을 때면 묻고, 받은 묶음이 떼라는 행을 돌려준다. 떼기는 적어 두지 않고 이 바퀴에서만 보낸다: 나중에 보내면 그사이 다시 배웠거나 장부가 바뀐 말의 표시를 뗀다.
+  async #look(): Promise<Row[]> {
     const { db, link, learned, now } = this.ports;
     // 연결이 없으면 물을 까닭을 그대로 둔다: 이어지면 바로 묻는다.
-    if (!link.agreed()) { this.#ledger = undefined; return; }
+    if (!link.agreed()) return [];
     const posted = (await db.query<{ at: string | null }>("SELECT max(settled_at)::text AS at FROM front_output_jobs WHERE action = 'reply_candidate' AND outcome = 'posted'")).rows[0]!.at;
     const at = now();
-    if (posted === this.#posted && at >= this.#askedAt && at - this.#askedAt < LEARN_ASK_MS) return;
+    if (posted === this.#posted && at >= this.#askedAt && at - this.#askedAt < LEARN_ASK_MS) return [];
     const pull = await pullNotes(db);
     const { ask, cursor } = this.#pick((await db.query<Row>(`SELECT key, value FROM controls WHERE ${MARKS} ORDER BY key`)).rows, pull);
     // 닫은 PR의 번호를 알리는 것은 하루 PR의 일이다. 여기서도 실으면 확인된 번호를 비우는 쪽과 어긋나 같은 번호를 계속 보낸다.
@@ -89,12 +96,11 @@ export class FrontLearnMarks {
     // 모름도, 저장하지 못한 묶음도 한 번 물은 것이다. 답하지 않는 감독이나 잠긴 행 때문에 바퀴마다 되묻지 않는다.
     this.#posted = posted;
     this.#askedAt = at;
-    this.#ledger = read.kind === 'bundle' ? read.bundle.ledger : undefined;
     this.#count(`result="${read.kind}"`);
-    if (read.kind === 'bundle') {
-      await this.#record(read.bundle);
-      this.#cursor = cursor;
-    }
+    if (read.kind !== 'bundle') return [];
+    const gone = await this.#record(read.bundle);
+    this.#cursor = cursor;
+    return gone;
   }
 
   // 열린 PR의 번호, 가장 최근에 단 표시, 나머지 표시의 차례로 채운다. 한 말의 번호는 나누지 않는다: 모두 한 묶음의 erase에 있어야 뗀다.
@@ -106,118 +112,83 @@ export class FrontLearnMarks {
       for (const id of more) ask.add(id);
       return true;
     };
-    const marks = rows.filter(({ value }) => value.step !== 'remove');
-    const latest = marks.toSorted((a, b) => b.value.since - a.value.since)[0];
+    const latest = rows.toSorted((a, b) => b.value.since - a.value.since)[0];
     if (latest) take(latest);
     let cursor = this.#cursor;
-    for (const row of [...marks.filter(({ key }) => key > this.#cursor), ...marks.filter(({ key }) => key <= this.#cursor)]) {
-      if (!take(row)) {
-        // 남은 자리에 들지 않는 말에서 멈춰 서면 그 뒤의 표시를 영영 묻지 않는다.
-        if (cursor === this.#cursor) cursor = row.key;
-        break;
-      }
+    for (const row of [...rows.filter(({ key }) => key > this.#cursor), ...rows.filter(({ key }) => key <= this.#cursor)]) {
+      // 남은 자리에 들지 않는 말에서 멈춰 서면 그 뒤의 표시를 영영 묻지 않는다.
+      if (!take(row)) return { ask: [...ask], cursor: cursor === this.#cursor ? row.key : cursor };
       cursor = row.key;
     }
     return { ask: [...ask], cursor };
   }
 
-  // 묶음 하나를 행에 옮긴다. 반응 요청은 여기서 보내지 않는다.
-  async #record(bundle: LearnedBundle): Promise<void> {
+  // 묶음 하나를 행에 옮기고, 표시를 뗄 행을 돌려준다. 반응 요청은 여기서 보내지 않는다.
+  async #record(bundle: LearnedBundle): Promise<Row[]> {
     const { db, now } = this.ports;
     const shown = new Set(bundle.notes.map(note => note.note_id));
     const erased = new Set(bundle.erase);
-    this.#gaveUp = new Set([...this.#gaveUp].filter(id => shown.has(id)));
     const byInput = new Map<string, string[]>();
-    for (const { note_id: id, input_job_ids: [input] } of bundle.notes) if (!this.#gaveUp.has(id)) byInput.set(input!, [...byInput.get(input!) ?? [], id]);
-    await db.transaction(async tx => {
+    for (const { note_id: id, input_job_ids: [input] } of bundle.notes) byInput.set(input!, [...byInput.get(input!) ?? [], id]);
+    return db.transaction(async tx => {
       const at = now();
+      const gone: Row[] = [];
       const rows = (await tx.query<Row>(`SELECT key, value FROM controls WHERE ${MARKS} ORDER BY key FOR UPDATE`)).rows;
-      const inputs = (await tx.query<{ job_id: string; message_id: string; channel_id: string }>(
-        `SELECT i.job_id, i.message_id, i.channel_id FROM front_input_jobs i WHERE i.job_id = ANY($1::text[]) AND ${MARKABLE}`, [[...byInput.keys()]])).rows;
-      const wanted = new Map(inputs.map(input => [LEARN_MARK_KEY + input.message_id, { channel: input.channel_id, notes: byInput.get(input.job_id)! }]));
-      for (const { key, value: row } of rows) {
-        const want = wanted.get(key);
-        wanted.delete(key);
+      const inputs = (await tx.query<{ job_id: string; message_id: string; channel_id: string; markable: boolean }>(
+        `SELECT i.job_id, i.message_id, i.channel_id, (${MARKABLE}) AS markable FROM front_input_jobs i WHERE i.job_id = ANY($1::text[])`, [[...byInput.keys()]])).rows;
+      const learned = new Map(inputs.map(input => [LEARN_MARK_KEY + input.message_id, { channel: input.channel_id, notes: byInput.get(input.job_id)!, markable: input.markable }]));
+      for (const read of rows) {
+        const row = read.value;
+        // 이 말에서 배워 지금 기다리는 번호를 합쳐 본다: 묶음의 notes와 erase는 겹치지 않으므로 하나라도 살아 있으면 떼지 않는다.
+        const notes = [...new Set([...row.notes, ...learned.get(read.key)?.notes ?? []])];
+        learned.delete(read.key);
         // 요청을 보내는 중인 행은 그 결과가 적힌 뒤 다음 묶음에서 본다.
         if (row.lease !== undefined && row.next > at) continue;
-        const next = merged(row, want?.notes ?? [], bundle.ledger, shown, erased);
-        if (next === row) continue;
-        if (next) await tx.query('UPDATE controls SET value = $2::jsonb WHERE key = $1', [key, JSON.stringify(next)]);
-        else await tx.query('DELETE FROM controls WHERE key = $1', [key]);
+        if (row.ledger === bundle.ledger && notes.every(id => erased.has(id))) {
+          // 달던 행이면 달기를 놓는다: 이번에 떼지 못해도 지운 문장의 표시를 다시 달지 않는다.
+          const next = row.step === 'on' || row.maybe ? settled(row) : null;
+          await swap(tx, read, next);
+          if (next) gone.push({ key: read.key, value: next });
+          continue;
+        }
+        // 번호가 모두 이 장부에서 기다리는 문장이면 이 장부의 것이다.
+        const ledger = notes.every(id => shown.has(id)) ? bundle.ledger : row.ledger;
+        if (notes.length > row.notes.length || ledger !== row.ledger) await swap(tx, read, { ...row, notes, ledger });
       }
-      for (const [key, { channel, notes }] of wanted) {
-        const row: MarkRow = { channel, notes, since: at, next: 0, attempt: 0, step: 'add', ledger: bundle.ledger };
-        await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING', [key, JSON.stringify(row)]);
-      }
+      for (const [key, { channel, notes, markable }] of learned) if (markable) await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING',
+        [key, JSON.stringify({ channel, notes, since: at, next: 0, attempt: 0, step: 'add', ledger: bundle.ledger } satisfies MarkRow)]);
+      return gone;
     });
-  }
-
-  async #apply(): Promise<void> {
-    const { db, store, now, shutdown } = this.ports;
-    await db.query(`DELETE FROM controls WHERE ${MARKS} AND CASE WHEN value->>'step' = 'on' THEN (value->>'since')::numeric <= $1 ELSE false END`, [now() - LEARN_MARK_KEEP_MS]);
-    const rest = this.ports.discord();
-    if (!rest || await store.discordPauseUntil() > now()) return;
-    const due = (await db.query<Row>(`SELECT key, value FROM controls WHERE ${MARKS} AND value->>'step' <> 'on' AND ${DUE} ORDER BY (value->>'next')::bigint, key`, [now()])).rows;
-    for (const row of due) {
-      if (shutdown.aborted) return;
-      try { if (!await this.#send(rest, row)) return; } catch (error) { this.ports.log('front_learn_mark_failed', errorInfo(error)); }
-    }
   }
 
   // 행 하나의 요청을 보내고 결과를 적는다. 이어서 보내도 같은 까닭으로 막힐 실패면 false다.
-  async #send(rest: Rest, { key, value: row }: Row): Promise<boolean> {
+  async #send(rest: Rest, op: Op, read: Row): Promise<boolean> {
     const { db, store, now } = this.ports;
-    const adding = row.step === 'add';
-    // 떼기로 정한 장부가 지금 감독의 장부라고 확인되지 않았으면 기다린다. 바뀌었으면 다음 묶음이 행을 되돌린다(merged).
-    if (!adding && row.ledger !== this.#ledger) return true;
-    const message = key.slice(LEARN_MARK_KEY.length);
-    const { lease: _, ...read } = row;
-    const lease = randomUUID();
+    const adding = op === 'add';
+    const message = read.key.slice(LEARN_MARK_KEY.length);
+    const { lease: _, ...row } = read.value;
+    // 보내기 전에 적는다. 요청 뒤에 죽어도 붙었을 수 있는 행으로 남는다. 이미 달린 반응을 또 달거나 없는 반응을 지우는 것은 무해하다.
+    const held: Row = { key: read.key, value: { ...row, next: now() + LEASE_MS, lease: randomUUID(), ...(adding ? { maybe: true } : {}) } };
     const claimed = await db.transaction(async tx => {
-      const same = [key, JSON.stringify(row)];
-      if (adding && !await this.#allowed(tx, message)) {
-        // 앞선 요청으로 붙었을 수 있으면 단 것으로 둔다: 그 말의 번호가 erase에 들면 뗀다.
-        if (row.maybe) await tx.query('UPDATE controls SET value = $3::jsonb WHERE key = $1 AND value = $2::jsonb', [...same, JSON.stringify({ ...read, step: 'on', attempt: 0, next: 0 })]);
-        else await tx.query('DELETE FROM controls WHERE key = $1 AND value = $2::jsonb', same);
-        return false;
-      }
-      // 보내기 전에 적는다. 요청 뒤에 죽어도 붙었을 수 있는 행으로 남아 다시 달거나 뗀다. 이미 달린 반응을 또 달거나 없는 반응을 지우는 것은 무해하다.
-      return (await tx.query('UPDATE controls SET value = value || $3::jsonb WHERE key = $1 AND value = $2::jsonb RETURNING key',
-        [...same, JSON.stringify({ next: now() + LEASE_MS, lease, ...(adding ? { maybe: true } : {}) })])).rows.length === 1;
+      if (!adding || await this.#allowed(tx, message)) return swap(tx, read, held.value);
+      await swap(tx, read, row.maybe ? settled(row) : null);
+      return false;
     });
     if (!claimed) return true;
-    const write = (patch: Partial<MarkRow>) => db.query("UPDATE controls SET value = $3::jsonb WHERE key = $1 AND value->>'lease' = $2", [key, lease, JSON.stringify({ ...read, ...patch })]);
-    const drop = () => db.query("DELETE FROM controls WHERE key = $1 AND value->>'lease' = $2", [key, lease]);
-    // 달기를 놓는다. 붙었을 수 있으면 떼는 걸음을 거쳐 행을 지운다. 붙었는지도 모르는 표시라 떼기는 마지막 한 번만 남긴다.
-    const giveUp = async (maybe: boolean) => {
-      for (const id of row.notes) this.#gaveUp.add(id);
-      await (maybe ? write({ step: 'remove', attempt: SETTLE_ATTEMPTS - 1, next: 0, maybe: true }) : drop());
-    };
-    try { await (adding ? rest.addReaction(row.channel, message, LEARN_MARK) : rest.removeOwnReaction(row.channel, message, LEARN_MARK)); } catch (error) {
-      if (error instanceof RateLimited) {
-        if (error.global) await store.recordRateLimit(error);
-        await write({ next: now() + Math.max(1_000, error.retryAfterMs) });
-        return false;
-      }
-      if (error instanceof DiscordUnauthorized) { await write({ next: now() + UNAUTHORIZED_RETRY_MS }); return false; }
-      if (error instanceof DiscordRejected) {
-        // 말이나 반응이 없다는 답은 뗀 것과 같다.
-        this.#marked(row.step, !adding && error.status === 404 ? 'ok' : 'rejected');
-        await (adding ? giveUp(row.maybe === true && error.status !== 404) : drop());
-        return true;
-      }
-      const attempt = row.attempt + 1;
-      if (attempt < (adding ? ADD_ATTEMPTS : SETTLE_ATTEMPTS)) await write({ attempt, next: now() + retryAfter(attempt), ...(adding ? { maybe: true } : {}) });
-      else {
-        this.#marked(row.step, 'abandoned');
-        await (adding ? giveUp(true) : drop());
-      }
-      return true;
+    let failed: unknown;
+    try { await (adding ? rest.addReaction(row.channel, message, LEARN_MARK) : rest.removeOwnReaction(row.channel, message, LEARN_MARK)); } catch (error) { failed = error; }
+    if (failed instanceof RateLimited || failed instanceof DiscordUnauthorized) {
+      if (failed instanceof RateLimited && failed.global) await store.recordRateLimit(failed);
+      await swap(db, held, adding ? { ...row, next: now() + (failed instanceof RateLimited ? Math.max(1_000, failed.retryAfterMs) : UNAUTHORIZED_RETRY_MS) } : settled(row));
+      return false;
     }
-    this.#marked(row.step, 'ok');
-    if (!adding) { await drop(); return true; }
-    delete read.maybe;
-    await write({ step: 'on', attempt: 0, next: 0 });
+    const rejected = failed instanceof DiscordRejected;
+    const attempt = row.attempt + 1;
+    if (adding && failed && !rejected && attempt < ADD_ATTEMPTS) { await swap(db, held, { ...row, maybe: true, attempt, next: now() + retryAfter(attempt) }); return true; }
+    // 말이나 반응이 없다는 답은 뗀 것과 같다. 그 밖에 떼지 못한 행은 남겨 다음 물음의 답으로 다시 정한다.
+    const absent = failed instanceof DiscordRejected && failed.status === 404;
+    this.#marked(op, !failed || absent && !adding ? 'ok' : rejected ? 'rejected' : 'abandoned');
+    await swap(db, held, absent || !failed && !adding ? null : settled(row));
     return true;
   }
 
@@ -232,26 +203,21 @@ export class FrontLearnMarks {
     }
   }
 
-  #marked(step: MarkRow['step'], result: typeof RESULTS[number]): void {
-    this.#count(`op="${step}",result="${result}"`);
-    if (result !== 'ok') this.ports.log('front_learn_mark_dropped', { op: step, result });
+  #marked(op: Op, result: typeof RESULTS[number]): void {
+    this.#count(`op="${op}",result="${result}"`);
+    if (result !== 'ok') this.ports.log('front_learn_mark_dropped', { op, result });
   }
   #count(labels: string): void { this.#counts.set(labels, (this.#counts.get(labels) ?? 0) + 1); }
 }
 
-// 묶음을 본 뒤의 행. 그대로면 받은 행이고 null이면 지운다. notes는 이 말에서 배웠고 지금 기다리는 번호다.
-function merged(row: MarkRow, notes: readonly string[], ledger: string, shown: ReadonlySet<string>, erased: ReadonlySet<string>): MarkRow | null {
-  const { lease: _, ...kept } = row;
-  const all = [...new Set([...row.notes, ...notes])];
-  // 번호가 모두 새 장부에서 기다리는 문장이면 그 장부의 것이다.
-  const adopted = row.ledger !== ledger && all.every(id => shown.has(id)) ? { ledger } : {};
-  // 떼려던 말에서 다시 배웠다. 표시가 아직 있는지 모르므로 처음부터 단다.
-  if (row.step === 'remove' && notes.length) return { ...kept, ...adopted, notes: all, step: 'add', attempt: 0, next: 0, maybe: true };
-  // 앞 장부에서 정한 떼기는 거둔다. 단 표시로 되돌려야 다시 묻고 기한이 지나면 지운다.
-  if (row.step === 'remove') return row.ledger === ledger ? row : { ...kept, step: 'on', attempt: 0, next: 0 };
-  if (all.length > row.notes.length || adopted.ledger) return { ...kept, ...adopted, notes: all };
-  if (row.ledger !== ledger || !row.notes.length || !row.notes.every(id => erased.has(id))) return row;
-  return row.step === 'add' && !row.maybe ? null : { ...kept, step: 'remove', attempt: 0, next: 0 };
+// 달기를 마친 행. 못 달고 놓은 것도 같다: 행이 있어야 다시 달지 않고, 붙었을지 모르는 표시를 번호가 erase에 들 때 뗀다.
+function settled({ lease: _, maybe: __, ...row }: MarkRow): MarkRow { return { ...row, step: 'on', attempt: 0, next: 0 }; }
+
+// 읽은 그대로인 행만 바꾼다. null이면 지운다. 그사이 바뀌었으면 false다.
+async function swap(db: Db, { key, value }: Row, next: MarkRow | null): Promise<boolean> {
+  const same = [key, JSON.stringify(value)];
+  return (await (next ? db.query('UPDATE controls SET value = $3::jsonb WHERE key = $1 AND value = $2::jsonb RETURNING key', [...same, JSON.stringify(next)])
+    : db.query('DELETE FROM controls WHERE key = $1 AND value = $2::jsonb RETURNING key', same))).rows.length === 1;
 }
 
 // 하루 PR의 상태에서 열린 PR의 번호만 읽는다. 쓰는 것은 front-learn-pull.ts다. 계약에 없는 꼴의 번호는 물음 전체를 못 싣게 하므로 거른다.
