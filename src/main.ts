@@ -42,6 +42,7 @@ import { FEEDBACK_TICK_MS, FrontFeedback } from './front-feedback.js';
 import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
+import { FrontEraseAsks } from './front-erase-asks.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { CLOSE_PULL_TICK_MS, FrontClosePull } from './front-close-pull.js';
 import { createFrontLearn } from './front-learn.js';
@@ -280,7 +281,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const deskTimers: DeskTimers = deps.oliveLink?.timers ?? { setInterval: (fn, ms) => setInterval(fn, ms),
     clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>) };
   const desk = config.oliveLink ? new FrontOliveDesk(deps.db,
-    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion, config.frontLearn === true) : undefined;
+    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion, config.frontLearn === true, config.frontEraseAsk === true) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   // 감독의 원문 조회에 답하는 처리기. 접수대가 있을 때만(링크를 켰을 때만) 만들고, 접수대의 보관소가 준비되지 않았으면 답하지 않는다.
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.stored(), now, log,
@@ -289,8 +290,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontReview) log('front_review_gate', frontReview.open ? { state: 'open' } : { state: 'closed', reason: frontReview.reason });
   // 뜰 때의 값이다. 정책은 기동 때 한 번 읽으므로(PolicyGate.fixed) 고친 정책은 다시 떠야 여기와 게시에 반영된다.
   if (config.frontPublication) log('front_publication_gate', await publicationGate(gate));
+  // 지우기 확인. 스위치를 켰을 때만 만든다. 출력 장부가 카드를 넘기고, 잊기를 적는 것은 아래의 forget이다.
+  const eraseAsks = config.frontEraseAsk ? new FrontEraseAsks({ db: deps.db, store, gate, now, log, learns: config.frontLearn === true, forgets: () => forget?.intake, edit: async input => {
+    if (!discord) throw new Error('discord_not_ready');
+    await discord.publisher.edit(input);
+  } }) : undefined;
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
-  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open,
+  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open, eraseAsks,
     noticeLimit: (tx, job) => noticeRefusal(tx, store, job, 'open_limit') }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
@@ -425,7 +431,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const feedback = config.frontFeedback && oliveLink ? new FrontFeedback({ db: deps.db, store, gate, now }) : undefined;
   const feedbackPort = deps.frontButtons?.feedback ?? feedback;
   const buttonPorts: FrontButtonPorts = { ...(config.frontFeedback && feedbackPort ? { feedback: feedbackPort } : {}),
-    ...(config.frontEraseAsk && deps.frontButtons?.erase ? { erase: deps.frontButtons.erase } : {}) };
+    ...(config.frontEraseAsk && (deps.frontButtons?.erase || forget) ? { erase: deps.frontButtons?.erase ?? eraseAsks } : {}) };
   const buttons = config.frontFeedback || config.frontEraseAsk ? new FrontButtons(buttonPorts) : undefined;
   let briefingEnabled = false;
   health.watchMemory(() => ({ ledger: t20 ? t20.ledger.status().state : 'disabled', briefingEnabled }));
@@ -628,7 +634,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         try { log('front_forget_reapplied', { ...await runner.reapply() }); }
         catch (error) { log('front_forget_reapply_failed', errorInfo(error)); }
       }
-      try { await runner.tick(); } finally { await intake.measure(); }
+      try { await runner.tick(); } finally { await eraseAsks?.expire(); await intake.measure(); }
       return false;
     }, false);
   };
@@ -780,7 +786,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull, feedback), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, closePull !== undefined, buttons?.on) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull, feedback, config.frontEraseAsk === true), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, closePull !== undefined, buttons?.on) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -898,11 +904,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
-    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log, learns: config.frontLearn === true });
+    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log, learns: config.frontLearn === true, erases: config.frontEraseAsk === true });
     loop('front_reactions', () => reactions.step(), false);
     for (const { name, everyMs, step } of learn?.loops ?? []) every(name, everyMs, step);
     // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
-    const words = new FrontWordOutcomes({ db: deps.db, now, log });
+    const words = new FrontWordOutcomes({ db: deps.db, now, log, erases: config.frontEraseAsk === true });
     every('front_words', WORDS_TICK_MS, () => words.step());
     if (feedback) every('feedback_count', FEEDBACK_TICK_MS, () => feedback.measure());
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.

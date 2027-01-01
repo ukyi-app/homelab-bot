@@ -22,7 +22,7 @@ import { REPLY_NOTICE_TEXT } from '../src/front-reply-notice.js';
 import { digestOf } from '../src/olive-control-canonical.js';
 import { ReactionSync } from '../src/reactions.js';
 import { recordForget } from '../src/front-forgets.js';
-import { CANCELLED_REPLIED_TEXT } from '../src/front-reactions.js';
+import { cancelledAfterText, CANCELLED_REPLIED_TEXT } from '../src/front-reactions.js';
 import { InputFollower } from '../src/olive-link-input.js';
 import { Store } from '../src/store.js';
 import { FrontWordOutcomes, UNKNOWN_WHYS } from '../src/front-word-outcomes.js';
@@ -96,7 +96,7 @@ class FakeDiscord {
   take(): string[] { return this.calls.splice(0); }
 }
 
-async function setup(options: { withoutRef?: boolean; learns?: boolean } = {}) {
+async function setup(options: { withoutRef?: boolean; learns?: boolean; erases?: boolean } = {}) {
   const local = await localDatabase();
   opened.push(local);
   const { db } = local;
@@ -106,7 +106,7 @@ async function setup(options: { withoutRef?: boolean; learns?: boolean } = {}) {
   const log = (event: string, fields?: Record<string, unknown>) => { logs.push({ event, fields }); };
   const raw: FrontRawPort = { put: async (bytes, receivedAt) => ({ ref: `front-raw/${randomUUID()}`, digest: sha256(Buffer.from(bytes)), expiresAt: receivedAt + 168 * 3_600_000 }),
     forget: async () => true, read: async () => null, held: async () => false, purgeExpired: async () => ({ purged: 0, overdue: 0, unreadable: 0, complete: true }), metrics: () => '', close: async () => {} };
-  const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 0, clearInterval: () => {} }, 1, options.learns);
+  const desk = new FrontOliveDesk(db, raw, f.now, log, { setInterval: () => 0, clearInterval: () => {} }, 1, options.learns, options.erases);
   const kicks: number[] = [];
   desk.attach({ agreed: () => true, kickInputs: () => { kicks.push(f.now()); } });
   desk.start();
@@ -120,11 +120,11 @@ async function setup(options: { withoutRef?: boolean; learns?: boolean } = {}) {
   const ledger = new FrontReplies({ db, now: f.now, log });
   const sender = new FrontReplySender({ db, link: { replyChannel: () => channel }, gate: f.gate, store: f.store, discord: () => protocol, now: f.now, log, withoutRef: options.withoutRef });
   const publisher = new DiscordPublisher(f.store, f.gate, protocol, log, true, false, undefined, options.withoutRef);
-  const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk);
+  const front = new FrontIntake(f.store, f.gate, f.reader, undefined, log, desk, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, options.erases);
   // 부를 때마다 새로 만들면 봇이 다시 뜬 것과 같다. 전송도 새것이고 반응만 쓴다(조립은 front-input-f10a의 진입점 시험이 본다).
   const boot = (over: Database = db, learns = options.learns === true) => {
     const own = connect();
-    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log, learns });
+    return new FrontReactions({ db: over, store: f.store, discord: () => own, now: f.now, log, learns, erases: options.erases });
   };
   const reactions = boot();
   const say = (text: string, options: Partial<EventInput> = {}): EventInput =>
@@ -231,6 +231,26 @@ test('접수는 원래 말의 👀이고 글은 없다. 답의 마지막 쪽이 
   assert.deepEqual(await h.rows(), []);
   await h.react();
   assert.deepEqual(h.api.take(), []);
+});
+
+test('지우기 확인 글을 낸 부탁은 답 글이 없어도 👀가 ✅로 바뀌고, 그 뒤의 취소는 이미 답한 부탁의 취소다. 스위치를 끄면 그 기록을 읽지 않는다', async () => {
+  for (const erases of [true, false]) {
+    const h = await setup({ erases });
+    const target = await h.ask();
+    h.f.advance(1_000);
+    const id = await h.ask('이 말은 지워 줄래');
+    await h.react();
+    // 접수대가 답장한 글을 입력과 함께 적는다.
+    assert.deepEqual((await h.db.query('SELECT reply_to_message_id AS id FROM front_input_jobs WHERE message_id = $1', [id])).rows, [{ id: erases ? 'none' : null }]);
+    const [card, asked, chosen] = [randomUUID(), (await inputByMessage(h.db, id))!.jobId, (await inputByMessage(h.db, target))!.jobId];
+    await h.db.query("INSERT INTO front_output_jobs(job_id,action,request_digest,stop_generation,execution_generation,received_at,state,outcome,settled_at) VALUES ($1,'approval_card_request',$2,0,3,$3,'confirmed','shown',$3)", [card, 'b'.repeat(64), h.f.now()]);
+    await h.db.query('INSERT INTO front_erase_asks(card_job_id,input_job_id,target_job_id,shown_ids,created_at) VALUES ($1,$2,$3,ARRAY[$3],$4)', [card, asked, chosen, h.f.now()]);
+    await h.react();
+    assert.deepEqual([h.api.marks(target), h.api.marks(id)], ['👀', erases ? '✅' : '👀']);
+    const cancelled = await h.cancel();
+    await h.settleAll();
+    assert.deepEqual(await h.screen(id, cancelled), erases ? ['✅', '', [cancelledAfterText({})]] : ['🚫', '✅', []]);
+  }
 });
 
 test('반응이 멈춰 있어도 다음 부탁은 바로 접수돼 감독으로 간다', async () => {

@@ -5,9 +5,12 @@
 // 글·조각·입력 원문은 다루지 않는다(D-236): 표에는 digest·ID·상태만 있고, 이 모듈은 outbox·enqueue·게시자를 쓰지 않는다.
 import type { Database } from './database.js';
 import { inputById, inputWithdrawn } from './front-input-jobs.js';
+import type { InputJob } from './front-input-jobs.js';
 import type { Log } from './log.js';
 import type { JobStatus } from './olive-control-common.js';
 import type { Job } from './olive-control.js';
+import { parseApprovalCardRequest } from './olive-control-outputs.js';
+import type { ApprovalCardRequest } from './olive-control-outputs.js';
 
 type Db = Pick<Database, 'query' | 'transaction'>;
 
@@ -27,18 +30,20 @@ export const MAX_OPEN_REPLIES = 16;
 
 // 거절의 감사 낱말(034 refusal). 선로의 확정 결과에는 싣지 않는다.
 export const REFUSALS = ['unknown_input', 'input_refused', 'input_withdrawn', 'input_expired', 'open_limit', 'out_of_scope'] as const;
-type Refusal = typeof REFUSALS[number];
-type Plan = { state: 'open'; deadline: number } | { state: 'confirmed'; outcome: 'refused' | 'not_posted'; refusal: Refusal; deadline: number | null };
+// erase_target: 지울 말을 고르지 못한 카드다. 위의 표는 답 글의 지표가 까닭의 라벨로 쓰므로 거기에 넣지 않는다.
+type Refusal = typeof REFUSALS[number] | 'erase_target';
+type Plan = { state: 'open'; deadline: number } | { state: 'confirmed'; outcome: 'refused' | 'not_posted'; refusal: Refusal; deadline: number | null }
+  | { state: 'confirmed'; outcome: 'shown'; refusal: null; deadline: null };
 // 받은 효과 하나의 결과. 지표·기록의 라벨로만 쓴다.
 const RECEIVED = ['open', 'refused', 'not_posted', 'repeat', 'conflict'] as const;
-type Received = typeof RECEIVED[number];
+type Received = typeof RECEIVED[number] | 'shown';
 
 interface OutputRow { jobId: string; action: OutputAction; requestDigest: string; state: 'open' | 'confirmed'; outcome: string | null; prNumber: number | null }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const OUTCOMES: Readonly<Record<OutputAction, readonly string[]>> = {
-  reply_candidate: ['posted', 'refused'], approval_card_request: ['refused'], publication_candidate: ['posted', 'not_posted'], progress_update: ['refused'],
+  reply_candidate: ['posted', 'refused'], approval_card_request: ['shown', 'refused'], publication_candidate: ['posted', 'not_posted'], progress_update: ['refused'],
 };
 const isOutputAction = (value: unknown): value is OutputAction => typeof value === 'string' && (OUTPUT_ACTIONS as readonly string[]).includes(value);
 
@@ -60,10 +65,14 @@ const statusOf = (row: OutputRow): JobStatus =>
 const sameJob = (row: OutputRow, job: Job): boolean => row.action === job.action && row.requestDigest === job.request_digest;
 const UNKNOWN: JobStatus = { state: 'unknown' };
 
+// 지우기 확인을 부탁한 카드를 어떻게 할지. repeat: 같은 부탁의 확인 글이 이미 있어 더 쓰지 않는다. refused: 지우기 확인이 아니거나(out_of_scope) 지울 말을 고르지 못했다.
+export type ErasePlan = { kind: 'ask'; input: InputJob; target: InputJob; shownIds: string[] } | { kind: 'repeat' } | { kind: 'refused'; refusal: 'out_of_scope' | 'erase_target' };
+// eraseAsks: 확인 카드를 받아 지우기 확인 글을 내는 쪽(front-erase-asks.ts). 없으면 카드를 받자마자 거절한다. plan은 읽기만 하고, write는 출력 행 뒤에 같은 트랜잭션에서 부른다.
 // publish와 review: 변경 후보와 PR 리뷰 후보를 열어 각각의 게시기(front-publication.ts, front-review.ts)에 맡긴다. 없으면 받자마자 not_posted로 확정한다.
 // noticeLimit: 시작 글을 본 관리자에게 상한으로 거절한 답을 알린다. 거절을 적은 트랜잭션 안에서 부른다.
 export interface FrontRepliesPorts { db: Db; now: () => number; log: Log; publish?: boolean; review?: boolean;
-  noticeLimit?: (tx: Database, job: { jobId: string; inputJobId: string }) => Promise<void> }
+  noticeLimit?: (tx: Database, job: { jobId: string; inputJobId: string }) => Promise<void>;
+  eraseAsks?: { plan(tx: Database, body: ApprovalCardRequest): Promise<ErasePlan>; write(tx: Database, cardJobId: string, plan: ErasePlan & { kind: 'ask' }): Promise<void> } }
 
 export class FrontReplies {
   readonly #counts = new Map<string, number>();
@@ -84,8 +93,10 @@ export class FrontReplies {
       const now = this.ports.now();
       const review = action === 'publication_candidate' && this.ports.review === true && body.kind === 'pull_request_review';
       const publish = review || (action === 'publication_candidate' && this.ports.publish === true && body.kind === 'pull_request');
-      const plan: Plan = action === 'reply_candidate' ? await this.#replyPlan(tx, body, now) : publish ? await this.#publicationPlan(tx, body, now, review) : { state: 'confirmed',
-        outcome: action === 'publication_candidate' ? 'not_posted' : 'refused', refusal: 'out_of_scope', deadline: null };
+      const erase = action === 'approval_card_request' ? await this.ports.eraseAsks?.plan(tx, parseApprovalCardRequest(body)) : undefined;
+      const plan: Plan = action === 'reply_candidate' ? await this.#replyPlan(tx, body, now) : publish ? await this.#publicationPlan(tx, body, now, review)
+        : erase && erase.kind !== 'refused' ? { state: 'confirmed', outcome: 'shown', refusal: null, deadline: null } : { state: 'confirmed',
+        outcome: action === 'publication_candidate' ? 'not_posted' : 'refused', refusal: erase?.refusal ?? 'out_of_scope', deadline: null };
       const reply = action === 'reply_candidate';
       const addressed = reply || (publish && plan.state === 'open');
       const inserted = (await tx.query('INSERT INTO front_output_jobs(job_id,action,request_digest,input_job_id,candidate_digest,purpose,stop_generation,'
@@ -101,6 +112,7 @@ export class FrontReplies {
         return sameJob(raced, job) ? { status: statusOf(raced), result: 'repeat' as const } : { status: UNKNOWN, result: 'conflict' as const };
       }
       if (plan.state === 'confirmed' && plan.refusal === 'open_limit' && body.purpose === 'answer') await this.#limited(tx, job.job_id, String(body.input_job_id));
+      if (erase?.kind === 'ask') await this.ports.eraseAsks!.write(tx, job.job_id, erase);
       if (addressed && review) await tx.query('INSERT INTO front_reviews(job_id, next_attempt_at) VALUES ($1, $2)', [job.job_id, now]);
       const row: OutputRow = { jobId: job.job_id, action, requestDigest: job.request_digest, state: plan.state,
         outcome: plan.state === 'confirmed' ? plan.outcome : null, prNumber: null };
@@ -128,7 +140,7 @@ export class FrontReplies {
   refusals(): ReadonlyMap<string, number> { return this.#refusals; }
 
   metrics(): string {
-    const lines = OUTPUT_ACTIONS.flatMap(action => RECEIVED.map(result =>
+    const lines = OUTPUT_ACTIONS.flatMap(action => [...RECEIVED, ...(this.ports.eraseAsks && action === 'approval_card_request' ? ['shown'] : [])].map(result =>
       `homelab_bot_olive_link_output_total{action="${action}",result="${result}"} ${this.#counts.get(`${action}|${result}`) ?? 0}\n`));
     return lines.join('')
       + `homelab_bot_olive_link_output_lookup_total{result="found"} ${this.#lookups.found}\n`

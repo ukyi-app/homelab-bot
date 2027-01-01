@@ -106,7 +106,7 @@ const clock = (at: number) => new Date(at + SEOUL_OFFSET_MS).toISOString().slice
 // 두 Discord ID의 차례. ID는 시각 차례다.
 const older = (a: string, b: string) => BigInt(a) < BigInt(b);
 // Discord ID(snowflake)에 든 게시 시각. 표에는 쪽을 나눈 때만 있고 나간 때는 없다.
-const postedAt = (id: string) => Number(BigInt(id) >> 22n) + 1_420_070_400_000;
+export const postedAt = (id: string) => Number(BigInt(id) >> 22n) + 1_420_070_400_000;
 const isId = (value: string | null): value is string => value !== null && /^\d{1,20}$/.test(value);
 
 export class FrontHistory {

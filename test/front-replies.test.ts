@@ -762,10 +762,11 @@ const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
 const sources = readdirSync(SRC).filter(name => name.endsWith('.ts')).map(name => ({ name, text: readFileSync(SRC + name, 'utf8') }));
 const code = (text: string) => text.replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
 
-test('정적: 출력 장부를 가져오는 비시험 모듈은 답 글 발송기·main.ts·olive-link.ts뿐이고, 장부는 outbox·enqueue·게시자·발송 한 길·Discord를 쓰지 않으며 링크는 내용 조회만 싣는다', () => {
-  assert.deepEqual(sources.filter(s => /from '\.\/front-replies\.js'/.test(s.text)).map(s => s.name).sort(), ['front-reply-sender.ts', 'main.ts', 'olive-link.ts']);
+test('정적: 출력 장부를 가져오는 비시험 모듈은 지우기 확인(타입만)·답 글 발송기·main.ts·olive-link.ts뿐이고, 장부는 outbox·enqueue·게시자·발송 한 길·Discord를 쓰지 않으며 링크는 내용 조회만 싣는다', () => {
+  assert.deepEqual(sources.filter(s => /from '\.\/front-replies\.js'/.test(s.text)).map(s => s.name).sort(), ['front-erase-asks.ts', 'front-reply-sender.ts', 'main.ts', 'olive-link.ts']);
+  assert.match(sources.find(s => s.name === 'front-erase-asks.ts')!.text, /^import type \{[^}]*\} from '\.\/front-replies\.js';$/m);
   const replies = code(sources.find(s => s.name === 'front-replies.ts')!.text);
-  assert.deepEqual([...replies.matchAll(/from '\.\/([a-z-]+)\.js'/g)].map(m => m[1]).sort(), ['database', 'front-input-jobs', 'log', 'olive-control', 'olive-control-common']);
+  assert.deepEqual([...replies.matchAll(/from '\.\/([a-z-]+)\.js'/g)].map(m => m[1]).sort(), ['database', 'front-input-jobs', 'front-input-jobs', 'log', 'olive-control', 'olive-control-common', 'olive-control-outputs', 'olive-control-outputs']);
   for (const needle of [/enqueue/, /outbox/, /DiscordPublisher/, /sendOutbound/, /discord/i, /candidate_fetch/, /\.wire\(/, /front_raw|rawStore/]) {
     assert.doesNotMatch(replies, needle, String(needle));
   }

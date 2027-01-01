@@ -348,5 +348,5 @@ test('스위치: 없거나 off면 꺼짐이고, 그 밖의 값과 앞말 붙이�
 
 test('정적: 게시 서버는 스위치를 켰을 때만 말 입구에 다시 읽는 쪽을 넘긴다', () => {
   // 실제 감독 링크까지 띄워야 바이트로 드러나는 배선이라 소스로 본다.
-  assert.match(readFileSync('src/main.ts', 'utf8'), /new FrontIntake\([^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember, closePull, feedback\)/);
+  assert.match(readFileSync('src/main.ts', 'utf8'), /new FrontIntake\([^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember, closePull, feedback, config\.frontEraseAsk === true\)/);
 });

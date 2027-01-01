@@ -25,6 +25,8 @@ export const parseReplyCandidate = (body: unknown) => object({
 })(body, 'body');
 export type ReplyCandidate = ReturnType<typeof parseReplyCandidate>;
 
+// 카드 요청의 candidate_digest는 내용의 digest가 아니라 지우기 확인이라는 종류를 뜻하는 고정 값이다: 'olive-control/v2:erase_confirm'의 SHA-256. 감독의 상수와 같아야 한다.
+export const ERASE_CONFIRM_DIGEST = 'ec9fd5714d5a301a5d9a51704ac15a3c1b001548ce62c0f5d2829722efbd74c9';
 export const parseApprovalCardRequest = (body: unknown) => object({
   job_id: uuid, input_job_id: uuid, candidate_digest: sha256, stop_generation: generation, execution_generation: generation,
 })(body, 'body');
@@ -65,7 +67,7 @@ export const parseExecutionGenerationReply = (body: unknown) => object({ in_repl
 export type ExecutionGenerationReply = ReturnType<typeof parseExecutionGenerationReply>;
 
 export type ReplyResult = { outcome: 'posted' } | { outcome: 'refused' };
-// 카드 요청의 확정 결과에는 승인이 없다: 승인은 현관의 approval_changed로만 온다.
+// 카드 요청의 결과에 누름은 없다. shown 은 확인 글을 보내기로 적었다는 뜻이다. 지워지면 현관이 source_forgotten 을 낸다.
 export type CardResult = { outcome: 'shown' } | { outcome: 'refused' };
 export type PublicationResult = { outcome: 'posted'; pr_number: number } | { outcome: 'not_posted' };
 // superseded: 같은 입력에서 이미 보인 순번 이하라 현관이 무시했다.

@@ -112,7 +112,8 @@ export async function noteReplyKind(db: Pick<Database, 'query'>, message: string
 }
 
 export interface Reply { jobId: string; purpose: string; state: string; outcome: string | null; receivedAt: number; settledAt: number | null }
-interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; replies: Reply[] }
+// eraseAsked: 지우기 확인 글을 낸 부탁이다. 그 글은 답 글의 표에 없지만 나간 답으로 본다.
+interface Facts { expiresAt: number; ended: boolean; withdrawn: boolean; revoked: boolean; eraseAsked: boolean; replies: Reply[] }
 // cleared와 withdrawn은 둘 다 👀만 지운다. withdrawn은 관리자가 거뒀거나 권한이 없어진 끝이라 접수를 알린 적이 없어도 글로 알리지 않는다.
 // quiet는 👀만 지우고 행은 남긴다: 목적 칸이 start인 글이 나간 부탁은 두 시간 뒤에도, 답 하나가 막힌 뒤에도 답이 더 올 수 있고, 그때 행이 없으면 ✅를 달 자리가 없다.
 type Goal = 'waiting' | 'answered' | 'quiet' | 'cleared' | 'withdrawn';
@@ -133,7 +134,7 @@ function goalOf(facts: Facts | undefined, row: Row, passedOver: boolean, now: nu
   const { announcedAt, kindOf } = kindsOf(facts, row);
   const open = facts.replies.some(reply => reply.state === 'open');
   // posted는 마지막 쪽까지 sent일 때만 적힌다(front-reply-sender.ts).
-  if (!open && facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) === 'answer')) return 'answered';
+  if (!open && (facts.eraseAsked || facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) === 'answer'))) return 'answered';
   if (facts.ended) return 'cleared';
   if (open) return 'waiting';
   if (now >= facts.expiresAt) return 'cleared';
@@ -158,20 +159,21 @@ async function endingShown(tx: Pick<Database, 'query'>, input: Pick<InputJob, 'j
     + ` OR EXISTS (SELECT 1 FROM outbox n WHERE n.idempotency_key = $2 AND ${shownNoticeSql('n')})`, [input.jobId, STOP_GATED_KEY + input.messageId])).rows.length > 0;
 }
 
-// 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다.
-async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promise<Map<string, Facts>> {
-  const rows = (await db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean;
+// 말마다의 입력과 그 답 글들. 한 문장이라 둘은 같은 때의 값이다. erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 꺼져 있으면 그 표를 읽지 않는다.
+async function readFacts(db: Pick<Database, 'query'>, messages: string[], erases = false): Promise<Map<string, Facts>> {
+  const rows = (await db.query<{ message_id: string; expires_at: string; ended: boolean; withdrawn: boolean; revoked: boolean; erase_asked?: boolean;
     reply: string | null; purpose: string; state: string; outcome: string | null; received_at: string; settled_at: string | null }>(
     "SELECT i.message_id, i.expires_at::text AS expires_at, (i.outcome IS NOT NULL AND i.outcome <> 'queued') AS ended,"
     + ` ${withdrawnSql('i.job_id')} AS withdrawn,`
     + ' EXISTS (SELECT 1 FROM denied_actors d WHERE d.actor_id = i.actor_id) AS revoked,'
+    + (erases ? ' EXISTS (SELECT 1 FROM front_erase_asks e WHERE e.input_job_id = i.job_id) AS erase_asked,' : '')
     + ' o.job_id AS reply, o.purpose, o.state, o.outcome, o.received_at::text AS received_at, o.settled_at::text AS settled_at FROM front_input_jobs i'
     + " LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'"
     + ' WHERE i.message_id = ANY($1::text[])', [messages])).rows;
   const found = new Map<string, Facts>();
   for (const row of rows) {
     let facts = found.get(row.message_id);
-    if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, replies: [] });
+    if (!facts) found.set(row.message_id, facts = { expiresAt: Number(row.expires_at), ended: row.ended, withdrawn: row.withdrawn, revoked: row.revoked, eraseAsked: row.erase_asked === true, replies: [] });
     if (row.reply !== null) facts.replies.push({ jobId: row.reply, purpose: row.purpose, state: row.state, outcome: row.outcome, receivedAt: Number(row.received_at), settledAt: row.settled_at === null ? null : Number(row.settled_at) });
   }
   return found;
@@ -183,13 +185,13 @@ async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promi
 // 거꾸로면 ✅가 달린 부탁에 🚫까지 달린다. 입력 행을 잠근 채 불러야 다른 길(#tell, takeBackAck)과 잠그는 차례가 같다.
 // 시작 글이 아닌 게시된 글은 실패 안내여도 나간 답으로 본다: 반응을 정리하면 갈래(kinds)가 행과 함께 사라져, 곧바로 취소했는지에 따라 알리는 꼴이 달라진다.
 // learns는 배우기를 켰는가다. 꺼져 있으면 남은 배움 표시를 읽지 않는다.
-export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true; unlessAnswered?: true; ignored?: true; learns: boolean },
+export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true; unlessAnswered?: true; ignored?: true; learns: boolean; erases?: boolean },
   input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<{ marked: boolean; learned: boolean }> {
   const row = (await tx.query<{ value: Row }>('SELECT value FROM controls WHERE key = $1 FOR UPDATE', [KEY + input.messageId])).rows[0]?.value;
-  const facts = (await readFacts(tx, [input.messageId])).get(input.messageId);
+  const facts = (await readFacts(tx, [input.messageId], cancel.erases)).get(input.messageId);
   if (!facts) throw new Error('front_input_jobs_malformed');
   const { kindOf } = kindsOf(facts, row);
-  const answered = cancel.replied || cancel.unlessAnswered ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
+  const answered = facts.eraseAsked || (cancel.replied || cancel.unlessAnswered ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start'));
   const learned = cancel.learns && (await tx.query('SELECT 1 FROM controls WHERE key = $1', [LEARN_MARK_KEY + input.messageId])).rows.length > 0;
   const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack',
     ...(cancel.replied ? { replied: true } : {}), ...(cancel.ignored ? { ignored: true } : {}), ...(learned ? { learned: true } : {}) };
@@ -234,6 +236,8 @@ export interface FrontReactionPorts {
   log: Log;
   // 배우기(FRONT_LEARN)를 켰는가.
   learns?: boolean;
+  // 지우기 확인(FRONT_ERASE_ASK)을 켰는가.
+  erases?: boolean;
 }
 interface Held<R extends Row | CancelRow = Row> { key: string; message: string; row: R; lease: string }
 type Rest = Pick<DiscordRest, 'addReaction' | 'removeOwnReaction'>;
@@ -253,7 +257,7 @@ export class FrontReactions {
     const due = (await this.ports.db.query<{ key: string; value: Row | CancelRow }>(`SELECT key, value FROM controls WHERE (key LIKE '${KEY}%' OR key LIKE '${CANCEL_KEY}%') AND ${DUE} ORDER BY (value->>'next')::bigint, key`, [now])).rows;
     if (!due.length || await this.ports.store.discordPauseUntil() > now) return false;
     const waiting = due.flatMap(({ key }) => key.startsWith(KEY) ? [key.slice(KEY.length)] : []);
-    const facts = waiting.length ? await readFacts(this.ports.db, waiting) : new Map<string, never>();
+    const facts = waiting.length ? await readFacts(this.ports.db, waiting, this.ports.erases) : new Map<string, never>();
     await this.#lookPassedOver([...facts].flatMap(([message, { replies }]) => replies.length ? [] : [message]), now);
     // 할 때가 먼저 된 말부터 본다. 키 순서로 보면 429를 되풀이해 받는 말 몇이 뒤의 접수와 취소를 계속 밀어낸다.
     for (const { key, value } of due) {
@@ -440,7 +444,7 @@ export class FrontReactions {
       { patch: { eyes: row.eyes }, absent: row.eyes === 'maybe', keep: quiet })) return;
     if (quiet) { await this.#write(held, { eyes: 'none', attempt: 0, next: 0 }); return; }
     // 👀를 지우는 요청을 기다리는 사이 관리자가 부탁을 거뒀을 수 있다.
-    if (goal === 'answered' && !calledOff((await readFacts(this.ports.db, [message])).get(message))
+    if (goal === 'answered' && !calledOff((await readFacts(this.ports.db, [message], this.ports.erases)).get(message))
       && !await this.#request(held, 'add_answered', () => rest.addReaction(row.channel, message, FRONT_MARKS.answered), { patch: { eyes: 'none' } })) return;
     await this.#drop(held);
   }

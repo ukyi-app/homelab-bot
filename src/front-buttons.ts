@@ -44,9 +44,10 @@ export const THANKS_ROW: ButtonRow = { type: 1, components: [{ type: 2, style: 2
 // token은 응답 한 번에만 쓴다. 로그, 오류 글, DB에 넣지 않는다.
 export interface ButtonPress { id: string; token: string; actorId: string; channelId: string; guildId: string | null;
   messageId: string; button: FrontButton; receivedAt: number }
-export type Drawn =
+// unanswered는 이 그림을 누름의 응답으로 내지 못했을 때 한 번 부른다. 다시 누를 까닭이 없는 끝난 모습에만 둔다.
+export type Drawn = { unanswered?: () => Promise<void> } & (
   | { kind: 'buttons'; rows: ButtonRow[] }                  // 본문을 두고 버튼 줄만
-  | { kind: 'message'; content: string; rows: ButtonRow[] }; // 확인 글처럼 본문도
+  | { kind: 'message'; content: string; rows: ButtonRow[] }); // 확인 글처럼 본문도
 export interface ButtonPort { press(press: ButtonPress): Promise<Drawn>; idle(): Promise<void> } // 맞지 않으면 Denied를 던진다
 // 받은 때부터 응답을 보낼 수 있는 시간. Discord는 3초 안의 첫 응답만 받는다.
 export const PRESS_ANSWER_MS = 2_500;
