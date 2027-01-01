@@ -40,7 +40,7 @@ const thread: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread',
 const elsewhere: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread-2', parent: 'fixture-chat' };
 const REPO = 'ukyi-app/homelab';
 
-async function open(options: { approvals?: boolean; withoutRef?: boolean } = {}) {
+async function open(options: { approvals?: boolean; withoutRef?: boolean; buttons?: boolean } = {}) {
   const { db: real, pg } = await localDatabase();
   opened.push(pg);
   // 봇이 하는 모든 질의를 적는다.
@@ -84,7 +84,7 @@ async function open(options: { approvals?: boolean; withoutRef?: boolean } = {})
   const approvals = () => new FrontApprovals({ db, store: f.store, discord, now: f.now, log });
   const frontOf = (on: boolean) => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, on ? approvals() : undefined);
   const front = () => frontOf(options.approvals !== false);
-  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true, undefined, options.withoutRef);
+  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true, undefined, options.withoutRef, false, { feedback: !!options.buttons, erase: !!options.buttons });
   const message = (text: string, extra: Partial<EventInput> = {}): EventInput => ({ id: String(++ids), actor: OWNER, scope: thread, kind: 'message', text, botUser: BOT, ...extra });
   const say = async (text: string, extra: Partial<EventInput> = {}) => {
     const input = message(text, extra);
@@ -866,7 +866,8 @@ test('꺼진 봇은 켜져 있을 때 발송함에 남긴 카드를 보내지 �
 });
 
 test('카드의 글에는 버튼이 없고, 카드의 작업 ID를 의견과 지우기 확인의 버튼 이름에 넣어 눌러도 카드는 그대로 기다리며 응답이 없다', async () => {
-  const h = await open();
+  // 스위치가 꺼진 게시자는 잘못 붙은 버튼을 떼고 보내 이 시험이 보지 못한다.
+  const h = await open({ buttons: true });
   const card = await h.card();
   assert.equal('components' in (JSON.parse(h.f.rest.wires.at(-1)!.bytes) as object), false);
   const row = async () => (await h.db.query('SELECT * FROM front_approval_cards')).rows;

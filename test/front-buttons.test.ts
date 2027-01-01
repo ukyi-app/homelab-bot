@@ -62,7 +62,7 @@ test('이름: 네 버튼만 그 스위치가 켜졌을 때 읽고, 만든 이름
     `olive-erase:${JOB}`, `olive-erase:${JOB}.0`, `olive-erase:${JOB}.01`, `olive-erase:${JOB}.100`, `olive-erase:${JOB}.-1`, `olive-erase:${JOB}.1.1`, `olive-keep:${JOB}.1 `, 'olive-done']) {
     assert.equal(parseFrontButton(id, BOTH), undefined, JSON.stringify(id));
   }
-  const old = Object.keys(BUTTONS);
+  const old = BUTTONS.map(button => button.name);
   assert.equal(old.length, 11);
   for (const name of old) for (const id of [name, `${name}:${JOB}`, `${name}:${JOB}.1`, `${name}:${JOB}:1`]) assert.equal(parseFrontButton(id, BOTH), undefined, id);
 });
@@ -97,7 +97,7 @@ test('켠 봇: 모르는 이름, 옛 버튼의 이름, 꺼진 스위치의 이�
   const feedback = port(), erase = port();
   const h = protocol({ feedback });
   const unread = (customId: string, over: Record<string, unknown> = {}) => Object.defineProperty(pressed(customId, over), 'token', { enumerable: true, get: () => assert.fail(`토큰을 읽었다: ${customId}`) });
-  for (const name of ['unknown', 'olive-done', ...Object.keys(BUTTONS)]) for (const id of [name, `${name}:${JOB}`]) await assert.rejects(h.gateway(unread(id)), Denied, id);
+  for (const name of ['unknown', 'olive-done', ...BUTTONS.map(button => button.name)]) for (const id of [name, `${name}:${JOB}`]) await assert.rejects(h.gateway(unread(id)), Denied, id);
   await assert.rejects(h.gateway(unread(`olive-erase:${JOB}.1`)), Denied);
   await assert.rejects(protocol({ erase }).gateway(unread(`olive-good:${JOB}`)), Denied);
   await assert.rejects(h.gateway(unread(`olive-good:${JOB}`, { type: 2 })), Denied);
