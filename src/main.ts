@@ -38,6 +38,7 @@ import { restWatch } from './discord-rest-watch.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
 import { FrontButtons, PressUnanswered } from './front-buttons.js';
 import type { FrontButtonPorts } from './front-buttons.js';
+import { FEEDBACK_TICK_MS, FrontFeedback } from './front-feedback.js';
 import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
@@ -420,7 +421,10 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // 그 길로 올린 PR의 30일 정리. 같은 스위치를 따르고, 마지막으로 돈 때를 DB에서 봐 하루에 한 번만 GitHub을 부른다.
   const rememberExpiry = config.frontRemember && new FrontRememberExpiry({ db: deps.db, source: config.frontRemember, now, log, send, shutdown: stop.signal });
   // 버튼 누름을 처리하는 쪽. 켠 스위치의 것만 받는다. 둘 다 꺼졌으면 만들지 않아 상호작용을 내용도 읽지 않고 닫는다.
-  const buttonPorts: FrontButtonPorts = { ...(config.frontFeedback && deps.frontButtons?.feedback ? { feedback: deps.frontButtons.feedback } : {}),
+  // 의견은 올리브의 답에만 달리므로 링크가 있을 때만 만든다.
+  const feedback = config.frontFeedback && oliveLink ? new FrontFeedback({ db: deps.db, store, gate, now }) : undefined;
+  const feedbackPort = deps.frontButtons?.feedback ?? feedback;
+  const buttonPorts: FrontButtonPorts = { ...(config.frontFeedback && feedbackPort ? { feedback: feedbackPort } : {}),
     ...(config.frontEraseAsk && deps.frontButtons?.erase ? { erase: deps.frontButtons.erase } : {}) };
   const buttons = config.frontFeedback || config.frontEraseAsk ? new FrontButtons(buttonPorts) : undefined;
   let briefingEnabled = false;
@@ -776,7 +780,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, closePull !== undefined, buttons?.on) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull, feedback), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, closePull !== undefined, buttons?.on) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -890,7 +894,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
-    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef });
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef, feedback: config.frontFeedback });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
@@ -900,10 +904,11 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
     const words = new FrontWordOutcomes({ db: deps.db, now, log });
     every('front_words', WORDS_TICK_MS, () => words.step());
+    if (feedback) every('feedback_count', FEEDBACK_TICK_MS, () => feedback.measure());
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
     const writerApp = config.frontPublication ? config.frontWriterApp : undefined;
-    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, forgets: forget !== undefined, approval: approvals }) : undefined;
+    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, forgets: forget !== undefined, feedback: config.frontFeedback, approval: approvals }) : undefined;
     if (publications) loop('front_publication', () => publications.step(), false);
     // 올리브의 PR 리뷰를 리뷰 App으로 다는 게시기. 꺼졌거나 조건이 모자라면 만들지 않는다.
     const reviews = frontReview.open && desk ? new FrontReviewer({ db: deps.db, link: oliveLink, gate, store, desk, app: frontReview.app, now, log, send }) : undefined;
@@ -913,7 +918,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + (learn?.metrics() ?? '') + words.metrics()
+    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + (learn?.metrics() ?? '') + words.metrics() + (feedback?.metrics() ?? '')
       + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();
