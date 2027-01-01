@@ -48,6 +48,9 @@ export const WRITER_ROUTES: readonly string[] = Object.freeze([
   String.raw`GET ${REPO}/pulls\?state=all&head=${SEGMENT}:${BRANCH}(?:&base=${BRANCH})?&per_page=100`, `GET ${REPO}/pulls/[1-9][0-9]{0,9}`,
   String.raw`GET ${REPO}/contents/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\?ref=${SEGMENT}`,
 ]);
+// 거둔 부탁으로 올린 PR을 관리자의 말로 닫을 때(front-close-pull.ts)만 더 여는 경로. 위의 목록에 넣으면 그 스위치가 꺼진 봇의 모든 쓰기 기관에 열린다.
+export const CLOSE_PUBLISHED_ROUTE = 'PATCH /repos/ukyi-app/homelab-smoke/pulls/[1-9][0-9]{0,9}';
+const CLOSE_PUBLISHED = new RegExp(`^${CLOSE_PUBLISHED_ROUTE}$`);
 const ROUTES: readonly RegExp[] = WRITER_ROUTES.map(rule => new RegExp(`^${rule}$`));
 export function writerRouteAllowed(method: string, path: string): boolean {
   return ROUTES.some(rule => rule.test(`${method} ${path}`));
@@ -97,6 +100,8 @@ export interface GitHubWriterOptions {
   receipts: PublicReceipts;
   // 이 대상에 관리자가 승인한 보호 경로. 주지 않거나 비었으면 보호 경로를 모두 막는다. 승인이 아직 살아 있는지는 쓰기마다 authorizeWrite가 다시 본다.
   approvedPaths?: (target: ChangeTarget) => ReadonlySet<string> | undefined;
+  // 게시한 PR을 닫는 경로(CLOSE_PUBLISHED_ROUTE)를 이 쓰기 기관에 연다. FRONT_CLOSE_PULL을 켠 조립만 준다.
+  closePublished?: true;
   send?: typeof fetch; now?: () => number;
 }
 
@@ -161,7 +166,7 @@ export interface GitHubWriterPort extends ChangeWriterPort {
   // 번호를 아는 PR 하나. 대상 브랜치나 머리 브랜치가 바뀌었어도 찾는다.
   readPull(input: { target: ChangeTarget; number: number }): Promise<WriterPullSnapshot | null>;
 }
-// 지식 저장소의 오래된 PR을 닫는 쓰기. 다른 저장소면 토큰도 받지 않고 route_denied다.
+// 지식 저장소의 오래된 PR과, closePublished를 준 쓰기 기관에서는 게시한 PR을 닫는 쓰기. 그 밖의 저장소면 토큰도 받지 않고 route_denied다.
 export interface PullExpiryPort {
   closePull(input: { target: ChangeTarget; number: number }): Promise<WriterOutcome<{ number: number }>>;
 }
@@ -171,6 +176,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
   const { app, repositories, authorizeWrite, receipts, approvedPaths } = options;
   const send = options.send ?? fetch;
   const now = options.now ?? Date.now;
+  const routeAllowed = (method: string, path: string) => writerRouteAllowed(method, path) || (options.closePublished === true && CLOSE_PUBLISHED.test(`${method} ${path}`));
   const tokens = new Map<string, { token: string; expiresAt: number }>();
   const issuing = new Map<string, Promise<string>>();
 
@@ -180,7 +186,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
     const sealed = method === 'GET' ? undefined : openOutbound(body, method, path);
     if (method !== 'GET' && path.startsWith('/repos/') && sealed === undefined) return { kind: 'not_sent', code: 'route_denied' };
     const shape = sealed === undefined ? body : JSON.parse(sealed) as unknown;
-    if (!writerRouteAllowed(method, path) || !writerBodyAllowed(method, path, shape)) return { kind: 'not_sent', code: 'route_denied' };
+    if (!routeAllowed(method, path) || !writerBodyAllowed(method, path, shape)) return { kind: 'not_sent', code: 'route_denied' };
     let response: Response;
     try {
       response = await send(`${API}${path}`, { method, redirect: 'manual', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -606,7 +612,7 @@ export function createGitHubWriter(options: GitHubWriterOptions): GitHubWriterIO
         classify(await sendWrite(target, path(repo), token, { state: 'closed' }, LIMIT.pull, 'PATCH', [], closedOnly), json => {
           const row = PullRow.safeParse(json);
           return row.success && row.data.number === number && row.data.base.repo.id === repo.id && row.data.state === 'closed' && !row.data.merged_at ? { kind: 'confirmed', value: { number } } : invalid;
-        }), repo => writerRouteAllowed('PATCH', path(repo)) ? null : 'route_denied');
+        }), repo => routeAllowed('PATCH', path(repo)) ? null : 'route_denied');
     },
   };
   const preflight: ChangePreflightPort = {

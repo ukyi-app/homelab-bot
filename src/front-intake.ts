@@ -17,6 +17,8 @@ import { discordScan } from './public-check.js';
 import type { FrontApprovals } from './front-approval.js';
 import type { ForgetHeard, FrontForgetIntake } from './front-forget-intake.js';
 import type { FrontRemember, RememberHeard } from './front-remember.js';
+import { closeRequest } from './front-close-pull.js';
+import type { FrontClosePull } from './front-close-pull.js';
 
 // 현관의 말 입구. Discord 메시지 하나를 검사해 관리자 요청인지 가르고, 모델 없는 조회 표(plain-lookup.ts)에 맞으면 그 답을,
 // 아니면 고정 안내 한 줄로 답한다.
@@ -137,6 +139,8 @@ export type FrontOutcome =
   | { outcome: 'forget'; result: Promise<ForgetHeard>; request: string; quoted: string[] }
   // 지식 저장소에 올려 달라는 말로 끝났다. 올리고 답하는 것은 front-remember.ts가 뒤에서 하고, result는 거절되지 않는다. 문장은 PR에만 두므로 여기에도 싣지 않는다.
   | { outcome: 'remember'; result: Promise<RememberHeard> }
+  // 거둔 부탁의 PR을 닫아 달라는 말로 끝났다. 닫고 답하는 것은 front-close-pull.ts의 루프가 한다.
+  | { outcome: 'close_pull'; request: string; quoted: string[] }
   // 다시 읽어 달라는 말을 올리브에 넘기지 않고 끝냈다. repeated는 이미 다룬 글이 다시 온 것이라 읽지도 답하지도 않았다. 읽어서 넘겼으면 submitted다.
   | { outcome: 'reread'; result: RereadEnd; request: string; quoted: string[] }
   // 확인 카드에 대한 말로 끝났다. result는 front-approval-text.ts의 답 이름이거나 which다.
@@ -154,12 +158,13 @@ export class FrontIntake {
   // forgets: "잊어 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "잊어 줘"는 보통 말이다.
   // rereads: "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   // remembers: "기억해 둬: 문장"을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
+  // closes: 봇의 물음에 답장으로 온 "닫아 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
     private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
     private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread'>,
-    private readonly remembers?: Pick<FrontRemember, 'receive'>) {
+    private readonly remembers?: Pick<FrontRemember, 'receive'>, private readonly closes?: Pick<FrontClosePull, 'receive'>) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -216,6 +221,9 @@ export class FrontIntake {
     const closed = ledger && !intakeOpen(ledger) ? (ledger.state === 'unreadable' ? 'unreadable' : 'stopped') : undefined;
     // 값·원문은 싣지 않는다. 실제 정지와 읽기 실패를 관리자가 가를 유일한 신호다.
     if (closed === 'unreadable') this.log('stop_ledger_unreadable');
+    // 정지 중에는 닫지 않으므로 정지 안내로 답한다. 봇의 물음에 단 답장이 아니면 보통 말이다. 화면의 인용을 먼저 빼고 한 번 더 보는 까닭은 위의 잊기와 같다.
+    if (!action && !closed && this.closes && replied && closeRequest(request) && closeRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser))
+      && await this.closes.receive(input, input.replyToMessage ?? input.replyTo)) return { outcome: 'close_pull', request, quoted };
     // 관리 요청이 먼저다. 조회 표는 인용 밖 요청 글만 본다.
     const asked = action ? undefined : plainLookup(request);
     // 하는 일을 묻는 말은 접수가 닫혀도 답한다. 다른 글을 가리키면 그 글에 대한 물음일 수 있어 보통 말로 넘긴다.

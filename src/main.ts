@@ -40,6 +40,7 @@ import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
+import { CLOSE_PULL_TICK_MS, FrontClosePull } from './front-close-pull.js';
 import { createFrontLearn } from './front-learn.js';
 import { FrontRemember } from './front-remember.js';
 import { EXPIRY_TICK_MS, FrontRememberExpiry } from './front-remember-expiry.js';
@@ -380,6 +381,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // 대화에서 배운 문장을 다루는 길. 스위치를 켰을 때만 만든다. 하루 글의 원본이 note를 읽으므로 브리핑보다 먼저 만든다.
   const learn = config.frontLearn && oliveLink ? createFrontLearn({ db: deps.db, store, gate, link: oliveLink, discord: () => reactionProtocol,
     pull: config.frontLearnPull && config.briefing ? { source: config.frontLearnPull, briefing: config.briefing } : undefined, now, log, send, shutdown: stop.signal }) : undefined;
+  // 거둔 부탁의 PR을 닫을지 묻고 닫는 쪽. 스위치를 켰을 때만 만든다. 꺼진 봇에는 그 PR을 닫는 경로가 없다.
+  const closePull = config.frontClosePull && config.frontWriterApp ? new FrontClosePull({ db: deps.db, store, gate, app: config.frontWriterApp, now, log, send }) : undefined;
   const t20 = config.memory ? (() => {
     const ledger = deps.ledger ?? new FileDeletionLedger({ dir: config.memory.ledgerDir, db: deps.db, now,
       acceptGeneration: config.memory.acceptGeneration ?? undefined,
@@ -755,7 +758,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -845,6 +848,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     overdueCounted = true;
     if (overdue) log('raw_text_overdue', { counts: overdue });
   });
+  if (closePull) every('front_close_pull', CLOSE_PULL_TICK_MS, () => closePull.step());
   if (rememberExpiry) every('front_remember_expiry', EXPIRY_TICK_MS, () => rememberExpiry.step());
   if (external) every('external_task_purge', deps.externalPurgeMs ?? EXTERNAL_PURGE_MS, async () => {
     const purged = await external.links.purge();
