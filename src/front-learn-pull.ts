@@ -23,7 +23,7 @@ import { PublicationStopped, WriterReadError } from './github-writer.js';
 import { KNOWLEDGE_BASE, KNOWLEDGE_FILE_MODE, authorAt, openKnowledge, stepCode, writeCommit } from './knowledge-write.js';
 import type { TreeLeaf } from './knowledge-write.js';
 import { LEARNED_PATH, charsOf, draftLearned, isFirstRead, parseLearned, targetPath } from './learned-file.js';
-import type { LearnedDraft, LearnedLine } from './learned-file.js';
+import type { LearnedLine } from './learned-file.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
 import { assembledRisk, freeTextRisk, markers } from './public-check.js';
@@ -84,6 +84,11 @@ type Repository = Awaited<ReturnType<typeof openKnowledge>> & { target: ChangeTa
 // 열린 PR의 head는 브랜치의 지금 끝이다: PR의 답에 적힌 머리는 늦게 따라올 수 있다.
 type OpenPull = { kind: 'open'; number: number; head: string | undefined; base: string };
 type Pull = OpenPull | { kind: 'merged' } | { kind: 'closed'; head: string } | { kind: 'unknown'; code: string };
+// 만든 이가 빠진 답으로는 남의 PR이라고도 말할 수 없다. 모름으로 그친다.
+const mine = (pulls: Repository['pulls'], pull: Parameters<Repository['pulls']['ours']>[0]): boolean => {
+  if (!pull.user) throw new WriterReadError('pull_author_unknown');
+  return pulls.ours(pull);
+};
 interface Main { head: string; treeSha: string; leaves: TreeLeaf[]; blobSha: string; text: string; lines: LearnedLine[] }
 
 const union = (...lists: (readonly string[])[]): string[] => [...new Set(lists.flat())].sort();
@@ -118,7 +123,7 @@ export class LearnPull {
   #plan(state: LearnPullState | undefined, at: number): { morning: boolean; day: string } | undefined {
     const day = this.#due(at);
     if (day !== undefined && at >= this.#retryAt && state?.date !== day && !(state?.day === day && state.attempts >= LEARN_PULL_ATTEMPTS)) return { morning: true, day };
-    if (state && at >= this.#careAt && (state.pull !== null || state.closing !== null || state.next !== null || state.rejected.length)) return { morning: false, day: localDate(at, this.ports.briefing.timezone) };
+    if (state && at >= this.#careAt && (state.pull !== null || state.next !== null || state.rejected.length)) return { morning: false, day: localDate(at, this.ports.briefing.timezone) };
     return undefined;
   }
 
@@ -241,23 +246,27 @@ export class LearnPull {
     for (const { number } of found) {
       const pull = await pulls.read(number);
       if (!pull) throw new WriterReadError('pull_missing');
-      if (pulls.ours(pull)) return { mine: number, taken: true };
+      if (mine(pulls, pull)) return { mine: number, taken: true };
     }
     return { mine: undefined, taken: found.length > 0 };
   }
-  // 닫기, ref 옮기기, PR 만들기를 보내기 직전에 본다. undefined면 처음 본 그대로다.
-  // seen이 null이면 열린 PR이 없다고 아는 것이다. 이 길의 PR이 열려 있으면(관리자가 다시 연 것) 번호만 적는다. head를 적지 않아 끝날 때까지 손댄 PR로 남는다.
+  // 첫 blob, 닫기, ref 옮기기, PR 만들기를 보내기 직전에 본다. undefined면 처음 본 그대로다. seen이 null이면 열린 PR이 없다고 아는 것이다.
   async #still(turn: Turn, repository: Repository, seen: OpenPull | null): Promise<End | undefined> {
+    const { writer, target, pulls } = repository;
     if (seen) {
       const pull = await this.#known(turn, repository, seen.number);
       if (pull.kind !== 'open') return AGAIN;
-      return pull.head === seen.head && pull.base === seen.base ? undefined : EDITED;
+      if (pull.head !== seen.head || pull.base !== seen.base) return EDITED;
     }
-    const { pulls, full } = await repository.pulls.open();
-    const found = pulls.find(pull => repository.pulls.ours(pull) && pull.title === LEARN_PULL_TITLE && pull.head.ref !== turn.state.next?.branch);
-    if (!found) return full ? fail('pull_list_incomplete') : undefined;
-    await this.#save(turn, { ...NO_PULL, pull: found.number, next: null });
-    return EDITED;
+    // 사람이 같은 브랜치로 연 PR은 바탕이 달라도 그 브랜치를 따라 움직인다. 아직 PR을 만들지 않았으면 다음 바퀴가 다른 이름으로 짓는다.
+    const branch = seen ? turn.state.branch : turn.state.next?.branch;
+    const found = branch ? await writer.findPulls({ target, headBranch: branch }) : [];
+    if (found.some(pull => pull.number !== seen?.number && (!seen || pull.state === 'open'))) return seen ? EDITED : AGAIN;
+    if (seen) return undefined;
+    // 관리자가 다시 연 PR은 상태에 적지 않는다. 끝날 때까지 여기서 걸린다.
+    const listed = await pulls.open();
+    if (listed.pulls.some(pull => mine(pulls, pull) && pull.title === LEARN_PULL_TITLE)) return EDITED;
+    return listed.full ? fail('pull_list_incomplete') : undefined;
   }
   async #text({ read, bound }: Repository, sha: string): Promise<string> {
     const blob = await read(Blob, bound, `/git/blobs/${sha}`);
@@ -289,15 +298,11 @@ export class LearnPull {
     return { head: head.sha, ...tree, blobSha: leaf.blobSha, text, lines };
   }
 
-  // 적어 둔 브랜치의 PR을 상태에 올린다. 앞 PR이 있으면 봇이 닫을 것으로 함께 적는다: 끝난 PR은 이보다 먼저 상태에서 빠진다.
+  // 적어 둔 브랜치의 PR을 상태에 올린다.
   async #adopt(turn: Turn, number: number): Promise<void> {
-    const { state } = turn;
-    const next = state.next!;
-    await this.#save(turn, {
-      pull: number, branch: next.branch, head: next.head, base: next.base, notes: next.notes, next: null,
-      added: union(state.added, next.notes.filter(id => !state.notes.includes(id) && !state.rejected.includes(id))),
-      ...(state.pull === null || state.pull === number ? {} : { closing: state.pull, closingHead: state.head }),
-    });
+    const { added, rejected, next } = turn.state;
+    const { branch, head, base, notes } = next!;
+    await this.#save(turn, { pull: number, branch, head, base, notes, next: null, added: union(added, notes.filter(id => !rejected.includes(id))) });
   }
 
   async #pass(turn: Turn, repository: Repository): Promise<End> {
@@ -305,35 +310,32 @@ export class LearnPull {
     const { db, gate, now } = this.ports;
 
     // ---- 읽기와 대조. PR을 main보다 먼저 읽는다: 거꾸로면 그사이 병합된 문장이 main에도 PR에도 없는 것으로 보여 다시 올린다.
-    const closing = turn.state.closing === null ? null : await this.#known(turn, repository, turn.state.closing);
     const pull = turn.state.pull === null ? null : await this.#known(turn, repository, turn.state.pull);
     const open = pull?.kind === 'open' ? pull : null;
     const main = await this.#main(repository);
     if (!main) return { kind: 'done', result: 'file_missing', problem: 'file_missing' };
     const inMain = new Set(main.lines.map(line => line.id));
     const { next } = turn.state;
-    const adding = next !== null && turn.state.pull !== null && next.branch === turn.state.branch;
+    let leftover = false;
     if (pull && !open) {
       // 관리자가 끝낸 PR. 병합 없이 닫았으면 그때 그 파일에 있던 번호가 거절이다. 저장한 목록에는 관리자가 보지 못한 문장이 있거나 본 문장이 빠졌을 수 있다.
       // 번호는 글에서 그대로 찾는다: 사람이 줄의 꼴을 깬 채 닫았어도 읽어야 한다.
-      const text = pull.kind === 'closed' && !turn.state.ledgerChanged ? await this.#closedText(repository, pull.head) : '';
+      const text = pull.kind === 'closed' ? await this.#closedText(repository, pull.head) : '';
       const rejected = union(turn.state.rejected, union(turn.state.notes, next?.notes ?? []).filter(id => text.includes(id) && !inMain.has(id)));
       // 하루 글이 방금 닫은 문장을 새로 배운 것으로 말하지 않게 한다.
-      await this.#save(turn, { ...NO_PULL, rejected, added: turn.state.added.filter(id => !rejected.includes(id)), ...(adding ? { next: null } : {}) });
-    } else if (open && next && adding) {
+      await this.#save(turn, { ...NO_PULL, rejected, added: turn.state.added.filter(id => !rejected.includes(id)) });
+    } else if (open && next) {
       // 열린 PR에 커밋을 더하던 중이었다. 끝이 둘 다 아니면 사람이 커밋한 것이라, 무엇까지 올렸는지 알 수 있게 next를 남긴다.
       if (open.head === next.head) await this.#save(turn, { head: next.head, base: next.base, added: union(turn.state.added, next.notes.filter(id => !turn.state.notes.includes(id))), notes: next.notes, next: null });
       else if (open.head === turn.state.head) await this.#save(turn, { next: null });
-    }
-    let leftover = false;
-    if (next && !adding) {
-      const { mine, taken } = await this.#onBranch(repository, next.branch);
-      if (mine !== undefined) {
-        await this.#adopt(turn, mine);
+    } else if (next) {
+      const found = await this.#onBranch(repository, next.branch);
+      if (found.mine !== undefined) {
+        await this.#adopt(turn, found.mine);
         return AGAIN;
       }
       // 사람이 그 브랜치로 PR을 열었으면 그 PR과 브랜치는 사람의 것이다. 다음 이름으로 새로 짓는다.
-      leftover = !taken && (await writer.readBranchHead({ target, branch: next.branch }))?.sha === next.head;
+      leftover = !found.taken && (await writer.readBranchHead({ target, branch: next.branch }))?.sha === next.head;
       if (!leftover) await this.#save(turn, { next: null });
     }
 
@@ -345,23 +347,13 @@ export class LearnPull {
     if (!bundle) return fail('unknown');
     // 알린 번호가 묶음에 없는 것을 본 뒤에만 알리기를 마친다.
     if (refused.size) await this.#save(turn, { rejected: turn.state.rejected.filter(id => !told.includes(id) || bundle.notes.some(note => note.note_id === id)) });
-    const same = !turn.state.ledgerChanged && (turn.state.ledger === null || bundle.ledger === turn.state.ledger);
+    const same = turn.state.ledger === null || bundle.ledger === turn.state.ledger;
     // 장부가 새것이거나 사본에서 되살아났다. 묶음에 없는 번호가 지워진 것인지 알 수 없어 열린 PR을 그대로 둔다.
-    if (!same && (open || closing?.kind === 'open')) {
-      if (open) await this.#save(turn, { ledgerChanged: true });
-      return { kind: 'done', result: 'ledger_changed', problem: 'ledger_changed' };
-    }
+    if (!same && open) return { kind: 'done', result: 'ledger_changed', problem: 'ledger_changed' };
+    // 사람이 PR이나 main의 배운 글을 고쳤다. PR을 읽은 뒤에 병합돼 main이 달라진 것일 수도 있어 한 번 더 읽고 말한다.
+    if (open && (open.head !== turn.state.head || open.base !== KNOWLEDGE_BASE || main.blobSha !== turn.state.base)) return await this.#still(turn, repository, open) ?? EDITED;
 
     // ---- 앞 차례가 마치지 못한 것
-    if (closing) {
-      if (closing.kind === 'open') {
-        if (closing.head !== turn.state.closingHead || closing.base !== KNOWLEDGE_BASE) return EDITED;
-        const stop = await this.#close(turn, repository, closing);
-        if (stop) return stop;
-      }
-      await this.#save(turn, { closing: null, closingHead: null });
-    }
-    if (open && (open.head !== turn.state.head || open.base !== KNOWLEDGE_BASE)) return EDITED;
     if (leftover) {
       const { notes, base } = turn.state.next!;
       const live = new Map(bundle.notes.filter(note => note.expires_at > now()).map(note => [note.note_id, note]));
@@ -374,14 +366,14 @@ export class LearnPull {
       }
       turn.sources = sources;
       // 남은 브랜치의 내용은 그때의 것이다. PR을 연 뒤 지금 내용에 맞추는 것은 다음 바퀴가 한다.
-      return await this.#openPull(turn, repository, await gate.current(), open) ?? AGAIN;
+      return await this.#openPull(turn, repository, await gate.current()) ?? AGAIN;
     }
     const { erase } = bundle;
     const gone = await withdrawnOf(db, bundle.notes.flatMap(note => note.input_job_ids));
     const withdrawn = (note: LearnedNote) => note.input_job_ids.some(id => gone.has(id));
-    // 아침이 아니면 열린 PR에서 급히 뺄 것이 있을 때만 고친다. 기한만 지난 문장은 아침에 뺀다.
+    // 아침이 아니면 열린 PR에서 급히 뺄 것이 있거나 비우고 닫지 못한 PR이 있을 때만 고친다. 기한만 지난 문장은 아침에 뺀다.
     const drop = new Set([...erase, ...refused, ...bundle.notes.filter(withdrawn).map(note => note.note_id)]);
-    if (!turn.morning && !(open && turn.state.notes.some(id => drop.has(id)))) return { kind: 'done', result: 'kept' };
+    if (!turn.morning && !(open && (!turn.state.notes.length || turn.state.notes.some(id => drop.has(id))))) return { kind: 'done', result: 'kept' };
 
     // ---- 새 내용
     const policy = await gate.current();
@@ -396,42 +388,37 @@ export class LearnPull {
     if (!draft) return fail('sentence_malformed');
     const end = (result: string): End => ({ kind: 'done', result, withheld, ...(draft.full ? { problem: 'file_full' } : {}) });
 
-    if (draft.text === main.text) {
-      if (!open) return end('nothing');
-      // 남은 문장이 없다. 봇이 닫는 것이라 거절이 아니다.
-      await this.#save(turn, { ...NO_PULL, closing: open.number, closingHead: turn.state.head });
-      const stop = await this.#close(turn, repository, open);
-      if (stop) return stop;
-      await this.#save(turn, { closing: null, closingHead: null });
-      return end('closed');
-    }
-    // 브랜치부터 만들어 놓고 멈추지 않게 짓기 전에도 본다. PR을 만들기 직전에 다시 본다.
-    const reopened = open ? undefined : await this.#still(turn, repository, null);
-    if (reopened) return reopened;
+    const empty = draft.text === main.text;
+    if (empty && !open) return end('nothing');
     const content = Buffer.from(draft.text);
-    // main의 파일이 그대로면 열린 PR에 커밋을 더하고, 바뀌었으면 충돌하지 않게 새 PR로 옮긴다.
-    const extend = open && main.blobSha === turn.state.base ? { parent: open.head!, ...await this.#leaves(repository, open.head!) } : null;
-    if (extend?.leaves.find(leaf => leaf.path === LEARNED_PATH)?.blobSha === gitBlobSha(content)) return end('unchanged');
+    const from = open ? { head: open.head!, ...await this.#leaves(repository, open.head!) } : main;
+    if (open && from.leaves.find(leaf => leaf.path === LEARNED_PATH)?.blobSha === gitBlobSha(content)) {
+      return empty ? await this.#close(turn, repository, open) ?? end('closed') : end('unchanged');
+    }
 
     const placed = safe.filter(note => draft.notes.includes(note.note_id));
     turn.sources = placed.flatMap(note => note.input_job_ids);
     // 첫 blob을 보내기 직전에 본다. 짓는 사이에 묶음이 달라졌거나 기한이 지났으면 아무것도 보내지 않고 처음부터 짓는다.
     const fresh = async () => {
+      const moved = await this.#still(turn, repository, open);
+      if (moved) return moved;
       const latest = await this.#ask(asked);
       if (!latest) return fail('unknown');
       return JSON.stringify(latest) !== JSON.stringify(bundle) || placed.some(note => note.expires_at <= now()) ? AGAIN : undefined;
     };
-    const wrote = await this.#write(turn, repository, { policy, main, draft, content, open, extend, ledger: bundle.ledger, fresh });
-    return wrote ?? end(extend ? 'extended' : 'opened');
+    const wrote = await this.#write(turn, repository, { policy, from, base: main.blobSha, notes: draft.notes, content, open, ledger: bundle.ledger, fresh });
+    // 남은 문장이 없으면 PR을 먼저 비운다. 빈 PR은 누가 닫아도 거절할 번호가 없다. 닫는 것은 비운 PR을 읽은 다음 바퀴가 한다.
+    return wrote ?? (empty ? AGAIN : end(open ? 'extended' : 'opened'));
   }
 
-  // undefined면 닫혔다. 답을 잃었거나 거절된 닫기는 PR을 다시 읽어 가른다.
+  // 비운 PR을 닫는다. undefined면 닫혔다. 답을 잃었거나 거절된 닫기는 PR을 다시 읽어 가른다.
   async #close(turn: Turn, repository: Repository, seen: OpenPull): Promise<End | undefined> {
     const { expiry, target } = repository;
     const { number } = seen;
     const sent = await this.#put(turn, () => expiry.closePull({ target, number }), () => this.#still(turn, repository, seen));
-    if (sent.kind === 'confirmed' || (sent.kind !== 'not_sent' && (await this.#known(turn, repository, number)).kind !== 'open')) return undefined;
-    return turn.halt ?? fail(stepCode('close', sent));
+    if (sent.kind !== 'confirmed' && (sent.kind === 'not_sent' || (await this.#known(turn, repository, number)).kind === 'open')) return turn.halt ?? fail(stepCode('close', sent));
+    await this.#save(turn, NO_PULL);
+    return undefined;
   }
 
   // PR의 글, 브랜치, 파일을 한 번에 검사하고 영수증을 남긴다. 영수증이 없으면 쓰기 기관이 아무것도 보내지 않는다.
@@ -444,12 +431,12 @@ export class LearnPull {
   }
 
   // undefined면 모두 썼다. fresh는 첫 blob의 직전에 볼 것이다.
-  async #write(turn: Turn, repository: Repository, { policy, main, draft, content, open, extend, ledger, fresh }: { policy: Awaited<ReturnType<PolicyGate['current']>>; main: Main; draft: LearnedDraft; content: Buffer;
-    open: OpenPull | null; extend: { parent: string; treeSha: string; leaves: TreeLeaf[] } | null; ledger: string; fresh: () => Promise<End | undefined> }): Promise<End | undefined> {
+  async #write(turn: Turn, repository: Repository, { policy, from, base, notes, content, open, ledger, fresh }: { policy: Awaited<ReturnType<PolicyGate['current']>>; from: { head: string; treeSha: string; leaves: TreeLeaf[] }; base: string; notes: string[];
+    content: Buffer; open: OpenPull | null; ledger: string; fresh: () => Promise<End | undefined> }): Promise<End | undefined> {
     const { writer, target } = repository;
     const stopped = (code: string) => turn.halt ?? fail(code);
     const at = this.ports.now();
-    let branch = extend ? turn.state.branch! : undefined;
+    let branch = open ? turn.state.branch! : undefined;
     let round = 0;
     for (; !branch && round < BRANCH_ROUNDS; round++) {
       const name = newChangeBranchName(undefined, () => publicTraceId('change', `learned:${turn.day}:${round}`).slice(1));
@@ -457,35 +444,33 @@ export class LearnPull {
     }
     if (!branch) return fail('branch_rounds_exhausted');
     if (!this.#scan(repository, policy, branch, at, content)) return fail('public_check');
-    const base = extend ?? { parent: main.head, treeSha: main.treeSha, leaves: main.leaves };
     let first: Turn['check'] = fresh;
-    const commit = await writeCommit(writer, { target, parent: base.parent, baseTree: base.treeSha, leaves: base.leaves, files: [{ path: LEARNED_PATH, content }], message: LEARN_PULL_TITLE, at }, call => {
+    const commit = await writeCommit(writer, { target, parent: from.head, baseTree: from.treeSha, leaves: from.leaves, files: [{ path: LEARNED_PATH, content }], message: LEARN_PULL_TITLE, at }, call => {
       const check = first;
       first = undefined;
       return this.#put(turn, call, check);
     });
     if (!commit.ok) return stopped(commit.code);
     const { commitSha } = commit;
-    await this.#save(turn, { next: { branch, head: commitSha, base: main.blobSha, notes: draft.notes, round }, ...(turn.state.pull === null ? { ledger } : {}) });
-    if (extend) {
-      const moved = await this.#put(turn, () => writer.fastForwardBranch({ target, branch, expectedHead: extend.parent, sha: commitSha }), () => this.#still(turn, repository, open));
+    await this.#save(turn, { next: { branch, head: commitSha, base, notes, round }, ledger });
+    if (open) {
+      const moved = await this.#put(turn, () => writer.fastForwardBranch({ target, branch, expectedHead: from.head, sha: commitSha }), () => this.#still(turn, repository, open));
       // 쓰기 기관도 보내기 전에 브랜치의 끝을 본다. 봇이 올린 커밋이 아니면 사람의 것이다.
       if (moved.kind !== 'confirmed') return turn.halt ?? (moved.code === 'head_changed' ? EDITED : fail(stepCode('ref', moved)));
-      await this.#save(turn, { head: commitSha, base: main.blobSha, notes: draft.notes, next: null, added: union(turn.state.added, draft.notes.filter(id => !turn.state.notes.includes(id))) });
+      await this.#save(turn, { head: commitSha, base, notes, next: null, added: union(turn.state.added, notes.filter(id => !turn.state.notes.includes(id))) });
       return undefined;
     }
     const ref = await this.#put(turn, () => writer.createRef({ target, branch, sha: commitSha }));
     if (!(ref.kind === 'confirmed' && ref.value.sha === commitSha) && (ref.kind === 'not_sent' || (await writer.readBranchHead({ target, branch }))?.sha !== commitSha)) return stopped(stepCode('ref', ref));
-    // 앞 PR을 닫는 것은 상태를 처음부터 읽는 다음 바퀴가 한다.
-    return await this.#openPull(turn, repository, policy, open) ?? (turn.state.closing === null ? undefined : AGAIN);
+    return this.#openPull(turn, repository, policy);
   }
 
   // 적어 둔 브랜치로 PR을 만들고 상태에 올린다. undefined면 올렸다.
-  async #openPull(turn: Turn, repository: Repository, policy: Awaited<ReturnType<PolicyGate['current']>>, open: OpenPull | null): Promise<End | undefined> {
+  async #openPull(turn: Turn, repository: Repository, policy: Awaited<ReturnType<PolicyGate['current']>>): Promise<End | undefined> {
     const { writer, target } = repository;
     const { branch } = turn.state.next!;
     if (repository.receipts.branchOf(TARGET_KEY) !== branch && !this.#scan(repository, policy, branch, this.ports.now())) return fail('public_check');
-    const sent = await this.#put(turn, () => writer.createPull({ target, branch, baseBranch: KNOWLEDGE_BASE, title: LEARN_PULL_TITLE, body: BODY, draft: false }), () => this.#still(turn, repository, open));
+    const sent = await this.#put(turn, () => writer.createPull({ target, branch, baseBranch: KNOWLEDGE_BASE, title: LEARN_PULL_TITLE, body: BODY, draft: false }), () => this.#still(turn, repository, null));
     const made = sent.kind === 'confirmed' ? sent.value.number : sent.kind === 'not_sent' ? undefined : (await this.#onBranch(repository, branch)).mine;
     if (made === undefined) return turn.halt ?? fail(stepCode('pull', sent));
     await this.#adopt(turn, made);

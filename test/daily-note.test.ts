@@ -372,8 +372,8 @@ test('대화에서 배운 것: 기다리는 PR뿐인 날은 보내지 않고, �
   assert.deepEqual(line({}), [0, false, null]);
   assert.deepEqual(line({ pull: 12 }), [1, false, '→ 배운 것: 병합을 기다리는 PR이 있어요. ' + PULL]);
   const problems: Record<LearnPullProblem, string> = {
-    ledger_changed: '올리브의 기록이 새것으로 바뀌어 열린 PR은 그대로 두었어요. 병합하거나 닫아 주시면 새로 시작해요.',
-    edited_by_hand: '직접 고치신 PR이라 새 문장을 더하지 않았어요. 병합하거나 닫아 주시면 새로 시작해요.',
+    ledger_changed: '올리브의 기록이 새것으로 바뀌어 열린 PR은 그대로 두었어요. 쓸 문장이 있으면 병합하고, 없으면 닫아 주세요.',
+    edited_by_hand: 'PR이나 배운 글을 직접 고치신 것이 있어 새 문장을 더하지 않았어요. 병합하거나 닫아 주시면 새로 시작해요.',
     file_missing: '지식 저장소에 lessons/learned.md 파일이 없어 올리지 못했어요.',
     file_full: '배운 글이 가득 차 다 올리지 못했어요. 글을 나누거나 줄여 주세요.',
     failed: '배운 문장을 PR로 올리지 못했어요. 내일 아침에 다시 해요.' };
