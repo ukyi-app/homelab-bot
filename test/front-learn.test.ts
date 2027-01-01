@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { ConfigError, loadPublisherConfig } from '../src/config.js';
+import { insertInput } from '../src/front-input-jobs.js';
 import { createFrontLearn } from '../src/front-learn.js';
 import type { FrontLearnPorts } from '../src/front-learn.js';
+import { CANCELLED_AFTER_TEXT, IGNORED_TEXT, UNLEARNED_TEXT } from '../src/front-reactions.js';
 import { FAKE_APP_KEY } from './change-github-fake.js';
-import { localDatabase } from './helpers.js';
+import { event, localDatabase } from './helpers.js';
 import { FRONT_DOOR_NS, makePki } from './olive-link-certs.js';
 import { boot, publisherConfig, Trace, waitFor } from './t20-harness.js';
 
@@ -72,7 +74,7 @@ test('조립: 배움 표시의 루프 하나와 그 지표가 있다. 하루 PR�
 
 const opened: { close(): Promise<void> }[] = [];
 afterEach(async () => { for (const db of opened.splice(0)) await db.close(); });
-// 링크를 켠 봇을 띄워 답장 둘을 보낸다. 감독에는 닿지 못하고 GitHub을 부르면 떨어진다. 돌려주는 것은 이 스위치들의 기록, 지표의 이름, 두 말의 답, 발송을 기다리던 물음의 끝이다.
+// 링크를 켠 봇을 띄워 답장 둘을 보낸다. 감독에는 닿지 못하고 GitHub을 부르면 떨어진다. 돌려주는 것은 이 스위치들의 기록, 지표의 이름, 두 말의 답, 발송을 기다리던 물음의 끝, 이어받은 취소의 글이다.
 async function entry(on: boolean) {
   const local = await localDatabase();
   opened.push(local.pg);
@@ -104,8 +106,16 @@ async function entry(on: boolean) {
     await waitFor(async () => (await told()).length === 2, 20_000);
     const ask = async () => (await local.db.query<{ state: string }>("SELECT state FROM outbox WHERE idempotency_key = 'front-close-ask:800002'")).rows[0]!.state;
     await waitFor(async () => ['sent', 'blocked'].includes(await ask()), 20_000);
+    // 배우기를 켠 봇이 글만 남기고 내려간 취소. 이어받은 봇이 그 글을 낸다.
+    const { actor, scope } = event('800012');
+    const [at, input] = [Date.now(), crypto.randomUUID()];
+    await insertInput(local.db, { messageId: '800012', scope, actorId: actor, sourceRef: 'front-raw/' + crypto.randomUUID(), sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at, input);
+    await local.db.query("INSERT INTO controls(key, value) VALUES ('front-cancel-mark:800013', $1::jsonb)",
+      [JSON.stringify({ channel: scope.channel, input, target: '800012', step: 'text', since: at, next: 0, attempt: 0, replied: true, ignored: true, learned: true })]);
+    const inherited = async () => (await local.db.query<{ body: string }>("SELECT payload->>'content' AS body FROM outbox WHERE idempotency_key = 'front:800013'")).rows[0]?.body;
+    await waitFor(async () => (await inherited()) !== undefined, 20_000);
     const metrics = (await (await fetch('http://127.0.0.1:' + live.publisher.ports.app + '/metrics')).text()).split('\n').map(line => line.split(' ')[0]!).filter(name => name && !name.startsWith('#'));
-    return { told: await told(), ask: await ask(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name) };
+    return { told: await told(), ask: await ask(), inherited: await inherited(), metrics, events: trace.events.filter(item => /^front_(?:learn|close)/.test(item.name)).map(item => item.name) };
   } finally { await live.close(); }
 }
 test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답장 "무시해 줘"와 "닫아 줘"를 보통 말로 받고, 발송을 기다리던 물음을 보내지 않는다. 켠 봇은 둘을 받고 배움 표시의 지표만 더한다', async () => {
@@ -115,6 +125,7 @@ test('진입점: 셋이 꺼진 봇은 기록과 지표를 더하지 않고 답�
   assert.deepEqual(on.events, ['front_learn_mode', 'front_learn_pull_mode', 'front_close_pull_mode', 'front_close_pull']);
   assert.deepEqual(on.told, ['무시할 말을 찾지 못했어요. 그 말이나 제 답에 답장으로 다시 보내 주세요.', 'PR을 닫지 못했어요. GitHub에서 직접 닫아 주세요.']);
   assert.deepEqual([off.ask, on.ask], ['blocked', 'sent']);
+  assert.deepEqual([off.inherited, on.inherited], [CANCELLED_AFTER_TEXT, IGNORED_TEXT + ' ' + UNLEARNED_TEXT]);
   // 두 봇에 함께 더해진 지표는 둘을 견줘서는 드러나지 않는다.
   assert.ok(off.metrics.includes('homelab_bot_front_input_cancels_total'));
   assert.deepEqual(off.metrics.filter(name => /^homelab_bot_(?:front_)?(?:learn|close)/.test(name)), []);

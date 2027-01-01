@@ -57,6 +57,8 @@ export class FrontLearnMarks {
   #askedAt = -Infinity;
   // 나머지 표시를 돌아가며 물을 때 마지막으로 물은 행의 키.
   #cursor = '';
+  // 저장하지 못한 묶음의 번호. 다음 물음 전에 병합된 번호는 notes에서 빠져, 이것이 없으면 행에 적힌 번호만 보고 살아 있는 문장의 표시를 뗀다.
+  #unwritten: { ledger: string; byInput: Map<string, string[]> } | undefined;
   readonly #counts = new Map<string, number>();
   constructor(private readonly ports: FrontLearnMarksPorts) {}
 
@@ -99,6 +101,7 @@ export class FrontLearnMarks {
     this.#count(`result="${read.kind}"`);
     if (read.kind !== 'bundle') return [];
     const gone = await this.#record(read.bundle);
+    this.#unwritten = undefined;
     this.#cursor = cursor;
     return gone;
   }
@@ -128,8 +131,9 @@ export class FrontLearnMarks {
     const { db, now } = this.ports;
     const shown = new Set(bundle.notes.map(note => note.note_id));
     const erased = new Set(bundle.erase);
-    const byInput = new Map<string, string[]>();
-    for (const { note_id: id, input_job_ids: [input] } of bundle.notes) byInput.set(input!, [...byInput.get(input!) ?? [], id]);
+    const byInput = this.#unwritten?.ledger === bundle.ledger ? this.#unwritten.byInput : new Map<string, string[]>();
+    this.#unwritten = { ledger: bundle.ledger, byInput };
+    for (const { note_id: id, input_job_ids: [input] } of bundle.notes) byInput.set(input!, [...new Set([...byInput.get(input!) ?? [], id])]);
     return db.transaction(async tx => {
       const at = now();
       const gone: Row[] = [];
@@ -142,20 +146,18 @@ export class FrontLearnMarks {
         // 이 말에서 배워 지금 기다리는 번호를 합쳐 본다: 묶음의 notes와 erase는 겹치지 않으므로 하나라도 살아 있으면 떼지 않는다.
         const notes = [...new Set([...row.notes, ...learned.get(read.key)?.notes ?? []])];
         learned.delete(read.key);
-        // 요청을 보내는 중인 행은 그 결과가 적힌 뒤 다음 묶음에서 본다.
-        if (row.lease !== undefined && row.next > at) continue;
         if (row.ledger === bundle.ledger && notes.every(id => erased.has(id))) {
-          // 달던 행이면 달기를 놓는다: 이번에 떼지 못해도 지운 문장의 표시를 다시 달지 않는다.
-          const next = row.step === 'on' || row.maybe ? settled(row) : null;
-          await swap(tx, read, next);
-          if (next) gone.push({ key: read.key, value: next });
+          // 달던 행이면 달기를 놓는다: 이번에 떼지 못해도 지운 문장의 표시를 다시 달지 않는다. 기다리는 행(보내는 중이거나 제한에 걸림)은 다음 묶음에서 뗀다.
+          const next = row.step === 'on' ? row : row.maybe ? { ...row, step: 'on' as const } : null;
+          if (next !== row) await swap(tx, read, next);
+          if (next && row.next <= at) gone.push({ key: read.key, value: next });
           continue;
         }
         // 번호가 모두 이 장부에서 기다리는 문장이면 이 장부의 것이다.
         const ledger = notes.every(id => shown.has(id)) ? bundle.ledger : row.ledger;
         if (notes.length > row.notes.length || ledger !== row.ledger) await swap(tx, read, { ...row, notes, ledger });
       }
-      for (const [key, { channel, notes, markable }] of learned) if (markable) await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING',
+      for (const [key, { channel, notes, markable }] of learned) if (markable && notes.some(id => shown.has(id))) await tx.query('INSERT INTO controls(key, value) VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING',
         [key, JSON.stringify({ channel, notes, since: at, next: 0, attempt: 0, step: 'add', ledger: bundle.ledger } satisfies MarkRow)]);
       return gone;
     });
@@ -179,7 +181,7 @@ export class FrontLearnMarks {
     try { await (adding ? rest.addReaction(row.channel, message, LEARN_MARK) : rest.removeOwnReaction(row.channel, message, LEARN_MARK)); } catch (error) { failed = error; }
     if (failed instanceof RateLimited || failed instanceof DiscordUnauthorized) {
       if (failed instanceof RateLimited && failed.global) await store.recordRateLimit(failed);
-      await swap(db, held, adding ? { ...row, next: now() + (failed instanceof RateLimited ? Math.max(1_000, failed.retryAfterMs) : UNAUTHORIZED_RETRY_MS) } : settled(row));
+      await swap(db, held, { ...row, next: now() + (failed instanceof RateLimited ? Math.max(1_000, failed.retryAfterMs) : UNAUTHORIZED_RETRY_MS) });
       return false;
     }
     const rejected = failed instanceof DiscordRejected;

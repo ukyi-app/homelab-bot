@@ -296,31 +296,104 @@ test('떼는 요청을 보내다 죽은 사이 장부가 바뀌었으면, 쥐는
   assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], true]);
 });
 
-test('첫 문장은 지워지고 둘째 문장을 배운 묶음을 저장하지 못해도 표시는 남고, 둘째까지 지워지면 뗀다', async () => {
+test('첫 문장은 지워지고 둘째 문장을 배운 묶음을 저장하지 못해도 표시는 남고, 둘째까지 지워지면 뗀다. 다시 묻기 전에 둘째가 병합돼도 같다', async () => {
+  for (const merged of [false, true]) {
+    const h = await setup();
+    const said = await h.said();
+    h.olive.learn(noteId(1), said.job);
+    await h.bot.step();
+    h.olive.erase(noteId(1));
+    h.api.before = () => { throw new Error('no_connection'); };
+    await h.next();
+    h.api.before = () => {};
+    assert.deepEqual(h.api.take(), [`PUT ${said.message}`, `DELETE ${said.message}`]);
+    h.olive.learn(noteId(2), said.job);
+    let first = true;
+    const again = h.boot({ ...h.db, transaction: (fn, deadline) => {
+      if (!first) return h.db.transaction(fn, deadline);
+      first = false;
+      return Promise.reject(Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
+    } });
+    await again.step();
+    await h.look(5, again);
+    assert.deepEqual([h.api.take(), await h.rows()], [[], [[said.message, 'on', [noteId(1)]]]]);
+    // 병합된 문장은 살아 있어도 notes에 없다.
+    if (merged) h.olive.notes.clear();
+    await h.next(again);
+    assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[], true, [[said.message, 'on', [noteId(1), noteId(2)]]]], String(merged));
+    h.olive.erase(noteId(2));
+    await h.next(again);
+    assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[`DELETE ${said.message}`], false, []], String(merged));
+  }
+});
+
+test('저장하지 못한 번호만으로는 새 표시를 만들지 않는다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  let first = true;
+  const bot = h.boot({ ...h.db, transaction: (fn, deadline) => {
+    if (!first) return h.db.transaction(fn, deadline);
+    first = false;
+    return Promise.reject(Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
+  } });
+  await bot.step();
+  h.olive.erase(noteId(1));
+  await h.next(bot);
+  await h.look(2, bot);
+  assert.deepEqual([h.api.take(), await h.rows()], [[], []]);
+});
+
+test('떼는 요청의 결과를 적지 못하고 죽은 사이 배운 둘째 문장은, 곧 병합돼도 행에 남아 표시를 지킨다', async () => {
   const h = await setup();
   const said = await h.said();
   h.olive.learn(noteId(1), said.job);
   await h.bot.step();
   h.olive.erase(noteId(1));
   h.api.before = () => { throw new Error('no_connection'); };
-  await h.next();
-  h.api.before = () => {};
+  await h.boot(dying(h.db)).step();
   assert.deepEqual(h.api.take(), [`PUT ${said.message}`, `DELETE ${said.message}`]);
+  h.api.before = () => {};
   h.olive.learn(noteId(2), said.job);
-  let first = true;
-  const again = h.boot({ ...h.db, transaction: (fn, deadline) => {
-    if (!first) return h.db.transaction(fn, deadline);
-    first = false;
-    return Promise.reject(Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' }));
-  } });
+  const again = h.boot();
   await again.step();
-  await h.look(5, again);
-  assert.deepEqual([h.api.take(), await h.rows()], [[], [[said.message, 'on', [noteId(1)]]]]);
+  h.olive.notes.clear();
   await h.next(again);
-  assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[], true, [[said.message, 'on', [noteId(1), noteId(2)]]]]);
-  h.olive.erase(noteId(2));
+  assert.deepEqual([h.api.take(), h.api.marked(said.message)], [[], true]);
+});
+
+test('다는 요청의 결과를 적지 못하고 죽은 사이 지워진 문장의 표시는 다시 달지 않고, 다음 묶음에서 뗀다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  h.api.before = () => { throw new Error('no_connection'); };
+  await h.boot(dying(h.db)).step();
+  assert.deepEqual(h.api.take(), [`PUT ${said.message}`]);
+  h.api.before = () => {};
+  h.olive.erase(noteId(1));
+  const again = h.boot();
+  await again.step();
+  await h.look(3, again);
+  assert.deepEqual([h.api.take(), (await h.rows())[0]![1]], [[], 'on']);
   await h.next(again);
-  assert.deepEqual([h.api.take(), h.api.marked(said.message), await h.rows()], [[`DELETE ${said.message}`], false, []]);
+  assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []]);
+});
+
+test('떼는 요청이 기다리라는 답을 받으면 그때까지는 새 답이 나가도 다시 보내지 않는다', async () => {
+  const h = await setup();
+  const said = await h.said();
+  h.olive.learn(noteId(1), said.job);
+  await h.bot.step();
+  h.olive.erase(noteId(1));
+  h.api.before = () => Response.json({ retry_after: 60, global: false }, { status: 429 });
+  await h.next();
+  assert.deepEqual(h.api.take(), [`PUT ${said.message}`, `DELETE ${said.message}`]);
+  h.api.before = () => {};
+  await h.posted(said.job);
+  await h.look();
+  assert.deepEqual(h.api.take(), []);
+  await h.next();
+  assert.deepEqual([h.api.take(), await h.rows()], [[`DELETE ${said.message}`], []]);
 });
 
 test('묶음을 저장하지 못해도 물은 것이다: 바퀴마다 되묻지 않고 다음 때에 다시 묻는다', async () => {
