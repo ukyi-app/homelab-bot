@@ -9,8 +9,8 @@ import { Denied, DiscordRejected } from '../src/contracts.js';
 import type { EventInput, Scope } from '../src/contracts.js';
 import { Postgres, migrate } from '../src/database.js';
 import type { Database } from '../src/database.js';
-import { DiscordPublisher } from '../src/discord.js';
-import { DiscordProtocol } from '../src/discord-protocol.js';
+import { DiscordPublisher, ERASE_UNASKED } from '../src/discord.js';
+import { DiscordProtocol, discordHttpApi } from '../src/discord-protocol.js';
 import type { DiscordApi } from '../src/discord-protocol.js';
 import { FrontButtons, PRESS_ANSWER_MS, PressUnanswered } from '../src/front-buttons.js';
 import { ERASE_ASK_MS, ERASE_CLOSED, ERASE_UNSENT_MS, eraseAskText, FrontEraseAsks } from '../src/front-erase-asks.js';
@@ -149,7 +149,7 @@ test('카드: 확인 글은 지울 말에 답장으로 달리고 두 버튼이 �
     const [posted] = h.f.rest.messages;
     assert.equal(h.f.rest.messages.length, 1);
     assert.equal(posted!.body.content.split('\n')[0], eraseAskText(1, { learns }));
-    assert.equal(posted!.body.message_reference?.message_id, a.target.messageId);
+    assert.deepEqual(posted!.body.message_reference, { message_id: a.target.messageId, fail_if_not_exists: true });
     assert.deepEqual(posted!.body.components?.[0]?.components.map(button => [button.label, button.custom_id]), [['지워줘', a.erase], ['그냥 둘래', a.keep]]);
     const [row] = await h.asks();
     assert.deepEqual([row!.input, row!.target, row!.seq, row!.state, row!.shown.length, row!.shown.includes(a.target.jobId)], [a.request.jobId, a.target.jobId, 1, 'waiting', 2, true]);
@@ -218,6 +218,69 @@ test('카드: 확인 글을 넣지 못하면 출력 행도 남지 않아, 감독
   assert.deepEqual((await h.card(request.jobId, { job_id: job })).status, SHOWN);
 });
 
+// ---- 지울 말이 화면에 없다
+
+// Discord의 오류 본문. 꼴은 Discord 문서 "Error Messages"의 것이다.
+const invalid = (field: string, code: string) => ({ message: 'Invalid Form Body', code: 50035, errors: { [field]: { _errors: [{ code, message: 'fixture' }] } } });
+const GONE: [string, number, unknown][] = [['답장할 글이 없음', 400, invalid('message_reference', 'MESSAGE_REFERENCE_UNKNOWN_MESSAGE')], ['답장할 글이 없음, 다른 이름', 400, invalid('message_reference', 'REPLIES_UNKNOWN_MESSAGE')],
+  ['모르는 글', 404, { message: 'Unknown Message', code: 10008 }]];
+const OTHER: [string, number, unknown][] = [['답장할 수 없는 글', 400, invalid('message_reference', 'REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE')], ['본문이 틀림', 400, invalid('content', 'BASE_TYPE_MAX_LENGTH')],
+  ['기록을 읽을 권한이 없음', 400, { message: 'Cannot reply without permission to read message history', code: 160002 }], ['보낼 권한이 없음', 403, { message: 'Missing Permissions', code: 50013 }],
+  ['모르는 채널', 404, { message: 'Unknown Channel', code: 10003 }], ['읽을 수 없는 본문', 400, undefined]];
+
+test('지울 말이 화면에 없으면 확인 글은 나가지 않고 그 사실을 한 번 알린다. 다른 까닭의 거절에는 찾지 못했다고 말하지 않는다. 지운 것은 없고 다음 부탁에는 새로 묻는다', async () => {
+  const h = await open();
+  const posts: { content: string; message_reference?: { message_id: string; fail_if_not_exists: boolean } }[] = [];
+  let refuse: { status: number; body: unknown } | undefined;
+  const api = discordHttpApi('fixture-token', (async (_url: string, init: RequestInit = {}) => {
+    const sent = JSON.parse(String(init.body)) as (typeof posts)[number];
+    if (refuse && sent.message_reference?.fail_if_not_exists) return refuse.body === undefined ? new Response('<html>', { status: refuse.status }) : Response.json(refuse.body, { status: refuse.status });
+    posts.push({ ...sent, content: sent.content.split('\n')[0]! });
+    return Response.json({ id: idAt(h.f.now()) });
+  }) as unknown as typeof fetch, h.f.now);
+  const publisher = new DiscordPublisher(h.f.store, h.f.gate, new DiscordProtocol(api, BOT, h.f.now), h.log, true, true, undefined, false, false, { feedback: false, erase: true });
+  const deliver = async () => { while (await publisher.deliver()) { /* 발송함을 비운다 */ } };
+  const ask = async () => {
+    const target = await h.said(), request = await h.said({ repliedTo: target.messageId });
+    assert.deepEqual((await h.card(request.jobId)).status, SHOWN);
+    await deliver();
+    return target;
+  };
+  for (const [cases, text] of [[GONE, ERASE_UNASKED.gone], [OTHER, ERASE_UNASKED.rejected]] as const) for (const [name, status, body] of cases) {
+    refuse = { status, body };
+    posts.length = 0;
+    await ask();
+    await deliver();
+    assert.deepEqual(posts.map(post => [post.content, post.message_reference]), [[text, undefined]], name);
+  }
+  const refusedAsks = GONE.length + OTHER.length;
+  assert.deepEqual([await h.marks(), await h.state()], [{}, Array(refusedAsks).fill(['waiting', 1])]);
+
+  refuse = undefined;
+  posts.length = 0;
+  const target = await ask();
+  assert.deepEqual(posts.map(post => [post.content, post.message_reference]), [[eraseAskText(0, { learns: false }), { message_id: target.messageId, fail_if_not_exists: true }]]);
+  h.f.advance(ERASE_UNSENT_MS);
+  await h.first.asks.expire();
+  assert.deepEqual([await h.marks(), new Set((await h.state()).map(([state]) => state))], [{}, new Set(['expired'])]);
+});
+
+test('답장할 글이 없어도 나가야 하는 글이 거절되면 본문을 읽지 않고, 확인 글의 알림도 내지 않는다', async () => {
+  const h = await open();
+  const answers: Response[] = [], sent: string[] = [];
+  const api = discordHttpApi('fixture-token', (async (_url: string, init: RequestInit = {}) => {
+    sent.push(String(init.body));
+    answers.push(Response.json(GONE[0]![2], { status: 400 }));
+    return answers.at(-1)!;
+  }) as unknown as typeof fetch, h.f.now);
+  const publisher = new DiscordPublisher(h.f.store, h.f.gate, new DiscordProtocol(api, BOT, h.f.now), h.log, true, true, undefined, false, false, { feedback: false, erase: true });
+  await h.f.store.enqueue({ key: 'fixture:notice', actor: OWNER, scope: chat, revision: 'at-send', payload: { kind: 'message', channel: chat.channel, content: '지어낸 안내', classification: 'safe_summary', replyTo: '11' } });
+  // 거절된 알림이 다시 알림을 만들면 발송함이 비지 않는다.
+  for (let i = 0; i < 5 && await publisher.deliver(); i++) { /* 발송함을 비운다 */ }
+  assert.ok(sent.length === 1 && sent[0]!.includes('"message_reference":{"message_id":"11","fail_if_not_exists":false}'));
+  assert.deepEqual([answers[0]!.bodyUsed, (await h.db.query('SELECT idempotency_key AS key, state FROM outbox')).rows], [false, [{ key: 'fixture:notice', state: 'blocked' }]]);
+});
+
 // ---- 누름
 
 test('누름: 다른 사람, 채널, 서버, 글이면 응답도 기록도 없고, 이어 관리자가 누르면 지워진다', async () => {
@@ -236,7 +299,7 @@ test('누름: 다른 사람, 채널, 서버, 글이면 응답도 기록도 없�
   assert.equal((await h.marks())[a.target.jobId], 'asked');
   assert.deepEqual([h.wire.answers, await h.state()], [[{ content: ERASE_CLOSED.erased, buttons: [] }], [['erased', 1]]]);
   await h.finish();
-  assert.deepEqual(h.f.rest.messages.slice(1).map(m => [m.body.content.split('\n')[0], m.body.message_reference?.message_id])[0], [recordedText(1).split('\n')[0], a.messageId]);
+  assert.deepEqual(h.f.rest.messages.slice(1).map(m => [m.body.content.split('\n')[0], m.body.message_reference])[0], [recordedText(1).split('\n')[0], { message_id: a.messageId, fail_if_not_exists: false }]);
   assert.deepEqual(await h.keys('front-forget-done:%'), [`front-forget-done:${a.messageId}`]);
 });
 

@@ -284,6 +284,21 @@ export class DiscordProtocol implements DiscordRest {
   }
 }
 
+// Discord의 오류 본문. 칸의 오류는 errors 아래 그 칸 이름의 _errors에 든다(Discord 문서 "Error Messages").
+// 함정: 이 칸의 다른 코드는 기록을 읽을 권한이 없거나 답장할 수 없는 글이라는 뜻이라 대상이 없는 것이 아니다.
+const REPLY_GONE: ReadonlySet<string> = new Set(['MESSAGE_REFERENCE_UNKNOWN_MESSAGE', 'REPLIES_UNKNOWN_MESSAGE']);
+const UNKNOWN_MESSAGE = 10008;
+const RejectedSchema = z.object({ code: z.number(), errors: z.object({ message_reference: z.object({ _errors: z.array(z.object({ code: z.string() })) }) }).optional().catch(undefined) });
+const StrictReplySchema = z.object({ message_reference: z.object({ fail_if_not_exists: z.literal(true) }) });
+// 거절이 답장할 글이 없어서인가. 본문을 읽지 못하거나 모르는 꼴이면 false다: 모르는 까닭을 없음으로 답하지 않는다.
+async function replyGone(sent: string | undefined, response: Response): Promise<boolean> {
+  try {
+    if (sent === undefined || !StrictReplySchema.safeParse(JSON.parse(sent)).success) return false;
+    const { code, errors } = RejectedSchema.parse(await response.json());
+    return code === UNKNOWN_MESSAGE || errors?.message_reference._errors.some(error => REPLY_GONE.has(error.code)) === true;
+  } catch { return false; }
+}
+
 // watch: 요청이 어디서 멈췄는지 남기는 쪽(discord-rest-watch.ts). 없으면 그대로 돌린다.
 export function discordHttpApi(token: string, send: typeof fetch, now: Clock = Date.now, watch: RestWatch = run => run()): DiscordApi {
   let halted = false;
@@ -307,7 +322,7 @@ export function discordHttpApi(token: string, send: typeof fetch, now: Clock = D
         const error = z.object({ retry_after: z.number().finite().nonnegative(), global: z.boolean().optional() }).parse(await response.json());
         throw new RateLimited(Math.ceil(error.retry_after * 1000), error.global === true, response.headers.get('x-ratelimit-bucket') ?? undefined);
       }
-      if (response.status === 400 || response.status === 403 || response.status === 404) throw new DiscordRejected(response.status);
+      if (response.status === 400 || response.status === 403 || response.status === 404) throw new DiscordRejected(response.status, await replyGone(sealed, response));
       if (!response.ok) throw new Error('discord_request_failed');
       return response.status === 204 ? undefined : response.json();
     });

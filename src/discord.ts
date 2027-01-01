@@ -34,6 +34,9 @@ import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, FEEDBACK_ASK_KEY, Lane
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
+// 지우기 확인 글을 Discord가 거절했을 때 대신 내는 글. 대상이 없어진 것을 확인한 때만 그렇게 말한다.
+export const ERASE_UNASKED = Object.freeze({ gone: '지울 말을 화면에서 찾지 못해 그대로 뒀어요.', rejected: '확인 글을 띄우지 못해 그대로 뒀어요.' });
+
 // 일반 메시지 수신 표시가 리액션 대신 텍스트로 대체됐을 때의 거부 상태(권한 점검 신호).
 export interface AckOutcome { fallback: 403 | 404 }
 // parse는 늘 비운다(everyone·역할·이름 파싱 없음). users는 owner 호출 글에서 owner 한 사람만, replied_user는 답장 알림을 끈다.
@@ -45,7 +48,7 @@ export interface ButtonRow { type: 1; components: { type: 2; style: 1 | 2; label
 // 메시지에서 여는 스레드(from)는 Discord가 type을 받지 않는다. 그 스레드의 ID는 원 메시지 ID와 같고 한 메시지에 하나만 열린다.
 export type DiscordThreadBody = { name: string; type: 11; auto_archive_duration: 1440 } | { name: string; auto_archive_duration: 1440 };
 export interface DiscordMessageBody { content: string; nonce: string; enforce_nonce: true; allowed_mentions: AllowedMentions;
-  message_reference?: { message_id: string; fail_if_not_exists: false }; components?: ButtonRow[] }
+  message_reference?: { message_id: string; fail_if_not_exists: boolean }; components?: ButtonRow[] }
 export interface DiscordEditBody { content: string; allowed_mentions: { parse: never[] }; components?: [] }
 export interface DiscordRest {
   // update: 버튼 상호작용에 답하며 그 버튼이 달린 글을 content로 바꾸고 버튼을 모두 없앤다(callback type 7). 버튼에만 쓴다.
@@ -900,6 +903,9 @@ export class DiscordPublisher {
       else if (error instanceof DiscordRejected) await this.store.atomic(async store => {
         await store.deliveryState(row, 'blocked');
         await store.audit('discord_delivery_rejected', row.id, { status: error.status });
+        // 감독은 확인 글을 보내기로 했다는 답(shown)을 이미 받아 더 말하지 않는다. 여기서 알리지 않으면 부탁에 답이 없다.
+        if (row.idempotency_key.startsWith(ERASE_ASK_KEY)) await store.enqueue({ key: `front-erase-unasked:${row.id}`, actor: row.owner_id, scope: row.scope, revision: 'at-send',
+          payload: { kind: 'message', channel: row.payload.channel, content: error.replyGone ? ERASE_UNASKED.gone : ERASE_UNASKED.rejected, classification: 'safe_summary' } });
       });
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
@@ -970,6 +976,7 @@ export class DiscordPublisher {
   }
   // 답장·owner 호출은 첫 쪽에만 건다. 뒤 쪽까지 걸면 한 답에 알림·답장 줄이 쪽 수만큼 붙는다.
   // 답장 대상이 지워졌으면(fail_if_not_exists=false) Discord가 일반 글로 게시해 답이 막히지 않는다.
+  // 지우기 확인만 반대다. 지울 말을 답장 표시로만 보이므로, 대상이 없는 채 나가면 관리자가 어느 말인지 모르고 누른다.
   private messageBody(row: Delivery, marker: string, bare: boolean): DiscordMessageBody {
     const first = row.page_index === 0;
     const call = first && row.payload.ownerCall === true;
@@ -979,7 +986,7 @@ export class DiscordPublisher {
     if (buttons?.some(button => !buttonAllowed(button.id) && !isFrontButton(button.id))) throw new Denied();
     const content = this.bareContent(row);
     return { content: bare ? content : markedContent(content, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
-      ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: false as const } } : {}),
+      ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: row.idempotency_key.startsWith(ERASE_ASK_KEY) } } : {}),
       ...(buttons?.length ? { components: [buttonRow(buttons)] } : {}) };
   }
   private async threadBody(row: Delivery, marker: string): Promise<DiscordThreadBody> {
