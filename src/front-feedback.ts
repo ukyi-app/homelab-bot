@@ -73,8 +73,11 @@ export class FrontFeedback implements ButtonPort {
   // 말 입구가 부른다. 이 말이 위의 물음에 단 답장인가. 사람과 채널의 권한은 말 입구가 먼저 본다.
   async answers(input: Pick<EventInput, 'actor' | 'scope' | 'replyTo' | 'replyToMessage'>): Promise<boolean> {
     const repliedTo = input.replyToMessage ?? input.replyTo;
-    return repliedTo !== undefined && (await this.ports.db.query("SELECT 1 FROM outbox WHERE external_id = $1 AND starts_with(idempotency_key, $2) AND owner_id = $3 AND payload->>'channel' = $4 LIMIT 1",
-      [repliedTo, FEEDBACK_ASK_KEY, input.actor, input.scope.channel])).rows.length > 0;
+    // 물음은 글 ID가 적히기 전에 관리자에게 보일 수 있다. 그때는 보냈지만 ID를 모르는 물음이 있고, 답장한 글이 ID를 아는 글이 아닌 봇의 글이면 그 물음으로 본다.
+    return repliedTo !== undefined && (await this.ports.db.query("SELECT 1 FROM outbox a WHERE starts_with(a.idempotency_key, $2) AND a.owner_id = $3 AND a.payload->>'channel' = $4"
+      + " AND (a.external_id = $1 OR (a.external_id IS NULL AND a.dispatch_started AND a.state IN ('sending', 'unknown') AND $5::boolean"
+      + ' AND NOT EXISTS (SELECT 1 FROM outbox b WHERE b.external_id = $1) AND NOT EXISTS (SELECT 1 FROM front_reply_pages p WHERE p.external_id = $1))) LIMIT 1',
+    [repliedTo, FEEDBACK_ASK_KEY, input.actor, input.scope.channel, input.replyTo !== undefined])).rows.length > 0;
   }
 
   async measure(): Promise<void> {
