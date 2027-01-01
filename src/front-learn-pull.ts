@@ -253,16 +253,16 @@ export class LearnPull {
   // 첫 blob, 닫기, ref 옮기기, PR 만들기를 보내기 직전에 본다. undefined면 처음 본 그대로다. seen이 null이면 열린 PR이 없다고 아는 것이다.
   async #still(turn: Turn, repository: Repository, seen: OpenPull | null): Promise<End | undefined> {
     const { writer, target, pulls } = repository;
-    if (seen) {
-      const pull = await this.#known(turn, repository, seen.number);
-      if (pull.kind !== 'open') return AGAIN;
-      if (pull.head !== seen.head || pull.base !== seen.base) return EDITED;
-    }
     // 사람이 같은 브랜치로 연 PR은 바탕이 달라도 그 브랜치를 따라 움직인다. 아직 PR을 만들지 않았으면 다음 바퀴가 다른 이름으로 짓는다.
     const branch = seen ? turn.state.branch : turn.state.next?.branch;
-    const found = branch ? await writer.findPulls({ target, headBranch: branch }) : [];
-    if (found.some(pull => pull.number !== seen?.number && (!seen || pull.state === 'open'))) return seen ? EDITED : AGAIN;
-    if (seen) return undefined;
+    const other = (branch ? await writer.findPulls({ target, headBranch: branch }) : []).some(pull => pull.number !== seen?.number && (!seen || pull.state === 'open'));
+    if (seen) {
+      // 이 PR을 마지막에 읽는다. 앞에 두면 위의 목록을 읽는 사이에 닫힌 것을 모르고 쓴다.
+      const pull = await this.#known(turn, repository, seen.number);
+      if (pull.kind !== 'open') return AGAIN;
+      return other || pull.head !== seen.head || pull.base !== seen.base ? EDITED : undefined;
+    }
+    if (other) return AGAIN;
     // 관리자가 다시 연 PR은 상태에 적지 않는다. 끝날 때까지 여기서 걸린다.
     const listed = await pulls.open();
     if (listed.pulls.some(pull => mine(pulls, pull) && pull.title === LEARN_PULL_TITLE)) return EDITED;
@@ -384,7 +384,7 @@ export class LearnPull {
     const withheld = live.length - safe.length;
     let beside = 0;
     for (const leaf of main.leaves) if (leaf.mode === KNOWLEDGE_FILE_MODE && isFirstRead(leaf.path)) beside += charsOf(await this.#text(repository, leaf.blobSha));
-    const draft = draftLearned(main.lines, safe, erase, beside);
+    const draft = draftLearned(main.lines, safe, erase, beside, turn.state.notes);
     if (!draft) return fail('sentence_malformed');
     const end = (result: string): End => ({ kind: 'done', result, withheld, ...(draft.full ? { problem: 'file_full' } : {}) });
 

@@ -81,3 +81,16 @@ test('상한: 파일과 첫 읽기의 합을 꼭 채우면 싣고, 한 글자라
   assert.deepEqual(draft(made.text, [], [id(1)], FIRST_READ_MAX_CHARS).notes, []);
   assert.ok([...draft(made.text, [], [id(1)], FIRST_READ_MAX_CHARS).text].length < size);
 });
+
+test('이미 올린 문장은 상한과 상관없이 먼저 싣고, 줄은 말한 차례로 둔다. 먼저 말했어도 새 문장은 남은 자리에만 싣는다', () => {
+  const [older, posted] = [1, 2].map(n => note({ note_id: id(n), said_at: Date.UTC(2027, 0, n), sentence: '지어낸 문장 ' + n }));
+  const textOf = (...some: LearnedNote[]) => LEARNED_TOP + some.map(item => learnedLine(item)!.text + '\n').join('');
+  const made = (beside: number) => draftLearned([], [older!, posted!], [], beside, [id(2)]);
+  const room = (text: string) => FIRST_READ_MAX_CHARS - [...text].length;
+  const [one, both] = [textOf(posted!), textOf(older!, posted!)];
+  assert.deepEqual(made(room(both)), { text: both, notes: [id(1), id(2)], full: false });
+  for (const beside of [room(both) + 1, room(one), room(one) + 1]) assert.deepEqual(made(beside), { text: one, notes: [id(2)], full: true });
+  // 새 문장이 없어도 올린 것만으로 넘으면 알린다.
+  const alone = (beside: number) => draftLearned([], [posted!], [], beside, [id(2)])!.full;
+  assert.deepEqual([alone(room(one)), alone(room(one) + 1)], [false, true]);
+});

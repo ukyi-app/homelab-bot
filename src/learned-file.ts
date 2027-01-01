@@ -56,26 +56,36 @@ export function learnedLine(note: LearnedNote): LearnedLine | null {
   return line?.id === note.note_id ? line : null;
 }
 
-// notes는 이번에 새로 실은 문장의 번호다(이미 main에 있던 것은 넣지 않는다). full이면 상한에 걸려 싣지 못한 것이 있다.
+// notes는 main에 더한 문장의 번호다(이미 main에 있던 것은 넣지 않는다). full이면 상한에 걸려 싣지 못한 것이 있거나, 이미 올린 문장만으로 상한을 넘었다.
 export interface LearnedDraft { text: string; notes: string[]; full: boolean }
 // main의 줄에서 erase를 빼고 notes를 더한 새 내용. beside는 첫 읽기에 함께 실리는 글의 글자 수다. null은 꼴이 되지 않는 문장이 있는 것이다.
-export function draftLearned(main: readonly LearnedLine[], notes: readonly LearnedNote[], erase: readonly string[], beside: number): LearnedDraft | null {
+// posted는 열린 PR에 이미 올린 번호다. 상한을 보지 않고 먼저 싣는다: 빼면 아직 쓰는 문장이 PR에서 사라져, 관리자가 그 PR을 닫아도 그 문장의 거절로 읽지 못한다.
+export function draftLearned(main: readonly LearnedLine[], notes: readonly LearnedNote[], erase: readonly string[], beside: number, posted: readonly string[] = []): LearnedDraft | null {
   const held = new Set(main.map(line => line.id));
-  let lines = [...main];
-  const placed: string[] = [];
-  let full = false;
   const fresh = notes.filter(note => !held.has(note.note_id)).sort((a, b) => a.said_at - b.said_at || (a.note_id < b.note_id ? -1 : 1));
-  const kept = (all: readonly LearnedLine[]) => all.filter(line => !erase.includes(line.id));
-  for (const note of fresh) {
-    const line = learnedLine(note);
-    if (!line) return null;
-    const at = lines.findIndex(old => old.id === note.replaces);
-    const next = at < 0 ? [...lines, line] : lines.with(at, line);
-    const size = charsOf(textOf(kept(next)));
+  const build = (some: readonly LearnedNote[]): string | null => {
+    let lines = [...main];
+    for (const note of some) {
+      const line = learnedLine(note);
+      if (!line) return null;
+      const at = lines.findIndex(old => old.id === note.replaces);
+      lines = at < 0 ? [...lines, line] : lines.with(at, line);
+    }
+    return textOf(lines.filter(line => !erase.includes(line.id)));
+  };
+  const over = (text: string) => charsOf(text) > LEARNED_MAX_CHARS || charsOf(text) + beside > FIRST_READ_MAX_CHARS;
+  let placed = fresh.filter(note => posted.includes(note.note_id));
+  let text = build(placed);
+  if (text === null) return null;
+  let missed = false;
+  for (const note of fresh.filter(item => !posted.includes(item.note_id))) {
+    // 싣는 차례와 상관없이 줄은 말한 차례로 둔다. 차례가 날마다 바뀌면 내용이 같아도 커밋이 생긴다.
+    const next = fresh.filter(item => item === note || placed.includes(item));
+    const made = build(next);
+    if (made === null) return null;
     // 넘는 문장부터 모두 미룬다. 뒤의 짧은 문장만 먼저 올리면 밀린 문장이 계속 밀린다.
-    if (size > LEARNED_MAX_CHARS || size + beside > FIRST_READ_MAX_CHARS) { full = true; break; }
-    lines = next;
-    placed.push(note.note_id);
+    if (over(made)) { missed = true; break; }
+    [placed, text] = [next, made];
   }
-  return { text: textOf(kept(lines)), notes: placed, full };
+  return { text, notes: placed.map(note => note.note_id), full: missed || (placed.length > 0 && over(text)) };
 }

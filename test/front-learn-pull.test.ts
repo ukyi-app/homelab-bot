@@ -460,15 +460,20 @@ test('비우기, 닫기, 커밋 더하기: 읽은 뒤에 사람이 커밋하거�
   }
 });
 
-test('첫 읽기 글이 가득 차 비우려는 사이에 관리자가 닫으면 거절이고, 자리가 나도 다시 올리지 않는다', async () => {
-  const h = await withPull(note(1));
-  h.github.put('main', { 'lessons/always/tone.md': '가'.repeat(9_840) });
-  once(h, READ_MAIN, () => h.github.close(41));
-  assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'nothing');
-  assert.deepEqual([h.github.writes, [...h.olive.refused]], [[], [uuid(1)]]);
-  h.github.put('main', { 'lessons/always/tone.md': '늘 읽는 글\n' });
-  assert.equal((await h.tick(kst(13, 8, 40)))?.result, 'nothing');
-  assert.equal(h.github.pulls.length, 1);
+test('ref를 옮기기 직전에 같은 브랜치의 PR을 찾는 사이 관리자가 닫으면 ref를 옮기지 않는다. 그 안의 문장은 거절이고 다시 올리지 않는다', async () => {
+  // 하나뿐인 문장을 빼느라 비우는 날과, 둘 가운데 하나만 빼는 날.
+  for (const emptied of [true, false]) {
+    const h = await withPull(...(emptied ? [note(1)] : [note(1), note(2)]));
+    const all = (await h.state())!.notes;
+    if (emptied) h.olive.erase.add(uuid(1)); else await h.forget(2);
+    // 첫 번째는 blob을 보내기 직전이다.
+    once(h, 'GET /pulls?state=all', () => h.github.close(41), 2);
+    assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'nothing');
+    assert.deepEqual([h.github.writes, [...h.olive.refused].sort()], [['POST /git/blobs', 'POST /git/trees', 'POST /git/commits'], all]);
+    h.olive.erase.clear();
+    assert.equal((await h.tick(kst(13, 8, 40)))?.result, 'nothing');
+    assert.deepEqual([h.github.writes, h.github.pulls.length], [[], 1]);
+  }
 });
 
 test('커밋 더하기: 읽은 뒤에 관리자가 닫으면 ref를 옮기지 않고, 관리자가 보지 못한 문장은 거절로 알리지 않는다', async () => {
@@ -638,18 +643,20 @@ test('관리자가 다시 연 PR: 그대로 두고 새로 열지 않으며, 30�
   assert.deepEqual([(await full.tick(kst(11, 8, 40)))?.code, full.github.writes], ['pull_list_incomplete', []]);
 });
 
-test('봇이 비우고 닫은 PR을 관리자가 다시 열었다 닫아도 거절할 번호가 없다. 그 문장은 자리가 나면 새 PR로 간다', async () => {
-  const h = await withPull(note(1));
+test('열린 PR의 문장은 첫 읽기 글이 길어져 상한을 넘어도 남고 거둔 문장만 빠진다. 새 문장은 싣지 않고, 관리자가 닫으면 거절이다', async () => {
+  const h = await withPull(note(1), note(2));
   h.github.put('main', { 'lessons/always/tone.md': '가'.repeat(9_840) });
-  assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'file_full');
-  assert.deepEqual([h.github.pulls[0]!.state, h.github.files(branchOf(h.github.pulls[0]!))[LEARNED_PATH]], ['closed', LEARNED_TOP]);
-  h.github.put('main', { 'lessons/always/tone.md': '늘 읽는 글\n' });
-  h.github.pulls[0]!.state = 'open';
-  assert.equal((await h.tick(kst(13, 8, 40)))?.result, 'edited_by_hand');
-  assert.deepEqual([h.github.writes, (await h.state())!.pull], [[], null]);
+  await h.forget(2);
+  h.olive.notes.push(note(3));
+  for (const day of [12, 13]) {
+    assert.equal((await h.tick(kst(day, 8, 40)))?.result, 'file_full');
+    const { pull, notes, added, problem } = (await h.state())!;
+    assert.deepEqual([h.shown(), h.github.writes.length, { pull, notes, added, problem }], [[textOf(note(1))], day === 12 ? 4 : 0, { pull: 41, notes: [uuid(1)], added: [], problem: 'file_full' }]);
+  }
   h.github.close(41);
+  h.github.put('main', { 'lessons/always/tone.md': '늘 읽는 글\n' });
   assert.equal((await h.tick(kst(14, 8, 40)))?.result, 'opened');
-  assert.deepEqual([h.shown(), h.olive.refused.size], [[textOf(note(1))], 0]);
+  assert.deepEqual([[...h.olive.refused], h.shown()], [[uuid(1)], [textOf(note(3))]]);
 });
 
 // ---- 빼기 차례
