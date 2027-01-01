@@ -161,13 +161,15 @@ export class FrontIntake {
   // forgets: "잊어 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 "잊어 줘"는 보통 말이다.
   // rereads: "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   // remembers: "기억해 둬: 문장"을 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
+  // erases: 지우기 확인(FRONT_ERASE_ASK)을 켰는가. 켜지면 답장이 아닌 "잊어 줘"는 올리브로 넘기고, 지울 말을 고를 수 있게 답장한 글을 입력과 함께 적는다.
   // closes: 봇의 물음에 답장으로 온 "닫아 줘"를 받는 쪽. 스위치를 켰을 때만 넘긴다. 없으면 그 말은 보통 말이다.
   constructor(private readonly store: Store, private readonly gate: PolicyGate, reader: Pick<ReadAdapter, 'recent'>,
     private readonly cutoff?: AbortSignal, private readonly log: Log = jsonLog, private readonly olive?: OlivePort,
     private readonly alertOf?: (scope: Scope) => Promise<string | undefined>,
     private readonly history?: Pick<FrontHistory, 'source'>, private readonly approvals?: Pick<FrontApprovals, 'receive'>,
     private readonly forgets?: Pick<FrontForgetIntake, 'receive'>, private readonly rereads?: Pick<FrontHistory, 'reread'>,
-    private readonly remembers?: Pick<FrontRemember, 'receive'>, private readonly closes?: Pick<FrontClosePull, 'receive'>) {
+    private readonly remembers?: Pick<FrontRemember, 'receive'>, private readonly closes?: Pick<FrontClosePull, 'receive'>,
+    private readonly erases: boolean = false) {
     this.lookups = new PlainLookup(reader);
   }
   // 거부(관리자·서버·채널·대화 소유자 불일치)는 Denied로 던진다. 부르지 않은 글은 ignored로 끝내고 답하지 않는다.
@@ -217,7 +219,7 @@ export class FrontIntake {
     }
     // 잊기도 정지 안내보다 먼저다: 감독은 정지 중에도 받고, 적는 것은 링크와 보관소를 기다리지 않는다. 이 글은 감독 입력으로 배정하지 않는다.
     // 기다리지 않는다: Gateway 이벤트는 모든 채널이 한 줄이라, 잠금을 기다리는 잊기가 다른 채널의 접수를 막는다.
-    const forget = !action && this.forgets && forgetRequest(request) && forgetRequest(shown)
+    const forget = !action && this.forgets && (!this.erases || replied) && forgetRequest(request) && forgetRequest(shown)
       ? this.forgets.receive(input, policy.revision) : undefined;
     if (forget) return { outcome: 'forget', result: forget, request, quoted };
     // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절과 하는 일을 묻는 말(status) 말고는 조회도 하지 않고 고정 안내 한 줄이다.
@@ -251,6 +253,7 @@ export class FrontIntake {
     const submitted = !action && !closed && !lookup && !(reread && !reread.source) && this.olive && ledger && ledger.state !== 'unreadable'
       ? await this.olive.submit({ messageId: input.id, actorId: input.actor, scope: input.scope, request, quoted,
         stopGeneration: ledger.state === 'recorded' ? ledger.generation : 0,
+        ...(this.erases ? { repliedTo: replied ? input.replyToMessage ?? input.replyTo ?? null : 'none' } : {}),
         ...(context.length ? { context } : {}) }) === 'accepted' : false;
     // 접수는 글 대신 반응으로 알린다. 반응할 말은 접수대가 입력과 함께 적었고, 여기서는 Discord를 기다리지 않는다(front-reactions.ts).
     if (submitted) {
@@ -333,7 +336,7 @@ export class FrontIntake {
     const intake = this.olive?.intake() ?? 'off';
     const lead = closed === 'stopped' ? FRONT_TEXT.stopped : closed ? FRONT_TEXT.unavailable : intake === 'open' ? undefined : ALIVE_TEXT[intake];
     let body: string;
-    try { body = statusText(await waitingInputs(this.store.db, { actorId: actor, channelId: scope.channel }, this.store.now())); }
+    try { body = statusText(await waitingInputs(this.store.db, { actorId: actor, channelId: scope.channel }, this.store.now(), this.erases)); }
     catch (error) {
       this.log('front_status_unreadable', { error: error instanceof Error ? error.name : 'unknown' });
       body = STATUS_UNREADABLE;

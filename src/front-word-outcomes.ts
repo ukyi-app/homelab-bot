@@ -130,22 +130,23 @@ function resultOf(word: Word): { result: Exclude<WordResult, 'unknown'> } | { re
 
 // 받은 때는 created_at이다. received_at은 붙인 앞말에 맞춰 과거로 당겨질 수 있다.
 // 거절로 닫힌 뒤에 쪽을 모두 찾은 답은 나간 답이지만, settled_at이 거절한 때라 언제 나갔는지는 모른다.
-export const WORDS_QUERY = `
+// erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 켰으면 확인 글을 낸 카드(front_erase_asks)도 나간 답으로 센다: 그 부탁에는 답 글이 따로 없다.
+export const WORDS_QUERY = (erases: boolean): string => `
   SELECT i.job_id, i.created_at::text AS created_at, ${forgottenSql('i.job_id')} AS forgotten, c.created_at::text AS cancelled_at, n.id IS NOT NULL AS noticed,
-    o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN o.outcome = 'posted' THEN o.settled_at::text END AS settled_at, k.value->>'kind' AS kind, k.value->>'afterStart' AS after_start,
+    o.job_id AS reply, o.purpose, o.outcome, o.received_at::text AS received_at, CASE WHEN ${erases ? "o.outcome IN ('posted','shown')" : "o.outcome = 'posted'"} THEN o.settled_at::text END AS settled_at, ${erases ? "CASE WHEN e.card_job_id = o.job_id THEN 'answer' ELSE k.value->>'kind' END" : "k.value->>'kind'"} AS kind, k.value->>'afterStart' AS after_start,
     CASE WHEN k.value->>'afterStart' ~ '^[0-9a-f]{12}$' THEN EXISTS (SELECT 1 FROM front_output_jobs p WHERE p.input_job_id = i.job_id AND p.action = 'publication_candidate'
       AND p.received_at < o.received_at AND starts_with(p.candidate_digest, k.value->>'afterStart')) ELSE false END AS published
   FROM front_input_jobs i
   LEFT JOIN front_input_cancels c ON c.input_job_id = i.job_id
   LEFT JOIN outbox n ON n.idempotency_key = $3::text || i.message_id AND ${shownNoticeSql('n')}
-  LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'
-    AND ${shownReplySql('o')}
+${erases ? '  LEFT JOIN front_erase_asks e ON e.input_job_id = i.job_id\n' : ''}  LEFT JOIN front_output_jobs o ON o.input_job_id = i.job_id AND o.action = 'reply_candidate'
+    AND ${shownReplySql('o')}${erases ? ' OR o.job_id = e.card_job_id' : ''}
   LEFT JOIN controls k ON k.key = $4::text || o.job_id
   WHERE i.source = 'admin' AND i.created_at >= $1 AND i.created_at < $2`;
 
-async function readWords(db: Pick<Database, 'query'>, asOf: number): Promise<Map<string, Word>> {
+async function readWords(db: Pick<Database, 'query'>, asOf: number, erases: boolean): Promise<Map<string, Word>> {
   const rows = (await db.query<{ job_id: string; created_at: string; forgotten: boolean; cancelled_at: string | null; noticed: boolean; reply: string | null; purpose: string;
-    outcome: string; received_at: string; settled_at: string | null; kind: WordKind | null; after_start: string | null; published: boolean }>(WORDS_QUERY, [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY])).rows;
+    outcome: string; received_at: string; settled_at: string | null; kind: WordKind | null; after_start: string | null; published: boolean }>(WORDS_QUERY(erases), [asOf - WORDS_FROM_MS, asOf - WORDS_UNTIL_MS, STOP_GATED_KEY, REPLY_KIND_KEY])).rows;
   const words = new Map<string, Word>();
   for (const row of rows) {
     let word = words.get(row.job_id);
@@ -164,13 +165,13 @@ export class FrontWordOutcomes {
   #counts: Map<WordResult, number> | null = null;
   #asOf: number | null = null;
   #told: ReadonlyMap<string, WordResult> = new Map();
-  constructor(private readonly ports: { db: Pick<Database, 'query'>; now: () => number; log: Log }) {}
+  constructor(private readonly ports: { db: Pick<Database, 'query'>; now: () => number; log: Log; erases?: boolean }) {}
 
   async step(): Promise<void> {
     const asOf = Math.floor(this.ports.now() / WORDS_EVERY_MS) * WORDS_EVERY_MS;
     if (asOf === this.#asOf) return;
     try {
-      const words = await readWords(this.ports.db, asOf);
+      const words = await readWords(this.ports.db, asOf, this.ports.erases === true);
       const results = [...words].map(([job, word]) => ({ job, receivedAt: word.receivedAt, ...resultOf(word) }));
       for (const word of results) {
         if ((word.result !== 'unanswered' && word.result !== 'unknown') || this.#told.get(word.job) === word.result) continue;

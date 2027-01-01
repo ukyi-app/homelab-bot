@@ -132,16 +132,18 @@ export interface ControlRow { key: string; value: object }
 // now는 말을 실제로 받은 때다(created_at). receivedAt은 붙인 앞말에 맞춰 그보다 이를 수 있다.
 // context는 이 입력의 원문에 사본으로 든 앞 입력들이다(035). mark는 접수를 알릴 반응 행이다(front-reactions.ts).
 // 둘 다 입력 행과 한 문장이라 함께 커밋되거나 함께 없고, 이미 배정한 메시지에는 쓰지 않는다.
+// repliedTo는 답장한 글의 ID이고, 답장이 아니면 'none', 모르면 null이다. 지우기 확인을 켰을 때만 준다. 없으면 그 칸을 문장에 적지 않는다.
 export async function insertInput(db: Db, spec: { messageId: string; scope: Scope; actorId: string; sourceRef: string; sourceDigest: string;
-  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[]; source?: InputSource; mark?: ControlRow }, now: number, jobId: string = randomUUID()): Promise<boolean> {
+  receivedAt: number; stopGeneration: number; context?: readonly { inputJobId: string; withReply: boolean }[]; source?: InputSource; mark?: ControlRow; repliedTo?: string | null }, now: number, jobId: string = randomUUID()): Promise<boolean> {
   const source = spec.source ?? 'admin';
   const expiresAt = spec.receivedAt + INPUT_RETENTION_MS;
   const requestDigest = digestOf(inputBody({ jobId, stopGeneration: spec.stopGeneration, source, sourceRef: spec.sourceRef, sourceDigest: spec.sourceDigest, expiresAt }));
+  const replied = spec.repliedTo !== undefined;
   const insert = 'INSERT INTO front_input_jobs(job_id,message_id,guild_id,channel_id,parent_id,scope_kind,actor_id,source,source_ref,source_digest,'
-    + "received_at,expires_at,stop_generation,request_digest,state,created_at) VALUES ($1,$2,$12,$3,$13,$14,$4,$15,$5,$6,$7,$8,$9,$10,'open',$11)"
+    + `received_at,expires_at,stop_generation,request_digest,state,created_at${replied ? ',reply_to_message_id' : ''}) VALUES ($1,$2,$12,$3,$13,$14,$4,$15,$5,$6,$7,$8,$9,$10,'open',$11${replied ? ',$16' : ''})`
     + ' ON CONFLICT (message_id) DO NOTHING RETURNING job_id';
   const params: unknown[] = [jobId, spec.messageId, spec.scope.channel, spec.actorId, spec.sourceRef, spec.sourceDigest, spec.receivedAt, expiresAt, spec.stopGeneration,
-    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind, source];
+    requestDigest, now, spec.scope.guild, spec.scope.parent, spec.scope.kind, source, ...(replied ? [spec.repliedTo] : [])];
   const context = spec.context ?? [];
   const parts = [`ins AS (${insert})`];
   if (context.length) {
@@ -233,7 +235,8 @@ export interface WaitingInputs {
   // 현관이 스스로 맡긴 경보 진단. 답 없이 넘어간 것을 가르지 않는다.
   alerts: number;
 }
-export async function waitingInputs(db: Db, who: { actorId: string; channelId: string }, now: number): Promise<WaitingInputs> {
+// erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 켰으면 확인 글을 낸 부탁은 세지 않는다: 그 글이 답이고, 올리브는 글을 더 보내지 않는다.
+export async function waitingInputs(db: Db, who: { actorId: string; channelId: string }, now: number, erases = false): Promise<WaitingInputs> {
   // waiting은 MATERIALIZED여야 한다: 펼쳐지면 passed_over를 쓰는 집계마다 answered의 전체 이력 조인이 되풀이된다.
   const row = (await db.query<Record<string, unknown>>("WITH replies AS (SELECT input_job_id, bool_or(state = 'open') FILTER (WHERE purpose = 'answer') AS open, min(received_at) AS first_at,"
     + " bool_or(purpose = 'start' AND outcome IS DISTINCT FROM 'refused') AS started, max(settled_at) FILTER (WHERE purpose = 'start' AND outcome = 'posted') AS started_at"
@@ -245,7 +248,7 @@ export async function waitingInputs(db: Db, who: { actorId: string; channelId: s
     + ' FROM front_input_jobs i LEFT JOIN replies a ON a.input_job_id = i.job_id'
     + " WHERE i.actor_id = $1 AND i.expires_at > $3 AND (i.state = 'open' OR i.outcome = 'queued') AND a.open IS NOT FALSE"
     + ' AND (a.open IS NOT NULL OR a.started_at IS NULL OR a.started_at > $5)'
-    + ` AND NOT ${withdrawnSql('i.job_id')})`
+    + ` AND NOT ${withdrawnSql('i.job_id')}${erases ? ' AND NOT EXISTS (SELECT 1 FROM front_erase_asks e WHERE e.input_job_id = i.job_id)' : ''})`
     + " SELECT (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS requests, (count(*) FILTER (WHERE source = 'admin' AND NOT passed_over AND channel_id <> $2))::text AS elsewhere,"
     + " (count(*) FILTER (WHERE source = 'admin' AND unconfirmed))::text AS unconfirmed,"
     + " (count(*) FILTER (WHERE source = 'admin' AND arrived))::text AS arrived, (min(created_at) FILTER (WHERE source = 'admin' AND NOT passed_over))::text AS oldest,"
