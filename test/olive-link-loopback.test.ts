@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
@@ -158,7 +158,8 @@ function queryStore(db: Pick<Database, 'query'>): Store {
   const tx: Database = { query: (sql, params) => db.query(sql, params), transaction: fn => fn(tx) };
   return new Store(tx, Date.now);
 }
-after(async () => { for (const stop of running) await stop(); });
+// 나중에 연 것부터 닫는다. DB를 링크보다 먼저 닫으면 링크가 기다리는 질의가 끝나지 않는다.
+afterEach(async () => { for (const stop of running.splice(0).reverse()) await stop(); });
 // 원장 읽기에만 rows를 준다. 작업 표(front_link_jobs) 읽기는 빈 표다.
 const ledger = (rows: unknown[]): Pick<Database, 'query'> => ({ query: async <T>(sql: string) => ({ rows: (sql.includes('front_stop_ledger') ? rows : []) as T[] }) });
 const failing: Pick<Database, 'query'> = { query: async () => { throw new Error('statement timeout'); } };
