@@ -28,7 +28,7 @@ import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { APPROVAL_CARD_KEY, LaneClosed } from './store.js';
+import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, LaneClosed } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
 
@@ -772,7 +772,9 @@ export class DiscordPublisher {
     // ref 줄 없이 찾는 길(FRONT_SENT_LOOKUP). 없으면 ref로만 찾는다.
     private readonly lookup?: SentLookup,
     // 새 글에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 글을 찾을 길이 없다.
-    private readonly withoutRef = false) {
+    private readonly withoutRef = false,
+    // PR을 닫을지 묻는 글의 답을 받는가(FRONT_CLOSE_PULL).
+    private readonly closeAsks = false) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -830,6 +832,8 @@ export class DiscordPublisher {
       // 보내기 전에 정지나 취소로 끝난 카드도 같다.
       if (row.idempotency_key.startsWith(APPROVAL_CARD_KEY) && !(this.approvalCards && (await this.store.db.query("SELECT 1 FROM front_approval_cards WHERE card_job_id = $1 AND state = 'waiting'",
         [row.idempotency_key.slice(APPROVAL_CARD_KEY.length)])).rows.length)) throw new Denied();
+      // PR을 닫을지 묻는 글도 같다. 끈 봇에서는 안내대로 "닫아 줘"라고 답해도 보통 말이 된다.
+      if (row.idempotency_key.startsWith(CLOSE_ASK_KEY) && !this.closeAsks) throw new Denied();
       // 켜짐 때 저장한 버튼 글을 스위치를 끈 게시 서버가 보낸다(AC-23). 지금 스위치로 다시 고르고, 꺼짐 판이 없는 글은 막는다.
       if (!this.store.colleague) {
         // 여러 쪽 글의 버튼은 마지막 쪽에만 있다. 앞 쪽도 같은 글(message_key)의 버튼으로 판단해야 동료 전용 글의 앞 쪽이 새지 않는다.

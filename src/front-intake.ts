@@ -46,7 +46,7 @@ const CANCEL = /^(?:아니(?:야|요)?|멈춰(?:요)?|그만(?:해)?|취소(?:�
 export const cancelRequest = (request: string): boolean => CANCEL.test(request.trim());
 // 답이 이미 나간 말까지 거두는 낱말. "아니", "멈춰", "그만"은 넣지 않는다: 봇의 물음에 "아니요"라고 답장하면 원래 부탁까지 거슬러 올라가, 답한 말과 거기서 배운 것이 지워진다.
 const CANCEL_ANSWERED = /^취소/u;
-// 답이 나간 말에 단 "아니" 꼴은 취소가 아니라 그 답에 대한 대꾸다.
+// 답이 나간 말 뒤에 새 글로 쓴 "아니" 꼴은 취소가 아니라 그 답에 대한 대꾸다.
 const NO = /^아니/u;
 
 // 답장으로 고른 말을 앞으로의 답에 쓰지 말라는 말. 취소와 같이 글 전체가 이 꼴일 때만 맞는다: "이 경고는 무시해도 돼?"는 보통 말이다.
@@ -190,6 +190,9 @@ export class FrontIntake {
     const called = mentionCall(input) || (input.scope.kind !== 'channel' && conversation?.active === true);
     if (!called) return { outcome: 'ignored' };
     const { request, quoted } = splitQuotes(withoutMention(input.text, input.botUser));
+    // 화면의 인용을 먼저 빼고 멘션을 뗀 글. request는 멘션을 먼저 떼므로 그 뒤의 `>>>` 가 줄 머리로 와서, 화면에 보이는 "실제로는 지우지 마"가 인용으로 빠진다.
+    // 되돌릴 수 없거나 답이 나간 말까지 거두는 낱말은 이 글도 그 꼴이어야 받는다.
+    const shown = withoutMention(outsideRenderedQuotes(input.text), input.botUser);
     // 관리 요청보다 먼저다: 문장 속의 "계정 전환"은 시키는 말이 아니라 올릴 글이다. 정지는 올리는 쪽이 쓰기마다 다시 본다.
     // 기다리지 않는다: Gateway 이벤트는 모든 채널이 한 줄이라, GitHub을 기다리면 다른 채널의 접수가 막힌다.
     const sentence = this.remembers && rememberRequest(request);
@@ -199,22 +202,22 @@ export class FrontIntake {
     // 원장을 읽지 않고, 조회·입력 배정도 하지 않는다.
     // 답장이면 가리킨 부탁만 거둔다. 답장인 것만 알고 가리킨 글을 모를 때도 마지막 부탁으로 넘어가지 않는다.
     const replied = input.reply === true || input.replyTo !== undefined;
-    // "무시해 줘"는 배우기를 켰고 답장일 때만 취소다. 화면의 인용을 먼저 빼고 보는 까닭은 아래 잊기와 같다.
-    const ignore = replied && this.olive?.learns === true && ignoreRequest(request) && ignoreRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser));
+    // "무시해 줘"는 배우기를 켰고 답장일 때만 취소다.
+    const ignore = replied && this.olive?.learns === true && ignoreRequest(request) && ignoreRequest(shown);
     const cancel = !action && this.olive && (ignore || cancelRequest(request))
       ? await this.olive.cancel({ messageId: input.id, channelId: input.scope.channel, actorId: input.actor,
-        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}), ...(CANCEL_ANSWERED.test(request.trim()) ? { evenAnswered: true } : {}) } } : {}) }) : undefined;
-    // 답이 나간 말에 단 "아니요"는 적지 않았다. 여기서 끝내면 관리자의 대답이 사라지므로 보통 말로 넘긴다.
-    if (cancel && !(cancel === 'answered' && NO.test(request.trim()))) {
+        ...(!replied && this.olive.learns && NO.test(request.trim()) ? { unlessAnswered: true } : {}),
+        ...(replied ? { reply: { to: input.replyToMessage ?? input.replyTo ?? null, ...(ignore ? { ignore } : {}), ...(this.olive.learns && CANCEL_ANSWERED.test(request.trim()) && cancelRequest(shown) ? { evenAnswered: true } : {}) } } : {}) }) : undefined;
+    // answered는 그 답에 대한 말이라, 여기서 끝내면 관리자의 대답이 사라진다. 보통 말로 넘긴다.
+    if (cancel && cancel !== 'answered') {
       if (cancel !== 'marked') await this.store.enqueue({ key: `front:${input.id}`, actor: input.actor, scope: input.scope, revision: policy.revision,
-        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' || cancel === 'answered' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
+        payload: { kind: 'message', channel: input.scope.channel, content: cancel === 'none' ? (ignore ? FRONT_TEXT.nothingToIgnore : FRONT_TEXT.nothingToCancel) : cancelledAfterText({ ignored: ignore, learned: cancel === 'unlearned' }),
           classification: 'safe_summary', replyTo: input.id } });
       return { outcome: 'cancel', result: cancel, request, quoted };
     }
     // 잊기도 정지 안내보다 먼저다: 감독은 정지 중에도 받고, 적는 것은 링크와 보관소를 기다리지 않는다. 이 글은 감독 입력으로 배정하지 않는다.
     // 기다리지 않는다: Gateway 이벤트는 모든 채널이 한 줄이라, 잠금을 기다리는 잊기가 다른 채널의 접수를 막는다.
-    // 화면의 인용을 먼저 빼고 멘션을 뗀 글도 요청이어야 한다. request는 멘션을 먼저 떼므로 그 뒤의 `>>>` 가 줄 머리로 와서, 화면에 보이는 "실제로는 지우지 마"가 인용으로 빠진다.
-    const forget = !action && this.forgets && forgetRequest(request) && forgetRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser))
+    const forget = !action && this.forgets && forgetRequest(request) && forgetRequest(shown)
       ? this.forgets.receive(input, policy.revision) : undefined;
     if (forget) return { outcome: 'forget', result: forget, request, quoted };
     // 정지 원장(stop-ledger.ts)이 접수를 닫았으면 관리 요청 거절과 하는 일을 묻는 말(status) 말고는 조회도 하지 않고 고정 안내 한 줄이다.
@@ -224,8 +227,8 @@ export class FrontIntake {
     const closed = ledger && !intakeOpen(ledger) ? (ledger.state === 'unreadable' ? 'unreadable' : 'stopped') : undefined;
     // 값·원문은 싣지 않는다. 실제 정지와 읽기 실패를 관리자가 가를 유일한 신호다.
     if (closed === 'unreadable') this.log('stop_ledger_unreadable');
-    // 정지 중에는 닫지 않으므로 정지 안내로 답한다. 봇의 물음에 단 답장이 아니면 보통 말이다. 화면의 인용을 먼저 빼고 한 번 더 보는 까닭은 위의 잊기와 같다.
-    if (!action && !closed && this.closes && replied && closeRequest(request) && closeRequest(withoutMention(outsideRenderedQuotes(input.text), input.botUser))
+    // 정지 중에는 닫지 않으므로 정지 안내로 답한다. 봇의 물음에 단 답장이 아니면 보통 말이다.
+    if (!action && !closed && this.closes && replied && closeRequest(request) && closeRequest(shown)
       && await this.closes.receive(input, input.replyToMessage ?? input.replyTo)) return { outcome: 'close_pull', request, quoted };
     // 관리 요청이 먼저다. 조회 표는 인용 밖 요청 글만 본다.
     const asked = action ? undefined : plainLookup(request);

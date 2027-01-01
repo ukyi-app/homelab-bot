@@ -151,7 +151,7 @@ export const shownReplySql = (o: string): string =>
   `(${o}.outcome = 'posted' OR ${o}.outcome = 'refused' AND ${o}.page_count = (SELECT count(*) FROM front_reply_pages p WHERE p.job_id = ${o}.job_id AND p.state = 'sent'))`;
 // 발송함의 실패 안내(STOP_GATED_KEY). 글 ID를 받은 unknown은 나갔고 확정만 남았다. 접수 글(front:)은 안내가 아니다.
 export const shownNoticeSql = (n: string): string => `(${n}.state = 'sent' OR ${n}.state = 'unknown' AND ${n}.external_id IS NOT NULL)`;
-// 답장으로 단 취소가 볼 끝: 답이나 실패 안내가 보였다. 함정: 목적 칸이 answer면 낱말로 시작 알림인지 가리지 않는다(replyKind). 답장은 부탁 하나를 고른 것이라,
+// 답장으로 단 취소와 배우기를 켰을 때의 새 글 "아니" 꼴이 볼 끝: 답이나 실패 안내가 보였다. 함정: 목적 칸이 answer면 낱말로 시작 알림인지 가리지 않는다(replyKind). 답장은 부탁 하나를 고른 것이라,
 // "조사를 시작했을 때 이미 복구된 상태였어요" 같은 답을 시작 알림으로 읽으면 끝난 부탁을 거둔다. 대가로 시작 알림까지 answer로 보내는 감독의 부탁은 답장으로 거둘 수 없다.
 async function endingShown(tx: Pick<Database, 'query'>, input: Pick<InputJob, 'jobId' | 'messageId'>): Promise<boolean> {
   return (await tx.query(`SELECT 1 WHERE EXISTS (SELECT 1 FROM front_output_jobs o WHERE o.input_job_id = $1 AND o.action = 'reply_candidate' AND o.purpose = 'answer' AND ${shownReplySql('o')})`
@@ -183,13 +183,13 @@ async function readFacts(db: Pick<Database, 'query'>, messages: string[]): Promi
 // 거꾸로면 ✅가 달린 부탁에 🚫까지 달린다. 입력 행을 잠근 채 불러야 다른 길(#tell, takeBackAck)과 잠그는 차례가 같다.
 // 시작 글이 아닌 게시된 글은 실패 안내여도 나간 답으로 본다: 반응을 정리하면 갈래(kinds)가 행과 함께 사라져, 곧바로 취소했는지에 따라 알리는 꼴이 달라진다.
 // learns는 배우기를 켰는가다. 꺼져 있으면 남은 배움 표시를 읽지 않는다.
-export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true; ignored?: true; learns: boolean },
+export async function markCancelled(tx: Pick<Database, 'query'>, cancel: { id: string; channel: string; replied?: true; unlessAnswered?: true; ignored?: true; learns: boolean },
   input: Pick<InputJob, 'jobId' | 'messageId' | 'source'>, now: number): Promise<{ marked: boolean; learned: boolean }> {
   const row = (await tx.query<{ value: Row }>('SELECT value FROM controls WHERE key = $1 FOR UPDATE', [KEY + input.messageId])).rows[0]?.value;
   const facts = (await readFacts(tx, [input.messageId])).get(input.messageId);
   if (!facts) throw new Error('front_input_jobs_malformed');
   const { kindOf } = kindsOf(facts, row);
-  const answered = cancel.replied ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
+  const answered = cancel.replied || cancel.unlessAnswered ? await endingShown(tx, input) : facts.replies.some(reply => reply.outcome === 'posted' && kindOf(reply) !== 'start');
   const learned = cancel.learns && (await tx.query('SELECT 1 FROM controls WHERE key = $1', [LEARN_MARK_KEY + input.messageId])).rows.length > 0;
   const mark: CancelRow = { channel: cancel.channel, input: input.jobId, target: input.source === 'admin' ? input.messageId : null, since: now, next: 0, attempt: 0, step: answered ? 'text' : 'ack',
     ...(cancel.replied ? { replied: true } : {}), ...(cancel.ignored ? { ignored: true } : {}), ...(learned ? { learned: true } : {}) };

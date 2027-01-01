@@ -45,17 +45,18 @@ export type SubmitResult = 'accepted' | 'unavailable';
 export type DeskIntake = 'open' | 'disconnected' | 'unprepared';
 // marked: 적었고 글을 내지 않는다. 알리는 것은 반응 루프의 일이다(front-reactions.ts). recorded: 적었지만 답이 이미 나가 글로 알린다.
 // unlearned: recorded와 같고, 거둔 말에 배움 표시가 있어 배운 문장도 빠진다.
-// answered: 적지 않았다. 배우기를 켰고, 답이 나간 말까지 거두지는 않는 낱말로 답이 나간 말에 답장했다.
+// answered: 적지 않았다. 배우기를 켰고, 답이 나간 말까지 거두지는 않는 낱말의 답장이거나 새 글 "아니" 꼴이다. 보통 말로 넘긴다.
 export type CancelResult = 'marked' | 'recorded' | 'unlearned' | 'answered' | 'already' | 'none';
 export interface DeskMessage { messageId: string; channelId: string; actorId: string }
 // reply는 답장으로 단 취소에만 있다. to는 답장한 글의 ID이고, 답장인 것만 알고 그 글을 모르면 null이다.
 // ignore는 "무시해 줘"로 단 취소다. 거두는 것은 같고 글만 다르다. evenAnswered는 답이 이미 나간 말도 거두는 낱말이라는 뜻이고 ignore도 그렇다.
-export interface DeskCancel extends DeskMessage { reply?: { to: string | null; ignore?: true; evenAnswered?: true } }
+// unlessAnswered는 답이 나간 부탁이면 거두지 않는 새 글이다. 배우기를 켰을 때만 있다.
+export interface DeskCancel extends DeskMessage { unlessAnswered?: true; reply?: { to: string | null; ignore?: true; evenAnswered?: true } }
 
 type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
   source?: InputSource; context?: readonly ContextSource[] };
 
-// 답장이 가리킨 부탁은 이미 답이나 실패 안내가 나갔다. 배우기가 꺼졌거나 답이 나간 말까지 거두는 낱말이 아니면 적은 취소를 되돌린다.
+// 고른 부탁은 이미 답이나 실패 안내가 나갔다. 답이 나간 말까지 거두지는 않는 답장과 새 글 "아니" 꼴이면 적은 취소를 되돌린다.
 class AlreadyAnswered extends Error {}
 
 export class FrontOliveDesk {
@@ -212,7 +213,7 @@ export class FrontOliveDesk {
   // (행은 지속 기록되고 링크가 인사를 마치면 싣는다). 가리키는 입력의 규칙은 cancelTarget(front-input-jobs.ts).
   // 답장으로 단 취소는 가리킨 부탁을 찾지 못했거나 그 부탁이 이미 끝났으면(이미 거둠, 배우기가 꺼졌을 때 답이 나감) none이다. 배우기를 켰을 때 답이 나간 말은 낱말에 따라 거두거나 answered다. 마지막 부탁으로 넘어가면 관리자가 고르지 않은 일을 거둔다.
   async cancel(message: DeskCancel): Promise<CancelResult> {
-    const { reply } = message;
+    const { reply, unlessAnswered } = message;
     const existing = await cancelByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_cancels_malformed');
     // 같은 말이 다시 왔다. 그 말을 적은 처리가 알릴 것을 이미 정했으므로 글을 더하지 않는다.
@@ -226,6 +227,8 @@ export class FrontOliveDesk {
       if (picked === null) return { result: 'none' };
       const target = await cancelTarget(tx, who, this.now(), this.#forgets !== null, picked);
       if (target === null) throw new Error('front_input_jobs_malformed');
+      // 보통 말로 넘긴 "아니요"는 그 자체가 입력이다. 겹쳐 뜬 봇에 같은 말이 다시 오면 마지막 부탁이 그 "아니요"이거나 그 뒤의 부탁이라, 여기서 멈추지 않으면 그것을 거둔다.
+      if (this.learns && await inputByMessage(tx, message.messageId) !== undefined) return { result: 'answered' };
       if (target.kind === 'none') return { result: 'none' };
       // 앞에서 찾지 못한 이 말의 취소가 입력 행을 기다리는 사이 적혔을 수 있다.
       if (target.kind === 'cancelled') return { result: target.cancel.messageId === message.messageId ? 'marked' : already };
@@ -233,8 +236,8 @@ export class FrontOliveDesk {
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
       if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : already };
       const { marked, learned } = await markCancelled(tx, { id: message.messageId, channel: message.channelId, learns: this.learns,
-        ...(reply ? { replied: true } : {}), ...(reply?.ignore ? { ignored: true } : {}) }, target.input, now);
-      if (!marked && reply && !(this.learns && (reply.ignore || reply.evenAnswered))) throw new AlreadyAnswered();
+        ...(unlessAnswered ? { unlessAnswered } : {}), ...(reply ? { replied: true } : {}), ...(reply?.ignore ? { ignored: true } : {}) }, target.input, now);
+      if (!marked && (unlessAnswered || reply && !(this.learns && (reply.ignore || reply.evenAnswered)))) throw new AlreadyAnswered();
       return { result: marked ? 'marked' : learned ? 'unlearned' : 'recorded', inserted: true };
     }).catch((error: unknown): { result: CancelResult; inserted?: true } => {
       if (error instanceof AlreadyAnswered) return { result: this.learns ? 'answered' : 'none' };

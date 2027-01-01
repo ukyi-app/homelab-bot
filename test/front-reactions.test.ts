@@ -1804,27 +1804,78 @@ test('배우기를 켜면 답장으로 단 "무시해 줘"와 "취소"가 답이
   }
 });
 
-test('배우기를 켜도 답이 나간 말은 "아니", "멈춰", "그만"으로 거두지 않는다. "아니"는 그 답에 대한 대꾸라 올리브로 가고, 답이 나가지 않은 말은 지금처럼 거둔다', async () => {
+test('배우기를 켜도 답이 나간 말을 거두는 답장은 "취소"와 "무시해 줘"뿐이다. 나머지 답장은 올리브로 가고, 답이 나가지 않은 말은 지금처럼 거둔다', async () => {
   const h = await setup({ learns: true });
   const id = await h.ask();
   await h.reply(id, '같은 설정을 다른 곳에도 넣을까요?');
   await learnFrom(h, id);
   const question = h.api.posted.at(-1)!.id;
-  for (const text of ['아니', '아니야', '아니요.']) for (const target of [question, id]) {
-    const message = answer(h, text, target);
+  // 화면에는 인용이 아닌 뒷말이 보이는 "취소"는 거두는 말이 아니다.
+  const asked = `취소\n<@${BOT}> >>> 라고 쓰면 어떻게 돼?`;
+  for (const text of ['아니', '아니야', '아니요.', '멈춰', '그만해', asked]) for (const target of [question, id]) {
+    const message = text === asked ? h.say('', { text, reply: true, replyToMessage: target }) : answer(h, text, target);
     assert.equal((await h.front.receive(message)).outcome, 'submitted', text);
     assert.equal((await inputByMessage(h.db, message.id))?.state, 'open', text);
   }
-  for (const text of ['멈춰', '그만해']) {
-    const message = answer(h, text, question);
-    await h.front.receive(message);
-    assert.deepEqual((await h.screen(id, message.id))[2], ['취소할 부탁이 없어요.'], text);
-  }
   assert.deepEqual([await h.withdrawn(), await h.cancelRows()], [[], []]);
-  for (const text of ['아니요', '멈춰', '그만']) {
+  for (const text of ['아니요', '멈춰', '그만']) for (const replied of [true, false]) {
+    h.f.advance(1);
     const working = await h.ask();
-    await h.front.receive(answer(h, text, working));
+    await h.front.receive(replied ? answer(h, text, working) : h.say(text));
     assert.equal((await h.withdrawn()).includes(working), true, text);
+  }
+});
+
+test('답장이 아닌 "취소", "멈춰", "그만"은 배우기를 켜도 마지막 부탁의 취소를 늘 적고 꺼진 봇과 똑같이 알린다. 켠 봇은 배운 문장이 있을 때 그 한 줄만 더한다', async () => {
+  // 첫 글은 목적 칸이 answer인 시작 알림이라 일이 아직 돌고 있다.
+  for (const [told, screen] of [[START, ['🚫', '✅', []]], [MEMO, ['✅', '', [FRONT_TEXT.cancelled]]]] as const) {
+    for (const text of ['취소', '멈춰', '그만']) for (const [learns, learned] of [[false, false], [true, false], [true, true]] as const) {
+      const name = JSON.stringify([told, text, learns, learned]);
+      const h = await setup({ learns });
+      const id = await h.ask();
+      await h.react();
+      await h.reply(id, told);
+      await h.react();
+      if (learned) await learnFrom(h, id);
+      const kicks = h.kicks.length;
+      const cancel = await h.cancel(text);
+      await h.settleAll();
+      const notes = learned ? [[...screen[2], UNLEARNED].join(' ')] : screen[2];
+      assert.deepEqual([await h.withdrawn(), h.kicks.length, await h.screen(id, cancel)], [[id], kicks + 1, [screen[0], screen[1], notes]], name);
+      await opened.pop()!.pg.close();
+    }
+  }
+});
+
+test('배우기를 켠 두 봇이 같은 새 글 "취소"를 차례로 받고 그사이 새 부탁이 들어와도 새 부탁은 남는다', async () => {
+  const h = await setup({ learns: true });
+  const id = await h.ask();
+  await h.reply(id, MEMO);
+  const cancel = h.say('취소');
+  assert.equal((await h.front.receive(cancel)).outcome, 'cancel');
+  h.f.advance(1);
+  await h.ask('다른 것도 봐 줘');
+  const other = new FrontIntake(h.f.store, h.f.gate, h.f.reader, undefined, () => {}, new FrontOliveDesk(h.db, null, h.f.now, () => {}, { setInterval: () => 0, clearInterval: () => {} }, 1, true));
+  assert.equal((await other.receive(cancel)).outcome, 'cancel');
+  assert.deepEqual([await h.withdrawn(), (await h.screen(id, cancel.id))[2]], [[id], [FRONT_TEXT.cancelled]]);
+});
+
+test('배우기를 켜면 답이 나간 뒤 새 글로 쓴 "아니" 꼴은 올리브로 가고, 같은 말이 다시 와도 자기나 그 뒤의 부탁을 거두지 않는다', async () => {
+  // 둘째 답은 낱말만 보면 시작 알림이다.
+  for (const told of ['같은 설정을 다른 곳에도 넣을까요?', RESTORED]) for (const text of ['아니', '아니야', '아니요']) {
+    const h = await setup({ learns: true });
+    const id = await h.ask();
+    await h.reply(id, told);
+    await learnFrom(h, id);
+    h.f.advance(1);
+    const no = h.say(text);
+    assert.equal((await h.front.receive(no)).outcome, 'submitted');
+    assert.equal((await h.front.receive(no)).outcome, 'submitted');
+    h.f.advance(1);
+    await h.ask('다른 것도 봐 줘');
+    assert.equal((await h.front.receive(no)).outcome, 'submitted');
+    assert.deepEqual([await h.withdrawn(), await h.cancelRows(), (await h.screen(id, no.id))[2]], [[], [], []], JSON.stringify([told, text]));
+    await opened.pop()!.pg.close();
   }
 });
 
