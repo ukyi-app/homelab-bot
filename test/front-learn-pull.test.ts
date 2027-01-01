@@ -467,12 +467,34 @@ test('ref를 옮기기 직전에 같은 브랜치의 PR을 찾는 사이 관리�
     const all = (await h.state())!.notes;
     if (emptied) h.olive.erase.add(uuid(1)); else await h.forget(2);
     // 첫 번째는 blob을 보내기 직전이다.
-    once(h, 'GET /pulls?state=all', () => h.github.close(41), 2);
+    let lists = 0;
+    h.github.before = route => { if (route.startsWith('GET /pulls?state=all') && ++lists === 2) h.github.close(41); };
     assert.equal((await h.tick(kst(12, 8, 40)))?.result, 'nothing');
     assert.deepEqual([h.github.writes, [...h.olive.refused].sort()], [['POST /git/blobs', 'POST /git/trees', 'POST /git/commits'], all]);
     h.olive.erase.clear();
     assert.equal((await h.tick(kst(13, 8, 40)))?.result, 'nothing');
     assert.deepEqual([h.github.writes, h.github.pulls.length], [[], 1]);
+  }
+});
+
+test('ref를 옮기기 직전의 마지막 읽기가 GitHub에 닿기 전에 관리자가 닫거나 사람이 같은 브랜치로 PR을 열었으면 어느 PR의 끝도 바뀌지 않는다', async () => {
+  const day = async () => { const h = await withPull(note(1)); h.olive.notes.push(note(2)); return h; };
+  const plain = await day();
+  const routes: string[] = [];
+  plain.github.before = route => { routes.push(route); };
+  assert.equal((await plain.tick(kst(12, 8, 40)))?.result, 'extended');
+  const last = routes.slice(0, routes.findIndex(route => route.startsWith('PATCH /git/refs'))).findLastIndex(route => route.startsWith('GET '));
+  const acts = [(h: World) => { h.github.close(41); }, (h: World) => { humanPull(h, branchOf(h.github.open[0]!), 'draft'); }];
+  for (const act of acts) {
+    const h = await day();
+    const ours = h.github.open[0]!;
+    const [branch, head] = [branchOf(ours), ours.head.sha];
+    let at = 0;
+    h.github.before = () => { if (at++ === last) act(h); };
+    await h.tick(kst(12, 8, 40));
+    assert.ok(at > last);
+    assert.deepEqual([h.github.refs.get('heads/' + branch), ...h.github.pulls.filter(pull => branchOf(pull) === branch).map(pull => pull.head.sha)].filter(sha => sha !== head), []);
+    await opened.pop()!.close();
   }
 });
 
