@@ -69,7 +69,7 @@ function changeClue(text: string): string | null {
   if (digests.size !== 1 || LEFT.test(said)) return null;
   return FILES.test(said) && ASK_ANEW.test(said) ? 'closed' : [...digests][0]!;
 }
-// 시작 글 뒤에 온 답이라면 결과를 말하는 글인가. 후보의 digest가 적힌 글은 "본 곳:" 줄이 있어도 넣지 않는다: 그 결과는 PR 글이 알린다.
+// 시작 글 뒤에 온 답이라면 결과를 말하는 글인가. changeClue가 변경의 digest를 찾은 글은 "본 곳:" 줄이 있어도 넣지 않는다: 그 결과는 PR 글이 알린다.
 export function resultReply(text: string): boolean {
   const clue = changeClue(text);
   return clue === 'closed' || (clue === null && answersAfterStart(text));
