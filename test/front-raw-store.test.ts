@@ -12,7 +12,7 @@ import { FRONT_RAW_BYTES_MAX, FRONT_RAW_QUOTED_MAX, FrontRawBytesError, frontRaw
 import type { FrontRawMessage } from '../src/front-raw-bytes.js';
 import { frontRawConfig, frontRawPathProblem } from '../src/front-raw-config.js';
 import { createScanner, SyntaxKind } from 'typescript/unstable/ast';
-import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_ORPHAN_AGE_MS, FRONT_RAW_REF, FrontRawError, FrontRawStore, frontRawExpiresAt, frontRawSendable } from '../src/front-raw-store.js';
+import { FRONT_RAW_ANCHOR_FILE, FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_ORPHAN_AGE_MS, FRONT_RAW_PAIR_FILE, FRONT_RAW_REF, FRONT_RAW_UNREADABLE_KEEP_MS, FrontRawError, FrontRawStore, frontRawExpiresAt, frontRawSendable } from '../src/front-raw-store.js';
 import type { FrontRawDir, FrontRawIo } from '../src/front-raw-store.js';
 
 // X2a 현관 원문 보관소(D-201·D-22): 파일마다 만료 메타데이터, 두 디스크 쓰기 순서와 중단·고장, 표식·장치, 만료 가림·시계, 정리,
@@ -29,6 +29,8 @@ const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('he
 interface Dirs { root: string; dir: string; copyDir: string }
 const markerText = (role: FrontRawDir) =>
   `${JSON.stringify({ format: 'homelab-bot-front-raw', version: 1, role, generation: randomUUID(), initializedAt: '2026-12-01T00:00:00Z' })}\n`;
+// 커널 가동 시간의 가짜. 부를 때마다 새 부팅에 아주 긴 가동 시간이라 어느 시계도 의심하지 않는다. 시계 확인 자체는 front-raw-safety 시험이 본다.
+const anyClock = () => ({ boot: randomUUID(), ms: 2 ** 52 });
 // 한 프로세스에서 같은 폴더를 여는 보관소는 하나라, 시험의 새 인스턴스(재시작)는 앞 인스턴스를 닫고 연다.
 // 앞 인스턴스의 close()는 남은 하한 기록을 마친 뒤 폴더를 놓으므로, 새 인스턴스의 연산은 그 close()가 끝난 뒤에 시작한다.
 const live = new WeakMap<Dirs, FrontRawStore>();
@@ -49,7 +51,8 @@ async function withDirs(fn: (dirs: Dirs) => Promise<void>): Promise<void> {
     await rm(root, { recursive: true, force: true });
   }
 }
-const contents = async (path: string) => (await readdir(path)).filter(name => name !== FRONT_RAW_MARKER_FILE && name !== FRONT_RAW_CLOCK_FILE).sort();
+const META: ReadonlySet<string> = new Set([FRONT_RAW_MARKER_FILE, FRONT_RAW_CLOCK_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_ANCHOR_FILE]);
+const contents = async (path: string) => (await readdir(path)).filter(name => !META.has(name)).sort();
 const floorOf = async (path: string) => Number((JSON.parse(await readFile(join(path, FRONT_RAW_CLOCK_FILE), 'utf8')) as { seenAt: string }).seenAt);
 const errno = (code: string) => Object.assign(new Error(code), { code });
 
@@ -59,6 +62,7 @@ function tracing(dirs: Dirs, ops: string[], fail: (op: string) => string | undef
     const role = path === dirs.dir || path.startsWith(`${dirs.dir}/`) ? 'primary' : path === dirs.copyDir || path.startsWith(`${dirs.copyDir}/`) ? 'copy' : 'other';
     const name = path.split('/').pop()!;
     const kind = path === dirs.dir || path === dirs.copyDir ? 'dir' : name === FRONT_RAW_MARKER_FILE ? 'marker' : name.startsWith(FRONT_RAW_CLOCK_FILE) ? 'clock'
+      : name.startsWith(FRONT_RAW_PAIR_FILE) ? 'pair' : name.startsWith(FRONT_RAW_ANCHOR_FILE) ? 'anchor'
       : name.endsWith('.tmp') ? 'tmp' : 'file';
     return `${role}:${kind}`;
   };
@@ -97,7 +101,7 @@ function store(dirs: Dirs, options: { io?: FrontRawIo; clock?: { now: number }; 
   const clock = options.clock ?? { now: T0 };
   const before = live.get(dirs)?.close().catch(() => {});
   const opened = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, io: options.io,
-    sameDevice: options.device === 'default' ? undefined : sameInode, log: (event, detail) => { options.logs?.push({ event, detail }); } });
+    sameDevice: options.device === 'default' ? undefined : sameInode, uptime: anyClock, log: (event, detail) => { options.logs?.push({ event, detail }); } });
   live.set(dirs, opened);
   if (before) {
     for (const name of ['put', 'read', 'held', 'forget', 'purgeExpired'] as const) {
@@ -182,8 +186,8 @@ test('쓰기 순서: 두 폴더 표식 확인 → 주 임시 파일 배타 생�
     const ops: string[] = [];
     await store(dirs, { io: tracing(dirs, ops) }).put(BYTES, T0);
     const one = (role: string) => [`create:${role}:tmp`, `write:${role}:tmp`, `sync:${role}:tmp`, `link:${role}:file`, `unlink:${role}:tmp`, `sync:${role}:dir`];
-    // 경로 대조(lstat)와 하한 파일은 따로 본다.
-    const main = ops.filter(op => !op.startsWith('lstat:') && !op.endsWith(':clock'));
+    // 경로 대조(lstat)와 관리 파일(하한·짝·기준점)은 따로 본다.
+    const main = ops.filter(op => !op.startsWith('lstat:') && !/:(clock|pair|anchor)$/.test(op));
     // 첫 연산은 먼저 두 폴더 잠금 핸들을 연다.
     assert.deepEqual(main, ['open:primary:dir', 'open:copy:dir', 'open:primary:dir', 'open:primary:marker', 'open:copy:dir', 'open:copy:marker',
       'sync:primary:dir', 'sync:copy:dir', ...one('primary'), ...one('copy')]);
@@ -460,7 +464,7 @@ test('잊기: 두 폴더 unlink·디렉터리 fsync가 끝나야 완료이고, �
   });
 });
 
-test('정리: 머리의 기한으로만 지우고 짝 없는 사본·진행 중 임시 파일은 남기며, 묵은 임시·머리 없는 파일은 나이 문턱 뒤 지운다', async () => {
+test('정리: 머리의 기한으로만 지우고 짝 없는 사본·진행 중 임시 파일은 남기며, 묵은 임시 파일은 나이 문턱 뒤 지운다', async () => {
   await withDirs(async dirs => {
     const clock = { now: T0 };
     let failUnlink = false;
@@ -480,11 +484,9 @@ test('정리: 머리의 기한으로만 지우고 짝 없는 사본·진행 중 
     const head = (id: string, receivedAt: number) => `${JSON.stringify({ v: 1, id, receivedAt, expiresAt: frontRawExpiresAt(receivedAt), sha256: sha(BYTES), size: BYTES.length })}\n`;
     await aged(join(dirs.copyDir, `.${freshId}.tmp`), head(freshId, at - 10_000), 10_000);
     await aged(join(dirs.copyDir, `.${randomUUID()}.tmp`), '{"v":1,"rece', FRONT_RAW_ORPHAN_AGE_MS);
-    await aged(join(dirs.dir, randomUUID()), 'no header young', FRONT_RAW_ORPHAN_AGE_MS - 60_000);
-    await aged(join(dirs.dir, randomUUID()), 'no header old', FRONT_RAW_ORPHAN_AGE_MS);
     await aged(join(dirs.dir, 'keep.txt'), 'x', 30 * 24 * HOUR);
-    // 머리 없는 최종 파일 둘은 나이와 무관하게 바로 지운다. 머리가 깨진 임시 파일은 아직 1시간이 안 됐다.
-    assert.deepEqual(await raw.purgeExpired(at - 1), { purged: 2, overdue: 0, unreadable: 0, complete: true });
+    // 머리가 깨진 임시 파일은 아직 1시간이 안 됐다.
+    assert.deepEqual(await raw.purgeExpired(at - 1), { purged: 0, overdue: 0, unreadable: 0, complete: true });
     // a 두 파일, 묵은 임시 파일.
     assert.deepEqual(await raw.purgeExpired(at), { purged: 3, overdue: 0, unreadable: 0, complete: true });
     // 원문을 내주는 읽기는 실제 시계가 정리가 남긴 하한(at)에 닿은 뒤에만 연다.
@@ -496,7 +498,7 @@ test('정리: 머리의 기한으로만 지우고 짝 없는 사본·진행 중 
     assert.ok((await contents(dirs.copyDir)).includes(c.ref.slice(10)));
     assert.ok((await contents(dirs.copyDir)).includes(`.${freshId}.tmp`));
     let metrics = raw.metrics();
-    assert.match(metrics, /homelab_bot_front_raw_purged_total 5\n/);
+    assert.match(metrics, /homelab_bot_front_raw_purged_total 3\n/);
     assert.match(metrics, new RegExp(`homelab_bot_front_raw_purge_last_success_seconds ${Math.floor(at / 1000)}\\n`));
     failUnlink = true;
     const results = await raw.purgeExpired(b.expiresAt);
@@ -626,7 +628,7 @@ test('I/O 도중 만료: 파일을 연 뒤 만료되면 읽기는 null, 사본 �
   });
 });
 
-test('머리 깨진 최종 파일: 수정 시각이 방금이어도 바로 지우고, 머리 깨진 임시 파일만 나이 문턱을 기다린다', async () => {
+test('머리 깨진 최종 파일: 기한을 모르니 남기고 세며 읽기·쓰기는 막지 않고, 수정 시각에서 최대 보관 기간의 두 배가 되면 지운다. 머리 깨진 임시 파일은 나이 문턱에 지운다', async () => {
   await withDirs(async dirs => {
     const raw = store(dirs);
     const stored = await raw.put(BYTES, T0);
@@ -634,15 +636,22 @@ test('머리 깨진 최종 파일: 수정 시각이 방금이어도 바로 지�
     // 만료보다 한참 전, 수정 시각은 방금인 머리 없는 최종 파일.
     const at = T0 + HOUR;
     await writeFile(join(dirs.dir, id), BYTES);
-    await utimes(join(dirs.dir, id), (at - 1) / 1000, (at - 1) / 1000);
+    await utimes(join(dirs.dir, id), at / 1000, at / 1000);
     const youngTemp = join(dirs.copyDir, `.${randomUUID()}.tmp`);
     await writeFile(youngTemp, '{"v":1,"rece');
     await utimes(youngTemp, (at - 60_000) / 1000, (at - 60_000) / 1000);
-    assert.deepEqual(await raw.purgeExpired(at), { purged: 1, overdue: 0, unreadable: 0, complete: true });
-    assert.deepEqual(await contents(dirs.dir), []);
+    const kept = { purged: 0, overdue: 0, unreadable: 1, complete: false, usable: true };
+    assert.deepEqual(await raw.purgeExpired(at), kept);
+    assert.deepEqual(await contents(dirs.dir), [id]);
     assert.equal((await contents(dirs.copyDir)).length, 2);
-    assert.deepEqual(await raw.purgeExpired(at - 60_000 + FRONT_RAW_ORPHAN_AGE_MS), { purged: 1, overdue: 0, unreadable: 0, complete: true });
+    assert.match(raw.metrics(), /homelab_bot_front_raw_purge_unreadable 1\n/);
+    assert.deepEqual(await raw.purgeExpired(at - 60_000 + FRONT_RAW_ORPHAN_AGE_MS), { ...kept, purged: 1 });
     assert.deepEqual(await contents(dirs.copyDir), [id]);
+    // 온전한 사본은 자기 기한에 지우고, 머리를 모르는 주 파일은 끝까지 기다린다.
+    assert.deepEqual(await raw.purgeExpired(at - 1 + FRONT_RAW_UNREADABLE_KEEP_MS), { ...kept, purged: 1 });
+    assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[id], []]);
+    assert.deepEqual(await raw.purgeExpired(at + FRONT_RAW_UNREADABLE_KEEP_MS), { purged: 1, overdue: 0, unreadable: 0, complete: true });
+    assert.deepEqual(await contents(dirs.dir), []);
   });
 });
 
@@ -689,6 +698,8 @@ test('삭제 내구성: 지운 뒤 디렉터리 fsync가 실패하면 overdue로
     let fail = false;
     const raw = store(dirs, { io: tracing(dirs, ops, op => fail && op === 'sync:primary:dir' ? 'EIO' : undefined) });
     await raw.put(BYTES, T0);
+    // 짝 기록도 주 디렉터리를 fsync한다. 먼저 적어 두어 장애가 삭제의 fsync에 걸리게 한다.
+    await raw.purgeExpired(T0);
     fail = true;
     assert.deepEqual(await raw.purgeExpired(END), { purged: 1, overdue: 1, unreadable: 0, complete: false });
     fail = false;
@@ -726,7 +737,7 @@ test('멈춘 쓰기: 쓰기가 한 시간 넘게 멈춰도 같은 보관소의 �
         clock.now = T0 + FRONT_RAW_ORPHAN_AGE_MS + 1;
         purging = raw0!.purgeExpired();
         // 같은 폴더를 여는 둘째 보관소는 거절한다(한 프로세스 한 보관소).
-        const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, sameDevice: sameInode, log: () => {} });
+        const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, sameDevice: sameInode, uptime: anyClock, log: () => {} });
         await rejects(second.read(`front-raw/${randomUUID()}`), { reason: 'in_use', dir: 'primary' });
       }
       return base.link(from, to);
@@ -780,10 +791,6 @@ function opening(onOpen: (handle: FileHandle, path: string, flags: number) => Pr
 }
 const probe = () => `front-raw/${randomUUID()}`;
 const floors = async (dirs: Dirs) => [await floorOf(dirs.dir), await floorOf(dirs.copyDir)];
-async function makeFolder(path: string, role: FrontRawDir): Promise<void> {
-  await mkdir(path, { mode: 0o700 });
-  await writeFile(join(path, FRONT_RAW_MARKER_FILE), markerText(role), { mode: 0o600 });
-}
 
 test('clock-overlap: 같은 폴더의 둘째 보관소는 in_use로 거절하고, 한 보관소 안에서 겹친 두 정리는 높은 하한을 남긴다', async () => {
   await withDirs(async dirs => {
@@ -792,7 +799,7 @@ test('clock-overlap: 같은 폴더의 둘째 보관소는 in_use로 거절하고
       if (!delayed && path.endsWith('.tmp') && path.includes(FRONT_RAW_CLOCK_FILE)) { delayed = true; await new Promise(resolve => setTimeout(resolve, 20)); }
     }) });
     await raw.purgeExpired(T0);
-    const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0 + 86_400_000, sameDevice: sameInode, log: () => {} });
+    const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0 + 86_400_000, sameDevice: sameInode, uptime: anyClock, log: () => {} });
     await rejects(second.read(probe()), { reason: 'in_use', dir: 'primary' });
     await rejects(second.purgeExpired(), { reason: 'in_use', stage: 'lock', dir: 'primary' });
     delayed = false;
@@ -880,6 +887,7 @@ test('pending-scan·pending-dir: fsync 못 한 삭제는 그 디렉터리를 fsy
     const base = opening((handle, path) => { if (path === dirs.dir && phase === 1) handle.sync = async () => { throw errno('EIO'); }; });
     const raw = store(dirs, { io: { ...base, readdir: async path => { if (phase === 2 && path === dirs.dir) throw errno('EIO'); return readdir(path); } } });
     await raw.put(BYTES, T0);
+    await raw.purgeExpired(T0);
     phase = 1;
     assert.deepEqual(await raw.purgeExpired(END), { purged: 1, overdue: 1, unreadable: 0, complete: false });
     phase = 2;
@@ -891,10 +899,14 @@ test('pending-scan·pending-dir: fsync 못 한 삭제는 그 디렉터리를 fsy
     let fail = false;
     const raw = store(dirs, { io: opening((handle, path) => { if (path === dirs.dir && fail) handle.sync = async () => { throw errno('EIO'); }; }) });
     await raw.put(BYTES, T0);
+    await raw.purgeExpired(T0);
     fail = true;
     assert.deepEqual(await raw.purgeExpired(END), { purged: 1, overdue: 1, unreadable: 0, complete: false });
+    // 표식까지 같은 새 디렉터리다(세대가 다르면 짝이 달라 훑기 전에 닫는다).
+    const marker = await readFile(join(dirs.dir, FRONT_RAW_MARKER_FILE));
     await rename(dirs.dir, join(dirs.root, 'previous'));
-    await makeFolder(dirs.dir, 'primary');
+    await mkdir(dirs.dir, { mode: 0o700 });
+    await writeFile(join(dirs.dir, FRONT_RAW_MARKER_FILE), marker, { mode: 0o600 });
     fail = false;
     assert.deepEqual(await raw.purgeExpired(END + 1), { purged: 0, overdue: 1, unreadable: 0, complete: false });
     assert.match(raw.metrics(), /homelab_bot_front_raw_overdue 1\n/);
@@ -911,7 +923,7 @@ test('partial-temp: 열린 빈 임시 파일이 한 시간 넘게 멈춰도 같�
       if (!path.startsWith(`${dirs.dir}/.`) || !path.endsWith('.tmp') || !(flags & constants.O_CREAT)) return;
       await handle.utimes(T0 / 1000, T0 / 1000);
       clock.now = T0 + FRONT_RAW_ORPHAN_AGE_MS + 1;
-      const other = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, io: tracing(dirs, ops), sameDevice: sameInode, log: () => {} });
+      const other = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => clock.now, io: tracing(dirs, ops), sameDevice: sameInode, uptime: anyClock, log: () => {} });
       await within(rejects(other.purgeExpired(), { reason: 'in_use', stage: 'lock', dir: 'primary' }));
       later = raw!.purgeExpired();
     }) });
@@ -941,26 +953,30 @@ test('short-header: 머리를 짧게 읽어도 개행까지 다시 읽어 만료
   });
 });
 
-test('same-device: 기본 장치 판정으로 같은 디스크면 잊기·정리는 지울 것은 지우되 완료로 보고하지 않는다', async () => {
+test('same-device: 기본 장치 판정으로 같은 디스크면 잊기는 지우되 완료로 보고하지 않고, 정리는 기한이 지난 것도 지우지 않는다', async () => {
   await withDirs(async dirs => {
     const stored = await store(dirs).put(BYTES, T0);
     const raw = store(dirs, { device: 'default' });
     await rejects(raw.read(probe()), { reason: 'same_device' });
     await rejects(raw.forget(stored.ref), { reason: 'same_device' });
     assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[], []]);
-    assert.equal((await raw.purgeExpired(T0)).complete, false);
+    const kept = (await store(dirs).put(BYTES, T0)).ref.slice(10);
+    assert.deepEqual(await store(dirs, { device: 'default', clock: { now: END } }).purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
+    assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[kept], [kept]]);
   });
 });
 
-test('purge-clock·purge-before-marker: 재시작 뒤 시계를 모르거나 표식보다 이르면 디스크 하한까지 지우고 완료는 아니다', async () => {
+test('purge-clock·purge-before-marker: 재시작 뒤 시계를 모르거나 표식보다 이르면 하한이 기한을 지났어도 지우지 않고 완료가 아니다', async () => {
   for (const now of [Number.NaN, T0 - 1]) {
     await withDirs(async dirs => {
       const clock = { now: T0 };
-      await store(dirs, { clock }).put(BYTES, T0);
+      const id = (await store(dirs, { clock }).put(BYTES, T0)).ref.slice(10);
       clock.now = END;
       assert.equal(await store(dirs, { clock }).read(probe()), null);
-      assert.deepEqual(await store(dirs, { clock: { now } }).purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: false });
-      assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[], []]);
+      assert.deepEqual(await store(dirs, { clock: { now } }).purgeExpired(), { purged: 0, overdue: 0, unreadable: 0, complete: false });
+      assert.deepEqual([await contents(dirs.dir), await contents(dirs.copyDir)], [[id], [id]]);
+      // 시계를 되찾으면 지운다.
+      assert.deepEqual(await store(dirs, { clock }).purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: true });
     });
   }
   // 하한도 시계도 없으면 지우지 않는다.
@@ -970,10 +986,11 @@ test('purge-clock·purge-before-marker: 재시작 뒤 시계를 모르거나 표
   });
 });
 
-test('metadata-names: 표식과 하한만 있는 폴더는 정리 뒤에도 그 둘만 남는다', async () => {
+test('metadata-names: 원문이 없는 폴더에는 정리 뒤에 표식·하한·짝 기록과 주 폴더의 시계 기준점만 남는다', async () => {
   await withDirs(async dirs => {
-    await store(dirs).purgeExpired(T0);
-    for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual((await readdir(path)).sort(), [FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE]);
+    await store(dirs).purgeExpired();
+    assert.deepEqual((await readdir(dirs.dir)).sort(), [FRONT_RAW_ANCHOR_FILE, FRONT_RAW_CLOCK_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_MARKER_FILE].sort());
+    assert.deepEqual((await readdir(dirs.copyDir)).sort(), [FRONT_RAW_CLOCK_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_MARKER_FILE].sort());
   });
 });
 
@@ -1071,13 +1088,17 @@ test('damaged-size: 크기가 1~65,536 밖인 머리는 읽기와 정리 모두 
       const header = { ...JSON.parse(bytes.subarray(0, newline).toString('utf8')) as Record<string, unknown>, size };
       await writeFile(path, Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`), bytes.subarray(newline + 1)]));
       await rejects(raw.read(stored.ref), { reason: 'corrupt' });
-      assert.equal((await raw.purgeExpired(T0)).purged, 1, String(size));
+      assert.deepEqual(await raw.purgeExpired(T0), { purged: 0, overdue: 0, unreadable: 1, complete: false, usable: true }, String(size));
     });
   }
 });
 
 test('default-io: 기본 시계·파일 I/O로 쓰고 읽고, 사본 폴더가 빠지면 읽기를 닫고, 돌려놓으면 잊기·정리가 완료된다', async () => {
   await withDirs(async dirs => {
+    // 기본 가동 시간도 함께 본다. 방금 설치한 표식이라야 이 장비가 언제 켜졌든 지금 시계를 확인할 수 있다.
+    for (const [path, role] of [[dirs.dir, 'primary'], [dirs.copyDir, 'copy']] as const) {
+      await writeFile(join(path, FRONT_RAW_MARKER_FILE), markerAt(role, Math.floor(Date.now() / 1000) * 1000));
+    }
     live.set(dirs, new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: sameInode, log: () => {} }));
     const raw = live.get(dirs)!;
     const date = Date.now();
@@ -1140,7 +1161,7 @@ test('쌍 점유: 첫 열기가 I/O를 기다리는 동안 둘째 보관소는 �
     const reading = first.read(probe());
     await within(entered.promise);
     const ops: string[] = [];
-    const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, io: tracing(dirs, ops), sameDevice: sameInode, log: () => {} });
+    const second = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, io: tracing(dirs, ops), sameDevice: sameInode, uptime: anyClock, log: () => {} });
     try { await within(rejects(second.purgeExpired(), { reason: 'in_use', stage: 'lock', dir: 'primary' })); } finally { hold.open(); }
     await rejects(second.read(probe()), { reason: 'in_use', dir: 'primary' });
     assert.deepEqual(ops, []);
@@ -1381,9 +1402,10 @@ test('내구 하한으로만 지우기: 만료 관측을 두 하한에 남기지
     assert.deepEqual(await floors(dirs), [T0, T0]);
     const id = stored.ref.slice(10);
     assert.deepEqual([(await contents(dirs.dir)).includes(id), (await contents(dirs.copyDir)).includes(id)], [true, true]);
-    // 하한에 남긴 뒤에는 그 하한으로 지운다.
+    // 시계를 되찾고 하한에 남긴 뒤에는 그 하한으로 지운다.
     failFloor = false;
-    assert.deepEqual(await raw.purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: false });
+    clock.now = END;
+    assert.deepEqual(await raw.purgeExpired(), { purged: 2, overdue: 0, unreadable: 0, complete: true });
     assert.deepEqual(await floors(dirs), [END, END]);
   });
 });
@@ -1392,7 +1414,7 @@ test('시작 표본: 일반 읽기는 처음 본 실제 시계로 판정하고, 
   await withDirs(async dirs => {
     const clock = { now: T0 };
     const samples: number[] = [];
-    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => samples.length ? samples.shift()! : clock.now, sameDevice: sameInode, log: () => {} });
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => samples.length ? samples.shift()! : clock.now, sameDevice: sameInode, uptime: anyClock, log: () => {} });
     live.set(dirs, raw);
     const stored = await raw.put(BYTES, T0);
     clock.now = END - 1;
@@ -1460,13 +1482,13 @@ test('부른 때의 입력: 호출자가 같은 버퍼를 다시 써도 앞선 �
 
 test('고정한 경로: 호출자가 생성 뒤 설정 객체를 고쳐도 close()는 처음 잡은 두 경로를 놓는다', async () => {
   await withDirs(async dirs => {
-    const options = { dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: sameInode, log: () => {} };
+    const options = { dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: sameInode, uptime: anyClock, log: () => {} };
     const raw = new FrontRawStore(options);
     assert.equal(await raw.read(probe()), null);
     options.copyDir = join(dirs.root, 'another-copy');
     options.dir = join(dirs.root, 'another-primary');
     await raw.close();
-    const next = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: sameInode, log: () => {} });
+    const next = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: sameInode, uptime: anyClock, log: () => {} });
     live.set(dirs, next);
     assert.equal(await next.read(probe()), null);
   });

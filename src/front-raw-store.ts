@@ -9,8 +9,8 @@
 // 각 디스크의 파일이 자기 기한을 스스로 들고 있어, 봇 밖의 정리 작업이나 주 디스크를 잃은 뒤 사본 복원도 그 디스크만으로 기한을 안다.
 // 기한은 머리에서만 읽는다. 수정 시각·복사 시각으로 다시 세면 복원한 옛 원문이 다시 열린다.
 // 머리나 하한 파일의 꼴을 바꾸면 표식 판(FRONT_RAW_MARKER_VERSION)도 올린다. 봇 밖 정리 작업은 봇과 다른 이미지로 돌 수 있고,
-// 정리는 머리가 깨진 최종 파일을 유예 없이 지우므로 옛 이미지가 새 꼴의 파일을 깨진 것으로 보고 지운다. 판이 다르면 옛 이미지는
-// 표식을 marker_invalid로 거절해 폴더를 열지 않는다(지우지 않고 실패로 끝난다).
+// 모르는 꼴의 파일은 판정하지 못한 것으로 남겼다가 FRONT_RAW_UNREADABLE_KEEP_MS가 지나면 지우므로 옛 이미지가 새 꼴의 파일을 지울 수 있다.
+// 판이 다르면 옛 이미지는 표식을 marker_invalid로 거절해 폴더를 열지 않는다(지우지 않고 실패로 끝난다).
 // 읽기 가림은 만료 정각부터 즉시다. 물리 삭제는 정리(purgeExpired 또는 봇 밖 정리 작업)가 돌아 성공해야 일어난다:
 // 정리가 돌지 않거나 실패하는 동안 만료 파일은 디스크에 남고, 그 수는 overdue·unreadable 지표로 드러난다.
 //
@@ -29,6 +29,17 @@
 //    옛 파드가 끝나 잠금이 풀릴 때까지 in_use다. 봇 밖의 정리 작업(front-raw-purge.ts)도 같은 잠금을 잡으므로, 봇이 보관소를
 //    쥔 동안에는 아무것도 열지 않고 건너뛴다.
 //
+// 짝 기록: 봇이 두 폴더를 정상으로 연 정리에서 두 표식의 세대를 함께 적은 파일(front-raw-pair.json)을 두 폴더에 하나씩 둔다. 다음부터 기록과
+// 실제 세대가 다르면 다른 보관소의 폴더가 붙은 것이라 읽기·쓰기·정리를 모두 닫는다(pair_mismatch). 기록이 하나도 없으면 봇의 정리가 적는다.
+// 이미 원문이 든 두 폴더에 같은 이름이 하나도 없으면 적지 않고 닫는다. 봇 밖 정리 작업은 짝을 정하지 않는다: 기록이 없으면 지우지 않고
+// pair_missing이다. 폴더 하나를 새로 만들어 바꿨으면(디스크 교체) 사람이 남은 폴더의 짝 기록을 지워야 다시 짝을 적는다.
+//
+// 시계 확인: 하한은 낮추지 않으므로 앞으로 튄 시계를 한 번 남기면 기한 전 원문을 지우고, 시계를 고친 뒤에도 보관소가 막힌다. 그래서 하한을
+// 올리거나 지우기 전에 그 시각을 커널 가동 시간(시계를 바꿔도 튀지 않는다)과 견준다(trusts). 기준은 정리가 마지막으로 믿은 (부팅, 가동 시간, 시각)을
+// 주 폴더에 적은 파일(front-raw-anchor.json)이다. 봇이 꺼져 있어도 장비가 켜져 있으면 가동 시간이 함께 흘러, 며칠 뒤의 시각도 맞는지 안다.
+// 가르지 못하면(장비가 오래 꺼져 있었거나 시계가 튐) clock_unconfirmed다: 하한을 올리지 않고 지우지도 않으며 정리는 미완료로 알린다.
+// 읽기·쓰기는 그대로 열어 둔다. 그 시계가 FRONT_RAW_CLOCK_SETTLE_MS 동안 가동 시간과 나란히 가면 맞는 시계로 보고 다시 올리고 지운다.
+//
 // 시각 하한: 두 폴더에 각각 하한 파일(front-raw-clock.json)을 두고, 쓰기·읽기·정리 때 그때의 시각으로 올린다(낮추지 않는다).
 // 하한은 임시 이름에 쓰고 fsync한 뒤 rename하고 디렉터리를 fsync한다. 그래서 하한 이름이 가리키는 파일은 언제나 완성된 한 줄이고,
 // 비었거나 꼴이 틀리면 손상으로 닫는다. 파일·디렉터리 fsync를 이 프로세스가 확인한 값만 내구 값으로 믿는다. 확인하지 않은 값
@@ -42,10 +53,11 @@
 //   가림을 앞당기기만 하고 하한에도 믿은 시각에도 남기지 않는다.
 // - 시계 값은 연 폴더의 표식 초기화 시각보다 이르지 않음을 확인한 뒤에야 믿는다. 모르거나 되감긴 시계로는 하한을 올리지 않는다.
 // - 정리가 지우는 근거는 이번 연산에서 내구성을 확인한 하한뿐이다. 메모리에만 있는 시각, 남기지 못한 시각, 믿지 못할 시계로는 지우지 않는다.
+// - 정리는 두 폴더의 표식·장치·짝·두 하한·시계를 모두 확인한 뒤에만 어느 쪽이든 지우기 시작한다.
 // - 하한은 두 폴더의 장치가 다름을 확인한 쌍에만 쓴다. 같은 장치이거나 한쪽 표식을 읽지 못해 비교하지 못하면 쓰지 않는다.
 // - 닫기(close(2))를 포함해 어느 호출이든 오류를 알리면 그 연산은 성공을 알리지 않는다(참조·원문·null·잊기 완료·정리 완료·expired 없음).
 //   닫기 오류를 알린 임시 하한 파일은 하한 이름으로 올리지 않는다.
-// 이 인스턴스가 본 실제 시계 표본(시작·끝·정리)은 모두 기억한다. 다음 표본은 그보다 이르면 되감긴 것이고, 본 시각은 다음 연산(잊기 포함)과
+// 이 인스턴스가 본 실제 시계 표본(시작·끝·정리)은 확인하지 못한 시계의 것을 빼고 모두 기억한다. 다음 표본은 그보다 이르면 되감긴 것이고, 본 시각은 다음 연산(잊기 포함)과
 // close()가 두 하한에 따로 남긴다(한쪽이 실패해도 다른 쪽을 시도한다). 만료를 본 시각(읽기 끝, 쓰기 끝, 지난 입력)은 그 연산이 바로 남기고,
 // 표식 대조나 기록 하나라도 실패하면 expired·null 대신 그 오류를 돌려준다(시각은 메모리에 남는다).
 // close()는 본 시각이 한쪽 하한에만 있어도 다른 쪽을 한 번 더 시도하고, 한쪽 이상에 있으면 성공한다. 어느 쪽에도 못 남기면 실패하고
@@ -56,7 +68,7 @@
 // 한계: 두 디스크를 함께 옛 상태로 되돌린 복원(하한 파일까지 옛 값)은 막지 못한다. 복원 절차가 반입 전에 머리의 기한을 확인해야 한다.
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { link, lstat, open, readdir, rename, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -92,6 +104,15 @@ export const FRONT_RAW_PURGE_EVERY_MS = 3_600_000;
 // 머리가 온전하지 않은 임시 파일을 지우는 나이 문턱. 머리와 원문을 한 번에 쓰고 머리가 앞이라, 머리가 온전하기 전에는 원문 바이트가 없다.
 // 머리가 온전한 임시 파일과 최종 파일에는 쓰지 않는다(due 참고).
 export const FRONT_RAW_ORPHAN_AGE_MS = 3_600_000;
+// 머리를 읽지 못했거나 규격·판이 다른 최종 파일을 남겨 두는 기간(수정 시각부터). 기한을 모르니 가장 긴 기한의 두 배까지 두고, 그동안 정리는
+// 미완료로 알린다. 끝을 두는 이유는 기한을 모르는 원문이 끝없이 쌓이지 않게 하려는 것이다.
+export const FRONT_RAW_UNREADABLE_KEEP_MS = 2 * FRONT_RAW_RETENTION_MS;
+// 시계 확인의 폭. SLACK: 같은 부팅에서 가동 시간보다 이만큼까지 앞선 시계는 시각 맞춤으로 본다. 하한이 시계보다 이만큼까지 늦은 것도 같다.
+// BOOT_GAP: 다시 부팅했으면 꺼져 있던 시간을 잴 수 없다. 정리 주기 한 번과 보통의 재부팅이 드는 만큼만 받아들인다.
+// SETTLE: 확인하지 못한 시계를 맞는 시계로 보기까지 가동 시간과 나란히 가야 하는 시간. 그 사이 경보를 본 사람이 시계를 고칠 수 있다.
+export const FRONT_RAW_CLOCK_SLACK_MS = 600_000;
+export const FRONT_RAW_CLOCK_BOOT_GAP_MS = 3 * 3_600_000;
+export const FRONT_RAW_CLOCK_SETTLE_MS = 24 * 3_600_000;
 // 한 번 올리기의 상한(원문 바이트). 넘으면 쓰지 않는다. 로컬 PV의 표기 용량은 실제 상한이 아니라서 크기를 여기서 묶는다.
 export const FRONT_RAW_MAX_BYTES = 65_536;
 
@@ -102,8 +123,9 @@ export const FRONT_RAW_MARKER_VERSION = 1;
 // 시각 하한 파일. 봇이 처음 필요할 때 만든다. 한 줄 고정 길이다:
 //   {"format":"homelab-bot-front-raw-clock","version":1,"seenAt":"<16자리 0 채움 ms>"}\n
 export const FRONT_RAW_CLOCK_FILE = 'front-raw-clock.json';
-// 하한을 쓰는 임시 이름. 고정 이름이라 중단으로 남아도 다음 쓰기가 덮는다(한 프로세스만 연다는 전제). 정리의 대상 이름 꼴과 겹치지 않는다.
-const CLOCK_TEMP_FILE = `${FRONT_RAW_CLOCK_FILE}.tmp`;
+// 보관소가 쓰는 관리 파일(하한·짝·기준점)의 임시 이름. 고정 이름이라 중단으로 남아도 다음 쓰기가 덮는다(한 프로세스만 연다는 전제).
+// 정리의 대상 이름 꼴과 겹치지 않는다.
+const tempOf = (name: string) => `${name}.tmp`;
 const CLOCK_FORMAT = 'homelab-bot-front-raw-clock';
 const clockBytes = (seenAt: number) =>
   Buffer.from(`${JSON.stringify({ format: CLOCK_FORMAT, version: 1, seenAt: String(seenAt).padStart(16, '0') })}\n`);
@@ -116,12 +138,49 @@ function parseClock(data: Buffer): number | null {
   } catch { return null; }
 }
 
+// 짝 기록. 두 폴더에 같은 바이트로 둔다: {"format":"homelab-bot-front-raw-pair","version":1,"primary":<세대>,"copy":<세대>}\n
+// 짝 기록과 기준점은 표식 판에 묶이지 않는다. 이 파일들을 모르는 봇은 이름 꼴이 달라 읽지도 지우지도 않는다(scan).
+export const FRONT_RAW_PAIR_FILE = 'front-raw-pair.json';
+interface Pair { primary: string; copy: string }
+const pairBytes = (pair: Pair) => Buffer.from(`${JSON.stringify({ format: 'homelab-bot-front-raw-pair', version: 1, primary: pair.primary, copy: pair.copy })}\n`);
+function parsePair(data: Buffer): Pair | null {
+  try {
+    const { primary, copy } = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+    if (typeof primary !== 'string' || typeof copy !== 'string') return null;
+    return pairBytes({ primary, copy }).equals(data) ? { primary, copy } : null;
+  } catch { return null; }
+}
+// 시계 기준점. trusted는 정리가 마지막으로 믿은 시각, suspect는 확인하지 못한 시계를 처음 본 때다. 주 폴더에만 둔다.
+export const FRONT_RAW_ANCHOR_FILE = 'front-raw-anchor.json';
+// 부팅 식별자와 그 부팅의 가동 시간(ms).
+export interface FrontRawUptime { boot: string; ms: number }
+interface Mark extends FrontRawUptime { at: number }
+interface Anchor { trusted: Mark | null; suspect: Mark | null }
+const markOf = (mark: Mark | null) => mark && { boot: mark.boot, ms: mark.ms, at: mark.at };
+const anchorBytes = (anchor: Anchor) => Buffer.from(`${JSON.stringify({ format: 'homelab-bot-front-raw-anchor', version: 1,
+  trusted: markOf(anchor.trusted), suspect: markOf(anchor.suspect) })}\n`);
+function parseAnchor(data: Buffer): Anchor | null {
+  const valid = (mark: Mark | null) => mark === null || (typeof mark.boot === 'string' && msValue(mark.ms) && msValue(mark.at));
+  try {
+    const { trusted, suspect } = JSON.parse(data.toString('utf8')) as Anchor;
+    return valid(trusted) && valid(suspect) && anchorBytes({ trusted, suspect }).equals(data) ? { trusted, suspect } : null;
+  } catch { return null; }
+}
+// /proc/uptime은 절전 시간까지 세고(CLOCK_BOOTTIME) 컨테이너 안에서도 노드의 값이라, 봇과 봇 밖 정리 작업이 같은 값을 본다.
+function systemUptime(): FrontRawUptime | null {
+  try {
+    const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    const ms = Math.round(Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]) * 1000);
+    return boot && msValue(ms) ? { boot, ms } : null;
+  } catch { return null; }
+}
+
 export type FrontRawDir = 'primary' | 'copy';
 export type FrontRawStage = 'config' | 'input' | 'lock' | 'clock' | 'verify' | 'write' | 'fsync' | 'link' | 'unlink' | 'dirsync' | 'read' | 'list';
 export type FrontRawReason = 'invalid_path' | 'missing' | 'symlink' | 'not_directory' | 'not_regular_file' | 'owner_mismatch'
   | 'permissions_too_open' | 'permissions_mismatch' | 'marker_invalid' | 'marker_role' | 'same_device' | 'replaced' | 'invalid_ref'
   | 'invalid_time' | 'too_large' | 'empty' | 'expired' | 'expired_during_write' | 'corrupt' | 'clock_unknown' | 'clock_regressed'
-  | 'exists' | 'no_space' | 'io' | 'in_use' | 'unlocked' | 'closed';
+  | 'clock_unconfirmed' | 'pair_missing' | 'pair_mismatch' | 'exists' | 'no_space' | 'io' | 'in_use' | 'unlocked' | 'closed';
 // 메시지·필드에는 원문·digest·참조를 넣지 않는다. code는 errno 이름이거나, 잠금 도구를 돌리지 못했을 때의 고정 이름
 // (flock_spawn 실행 못 함, flock_failed 이상 종료, flock_timeout 시한)이다. 경로·메시지는 싣지 않는다.
 // unlocked: 잠금 핸들을 열지 못해(없음·디렉터리 아님·심링크·권한) 잠금을 건너뛴 폴더를 verify가 연 경우다. code는 그때 열기의 errno 이름이다.
@@ -202,17 +261,23 @@ export interface FrontRawStoreOptions {
   sameDevice?: (primary: BigIntStats, copy: BigIntStats) => boolean;
   // 잠금 도구 경로와 시한. 시험만 바꾼다(도구 실행 실패를 일으키려고).
   flock?: FrontRawFlock;
+  // 커널 가동 시간. 모르면 null이고 그때는 어느 시계도 확인하지 못한다. 시험만 바꾼다.
+  uptime?: () => FrontRawUptime | null;
+  // 짝 기록이 없을 때 적을지(establish, 봇) 닫을지(require, 봇 밖 정리 작업).
+  pairing?: 'establish' | 'require';
 }
 export interface FrontRawFlock { path: string; timeoutMs: number }
 export interface FrontRawStored { ref: string; digest: string; expiresAt: number }
 export interface FrontRawRecord { bytes: Buffer; digest: string; receivedAt: number; expiresAt: number }
 // purged: 이번에 지우고 디렉터리 fsync까지 확인한 파일 수. overdue: 지울 때가 됐는데 지우지 못했거나 지운 것의 fsync를 확인하지 못한 수
 // (fsync를 못 한 삭제는 그 디렉터리를 fsync할 때까지 계속 센다. 그 디렉터리가 바뀌었으면 재시작 전까지 남는다).
-// unreadable: 열거나 읽지 못해 지울 때인지 판정하지 못한 항목 수. complete: 두 폴더를 모두 끝까지 보고 남은 일이 없을 때만 true.
+// unreadable: 열거나 읽지 못했거나 머리가 규격·판과 달라 지울 때인지 판정하지 못한 항목 수. complete: 두 폴더를 모두 끝까지 보고 남은 일이 없을 때만 true.
 // overdue 0이라도 complete가 false면 "확인된 0건"이 아니다.
-export interface FrontRawPurge { purged: number; overdue: number; unreadable: number; complete: boolean }
-interface OpenDir { role: FrontRawDir; path: string; handle: FileHandle; stat: BigIntStats; initializedAt: number; closed?: boolean }
-interface Tally { purged: number; overdue: number; unreadable: number; unscanned: number; failed: boolean }
+// usable: 미완료의 까닭이 규격과 다른 머리를 남긴 것이나 확인하지 못한 시계뿐이라 읽기·쓰기는 받아도 될 때만 있다.
+export interface FrontRawPurge { purged: number; overdue: number; unreadable: number; complete: boolean; usable?: true }
+interface OpenDir { role: FrontRawDir; path: string; handle: FileHandle; stat: BigIntStats; generation: string; initializedAt: number; closed?: boolean }
+// failed는 정리를 믿을 수 없는 실패, waiting은 일부러 남긴 것(규격과 다른 머리, 확인하지 못한 시계)이다.
+interface Tally { purged: number; overdue: number; unreadable: number; unscanned: number; failed: boolean; waiting: boolean }
 // 실패한 올리기가 만든 이름. file은 만든 파일, parent는 만든 직후 그 경로에 있던 디렉터리의 (dev, ino)이고 열어 둔 폴더와 같을 때만 있다
 // (폐기를 이 실체에 묶는다).
 interface Created { dir: OpenDir; path: string; file?: BigIntStats; parent?: BigIntStats }
@@ -316,6 +381,16 @@ export class FrontRawStore {
   // 이번 잠금 시도에서 핸들을 열지 못해 건너뛴 폴더와 그 errno 이름. verify가 unlocked로 닫을 때 싣는다.
   private readonly skipped: Partial<Record<FrontRawDir, string>> = {};
   private readonly flock: FrontRawFlock;
+  private readonly uptime: () => FrontRawUptime | null;
+  private readonly pairing: 'establish' | 'require';
+  // 짝을 확인한 두 폴더(장치·inode·세대). 같은 쌍이면 짝 기록을 다시 읽지 않는다.
+  private paired: string | null = null;
+  // 겹치는 원문이 없어 짝을 적지 않은 두 폴더. 닫기까지 이 쌍에는 하한도 쓰지 않는다. 폴더를 바꾸면(장치·inode·세대) 다시 본다.
+  private foreign: string | null = null;
+  // 읽어 둔 기준점과 그 폴더의 (dev, ino). 잠금을 쥔 동안 이 보관소만 쓴다. null이면 파일이 깨져 견줄 기준이 없다.
+  private anchor: { dir: string; value: Anchor | null } | null = null;
+  // 마지막 판정이 확인하지 못한 시계였는지. 그동안의 끝 표본은 기억하지 않는다: 시계를 고친 뒤 이 인스턴스가 스스로 막히지 않게.
+  private unconfirmed = false;
   // unlink는 됐지만 디렉터리 fsync를 아직 확인하지 못한 수. 키는 그 디렉터리의 (dev, ino)라, 다른 디렉터리의 fsync로는 확정하지 않는다.
   private readonly unsynced = new Map<string, number>();
   // 연산을 한 줄로 세운다. 겹친 연산이 서로의 하한·정리 판정·쓰는 중인 임시 파일을 덮지 않게.
@@ -341,6 +416,8 @@ export class FrontRawStore {
     this.log = options.log ?? jsonLog;
     this.sameDevice = options.sameDevice ?? sameDev;
     this.flock = options.flock ?? DEFAULT_FLOCK;
+    this.uptime = options.uptime ?? systemUptime;
+    this.pairing = options.pairing ?? 'establish';
   }
 
   // 잡은 폴더를 놓는다. 줄에 선 연산이 끝난 뒤에 놓고, 그 뒤의 연산은 closed로 실패한다. 같은 폴더를 새 보관소로 열려면 먼저 닫는다.
@@ -508,6 +585,9 @@ export class FrontRawStore {
       }
       const device = this.settle(opened);
       if (device === 'same') failure ??= new FrontRawError('same_device', 'verify', 'copy');
+      if (device === 'different') {
+        try { await this.checkPair(opened); } catch (error) { failure ??= this.asError(error, 'verify'); }
+      }
       for (const dir of opened) {
         try {
           try { await this.io.unlink(join(dir.path, id)); removed = true; } catch (error) {
@@ -536,20 +616,19 @@ export class FrontRawStore {
   }
 
   // 두 폴더를 따로 훑는다. 최종 파일은 머리의 기한으로 지우고, 짝(다른 폴더의 같은 이름)이 없다는 이유로는 지우지 않는다:
-  // 사본에만 남은 파일은 주 디스크를 잃었을 때 복구의 출발점이다. 머리가 없거나 깨진 최종 파일은 바로 지운다(due 참고).
-  // 판정 시각은 이번에 내구성을 확인한 하한 중 가장 늦은 것이다. 장치가 다름을 확인한 쌍이면 먼저 지금 시계(at가 있으면 그것)·
-  // 믿은 시각·두 하한 중 가장 늦은 것을 두 하한에 남기고, 남긴 값만 판정에 더한다(시계가 뒤로 가도 덜 지우지 않는다).
-  // 시계를 모르거나 연 폴더의 표식 초기화보다 이르면 그 시계는 하한에도 판정에도 쓰지 않는다. 같은 장치·한쪽 표식을 못 읽은 쌍은
-  // 하한을 쓰지 않고 이미 있던 하한까지만 지운다. 이때는 완료가 아니다. 다른 보관소(같은 프로세스의 점유, 다른 프로세스의 폴더 잠금)가
+  // 사본에만 남은 파일은 주 디스크를 잃었을 때 복구의 출발점이다. 머리가 규격과 다른 최종 파일은 남기고 센다(judge 참고).
+  // 두 표식·장치·짝·두 하한을 확인하고 지금 시계(at가 있으면 그것)를 믿을 수 있을 때만 지운다. 하나라도 모르면 하한도 올리지 않고 어느 쪽도
+  // 지우지 않으며 완료가 아니다. 판정 시각은 이번에 내구성을 확인한 하한 중 가장 늦은 것이다: 지금 시계·믿은 시각·두 하한 중 가장 늦은 것을
+  // 두 하한에 남기고, 남긴 값으로만 판정한다. 하한이 시계보다 SLACK 넘게 늦으면 시계나 하한 중 하나가 틀린 것이라 clock_regressed다.
+  // at는 부른 쪽이 믿는 시각이라 이 견줌과 가동 시간 확인을 하지 않는다. 다른 보관소(같은 프로세스의 점유, 다른 프로세스의 폴더 잠금)가
   // 잡은 폴더 쌍이면 어느 폴더도 열지 않고 결과 대신 in_use(단계 lock)를 던진다(부분 결과가 없다).
-  // 한 항목을 읽지 못해도 다음 항목으로 넘어가고, 지운 것이 없어도 디렉터리를 fsync한다. 표식을 확인하지 못한 폴더는 건드리지 않는다.
-  // 같은 장치 구성이어도 지울 것은 지우되 완료로 보지 않는다.
+  // 한 항목을 읽지 못해도 다음 항목으로 넘어가고, 지운 것이 없어도 디렉터리를 fsync한다.
   // 마지막 성공 시각은 두 폴더를 모두 끝까지 보고 지울 것·판정 못 한 것·fsync 못 한 삭제가 남지 않았을 때만 바꾼다.
   purgeExpired(at?: number): Promise<FrontRawPurge> {
     return this.track(() => this.purgeOnce(at));
   }
   private async purgeOnce(at?: number): Promise<FrontRawPurge> {
-    const tally: Tally = { purged: 0, overdue: 0, unreadable: 0, unscanned: 0, failed: false };
+    const tally: Tally = { purged: 0, overdue: 0, unreadable: 0, unscanned: 0, failed: false, waiting: false };
     const fail = (error: unknown, stage: FrontRawStage, role?: FrontRawDir) => {
       tally.failed = true;
       this.report('front_raw_purge_failed', this.asError(error, stage, role));
@@ -571,6 +650,7 @@ export class FrontRawStore {
     const opened: OpenDir[] = [];
     let now = 0;
     try {
+      // 가동 시간은 시각보다 늦게 잰다. 그 사이만큼 시계를 덜 의심할 뿐이다.
       const local = at ?? this.now();
       for (const role of ROLES) {
         try { opened.push(await this.verify(role, null)); } catch (error) {
@@ -580,38 +660,60 @@ export class FrontRawStore {
       }
       const device = this.settle(opened);
       if (device === 'same') fail(new FrontRawError('same_device', 'verify', 'copy'), 'verify');
+      // 폴더마다 이번에 내구성을 확인한 하한. 읽기·올리기가 성공한 값만 담는다.
+      const floors = new Map<FrontRawDir, number>();
+      let checked = device === 'different';
+      if (checked) {
+        try {
+          await this.checkPair(opened);
+          await this.loadAnchor(opened);
+        } catch (error) { checked = false; fail(error, 'verify'); }
+      }
+      if (checked) {
+        for (const dir of opened) {
+          try { floors.set(dir.role, await this.readFloor(dir)); } catch (error) { checked = false; fail(error, 'clock', dir.role); }
+        }
+      }
+      // 앞 연산이 두고 간 표본이 튄 시계의 것이면 버린다. 두면 시계를 고친 뒤의 표본이 되감긴 것으로 보인다.
+      if (checked && at === undefined && Number.isFinite(this.pending) && !this.trusts(this.pending, opened, floors.values())) this.pending = -Infinity;
       const known = Number.isSafeInteger(local) && local >= 0;
+      const latest = Math.max(...floors.values());
       // 실제 시계(at 없음)가 이 인스턴스가 이미 본 시각보다 이르면 되감긴 것이다. 넘긴 시각은 부른 쪽이 믿는 시각이라 견주지 않는다.
-      const regressed = known && (opened.some(dir => dir.initializedAt > local) || (at === undefined && local < this.gate()));
+      const regressed = known && (opened.some(dir => dir.initializedAt > local)
+        || (at === undefined && (local < this.gate() || latest > local + FRONT_RAW_CLOCK_SLACK_MS)));
       if (!known) fail(new FrontRawError('clock_unknown', 'clock'), 'clock');
       if (regressed) fail(new FrontRawError('clock_regressed', 'clock'), 'clock');
       // 실제 시계 표본은 다른 연산의 표본처럼 기억한다(다음 표본의 하한, close() 전에 하한에 남긴다).
+      const before = this.pending;
       if (known && !regressed && at === undefined) this.pending = Math.max(this.pending, local);
-      // 폴더마다 이번에 내구성을 확인한 하한. 읽기·올리기가 성공한 값만 담는다.
-      const floors = new Map<FrontRawDir, number>();
-      for (const dir of opened) {
-        try { floors.set(dir.role, await this.readFloor(dir)); } catch (error) { fail(error, 'clock', dir.role); }
+      checked &&= known && !regressed;
+      if (checked && this.paired === null) {
+        try { await this.writePair(opened); } catch (error) { checked = false; fail(error, 'verify'); }
       }
-      if (device === 'different') {
-        const stale = this.adopt(opened);
-        if (stale) fail(stale, 'clock');
-        const target = Math.max(this.highWater, known && !regressed ? local : -Infinity, ...floors.values());
-        if (Number.isFinite(target)) {
-          this.highWater = Math.max(this.highWater, target);
+      if (!checked) tally.unscanned += opened.length;
+      else {
+        // 확인하지 못한 시계로는 -Infinity로 훑는다: 아무것도 지우지 않고 읽을 수 있는지만 본다.
+        now = -Infinity;
+        this.unconfirmed = at === undefined && !this.trusts(local, opened, floors.values());
+        if (at === undefined) {
+          try { await this.markAnchor(opened, local, !this.unconfirmed); } catch (error) { fail(error, 'clock', 'primary'); }
+        }
+        if (this.unconfirmed) {
+          this.pending = before;
+          tally.waiting = true;
+          this.report('front_raw_purge_failed', new FrontRawError('clock_unconfirmed', 'clock'));
+        } else {
+          const stale = this.adopt(opened);
+          if (stale) fail(stale, 'clock');
+          const target = Math.max(this.highWater, local, latest);
+          this.highWater = target;
           for (const dir of opened) {
             try { floors.set(dir.role, await this.lift(dir, target, floors.get(dir.role))); } catch (error) { fail(error, 'clock', dir.role); }
           }
+          now = Math.max(...floors.values());
         }
-      }
-      // 하한이 없으면 -Infinity다(0은 유효한 시각이라 부재와 구분한다).
-      const latest = Math.max(-Infinity, ...floors.values());
-      if (!Number.isFinite(latest)) {
-        tally.unscanned += opened.length;
-        fail(new FrontRawError('clock_unknown', 'clock'), 'clock');
-      } else {
-        now = latest;
         for (const dir of opened) {
-          try { await this.scan(dir, latest, tally); } catch (error) {
+          try { await this.scan(dir, now, tally); } catch (error) {
             tally.unscanned++;
             fail(error, 'list', dir.role);
           }
@@ -631,10 +733,11 @@ export class FrontRawStore {
     this.overdue = tally.overdue;
     this.unreadable = tally.unreadable;
     this.unscanned = tally.unscanned;
-    const complete = !tally.failed && opened.length === 2 && pending === 0;
+    const usable = !tally.failed && opened.length === 2 && pending === 0;
+    const complete = usable && !tally.waiting;
     this.lastComplete = complete;
     if (complete) this.lastSuccess = now;
-    return { purged: tally.purged, overdue: tally.overdue, unreadable: tally.unreadable, complete };
+    return { purged: tally.purged, overdue: tally.overdue, unreadable: tally.unreadable, complete, ...(usable && !complete ? { usable } : {}) };
   }
 
   // 라벨은 고정 이름(dir=primary|copy)뿐이다. 원문·참조·digest는 싣지 않는다.
@@ -774,17 +877,19 @@ export class FrontRawStore {
     const now = this.now();
     if (!Number.isSafeInteger(now) || now < 0) throw new FrontRawError('clock_unknown', 'clock');
     if (now < Math.max(trusted, this.gate())) throw new FrontRawError('clock_regressed', 'clock');
-    this.pending = Math.max(this.pending, now);
+    if (!this.unconfirmed) this.pending = Math.max(this.pending, now);
     return now;
   }
   // 두 하한을 읽어 now가 어느 하한보다 이르면 되감긴 시계다. 다시 재지 않는다: 첫 표본이 이 연산의 판정 기준이다.
   // 이번에 읽지 못한 하한도 이 인스턴스가 전에 내구성을 확인한 값으로 판정에 넣는다. 읽기 오류 한 번으로 늦은 하한을 잊으면
   // 거절했던 표본을 다른 쪽 하한에 쓰게 된다.
   // 읽은 하한은 폴더마다 따로 now까지 올린다(한쪽 하한을 읽거나 올리지 못해도 다른 쪽은 올려 본 뒤 실패한다).
+  // 확인하지 못한 시계(trusts)면 올리지 않고 그 표본도 기억하지 않는다. 연산은 이어 간다.
   // 돌려주는 값은 올리기 전 두 하한(읽은 값과 확인했던 값)의 최댓값이다(없으면 -Infinity).
   private async raiseFloors(dirs: OpenDir[], now: number): Promise<number> {
     let failure: unknown;
     const current: [OpenDir, number][] = [];
+    await this.loadAnchor(dirs);
     for (const dir of dirs) {
       try { current.push([dir, await this.readFloor(dir)]); } catch (error) { failure ??= error; }
     }
@@ -794,6 +899,13 @@ export class FrontRawStore {
       // 버려서 다음 연산·close()가 거절한 표본을 하한에 쓰지 않게 한다.
       this.pending = -Infinity;
       throw new FrontRawError('clock_regressed', 'clock');
+    }
+    // 한쪽 하한을 읽지 못했으면 연산은 어차피 실패한다. 읽은 하한만으로 시계를 확인한다.
+    this.unconfirmed = !this.trusts(now, dirs, current.map(([, value]) => value));
+    if (this.unconfirmed) {
+      this.pending = -Infinity;
+      if (failure !== undefined) throw failure;
+      return floor;
     }
     this.highWater = Math.max(this.highWater, now);
     for (const [dir, value] of current) {
@@ -840,15 +952,19 @@ export class FrontRawStore {
     if (durable >= this.pending) this.pending = -Infinity;
     return durable;
   }
-  // 임시 이름에 쓰고 fsync한 뒤 하한 이름으로 rename하고 디렉터리를 fsync한다. 모두 끝나야 그 값을 내구 값으로 적는다.
+  // 파일·디렉터리 fsync까지 모두 끝나야 그 값을 내구 값으로 적는다.
   private async writeFloor(dir: OpenDir, value: number): Promise<void> {
-    const temp = join(dir.path, CLOCK_TEMP_FILE);
-    const data = clockBytes(value);
+    const ino = await this.writeWhole(dir, FRONT_RAW_CLOCK_FILE, clockBytes(value), 'clock');
+    this.durable[dir.role] = { dir: nodeKey(dir.stat), ino, value };
+  }
+  // 관리 파일 하나를 통째로 바꾼다: 임시 이름에 쓰고 fsync한 뒤 그 이름으로 rename하고 디렉터리를 fsync한다. 새 파일의 inode를 돌려준다.
+  private async writeWhole(dir: OpenDir, name: string, data: Buffer, stage: FrontRawStage): Promise<bigint> {
+    const temp = join(dir.path, tempOf(name));
     let handle: FileHandle;
     try {
       handle = await this.io.open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
-    } catch (error) { throw this.ioError(error, 'clock', dir.role); }
-    // 닫기가 오류를 알린 임시 파일은 하한 이름으로 올리지 않는다(쓰기·fsync 오류처럼 던진다).
+    } catch (error) { throw this.ioError(error, stage, dir.role); }
+    // 닫기가 오류를 알린 임시 파일은 제 이름으로 올리지 않는다(쓰기·fsync 오류처럼 던진다).
     const written = await closing(handle, async () => {
       try {
         const stat = this.check(await handle.stat({ bigint: true }), 'file', dir.role);
@@ -857,14 +973,14 @@ export class FrontRawStore {
         await handle.sync();
         return stat;
       } catch (error) {
-        throw error instanceof FrontRawError ? error : this.ioError(error, 'clock', dir.role);
+        throw error instanceof FrontRawError ? error : this.ioError(error, stage, dir.role);
       }
-    }, error => this.ioError(error, 'clock', dir.role));
-    await this.confirm(dir, 'clock');
-    try { await this.io.rename(temp, join(dir.path, FRONT_RAW_CLOCK_FILE)); } catch (error) { throw this.ioError(error, 'clock', dir.role); }
-    await this.syncDir(dir, 'clock');
-    await this.confirm(dir, 'clock');
-    this.durable[dir.role] = { dir: nodeKey(dir.stat), ino: written.ino, value };
+    }, error => this.ioError(error, stage, dir.role));
+    await this.confirm(dir, stage);
+    try { await this.io.rename(temp, join(dir.path, name)); } catch (error) { throw this.ioError(error, stage, dir.role); }
+    await this.syncDir(dir, stage);
+    await this.confirm(dir, stage);
+    return written.ino;
   }
   // 믿은 시각과 미확인 관측을 두 하한에 남긴다. 한쪽이 실패해도 다른 쪽을 시도하고, 하나라도 못 남기면 기록하고 실패를 던진다
   // (시각은 메모리에 남아 다음 연산·close()가 다시 남긴다). 미확인 관측은 두 표식과 대조한 뒤에야 믿는다(adopt).
@@ -897,7 +1013,13 @@ export class FrontRawStore {
   // 이 프로세스가 내구성을 확인했던 값으로 판정한다. 그다음 두 표식과 대조하고(adopt) 믿은 시각을 읽은 폴더마다 따로 남기며 첫 오류를 돌려준다.
   // 표식 대조와 기록은 앞선 오류와 무관하게 돈다. 한쪽 하한 읽기 오류로 대조를 건너뛰면 다른 쪽 정상 디스크에도 관측이 남지 않는다.
   // 표식보다 이른 관측을 버린 것도 오류다(clock_regressed): 그 연산의 판정 근거를 확인하지 못했다.
+  // 짝이 다르거나 기준점을 읽지 못하면 어느 하한에도 쓰지 않고 그 오류를 돌려준다. 미확인 관측이 확인하지 못한 시계(trusts)의 것이면
+  // 실패 없이 버린다: 남기면 튄 시각이 하한이 된다.
   private async persist(opened: OpenDir[]): Promise<FrontRawError | undefined> {
+    try {
+      await this.checkPair(opened);
+      await this.loadAnchor(opened);
+    } catch (error) { return this.asError(error, 'verify'); }
     let failure: FrontRawError | undefined;
     const current = new Map<OpenDir, number>();
     for (const dir of opened) {
@@ -908,6 +1030,7 @@ export class FrontRawStore {
       this.pending = -Infinity;
       failure ??= new FrontRawError('clock_regressed', 'clock');
     }
+    if (Number.isFinite(this.pending) && !this.trusts(this.pending, opened, current.values())) this.pending = -Infinity;
     const stale = this.adopt(opened);
     failure ??= stale;
     const target = this.highWater;
@@ -943,6 +1066,112 @@ export class FrontRawStore {
     await this.lockPair();
     for (const role of ROLES) opened.push(await this.verify(role, now));
     if (this.settle(opened) !== 'different') throw new FrontRawError('same_device', 'verify', 'copy');
+    await this.checkPair(opened);
+  }
+  // 두 폴더의 짝 기록을 표식의 세대와 견준다. 장치가 다름을 확인한 쌍에서만 부른다. 있는 기록은 모두 맞아야 하고, 하나라도 있으면 짝으로 본다
+  // (두 폴더에 차례로 적다 멈춰 한쪽에만 남을 수 있다). 기록이 하나도 없으면 봇은 지나가고(정리가 적는다) 봇 밖 정리 작업은 닫는다.
+  private async checkPair(opened: OpenDir[]): Promise<void> {
+    const key = this.pairOf(opened);
+    if (this.paired === key) return;
+    if (this.foreign === key) {
+      this.ready.copy = false;
+      throw new FrontRawError('pair_mismatch', 'verify', 'copy');
+    }
+    this.paired = null;
+    let found = false;
+    for (const dir of opened) {
+      const data = await this.readWhole(dir, FRONT_RAW_PAIR_FILE, 'verify');
+      if (!data) continue;
+      const pair = parsePair(data);
+      if (!pair) throw new FrontRawError('corrupt', 'verify', dir.role);
+      const other = opened.find(each => pair[each.role] !== each.generation);
+      if (other) {
+        this.ready.copy = false;
+        throw new FrontRawError('pair_mismatch', 'verify', other.role);
+      }
+      found = true;
+    }
+    if (found) this.paired = key;
+    else if (this.pairing === 'require') throw new FrontRawError('pair_missing', 'verify');
+  }
+  // 짝 기록이 없는 쌍에 지금 두 세대를 적는다. 쓰기는 두 폴더에 같은 이름을 남기므로, 둘 다 원문이 있는데 겹치는 이름이 없으면 서로 다른
+  // 보관소의 폴더로 보고 적지 않는다. 한쪽이 비었으면(새 폴더, 주 디스크를 잃은 뒤의 복원) 적는다.
+  private async writePair(opened: OpenDir[]): Promise<void> {
+    const key = this.pairOf(opened);
+    const names: string[][] = [];
+    for (const dir of opened) {
+      try { names.push((await this.io.readdir(dir.path)).filter(name => UUID_V4.test(name))); } catch (error) { throw this.ioError(error, 'list', dir.role); }
+    }
+    const [primary = [], copy = []] = names;
+    if (primary.length && copy.length && !primary.some(name => copy.includes(name))) {
+      this.foreign = key;
+      this.ready.copy = false;
+      throw new FrontRawError('pair_mismatch', 'verify', 'copy');
+    }
+    const generation = (role: FrontRawDir) => opened.find(dir => dir.role === role)!.generation;
+    const data = pairBytes({ primary: generation('primary'), copy: generation('copy') });
+    for (const dir of opened) await this.writeWhole(dir, FRONT_RAW_PAIR_FILE, data, 'verify');
+    this.paired = key;
+  }
+  private pairOf(opened: OpenDir[]): string {
+    return JSON.stringify(opened.map(dir => [nodeKey(dir.stat), dir.generation]));
+  }
+  private async loadAnchor(opened: OpenDir[]): Promise<void> {
+    const dir = opened.find(each => each.role === 'primary')!;
+    if (this.anchor?.dir === nodeKey(dir.stat)) return;
+    const data = await this.readWhole(dir, FRONT_RAW_ANCHOR_FILE, 'clock');
+    this.anchor = { dir: nodeKey(dir.stat), value: data ? parseAnchor(data) : { trusted: null, suspect: null } };
+  }
+  // 이 시각이 커널 가동 시간으로 설명되는가. loadAnchor 뒤에만 부른다.
+  // 같은 부팅의 믿은 시각이 있으면 그때부터 흐른 가동 시간만큼만 나아갈 수 있다. 없으면(재부팅, 첫 기동, 이 파일을 모르는 봇으로 되돌린 뒤)
+  // 마지막으로 안 시각(앞 부팅의 믿은 시각, 두 하한 중 이른 것, 표식 초기화)에 이번 부팅의 가동 시간과 BOOT_GAP을 더한 때까지만 믿는다.
+  // 하한은 이른 쪽을 쓴다: 한쪽만 튀어 있어도 그것이 근거가 되지 않게. 그 밖에는 의심한 시계가 SETTLE 동안 가동 시간과 나란히 갔을 때만 믿는다.
+  private trusts(value: number, opened: OpenDir[], floors: Iterable<number>): boolean {
+    const up = this.uptime();
+    if (!up) return false;
+    const anchor = this.anchor?.value;
+    const trusted = anchor?.trusted;
+    const suspect = this.suspected(value, up);
+    if (trusted?.boot === up.boot) {
+      if (value <= trusted.at + (up.ms - trusted.ms) + FRONT_RAW_CLOCK_SLACK_MS) return true;
+    } else if (anchor && (trusted || !suspect)) {
+      const known = [...floors].filter(Number.isFinite);
+      const last = Math.max(trusted?.at ?? -Infinity, known.length ? Math.min(...known) : -Infinity, ...opened.map(dir => dir.initializedAt));
+      if (value <= last + up.ms + FRONT_RAW_CLOCK_BOOT_GAP_MS) return true;
+    }
+    return suspect !== null && up.ms - suspect.ms >= FRONT_RAW_CLOCK_SETTLE_MS;
+  }
+  // 이 시각이 이번 부팅에서 의심한 시계와 나란히 가면 그 기록.
+  private suspected(value: number, up: FrontRawUptime): Mark | null {
+    const suspect = this.anchor?.value?.suspect;
+    if (!suspect || suspect.boot !== up.boot) return null;
+    return Math.abs(value - (suspect.at + up.ms - suspect.ms)) <= FRONT_RAW_CLOCK_SLACK_MS ? suspect : null;
+  }
+  // 정리의 판정을 기준점에 남긴다. 믿은 시각은 새 기준이 되고, 새로 의심한 시계는 처음 본 때를 적는다(이미 적은 시계면 그대로 둔다).
+  private async markAnchor(opened: OpenDir[], at: number, trusted: boolean): Promise<void> {
+    const up = this.uptime();
+    if (!up || (!trusted && this.suspected(at, up))) return;
+    const dir = opened.find(each => each.role === 'primary')!;
+    const mark = { boot: up.boot, ms: up.ms, at };
+    const value: Anchor = trusted ? { trusted: mark, suspect: null } : { trusted: this.anchor?.value?.trusted ?? null, suspect: mark };
+    // 쓰기가 중간에 실패하면 디스크에 어느 값이 남았는지 모른다. 다음 연산이 다시 읽는다.
+    this.anchor = null;
+    await this.writeWhole(dir, FRONT_RAW_ANCHOR_FILE, anchorBytes(value), 'clock');
+    this.anchor = { dir: nodeKey(dir.stat), value };
+  }
+  // 관리 파일 하나를 읽는다. 없으면 null.
+  private async readWhole(dir: OpenDir, name: string, stage: FrontRawStage): Promise<Buffer | null> {
+    let handle: FileHandle;
+    try { handle = await this.io.open(join(dir.path, name), READ_ONLY); } catch (error) {
+      if (errnoCode(error) === 'ENOENT') return null;
+      throw this.ioError(error, stage, dir.role);
+    }
+    return closing(handle, async () => {
+      try {
+        this.check(await handle.stat({ bigint: true }), 'file', dir.role);
+        return await this.readAll(handle, 4096, dir.role);
+      } catch (error) { throw this.ioError(error, stage, dir.role); }
+    }, error => this.ioError(error, stage, dir.role));
   }
   // 확인한 폴더를 준비로 적고 장치 판정을 돌려준다: 두 폴더를 모두 열어 비교했으면 same·different, 한쪽이라도 못 열었으면 unknown.
   // 사본은 주 폴더도 열려 장치가 다를 때만 준비다. unknown을 different로 다루지 않는다(하한·원문을 쓰지 않는다).
@@ -994,7 +1223,7 @@ export class FrontRawStore {
       }
       if (marker.role !== role) throw new FrontRawError('marker_role', 'verify', role);
       if (now !== null && marker.initializedAt > now) throw new FrontRawError('clock_regressed', 'clock', role);
-      const dir: OpenDir = { role, path, handle, stat, initializedAt: marker.initializedAt };
+      const dir: OpenDir = { role, path, handle, stat, generation: marker.generation, initializedAt: marker.initializedAt };
       await this.confirm(dir, 'verify');
       return dir;
     } catch (error) {
@@ -1186,7 +1415,7 @@ export class FrontRawStore {
       const kind = UUID_V4.test(name) ? 'final' : TEMP_NAME.test(name) ? 'temp' : null;
       if (!kind) continue;
       const path = join(dir.path, name);
-      let target: BigIntStats | null;
+      let target: BigIntStats | 'unjudged' | null;
       try { target = await this.due(dir, name, kind, now); } catch (error) {
         tally.unreadable++;
         tally.failed = true;
@@ -1194,6 +1423,12 @@ export class FrontRawStore {
         continue;
       }
       if (!target) continue;
+      if (target === 'unjudged') {
+        tally.unreadable++;
+        tally.waiting = true;
+        this.report('front_raw_purge_failed', new FrontRawError('corrupt', 'read', dir.role));
+        continue;
+      }
       try {
         // 판정한 그 파일일 때만 지운다. 그 사이 이름이 다른 파일로 바뀌었으면 판정하지 못한 것으로 센다.
         const current = await this.io.lstat(path);
@@ -1226,8 +1461,8 @@ export class FrontRawStore {
     tally.purged += removed + (this.unsynced.get(key) ?? 0);
     this.unsynced.delete(key);
   }
-  // 지울 때가 됐으면 그 파일의 stat, 아니면 null.
-  private async due(dir: OpenDir, name: string, kind: 'final' | 'temp', now: number): Promise<BigIntStats | null> {
+  // 지울 때가 됐으면 그 파일의 stat, 머리로 기한을 알 수 없어 남기면 unjudged, 아니면 null.
+  private async due(dir: OpenDir, name: string, kind: 'final' | 'temp', now: number): Promise<BigIntStats | 'unjudged' | null> {
     let handle: FileHandle;
     try { handle = await this.io.open(join(dir.path, name), READ_ONLY); } catch (error) {
       if (errnoCode(error) === 'ENOENT') return null;
@@ -1235,7 +1470,7 @@ export class FrontRawStore {
     }
     return closing(handle, () => this.judge(dir, handle, name, kind, now), error => this.ioError(error, 'read', dir.role));
   }
-  private async judge(dir: OpenDir, handle: FileHandle, name: string, kind: 'final' | 'temp', now: number): Promise<BigIntStats | null> {
+  private async judge(dir: OpenDir, handle: FileHandle, name: string, kind: 'final' | 'temp', now: number): Promise<BigIntStats | 'unjudged' | null> {
     try {
       const stat = await handle.stat({ bigint: true });
       if (!stat.isFile()) return null;
@@ -1250,13 +1485,15 @@ export class FrontRawStore {
       const head = parseHeader(buffer.subarray(0, filled));
       const valid = head !== null && head.id === (kind === 'final' ? name : TEMP_NAME.exec(name)?.[1]);
       if (valid && head.expiresAt <= now) return stat;
-      // 최종 이름은 다 쓰고 fsync한 임시 파일을 link해야만 생긴다. 머리가 없거나 깨졌으면 기한을 알 수 없는 원문이라 나이 유예 없이 지운다.
+      const age = now - Number(stat.mtimeMs);
+      // 최종 이름의 머리가 없거나 규격·판이 다르면 기한을 알 수 없는 원문이거나 이 보관소가 모르는 파일이다. 기한 전일 수 있어 바로 지우지 않고,
+      // 수정 시각부터 KEEP이 지나면 지운다. 수정 시각은 복사하면 새로 시작하므로 늦어질 수는 있어도 앞당겨지지 않는다.
       // 복원은 임시 이름으로 복사한 뒤 반입 전에 머리의 기한을 확인하고 최종 이름을 붙인다.
-      if (kind === 'final') return valid ? null : stat;
+      if (kind === 'final') return valid ? null : age >= FRONT_RAW_UNREADABLE_KEEP_MS ? stat : 'unjudged';
       // 머리가 온전한 임시 파일은 원문을 담고 있지만 쓰기가 아직 살아 있는지 알 길이 없다(이 프로세스가 재시작했을 수 있다). 머리의 기한까지 둔다.
       if (valid) return null;
       // 머리가 온전하지 않으면 원문 바이트가 없다. 같은 보관소의 쓰기는 정리와 겹치지 않으니(연산 줄) 나이 문턱에 지운다.
-      return now - Number(stat.mtimeMs) >= FRONT_RAW_ORPHAN_AGE_MS ? stat : null;
+      return age >= FRONT_RAW_ORPHAN_AGE_MS ? stat : null;
     } catch (error) {
       throw error instanceof FrontRawError ? error : this.ioError(error, 'read', dir.role);
     }

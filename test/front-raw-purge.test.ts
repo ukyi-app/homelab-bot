@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { frontRawBytes } from '../src/front-raw-bytes.js';
 import { frontRawPurgeConfig } from '../src/front-raw-config.js';
 import { FRONT_RAW_PURGE_EVENT, runFrontRawPurge } from '../src/front-raw-purge.js';
-import { FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FrontRawError, FrontRawStore, frontRawExpiresAt } from '../src/front-raw-store.js';
+import { FRONT_RAW_ANCHOR_FILE, FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE, FRONT_RAW_PAIR_FILE, FrontRawError, FrontRawStore, frontRawExpiresAt } from '../src/front-raw-store.js';
 import type { FrontRawDir, FrontRawIo } from '../src/front-raw-store.js';
 
 // 봇 밖 원문 정리 작업과 그것을 봇과 가르는 폴더 잠금. 잠금은 프로세스 사이의 일이라 실제 자식 프로세스로 본다.
@@ -23,6 +23,8 @@ const BYTES = frontRawBytes({ request: '정리 작업 시험 문장 5d1e-unique'
 // 임시 폴더는 한 장치라 사본 장치 판정을 주입해야 완료까지 간다.
 const apart = () => false;
 const quiet = () => {};
+// 커널 가동 시간의 가짜. 부를 때마다 새 부팅에 아주 긴 가동 시간이라 어느 시계도 의심하지 않는다. 시계 확인 자체는 front-raw-safety 시험이 본다.
+const anyClock = () => ({ boot: randomUUID(), ms: 2 ** 52 });
 
 interface Dirs { root: string; dir: string; copyDir: string }
 const markerText = (role: FrontRawDir) =>
@@ -86,8 +88,10 @@ async function hold(args: string[]): Promise<{ line: string; kill: () => Promise
   }
 }
 async function seed(dirs: Dirs, receivedAt: number): Promise<string> {
-  const store = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => receivedAt, sameDevice: apart, log: quiet });
+  const store = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => receivedAt, sameDevice: apart, uptime: anyClock, log: quiet });
   const { ref } = await store.put(BYTES, receivedAt);
+  // 짝은 봇의 정리가 적는다. 봇 밖 정리 작업은 짝 기록이 없으면 지우지 않는다.
+  await store.purgeExpired();
   await store.close();
   return ref;
 }
@@ -101,7 +105,7 @@ test('폴더 잠금: 다른 프로세스가 보관소를 쥔 동안 읽기·정�
       assert.equal(probeLock(dirs.dir), 75);
       assert.equal(probeLock(dirs.copyDir), 75);
       const before = await snapshot(dirs);
-      const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+      const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, log: quiet });
       try {
         const busy = { reason: 'in_use', stage: 'lock', dir: 'primary' };
         await within(rejects(raw.read(ref), busy));
@@ -125,7 +129,7 @@ test('폴더 잠금: 다른 프로세스가 보관소를 쥔 동안 읽기·정�
 test('반쪽 잠금: 사본 폴더만 다른 프로세스가 쥐면 잡았던 주 잠금도 놓고 in_use이며, 잡은 보관소는 close()까지 두 잠금을 쥔다', { timeout: 60_000 }, async () => {
   await withDirs(async dirs => {
     const held = await hold(['dir', dirs.copyDir]);
-    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, log: quiet });
     try {
       assert.equal(held.line, 'holding 0');
       const before = await snapshot(dirs);
@@ -150,7 +154,7 @@ test('반쪽 잠금: 사본 폴더만 다른 프로세스가 쥐면 잡았던 �
 
 test('폴더 교체: 잠근 뒤 폴더가 바뀌면 그 연산은 replaced(lock)로 닫고, 다음 연산은 지금 폴더를 다시 잠근다', { timeout: 60_000 }, async () => {
   await withDirs(async dirs => {
-    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: apart, log: quiet });
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, now: () => T0, sameDevice: apart, uptime: anyClock, log: quiet });
     try {
       assert.equal((await raw.purgeExpired()).complete, true);
       const marker = await readFile(join(dirs.copyDir, FRONT_RAW_MARKER_FILE));
@@ -218,7 +222,7 @@ test('잠금 건너뜀: 잠금 핸들을 열지 못한 폴더를 verify가 열�
       ];
       for (const [name, skip, next] of ops) {
         const logs: unknown[] = [];
-        const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, io: skipFirstLock(target),
+        const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, io: skipFirstLock(target),
           log: (event, detail) => { logs.push({ event, ...detail }); } });
         try {
           const before = await folder(target);
@@ -251,8 +255,8 @@ async function borrow(fd: number): Promise<ChildProcess> {
 test('닫기 뒤 잠금: 닫는 순간 다른 프로세스가 잠금 fd 사본을 쥐고 있어도 close()가 끝나면 두 잠금이 풀려, 같은 쌍을 다시 연 보관소가 in_use가 아니다', { timeout: 60_000 }, async () => {
   await withDirs(async dirs => {
     const ref = await seed(dirs, Date.now());
-    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
-    const again = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, log: quiet });
+    const again = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, log: quiet });
     const borrowers: ChildProcess[] = [];
     try {
       assert.equal((await within(raw.purgeExpired())).complete, true);
@@ -288,7 +292,7 @@ test('잠금 도구 실패: 없는 도구는 flock_spawn, 이상 종료는 flock
     ];
     for (const { code, flock } of cases) {
       const logs: unknown[] = [];
-      const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, flock,
+      const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, flock,
         log: (event, detail) => { logs.push({ event, ...detail }); } });
       try {
         const before = await snapshot(dirs);
@@ -311,7 +315,7 @@ test('잠금 시한 타이머: 잠금을 잡고 끝난 연산은 시한 타이�
   await withDirs(async dirs => {
     const ref = await seed(dirs, Date.now());
     const timers = () => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length;
-    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, log: quiet });
+    const raw = new FrontRawStore({ dir: dirs.dir, copyDir: dirs.copyDir, sameDevice: apart, uptime: anyClock, log: quiet });
     try {
       const before = timers();
       assert.deepEqual((await raw.read(ref))?.bytes, Buffer.from(BYTES));
@@ -334,10 +338,11 @@ test('진입점 완료: 링크 스위치가 없든 꺼졌든 켜졌든 틀렸든
     await withDirs(async dirs => {
       await seed(dirs, T0);
       const logs: { event: string; detail?: Record<string, unknown> }[] = [];
-      const code = await runFrontRawPurge(env(dirs, extra), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, sameDevice: apart });
+      const code = await runFrontRawPurge(env(dirs, extra), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, sameDevice: apart, uptime: anyClock });
       assert.equal(code, 0, JSON.stringify(extra));
       assert.deepEqual(jobs(logs), [{ outcome: 'completed', purged: 2, overdue: 0, unreadable: 0, complete: true }]);
-      for (const path of [dirs.dir, dirs.copyDir]) assert.deepEqual((await readdir(path)).sort(), [FRONT_RAW_CLOCK_FILE, FRONT_RAW_MARKER_FILE]);
+      assert.deepEqual((await readdir(dirs.dir)).sort(), [FRONT_RAW_ANCHOR_FILE, FRONT_RAW_CLOCK_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_MARKER_FILE].sort());
+      assert.deepEqual((await readdir(dirs.copyDir)).sort(), [FRONT_RAW_CLOCK_FILE, FRONT_RAW_PAIR_FILE, FRONT_RAW_MARKER_FILE].sort());
       assert.ok(!JSON.stringify(logs).includes(dirs.root), '기록에 경로가 없다');
     });
   }
@@ -350,7 +355,7 @@ test('진입점 건너뜀: 다른 프로세스가 폴더 잠금을 쥐면 아무
     try {
       const before = await snapshot(dirs);
       const logs: { event: string; detail?: Record<string, unknown> }[] = [];
-      const code = await within(runFrontRawPurge(env(dirs), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, sameDevice: apart }));
+      const code = await within(runFrontRawPurge(env(dirs), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, sameDevice: apart, uptime: anyClock }));
       assert.equal(code, 0);
       assert.deepEqual(jobs(logs), [{ outcome: 'skipped', reason: 'in_use', dir: 'primary' }]);
       assert.deepEqual(await snapshot(dirs), before);
@@ -366,13 +371,13 @@ test('진입점 미완료: 두 폴더가 같은 장치이거나 표식이 없으
     const logs: { event: string; detail?: Record<string, unknown> }[] = [];
     // 장치 판정을 주입하지 않으면 임시 폴더 둘은 실제로 같은 장치다. 본 시각을 하한에 남기지 못해 닫기도 실패하고, 기록은 닫기 실패가
     // 덮되 정리 결과(미완료)를 함께 싣는다.
-    assert.equal(await runFrontRawPurge(env(dirs), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END }), 1);
+    assert.equal(await runFrontRawPurge(env(dirs), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, uptime: anyClock }), 1);
     assert.deepEqual(jobs(logs).map(detail => [detail?.outcome, detail?.purge, detail?.complete, detail?.reason]), [['close_failed', 'incomplete', false, 'same_device']]);
   });
   await withDirs(async dirs => {
     await unlink(join(dirs.copyDir, FRONT_RAW_MARKER_FILE));
     const logs: { event: string; detail?: Record<string, unknown> }[] = [];
-    assert.equal(await runFrontRawPurge(env(dirs), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, sameDevice: apart }), 1);
+    assert.equal(await runFrontRawPurge(env(dirs), { log: (event, detail) => { logs.push({ event, detail }); }, now: () => END, sameDevice: apart, uptime: anyClock }), 1);
     // 표식을 못 읽은 폴더가 있으면 장치를 비교하지 못해 본 시각도 남기지 못한다(닫기 실패가 덮는다).
     assert.deepEqual(jobs(logs).map(detail => [detail?.outcome, detail?.purge, detail?.complete, detail?.reason]), [['close_failed', 'incomplete', false, 'missing']]);
   });

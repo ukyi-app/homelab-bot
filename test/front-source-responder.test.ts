@@ -75,7 +75,7 @@ async function realStore(f: { now: () => number; advance: (ms: number) => void }
   }
   const logs: { event: string }[] = [];
   const store = new FrontRawStore({ dir: dirs.primary, copyDir: dirs.copy, now: () => { f.advance(1); return f.now(); },
-    sameDevice: (a, b) => a.dev === b.dev && a.ino === b.ino, log: event => { logs.push({ event }); } });
+    sameDevice: (a, b) => a.dev === b.dev && a.ino === b.ino, uptime: () => ({ boot: randomUUID(), ms: 2 ** 52 }), log: event => { logs.push({ event }); } });
   realStores.push({ store, root });
   // 응답기가 넘긴 인자를 그대로 보관소에 넘긴다. beforeRead는 그 앞에 끼울 일(다른 연산을 줄에 세우기, 겹침 맞추기)이다.
   const hooks = { beforeRead: null as (() => Promise<void>) | null };

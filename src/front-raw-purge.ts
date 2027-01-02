@@ -2,6 +2,7 @@
 // 보관소를 열어 정리 한 번 → 닫기 → 결과 기록 한 줄. 만료 판정·하한·폴더 잠금은 모두 보관소(front-raw-store.ts)가 한다:
 // 셸이나 여기서 판정을 다시 짜면 봇과 판정이 갈라진다.
 // env는 FRONT_RAW_DIR·FRONT_RAW_COPY_DIR 둘만 읽는다. DB·Discord·원장·자격·리스너·타이머를 두지 않는다.
+// 두 폴더의 짝은 봇만 정한다(pairing: 'require'). 짝 기록이 없으면 낯선 사본인지 알 수 없어 지우지 않고 1로 끝난다.
 // 종료 코드: 0 완료 또는 건너뜀, 1 미완료·보관소 오류·닫기 실패, 2 설정 오류.
 // 건너뜀은 다른 프로세스(떠 있는 봇)가 폴더 잠금을 쥐어 아무것도 열지 않은 경우다. 그때는 봇이 자기 주기로 정리하므로 평상시이고,
 // 실패로 두면 봇이 떠 있는 동안 매 실행 경보가 운다.
@@ -9,7 +10,7 @@ import type { BigIntStats } from 'node:fs';
 import type { Clock } from './contracts.js';
 import { frontRawPurgeConfig } from './front-raw-config.js';
 import { FrontRawError, FrontRawStore } from './front-raw-store.js';
-import type { FrontRawPurge } from './front-raw-store.js';
+import type { FrontRawPurge, FrontRawUptime } from './front-raw-store.js';
 import { jsonLog } from './log.js';
 import type { Log } from './log.js';
 
@@ -21,6 +22,7 @@ export interface FrontRawPurgeDeps {
   log?: Log;
   now?: Clock;
   sameDevice?: (primary: BigIntStats, copy: BigIntStats) => boolean;
+  uptime?: () => FrontRawUptime | null;
 }
 
 // 기록에는 결과 이름·건수·오류 사유만 싣는다. 경로·원문·참조·digest는 싣지 않는다(보관소 기록과 같은 규칙).
@@ -34,7 +36,8 @@ export async function runFrontRawPurge(env: Env, deps: FrontRawPurgeDeps = {}): 
   }
   let store: FrontRawStore;
   try {
-    store = new FrontRawStore({ dir: settings.dir, copyDir: settings.copyDir, log, now: deps.now, sameDevice: deps.sameDevice });
+    store = new FrontRawStore({ dir: settings.dir, copyDir: settings.copyDir, log, now: deps.now, sameDevice: deps.sameDevice,
+      uptime: deps.uptime, pairing: 'require' });
   } catch (error) {
     log(FRONT_RAW_PURGE_EVENT, { outcome: 'incomplete', ...failureOf(error) });
     return FRONT_RAW_PURGE_EXIT.failed;
