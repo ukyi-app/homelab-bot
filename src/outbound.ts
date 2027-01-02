@@ -15,6 +15,8 @@ export type OutboundTarget =
   | { kind: 'discord-message'; channel: string }
   | { kind: 'discord-thread'; channel: string; from?: string }
   | { kind: 'discord-edit'; channel: string; message: string }
+  // 버튼 누름의 응답. token은 경로에만 쓰고 오류와 기록에 싣지 않는다.
+  | { kind: 'discord-interaction'; interaction: string; token: string }
   | { kind: 'github'; method: 'POST' | 'PATCH'; path: string };
 export interface OutboundPayload { readonly target: OutboundTarget; readonly bytes: string }
 export interface OutboundCheck {
@@ -69,6 +71,8 @@ export interface OutboundWire { wire(method: 'POST' | 'PATCH', path: string, bod
 const issued = new WeakSet<OutboundCheck>();
 const sha256 = (bytes: string) => createHash('sha256').update(bytes, 'utf8').digest('hex');
 const id = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[/?#%\s]/.test(value);
+// 상호작용 토큰은 다른 ID보다 길다. 길이는 Discord 문서에 없어 넉넉히 둔다.
+const interactionToken = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[/?#%\s]/.test(value);
 const GITHUB_PATH = /^\/repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+$/;
 
 // 목적지를 한 꼴의 문자열로. 검사 때와 보낼 때를 이 값으로 대조한다(칸 순서·덧붙은 칸에 흔들리지 않는다).
@@ -77,6 +81,7 @@ function targetKey(target: OutboundTarget): string {
     case 'discord-message': return JSON.stringify([target.kind, target.channel]);
     case 'discord-thread': return JSON.stringify([target.kind, target.channel, target.from ?? null]);
     case 'discord-edit': return JSON.stringify([target.kind, target.channel, target.message]);
+    case 'discord-interaction': return JSON.stringify([target.kind, target.interaction, target.token]);
     case 'github': return JSON.stringify([target.kind, target.method, target.path]);
   }
 }
@@ -85,6 +90,7 @@ function copyTarget(target: OutboundTarget): OutboundTarget {
     case 'discord-message': return Object.freeze({ kind: target.kind, channel: target.channel });
     case 'discord-thread': return Object.freeze({ kind: target.kind, channel: target.channel, ...(target.from === undefined ? {} : { from: target.from }) });
     case 'discord-edit': return Object.freeze({ kind: target.kind, channel: target.channel, message: target.message });
+    case 'discord-interaction': return Object.freeze({ kind: target.kind, interaction: target.interaction, token: target.token });
     case 'github': return Object.freeze({ kind: target.kind, method: target.method, path: target.path });
     default: throw new OutboundRefused('shape');
   }
@@ -94,6 +100,7 @@ function validTarget(target: OutboundTarget): boolean {
     case 'discord-message': return id(target.channel);
     case 'discord-thread': return id(target.channel) && (target.from === undefined || id(target.from));
     case 'discord-edit': return id(target.channel) && id(target.message);
+    case 'discord-interaction': return id(target.interaction) && interactionToken(target.token);
     case 'github': return (target.method === 'POST' || target.method === 'PATCH') && GITHUB_PATH.test(target.path)
       && !target.path.split('/').some(part => part === '.' || part === '..');
   }
@@ -106,6 +113,7 @@ function route(target: OutboundTarget): { method: 'POST' | 'PATCH'; path: string
     case 'discord-thread': return { method: 'POST', path: target.from === undefined ? `/channels/${part(target.channel)}/threads`
       : `/channels/${part(target.channel)}/messages/${part(target.from)}/threads` };
     case 'discord-edit': return { method: 'PATCH', path: `/channels/${part(target.channel)}/messages/${part(target.message)}` };
+    case 'discord-interaction': return { method: 'POST', path: `/interactions/${part(target.interaction)}/${part(target.token)}/callback` };
     case 'github': return { method: target.method, path: target.path };
   }
 }
@@ -128,8 +136,9 @@ function scanParts(body: unknown): PublicScanParts {
 }
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 // Discord 상한(글 2000자, 스레드 이름 100자, custom_id 100자)과 알림 막기. parse는 늘 비어 있어야 하고(everyone·역할 없음),
-// 사용자 호출은 한 사람까지다. allowed_mentions의 칸은 parse·users·replied_user(false)만 받는다(roles 명시 목록이면 역할 알림이 울린다). 버튼 이름 허용 목록은 게시자(DiscordPublisher.messageBody)가 BUTTONS 표로 본다.
+// 사용자 호출은 한 사람까지다. allowed_mentions의 칸은 parse·users·replied_user(false)만 받는다(roles 명시 목록이면 역할 알림이 울린다). 버튼 이름 허용 목록은 게시자(DiscordPublisher.messageBody)가 BUTTONS와 FRONT_BUTTONS 표로 본다.
 function discordShape(target: OutboundTarget, body: Record<string, unknown>): boolean {
+  if (target.kind === 'discord-interaction') return pressShape(body);
   if (target.kind === 'discord-thread') {
     const keys = Object.keys(body).sort().join(',');
     if (keys !== (target.from === undefined ? 'auto_archive_duration,name,type' : 'auto_archive_duration,name')) return false;
@@ -141,11 +150,21 @@ function discordShape(target: OutboundTarget, body: Record<string, unknown>): bo
   if (!Object.keys(mentions).every(key => key === 'parse' || key === 'users' || key === 'replied_user')) return false;
   if (mentions.users !== undefined && (!Array.isArray(mentions.users) || mentions.users.length > 1 || !mentions.users.every(id))) return false;
   if (mentions.replied_user !== undefined && mentions.replied_user !== false) return false;
-  if (target.kind === 'discord-edit' && ('nonce' in body || 'message_reference' in body || 'components' in body)) return false;
-  const rows = body.components;
-  if (rows === undefined) return true;
-  if (!Array.isArray(rows)) return false;
-  return rows.every(row => record(row) && Array.isArray(row.components)
+  // 고치기는 버튼을 없애기만 한다.
+  if (target.kind === 'discord-edit' && ('nonce' in body || 'message_reference' in body
+    || ('components' in body && !(Array.isArray(body.components) && body.components.length === 0)))) return false;
+  return body.components === undefined || buttonRows(body.components);
+}
+// 누름의 응답(type 7)은 누른 그 글만 다시 그린다. content가 없으면 본문을 두고 버튼 줄만 바꾼다.
+function pressShape(body: Record<string, unknown>): boolean {
+  const { type, data } = body;
+  if (Object.keys(body).sort().join(',') !== 'data,type' || type !== 7 || !record(data) || !buttonRows(data.components)) return false;
+  if (Object.keys(data).length === 1) return true;
+  return Object.keys(data).sort().join(',') === 'allowed_mentions,components,content' && typeof data.content === 'string' && Array.from(data.content).length <= 2000
+    && record(data.allowed_mentions) && Object.keys(data.allowed_mentions).join(',') === 'parse' && Array.isArray(data.allowed_mentions.parse) && data.allowed_mentions.parse.length === 0;
+}
+function buttonRows(rows: unknown): boolean {
+  return Array.isArray(rows) && rows.every(row => record(row) && Array.isArray(row.components)
     && row.components.every(button => record(button) && typeof button.custom_id === 'string' && button.custom_id.length > 0 && button.custom_id.length <= 100));
 }
 
@@ -171,6 +190,17 @@ export function checkOutbound(payload: OutboundPayload, options: { policyRevisio
   const check = Object.freeze({ target, digest: sha256(bytes), policyRevision: options.policyRevision, rules: OUTBOUND_RULES_REVISION });
   issued.add(check);
   return check;
+}
+
+// 버튼이 든 본문이 공개 검사에 걸리면 버튼을 뺀 본문을 같은 기준으로 한 번 더 본다: 버튼 때문에 글을 잃지 않게 한다.
+// 글 자체가 걸린 것이면 둘째 검사도 거절한다. unbuttoned가 없으면 checkOutbound와 같다.
+export function checkButtoned(payload: OutboundPayload, options: Parameters<typeof checkOutbound>[1], unbuttoned?: () => OutboundPayload): { payload: OutboundPayload; check: OutboundCheck } {
+  try { return { payload, check: checkOutbound(payload, options) }; }
+  catch (error) {
+    if (!unbuttoned || !(error instanceof OutboundRefused) || error.reason !== 'public_check') throw error;
+    const plain = unbuttoned();
+    return { payload: plain, check: checkOutbound(plain, options) };
+  }
 }
 
 // 한 길의 끝. payload와 check는 각각 한 번만 읽고, 보내는 바이트는 digest를 계산한 그 문자열이다.

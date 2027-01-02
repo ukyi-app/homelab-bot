@@ -54,7 +54,7 @@ export interface DeskMessage { messageId: string; channelId: string; actorId: st
 export interface DeskCancel extends DeskMessage { unlessAnswered?: true; reply?: { to: string | null; ignore?: true; evenAnswered?: true } }
 
 type DeskSubmit = Omit<DeskMessage, 'channelId'> & { scope: Scope; request: string; quoted: readonly string[]; stopGeneration: number;
-  source?: InputSource; context?: readonly ContextSource[] };
+  source?: InputSource; context?: readonly ContextSource[]; repliedTo?: string | null };
 
 // 고른 부탁은 이미 답이나 실패 안내가 나갔다. 답이 나간 말까지 거두지는 않는 답장과 새 글 "아니" 꼴이면 적은 취소를 되돌린다.
 class AlreadyAnswered extends Error {}
@@ -69,13 +69,17 @@ export class FrontOliveDesk {
   #link: DeskLink | null = null;
   // 잊기를 켰을 때만 있다. 삭제 원장을 다시 적용했는가를 답한다.
   #forgets: (() => boolean) | null = null;
+  // 아직 끝나지 않은 접수(submit).
+  readonly #storing = new Set<{ channel: string; done: Promise<unknown> }>();
   readonly #counts = { accepted: 0, unavailable: 0, putFailed: 0, cancels: 0 };
 
   // store가 null이면 보관소 설정이 없는 배치(폴더를 붙이기 전의 시험 환경)다. 입력 갈래는 늘 닫히고 정리 타이머도 없다.
   // inputVersion은 새로 저장하는 원문의 판이다. 이미 저장한 원문은 이 값과 상관없이 저장한 바이트 그대로 나간다.
   // learns는 배우기(FRONT_LEARN)를 켰는가다. 켜지면 답이 나간 말도 답장 "취소"와 "무시해 줘"로 거둔다: 그 말이 뒤의 답과 배운 문장에 더 쓰이지 않게 한다.
+  // erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다.
   constructor(private readonly db: Pick<Database, 'query' | 'transaction'>, private readonly store: FrontRawPort | null, private readonly now: () => number,
-    private readonly log: Log, private readonly timers: DeskTimers, private readonly inputVersion: FrontRawBytesVersion = 1, readonly learns: boolean = false) {}
+    private readonly log: Log, private readonly timers: DeskTimers, private readonly inputVersion: FrontRawBytesVersion = 1, readonly learns: boolean = false,
+    private readonly erases: boolean = false) {}
 
   // 링크와 접수대는 서로를 가리킨다. 링크를 만든 뒤 한 번 잇는다.
   attach(link: DeskLink): void { this.#link = link; }
@@ -134,8 +138,21 @@ export class FrontOliveDesk {
   // 앞말이 든 행을 넣지 못했으면 앞말 없이 한 번 다시 한다(#store).
   // scope는 말 입구가 권한 검사를 마친 대화 범위 그대로다(033 행에 네 칸으로 남는다).
   // source는 관리자의 말이 아닐 때만 준다(front-input-jobs.ts).
+  // repliedTo는 답장한 글이다(insertInput). 지우기 확인을 켰을 때만 준다.
   // context는 새 말에 붙일 자료를 읽는 쪽이다(front-context.ts). 이미 배정한 메시지와 지금 받을 수 없는 메시지에는 부르지 않는다.
-  async submit(message: DeskSubmit): Promise<SubmitResult> {
+  submit(message: DeskSubmit): Promise<SubmitResult> {
+    const done = this.#submit(message);
+    const entry = { channel: message.scope.channel, done };
+    this.#storing.add(entry);
+    return done.finally(() => { this.#storing.delete(entry); });
+  }
+  // 그 채널에서 이미 시작한 접수가 끝날 때까지 기다린다. 성패는 보지 않는다. 앞말을 읽어 갔지만 아직 행이 없는 말은 잊기가 찾지 못한다.
+  // 부르는 누름은 잠금을 쥐지 않은 채 기다리고, 접수는 누름이 끝나기를 기다리지 않는다(앞말은 busy면 붙이지 않고 넘어간다). 그래서 서로 기다리는 고리가 없다.
+  async settled(channel: string): Promise<void> {
+    await Promise.allSettled([...this.#storing].filter(entry => entry.channel === channel).map(entry => entry.done));
+  }
+
+  async #submit(message: DeskSubmit): Promise<SubmitResult> {
     const existing = await inputByMessage(this.db, message.messageId);
     if (existing === null) throw new Error('front_input_jobs_malformed');
     if (existing) { this.#link?.kickInputs(); return 'accepted'; }
@@ -177,7 +194,7 @@ export class FrontOliveDesk {
     let inserted: boolean;
     try {
       inserted = await insertInput(this.db, { messageId: message.messageId, scope: message.scope, actorId: message.actorId,
-        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration, source: message.source,
+        sourceRef: stored.ref, sourceDigest: stored.digest, receivedAt, stopGeneration: message.stopGeneration, source: message.source, repliedTo: message.repliedTo,
         context: kept.flatMap(piece => piece.from ?? []),
         // 접수를 반응으로 알리는 것은 관리자의 말뿐이다. 스스로 맡긴 진단에는 반응할 말이 없다.
         ...((message.source ?? 'admin') === 'admin' ? { mark: receivedMark({ id: message.messageId, channel: message.scope.channel }, arrivedAt) } : {}) }, arrivedAt);
@@ -223,7 +240,7 @@ export class FrontOliveDesk {
       // Gateway는 같은 말을 다시 주지 않아, 입력 행을 기다리다 실패하면 취소가 사라진다.
       await useConnectionTimeouts(tx);
       const who = { channelId: message.channelId, actorId: message.actorId };
-      const picked = reply ? reply.to === null ? null : await repliedInput(tx, { ...who, messageId: reply.to }) : undefined;
+      const picked = reply ? reply.to === null ? null : await repliedInput(tx, { ...who, messageId: reply.to }, this.erases) : undefined;
       if (picked === null) return { result: 'none' };
       const target = await cancelTarget(tx, who, this.now(), this.#forgets !== null, picked);
       if (target === null) throw new Error('front_input_jobs_malformed');
@@ -235,7 +252,7 @@ export class FrontOliveDesk {
       const now = this.now();
       // 같은 메시지의 다른 처리나 같은 입력의 다른 취소가 먼저 적었을 수 있다.
       if (!await insertCancel(tx, { inputJobId: target.input.jobId, messageId: message.messageId }, now)) return { result: await cancelByMessage(tx, message.messageId) ? 'marked' : already };
-      const { marked, learned } = await markCancelled(tx, { id: message.messageId, channel: message.channelId, learns: this.learns,
+      const { marked, learned } = await markCancelled(tx, { id: message.messageId, channel: message.channelId, learns: this.learns, erases: this.erases,
         ...(unlessAnswered ? { unlessAnswered } : {}), ...(reply ? { replied: true } : {}), ...(reply?.ignore ? { ignored: true } : {}) }, target.input, now);
       if (!marked && (unlessAnswered || reply && !(this.learns && (reply.ignore || reply.evenAnswered)))) throw new AlreadyAnswered();
       return { result: marked ? 'marked' : learned ? 'unlearned' : 'recorded', inserted: true };

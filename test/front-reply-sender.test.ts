@@ -1593,7 +1593,7 @@ async function withRealPg(run: (database: Database) => Promise<void>): Promise<v
     pool = new pg.Pool({ host: PG_SOCKET, user: 'postgres', database: name, max: 4 });
     pool.on('error', () => {});
     const database = new Postgres(pool);
-    assert.equal((await migrate(database)).at(-1), 41);
+    assert.equal((await migrate(database)).at(-1), 42);
     assert.match((await database.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v, /^18\./);
     await run(database);
   } finally {

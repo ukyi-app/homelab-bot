@@ -51,6 +51,11 @@ export const REVIEW_POSTED_KEY = `${REVIEW_SAY_KEY}posted:`;
 export const APPROVAL_CARD_KEY = 'approval-card:';
 // 거둔 부탁의 PR을 닫을지 묻는 글(front-close-pull.ts)의 키 머리. 뒤에 거둔 말의 메시지 ID가 온다.
 export const CLOSE_ASK_KEY = 'front-close-ask:';
+export { ERASE_ASK_KEY, ERASE_UNASKED_KEY } from './front-shown.js';
+// "아쉬웠어" 뒤의 물음. 스위치를 끈 봇이 보내면 답해도 아무 일이 없는 글이 뜬다.
+export const FEEDBACK_ASK_KEY = 'front-feedback-ask:';
+// 올리브의 변경 후보를 어떻게 끝냈는지 알리는 글(front-publication.ts)의 키 머리. 뒤에 출력 작업 ID가 온다.
+export const PUBLICATION_SAY_KEY = 'front-publication:';
 // "잊어 줘"의 끝 알림(front-forget-intake.ts)의 키 머리. 뒤에 그 글의 ID가 붙는다.
 export const FORGET_DONE_KEY = 'front-forget-done:';
 // 하루 글(briefing.ts)의 키 머리. 담은 말의 작업 ID는 briefing_copies에 있다.

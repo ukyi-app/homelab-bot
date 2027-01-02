@@ -9,7 +9,10 @@ import { once } from 'node:events';
 import pg from 'pg';
 import { databasePoolConfig } from '../src/config.js';
 import type { PublisherConfig } from '../src/config.js';
+import type { Database } from '../src/database.js';
 import { MIGRATIONS, Postgres, appliedMigrations, migrationVersion } from '../src/database.js';
+import { inputByMessage, insertInput } from '../src/front-input-jobs.js';
+import { FrontOliveDesk } from '../src/front-olive-desk.js';
 import { startPublisher } from '../src/main.js';
 import { runMigrations } from '../src/migrate-main.js';
 import { loadRuntimePolicy } from '../src/policy.js';
@@ -67,8 +70,38 @@ test('T16b 실제 PostgreSQL: 010까지 적용된 기존 DB는 011부터만 적�
     for (const file of MIGRATIONS.slice(0, 10)) await pool.query(await readFile(`migrations/${file}`, 'utf8'));
     const db = new Postgres(d.pool(2));
     await pendingAlert(db);
-    assert.deepEqual(await runMigrations(pool), [11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]);
+    assert.deepEqual(await runMigrations(pool), [11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]);
     assert.equal((await db.query<{ state: string }>('SELECT state FROM outbox')).rows[0]!.state, 'pending');
+  } finally { await d.close(); }
+});
+
+test('이관 042 실제 PostgreSQL: 입력을 쥔 취소가 출력 표를 읽기 전에 이관이 끼어들어도 교착 없이 둘 다 끝난다', { skip }, async () => {
+  const d = await database();
+  try {
+    const pool = d.pool();
+    for (const file of MIGRATIONS.filter(name => migrationVersion(name) < 42)) await pool.query(await readFile(`migrations/${file}`, 'utf8'));
+    const db = new Postgres(d.pool(2));
+    const watch = d.pool();
+    const now = Date.now();
+    await insertInput(db, { messageId: '1', scope: thread, actorId: 'fixture-owner', sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'a'.repeat(64), receivedAt: now, stopGeneration: 0 }, now);
+    let migration: Promise<number[]> | undefined;
+    const held: Pick<Database, 'query' | 'transaction'> = { query: (sql, params) => db.query(sql, params), transaction: (fn, deadline) => db.transaction(tx => fn({ transaction: tx.transaction,
+      query: async (sql, params) => {
+        if (!migration && sql.includes('front_output_jobs')) {
+          migration = runMigrations(pool);
+          migration.catch(() => {});
+          for (let i = 0; !(await watch.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows.length; i++) {
+            assert.ok(i < 400, '이관이 입력 표에서 기다리지 않는다');
+            await sleep(5);
+          }
+        }
+        return tx.query(sql, params);
+      } }), deadline) };
+    const desk = new FrontOliveDesk(held, null, () => now, () => {}, { setInterval: () => 1, clearInterval: () => {} });
+    const [cancel, applied] = await Promise.allSettled([desk.cancel({ messageId: '2', channelId: thread.channel, actorId: 'fixture-owner' }), (async () => { while (!migration) await sleep(5); return migration; })()]);
+    assert.deepEqual([cancel, applied], [{ status: 'fulfilled', value: 'marked' }, { status: 'fulfilled', value: [42] }]);
+    const input = (await inputByMessage(db, '1'))!.jobId;
+    assert.deepEqual((await db.query('SELECT input_job_id, message_id FROM front_input_cancels')).rows, [{ input_job_id: input, message_id: '2' }]);
   } finally { await d.close(); }
 });
 

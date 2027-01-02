@@ -22,7 +22,8 @@ export class Denied extends Error { constructor() { super('denied'); } }
 export class PolicyUnavailable extends Error { constructor() { super('policy_unavailable'); } }
 export class DiscordUnauthorized extends Error { constructor() { super('discord_unauthorized'); } }
 export class DiscordRejected extends Error {
-  constructor(public readonly status: 400 | 403 | 404) { super(`discord_rejected_${status}`); }
+  // replyGone: 답장할 글이 없어 거절됐다. 대상이 없으면 보내지 말라고 한 글(fail_if_not_exists=true)에서만 가린다.
+  constructor(public readonly status: 400 | 403 | 404, public readonly replyGone = false) { super(`discord_rejected_${status}`); }
 }
 export class HistoryGap extends Error { constructor() { super('history_gap'); } }
 export class WorkerRejected extends Error { constructor(reason = 'worker_rejected') { super(reason); } }

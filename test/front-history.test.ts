@@ -310,7 +310,7 @@ test('정적: 게시 서버는 스위치가 켜졌을 때만 앞말을 읽는 �
   assert.match(main, /replies: config\.frontHistory\.replies,/);
   // 잊는 중인 채널에서는 앞말을 읽지 않는다.
   assert.match(main, /new FrontHistory\(\{[^}]*raw: channel => forget\?\.intake\.busy\(channel\) \? null : desk\.source\(\),/);
-  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember, closePull\)/);
+  assert.match(main, /new FrontIntake\(store, gate, reader, frontCutoff\.signal, log, desk,[^;]*, history, approvals, forget\?\.intake, config\.frontReread \? history : undefined, remember, closePull, feedback, config\.frontEraseAsk === true\)/);
   assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && /new FrontHistory\(/.test(readFileSync(src + name, 'utf8'))), ['main.ts']);
 });
 
@@ -1187,9 +1187,9 @@ test('이관 035: 034까지 쓰던 DB에 표 하나만 더하고 기존 행을 �
   const [columns, before] = [await shape(), (await d.query('SELECT * FROM front_input_jobs')).rows];
   // 게시 서버의 기동 검사(main.ts)와 같은 대조: 035가 없으면 빠진 이관으로 드러난다.
   const missing = async () => { const applied = await appliedMigrations(d); return MIGRATIONS.map(migrationVersion).filter(v => !applied.has(v)); };
-  assert.deepEqual(await missing(), [35, 36, 37, 38, 39, 40, 41]);
+  assert.deepEqual(await missing(), [35, 36, 37, 38, 39, 40, 41, 42]);
   await pg.exec(await readFile('migrations/035_front_input_context.sql', 'utf8'));
-  assert.deepEqual(await missing(), [36, 37, 38, 39, 40, 41]);
+  assert.deepEqual(await missing(), [36, 37, 38, 39, 40, 41, 42]);
   assert.deepEqual(await shape(), columns);
   assert.deepEqual((await d.query('SELECT * FROM front_input_jobs')).rows, before);
   // 옛 봇의 넣기 문장(출처 없음)은 그대로 된다.

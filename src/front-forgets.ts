@@ -4,10 +4,11 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
-import type { Database } from './database.js';
+import type { Database, TransactionDeadline } from './database.js';
 import { forgottenSql, inputById, inputByMessage } from './front-input-jobs.js';
 import type { ForgetOutcome, InputJob } from './front-input-jobs.js';
 import { digestOf } from './olive-control-canonical.js';
+import { ERASE_ASK_KEY } from './store.js';
 
 type Db = Pick<Database, 'query'>;
 
@@ -69,14 +70,16 @@ export async function forgetTarget(db: Db, who: { channelId: string; actorId: st
 
 // 답장으로 단 "취소"가 거둘 입력의 작업 ID. 대상의 판정은 forgetTarget이고, 잊기와 달리 봇의 글이면 그 글이 답한 말로 넘어간다: 진단을 멈추려는 관리자는
 // 바로 앞에 보이는 시작 알림에 답장한다. 취소는 일을 멈출 뿐이라 가리킨 글과 거두는 말이 달라도 잃는 말이 없다.
+// erases는 지우기 확인(FRONT_ERASE_ASK)을 켰는가다. 확인 글은 지울 말에 답장으로 달려 있어도 그 말의 답이 아니므로 넘어가지 않는다: 지우기를 그만두려는 "취소"가 그 말의 일을 멈춘다.
 // 경보 글은 그 경보가 맡긴 진단이다. 찾지 못했거나 하나로 정해지지 않으면 null이다. 대화와 사람은 cancelTarget이 입력 행을 잠그며 본다.
-export async function repliedInput(db: Db, who: { channelId: string; actorId: string; messageId: string }): Promise<string | null> {
+export async function repliedInput(db: Db, who: { channelId: string; actorId: string; messageId: string }, erases = false): Promise<string | null> {
   const target = await forgetTarget(db, who);
   if (target.kind === 'input') return target.input.jobId;
   if (target.kind === 'none') return null;
   const rows = (await db.query<{ job_id: string }>('SELECT job_id FROM front_input_jobs WHERE message_id = $1'
     + ' UNION SELECT o.input_job_id FROM front_reply_pages p JOIN front_output_jobs o ON o.job_id = p.job_id WHERE p.external_id = $1'
-    + " UNION SELECT i.job_id FROM outbox b JOIN front_input_jobs i ON i.message_id = b.payload->>'replyTo' WHERE b.external_id = $1", [who.messageId])).rows;
+    + " UNION SELECT i.job_id FROM outbox b JOIN front_input_jobs i ON i.message_id = b.payload->>'replyTo' WHERE b.external_id = $1" + (erases ? ' AND NOT starts_with(b.idempotency_key, $2)' : ''),
+  [who.messageId, ...(erases ? [ERASE_ASK_KEY] : [])])).rows;
   return rows.length === 1 ? rows[0]!.job_id : null;
 }
 
@@ -92,11 +95,21 @@ async function mark(db: Db, inputs: readonly Marked[], now: number): Promise<For
 }
 
 // recorded: 새로 적었다. already: 고른 말을 이미 잊었고 새로 적을 말이 없다.
-export interface ForgetWritten { kind: 'recorded' | 'already'; copies: number }
+// inputJobIds는 이번에 적은 입력이다. 읽은 뒤 inheritForget이 먼저 적은 말도 든다: 보여 준 것보다 늘었는지를 보는 쪽에는 많은 편이 안전하다.
+export interface ForgetWritten { kind: 'recorded' | 'already'; copies: number; inputJobIds: readonly string[] }
 
 // recordForget이 사본 표를 잠그거나 그 잠금을 기다리는 가장 긴 시간. 넘기면 서버가 트랜잭션을 끊고 아무것도 적히지 않는다.
 // 그동안 앞말을 붙인 새 입력의 저장(insertInput)이 기다린다. 연결의 문장 시한(config.ts의 databasePoolConfig)보다 짧아야 기다리던 저장이 실패하지 않는다.
 export const FORGET_HOLD_MS = 2_000;
+
+// 고른 말과 그 사본이 든 말. 잊은 말도 들고 marked로 가른다. 만든 차례대로다.
+export async function reachedInputs(db: Db, inputJobId: string): Promise<(Reached & { marked: boolean })[]> {
+  return (await db.query<Reached & { marked: boolean }>('WITH RECURSIVE reached(job_id, cause) AS (SELECT $1::text, \'asked\' UNION'
+    + " SELECT c.input_job_id, 'copy' FROM reached r JOIN front_input_context c ON c.from_input_job_id = r.job_id WHERE r.cause = 'asked' OR c.with_reply)"
+    + ' SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", r.cause, f.job_id IS NOT NULL AS marked FROM reached r JOIN front_input_jobs i ON i.job_id = r.job_id'
+    + ' LEFT JOIN front_input_forgets f ON f.input_job_id = i.job_id ORDER BY i.created_at, i.job_id',
+  [inputJobId])).rows;
+}
 
 // 고른 말과 그 사본이 든 말을 한 트랜잭션에 적는다. 이미 적힌 말은 세기만 하므로 두 번 불러도 한 벌이다.
 // 사본은 앞말의 기록(035)으로 찾는다. 고른 말을 붙인 입력은 모두 넣고, 거기서부터는 답까지 붙인(with_reply) 입력만 따라간다: 답에는 앞말의 내용이
@@ -104,26 +117,25 @@ export const FORGET_HOLD_MS = 2_000;
 // 사본 표를 먼저 잠가 사본을 붙이는 저장이 이 기록의 앞이나 뒤 한쪽에만 선다. 앞이면 여기서 찾고, 뒤면 처음 싣기 전에 inheritForget이 찾는다. 잊기끼리도 한 줄로 선다.
 // 닿는 말은 만료를 보지 않고 적는다. 원문이 이미 없어도 그 글은 Discord에 남아 있고, 잊은 말인지는 행으로만 안다.
 // told는 적은 것과 함께 커밋할 답을 넣는 쪽이다. 적은 뒤 따로 넣으면 그사이 죽었을 때 답 없이 잊고, 끝 알림이 이 답보다 먼저 나갈 수 있다. copies는 새로 적은 줄 가운데 사본의 수다.
+// deadline은 부른 쪽의 더 이른 시한이다(버튼 누름의 응답 기한). FORGET_HOLD_MS보다 늦춰 주지는 않는다.
 // 함정: 바깥 트랜잭션 안에서 부르면 시한이 걸리지 않고 잠금이 그 트랜잭션의 끝까지 남는다.
 export async function recordForget(db: Pick<Database, 'transaction'>, spec: { inputJobId: string; requestMessageId: string }, now: number,
-  told?: (tx: Database, written: ForgetWritten) => Promise<void>): Promise<{ recorded: number; already: number }> {
+  told?: (tx: Database, written: ForgetWritten) => Promise<void>, deadline?: TransactionDeadline): Promise<{ recorded: number; already: number }> {
+  const hold = performance.now() + FORGET_HOLD_MS;
   return db.transaction(async tx => {
     // 다음 문장이 잠금을 얻은 뒤의 모습을 읽는다. 앞에 다른 문장을 두지 않는다.
     await tx.query('LOCK TABLE front_input_context IN SHARE ROW EXCLUSIVE MODE');
     // created_at 차례로 넣는다. inheritForget이 같은 말을 먼저 넣고 있으면 그 커밋을 기다린다.
-    const found = (await tx.query<Reached & { marked: boolean }>('WITH RECURSIVE reached(job_id, cause) AS (SELECT $1::text, \'asked\' UNION'
-      + " SELECT c.input_job_id, 'copy' FROM reached r JOIN front_input_context c ON c.from_input_job_id = r.job_id WHERE r.cause = 'asked' OR c.with_reply)"
-      + ' SELECT i.job_id AS "inputJobId", i.source_ref AS "sourceRef", r.cause, f.job_id IS NOT NULL AS marked FROM reached r JOIN front_input_jobs i ON i.job_id = r.job_id'
-      + ' LEFT JOIN front_input_forgets f ON f.input_job_id = i.job_id ORDER BY i.created_at, i.job_id',
-    [spec.inputJobId])).rows;
+    const found = await reachedInputs(tx, spec.inputJobId);
     if (!found.length) throw new Error('forget_input_missing');
-    const causes = await mark(tx, found.filter(row => !row.marked).map(row => ({ ...row, requestMessageId: spec.requestMessageId })), now);
+    const fresh = found.filter(row => !row.marked);
+    const causes = await mark(tx, fresh.map(row => ({ ...row, requestMessageId: spec.requestMessageId })), now);
     const recorded = causes.length;
     // 사본으로 먼저 적힌 말을 직접 고르면 올린다. copy로 두면 inheritForget이 그 말만 붙인 늦은 사본을 잊은 것으로 보지 않는다.
     await tx.query("UPDATE front_input_forgets SET cause = 'asked' WHERE input_job_id = $1 AND cause = 'copy'", [spec.inputJobId]);
-    await told?.(tx, { kind: recorded ? 'recorded' : 'already', copies: causes.filter(cause => cause === 'copy').length });
+    await told?.(tx, { kind: recorded ? 'recorded' : 'already', copies: causes.filter(cause => cause === 'copy').length, inputJobIds: fresh.map(row => row.inputJobId) });
     return { recorded, already: found.length - recorded };
-  }, { expiresAt: performance.now() + FORGET_HOLD_MS, now: () => performance.now() });
+  }, { expiresAt: deadline ? Math.min(hold, performance.now() + deadline.expiresAt - deadline.now()) : hold, now: () => performance.now() });
 }
 
 // 이 입력에 붙은 앞말이 그사이 잊혔으면 이 입력도 잊은 것으로 적고 true다. 감독에 처음 싣기 직전에 본다.

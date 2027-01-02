@@ -10,6 +10,8 @@ import { Denied, DiscordRejected, PolicyUnavailable, RateLimited } from './contr
 import type { Database } from './database.js';
 import type { DiscordMessageBody, DiscordRest } from './discord.js';
 import { messagePages } from './format.js';
+import { buttonRow } from './front-buttons.js';
+import { asksFeedback, feedbackButtons } from './front-feedback.js';
 import { holdInput, inputById, inputScope, inputWithdrawn, knownExecutionGeneration } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { noteReplyKind, replyKind } from './front-reactions.js';
@@ -24,7 +26,7 @@ import type { CandidateFetchOutcome } from './olive-control-candidates.js';
 import type { GenerationAuthority } from './olive-control-generations.js';
 import { CANDIDATE_MAX_CHUNKS } from './olive-control-limits.js';
 import { DISCORD_REST_TIMEOUT_MS } from './discord-protocol.js';
-import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
+import { checkButtoned, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import type { Policy, PolicyGate } from './policy.js';
 import { needsRef, shownDigest } from './sent-lookup.js';
 import type { Found, Post, SentLookup } from './sent-lookup.js';
@@ -89,6 +91,8 @@ export interface ReplySenderPorts {
   lookup?: SentLookup;
   // 새 쪽에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 쪽을 찾을 길이 없다.
   withoutRef?: boolean;
+  // 결과가 있는 답에 의견 버튼을 다는가(FRONT_FEEDBACK).
+  feedback?: boolean;
 }
 
 interface OpenReply {
@@ -318,19 +322,28 @@ export class FrontReplySender {
     }
     // 여러 쪽 글은 쪽을 이은 글도 본다. 쪽마다만 보면 쪽 경계에 걸친 표식·비밀 꼴이 두 글로 나뉘어 지나간다(게시자의 여러 쪽 글과 같은 꼴).
     const scan = discordScan(policy, texts.length > 1 ? texts.join('') : undefined);
+    const asks = this.ports.feedback === true && await this.#asks(job.jobId, content.text);
     const states = job.pageCount === null ? texts.map(() => 'pending') : pages.map(page => page.state);
     for (let index = 0; index < texts.length; index++) {
       if (states[index] === 'sent') continue;
       if (!channel.open()) return defer('disconnected');
-      const sent = await this.#sendPage(job, input, channel, policy, scan, index, texts[index]!);
+      const sent = await this.#sendPage(job, input, channel, policy, scan, index, texts[index]!, { last: index === texts.length - 1, asks });
       if (sent.kind !== 'posted') return sent;
     }
     return { kind: 'posted' };
   }
 
+  // 의견 버튼을 달 답인가. 알아보지 못하면 달지 않는다: 버튼 때문에 답을 미루지 않는다.
+  async #asks(jobId: string, text: string): Promise<boolean> {
+    try { return await asksFeedback(this.ports.db, jobId, text); } catch (error) {
+      this.ports.log('olive_reply_feedback_skipped', { job: jobId, error: error instanceof Error ? error.name : 'unknown' });
+      return false;
+    }
+  }
+
   // 쪽 하나: lease를 잡고 본문을 굳혀 검사한 뒤 발송 한 길로 보낸다. 보냈으면 posted(이 쪽만), 아니면 시도의 끝.
   async #sendPage(job: OpenReply, input: InputJob, channel: ReplyChannel, policy: Policy, scan: ReturnType<typeof discordScan>,
-    index: number, text: string): Promise<Step> {
+    index: number, text: string, { last, asks }: { last: boolean; asks: boolean }): Promise<Step> {
     const { db } = this.ports;
     const rest = this.ports.discord();
     if (!rest) return defer('discord_not_ready');
@@ -350,9 +363,9 @@ export class FrontReplySender {
     // 다시 직렬화하면 `\u0040` 같은 이스케이프가 풀려 위 공개 검사가 본 쪽에 없던 이메일·사설 IP·홈 경로 꼴이 실린다. 꼬리 꼴이면 실리는
     // 본문은 검사한 쪽 그대로라 게시자처럼 저장한 쪽과 실릴 글을 견주는 검사(discordScan의 pages)가 필요 없다.
     // 원래 메시지 답장·답장 알림 끔은 첫 쪽에만 건다. 원래 메시지가 지워졌으면 Discord가 일반 글로 게시한다.
-    const body = (content: string): DiscordMessageBody => ({ content, nonce: marker, enforce_nonce: true,
+    const body = (content: string, buttons: boolean): DiscordMessageBody => ({ content, nonce: marker, enforce_nonce: true,
       allowed_mentions: first ? { parse: [], replied_user: false } : { parse: [] },
-      ...(first ? { message_reference: { message_id: input.messageId, fail_if_not_exists: false as const } } : {}) });
+      ...(first ? { message_reference: { message_id: input.messageId, fail_if_not_exists: false as const } } : {}), ...(buttons ? { components: [buttonRow(feedbackButtons(job.jobId))] } : {}) });
     const lookup = this.ports.lookup;
     const post = this.#post(job.jobId, index, input.channelId);
     const scope = inputScope(input);
@@ -360,17 +373,18 @@ export class FrontReplySender {
     let wired = false;
     let remoteId: string | null = null;
     try {
-      const sealed = (bare: boolean) => {
-        const payload = finalPayload({ kind: 'discord-message', channel: input.channelId }, body(bare ? text : `${text}\n-# ref:${marker}`));
-        return { bare, payload, check: checkOutbound(payload, { policyRevision: policy.revision, scan }) };
-      };
-      let { bare, payload, check } = sealed(this.ports.withoutRef === true && !needsRef(text));
-      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). 그사이 ref 설정이 바뀌었으면 지금 설정과 달라도
+      const shape = (bare: boolean, buttons: boolean) => ({ bare,
+        made: finalPayload({ kind: 'discord-message', channel: input.channelId }, body(bare ? text : `${text}\n-# ref:${marker}`, buttons)) });
+      const buttons = last && asks;
+      const current = shape(this.ports.withoutRef === true && !needsRef(text), buttons);
+      // 429로 미룬 쪽은 적힌 digest와 같은 바이트로만 다시 보낼 수 있다(034 트리거). 그사이 ref나 의견 버튼의 설정이 바뀌었으면 지금 설정과 달라도
       // 적힌 꼴로 보낸다. 적힌 digest가 다른 꼴의 본문과 같을 때뿐이고, 처음 보내는 쪽은 늘 지금 설정을 따른다.
-      if (claimed.sent_digest !== null && claimed.sent_digest !== check.digest) {
-        const other = sealed(!bare);
-        if (other.check.digest === claimed.sent_digest) ({ bare, payload, check } = other);
-      }
+      // 바이트로 먼저 고르고 고른 것만 검사한다: 보내지 않을 꼴이 공개 검사에 걸려 답을 막지 않게 한다.
+      const { bare, made } = claimed.sent_digest === null || sha256(current.made.bytes) === claimed.sent_digest ? current
+        : [shape(!current.bare, buttons), ...(last ? [shape(current.bare, !buttons), shape(!current.bare, !buttons)] : [])]
+          .find(other => sha256(other.made.bytes) === claimed.sent_digest) ?? current;
+      const { payload, check } = checkButtoned(made, { policyRevision: policy.revision, scan },
+        claimed.sent_digest === null && buttons ? () => shape(bare, false).made : undefined);
       const response = await sendOutbound(payload, check, {
         // 검사 뒤 정책 판이 바뀌었으면 보내지 않는다. 다음 시도가 새 판으로 다시 검사한다.
         revision: async () => (await this.ports.gate.authorize(input.actorId, scope)).revision,

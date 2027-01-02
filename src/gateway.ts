@@ -33,6 +33,8 @@ export interface GatewayOptions {
     backoff(attempt: number, random?: number): number };
   health: { gateway(connected: boolean): void };
   dispatch: (type: string, data: unknown) => Promise<void>;
+  // 참이면 그 종류의 이벤트를 줄 밖에서 바로 처리한다. 앞 이벤트를 기다리면 안 되고 차례도 상관없는 것만 넘긴다. drained()는 이 이벤트를 기다리지 않는다.
+  aside?: (type: string) => boolean;
   onReady?: (ready: { applicationId: string; userId: string }) => Promise<void> | void;
   log?: (event: string, detail?: Record<string, unknown>) => void;
   connect?: (url: string) => GatewaySocket;
@@ -288,8 +290,10 @@ export class GatewaySession {
     if (!payload.t) return;
     const type = payload.t, data = payload.d;
     // 이벤트는 받은 순서대로 하나씩 처리한다(메시지 checkpoint가 순서에 기댄다). heartbeat는 타이머라 막히지 않는다.
-    this.events = this.events.then(() => this.options.dispatch(type, data))
+    const handled = (after: Promise<void>) => after.then(() => this.options.dispatch(type, data))
       .catch(error => { this.log('gateway_event_failed', { type, ...errorInfo(error) }); });
+    if (this.options.aside?.(type)) void handled(Promise.resolve());
+    else this.events = handled(this.events);
   }
   private onClose(socket: GatewaySocket, code: number) {
     if (this.socket !== socket) return;

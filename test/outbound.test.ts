@@ -89,7 +89,7 @@ test('검사: 모양(상한·알림·고치기 칸·경로)과 공개 검사 고
     [target, message('가'.repeat(2001))],
     [target, { ...message(), allowed_mentions: { parse: ['everyone'] } }],
     [target, { ...message(), allowed_mentions: { parse: [], users: ['a', 'b'] } }],
-    [{ kind: 'discord-edit', channel: 'fixture-chat', message: '1' }, { content: 'x', allowed_mentions: { parse: [] }, components: [] }],
+    [{ kind: 'discord-edit', channel: 'fixture-chat', message: '1' }, { content: 'x', allowed_mentions: { parse: [] }, components: [{ type: 1, components: [] }] }],
     [{ kind: 'discord-thread', channel: 'fixture-chat', from: '1' }, { name: '제목', type: 11, auto_archive_duration: 1440 }],
     [{ kind: 'discord-message', channel: '../x' }, message()],
     [{ kind: 'github', method: 'POST', path: '/repos/o/../pulls/1/reviews' }, { body: 'x' }],
@@ -279,7 +279,7 @@ const NEEDLES = ["request('POST'", "request('PUT'", "request('PATCH'", "request(
   // 표지를 우회하는 꼴과 전송층의 판정 자리.
   'Reflect.construct(', 'OutboundBytes.prototype', 'Object.create(', 'openOutbound(', 'instanceof OutboundBytes'] as const;
 const ALLOWED: Record<string, number> = {
-  // 발송 한 길 본체: 경로를 만드는 route(POST 넷·PATCH 하나, 꼴 선언 둘), 바이트를 만드는 자리, 전송 자리 호출, 정의와 머리 주석.
+  // 발송 한 길 본체: 경로를 만드는 route(POST 다섯·PATCH 하나, 꼴 선언 둘), 바이트를 만드는 자리, 전송 자리 호출, 정의와 머리 주석.
   'outbound.ts: .wire(': 1,
   'outbound.ts: new OutboundBytes(': 1,
   // 표지 판정: 정의 하나, 전송층 셋(discordHttpApi·DiscordProtocol.wire, GitHubApi.call, writer exchange). 원형은 얼린다.
@@ -289,11 +289,11 @@ const ALLOWED: Record<string, number> = {
   'github-app.ts: openOutbound(': 1,
   'github-writer.ts: openOutbound(': 1,
   'outbound.ts: sendOutbound(': 2,
-  "outbound.ts: method: 'POST'": 5,
+  "outbound.ts: method: 'POST'": 6,
   "outbound.ts: method: 'PATCH'": 1,
-  // 발송 한 길을 부르는 자리: Discord 게시·고치기, ACK 대체 글, 리뷰 게시·안내 글, 변경 PR 쓰기.
+  // 발송 한 길을 부르는 자리: Discord 게시·고치기, ACK 대체 글, 버튼 누름의 응답, 리뷰 게시·안내 글, 변경 PR 쓰기.
   'discord.ts: sendOutbound(': 2,
-  'discord-protocol.ts: sendOutbound(': 1,
+  'discord-protocol.ts: sendOutbound(': 2,
   // 감독 답 글 발송기(링크를 켰을 때만): 쪽마다 한 번, 전송 자리는 Discord 프로토콜의 wire를 감싸 닿았는지만 센다.
   'front-reply-sender.ts: sendOutbound(': 1,
   'front-reply-sender.ts: .wire(': 1,
@@ -303,7 +303,7 @@ const ALLOWED: Record<string, number> = {
   'discord.ts: .wire(': 1,
   "discord.ts: method: 'POST'": 1,
   "discord-protocol.ts: method: 'POST'": 1,
-  'discord-protocol.ts: request(method': 4,
+  'discord-protocol.ts: request(method': 5,
   "github-review-io.ts: .call('POST'": 2,
   'github-writer.ts: exchange(wireMethod': 1,
   "github-writer.ts: method: 'POST'": 1,

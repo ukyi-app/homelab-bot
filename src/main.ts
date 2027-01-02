@@ -36,9 +36,13 @@ import { githubDocuments } from './document-source.js';
 import { DiscordProtocol, discordHttpApi } from './discord-protocol.js';
 import { restWatch } from './discord-rest-watch.js';
 import { closeLeftCards, FrontApprovals } from './front-approval.js';
+import { FrontButtons, PressUnanswered } from './front-buttons.js';
+import type { FrontButtonPorts } from './front-buttons.js';
+import { FEEDBACK_TICK_MS, FrontFeedback } from './front-feedback.js';
 import { FrontChannelCheck } from './front-channel-check.js';
 import { FrontDroppedWords } from './front-dropped-words.js';
 import { FrontForgetIntake } from './front-forget-intake.js';
+import { FrontEraseAsks } from './front-erase-asks.js';
 import { FORGET_TICK_MS, FrontForgetRunner } from './front-forget-runner.js';
 import { CLOSE_PULL_TICK_MS, FrontClosePull } from './front-close-pull.js';
 import { createFrontLearn } from './front-learn.js';
@@ -225,6 +229,8 @@ export interface PublisherDeps {
   oliveLink?: Pick<OliveLinkPorts, 'connect' | 'timers' | 'periods'> & { readFile?: (path: string) => string };
   // 원문 보관소의 시험 주입 자리. 링크를 켰고 보관소 설정이 있을 때만 부른다.
   frontRaw?: { open?: (settings: NonNullable<PublisherConfig['frontRaw']>) => FrontRawPort };
+  // 버튼 누름을 처리하는 쪽의 시험 주입 자리. 그 스위치를 켰을 때만 쓴다.
+  frontButtons?: FrontButtonPorts;
 }
 export interface Publisher {
   // externalEvents는 R08을 켰을 때만 있다.
@@ -275,7 +281,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const deskTimers: DeskTimers = deps.oliveLink?.timers ?? { setInterval: (fn, ms) => setInterval(fn, ms),
     clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>) };
   const desk = config.oliveLink ? new FrontOliveDesk(deps.db,
-    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion, config.frontLearn === true) : undefined;
+    config.frontRaw ? (deps.frontRaw?.open ?? (settings => openFrontRaw(settings, now, log)))(config.frontRaw) : null, now, log, deskTimers, config.frontInputVersion, config.frontLearn === true, config.frontEraseAsk === true) : undefined;
   const gate = PolicyGate.fixed(config.policy, deps.db, now);
   // 감독의 원문 조회에 답하는 처리기. 접수대가 있을 때만(링크를 켰을 때만) 만들고, 접수대의 보관소가 준비되지 않았으면 답하지 않는다.
   const sources = desk ? new FrontSourceResponder({ db: deps.db, gate, conversation: scope => store.conversation(scope), raw: () => desk.stored(), now, log,
@@ -284,17 +290,23 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontReview) log('front_review_gate', frontReview.open ? { state: 'open' } : { state: 'closed', reason: frontReview.reason });
   // 뜰 때의 값이다. 정책은 기동 때 한 번 읽으므로(PolicyGate.fixed) 고친 정책은 다시 떠야 여기와 게시에 반영된다.
   if (config.frontPublication) log('front_publication_gate', await publicationGate(gate));
+  // 지우기 확인. 스위치를 켰을 때만 만든다. 출력 장부가 카드를 넘기고, 잊기를 적는 것은 아래의 forget이다.
+  const eraseAsks = config.frontEraseAsk ? new FrontEraseAsks({ db: deps.db, store, gate, now, log, learns: config.frontLearn === true, forgets: () => forget?.intake, edit: async input => {
+    if (!discord) throw new Error('discord_not_ready');
+    await discord.publisher.edit(input);
+  } }) : undefined;
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
-  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open,
+  const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open, eraseAsks,
     noticeLimit: (tx, job) => noticeRefusal(tx, store, job, 'open_limit') }) : undefined;
+  const knowledge = config.oliveLink ? repositoryKnowledgeReader({ source: config.frontKnowledgeLookup && config.githubReviewApp ? { app: config.githubReviewApp, repositoryId: config.frontKnowledgeLookup.repositoryId } : undefined,
+    log, now, send, shutdown: stop.signal }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
       forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined || config.frontBaseLookup === true, policy: () => gate.current(), log, send, shutdown: stop.signal }),
       // 옛 리뷰가 꺼져 있어도 정책의 저장소 목록은 읽는다. 그래서 REVIEW_ENABLED를 함께 보는 GatedReviewPolicy를 쓰지 않는다.
       pulls: repositoryPullReader({ enabled: () => config.frontPullLookup === true, policy: () => new ReviewPolicySource(gate).current(), log, send, shutdown: stop.signal }),
-      knowledge: repositoryKnowledgeReader({ source: config.frontKnowledgeLookup && config.githubReviewApp ? { app: config.githubReviewApp, repositoryId: config.frontKnowledgeLookup.repositoryId } : undefined,
-        log, now, send, shutdown: stop.signal }) }) : undefined;
+      knowledge: knowledge?.ask }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
@@ -307,6 +319,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (config.frontLearn) log('front_learn_mode', { mode: 'on' });
   if (config.frontLearnPull) log('front_learn_pull_mode', { mode: 'on' });
   if (config.frontClosePull) log('front_close_pull_mode', { mode: 'on' });
+  if (config.frontFeedback) log('front_feedback_mode', { mode: 'on' });
+  if (config.frontEraseAsk) log('front_erase_ask_mode', { mode: 'on' });
   const health = new Health(store, async () => {
     // healthchecks.io ping. URL은 비밀(체크 UUID)이라 오류에도 남기지 않는다.
     const response = await send(config.healthchecksUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -405,7 +419,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // "잊어 줘". 스위치를 켰을 때만 만든다. 받는 쪽은 적고 답하며, 실행기는 원문을 지우고 끝을 정한다. 만들기만 하고 I/O는 없다.
   let forgetDue = false;
   const forget = config.frontForget && desk && t20 ? (() => {
-    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, dropped, kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
+    const intake = new FrontForgetIntake({ db: deps.db, store, now, log, pause, dropped, settled: channel => desk.settled(channel), kick: () => { forgetDue = true; oliveLink?.kickInputs(); } });
     return { intake, runner: new FrontForgetRunner({ db: deps.db, now, log, raw: () => desk.eraser(), ledger: t20.ledger, kick: () => { oliveLink?.kickInputs(); }, finished: (tx, id) => intake.finished(tx, id) }) };
   })() : undefined;
   if (forget) desk?.attachForgets(() => forget.runner.ready());
@@ -413,6 +427,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const remember = config.frontRemember && new FrontRemember({ db: deps.db, store, gate, source: config.frontRemember, now, log, send, shutdown: stop.signal, dropped });
   // 그 길로 올린 PR의 30일 정리. 같은 스위치를 따르고, 마지막으로 돈 때를 DB에서 봐 하루에 한 번만 GitHub을 부른다.
   const rememberExpiry = config.frontRemember && new FrontRememberExpiry({ db: deps.db, source: config.frontRemember, now, log, send, shutdown: stop.signal });
+  // 버튼 누름을 처리하는 쪽. 켠 스위치의 것만 받는다. 둘 다 꺼졌으면 만들지 않아 상호작용을 내용도 읽지 않고 닫는다.
+  // 의견은 올리브의 답에만 달리므로 링크가 있을 때만 만든다.
+  const feedback = config.frontFeedback && oliveLink ? new FrontFeedback({ db: deps.db, store, gate, now }) : undefined;
+  const feedbackPort = deps.frontButtons?.feedback ?? feedback;
+  const buttonPorts: FrontButtonPorts = { ...(config.frontFeedback && feedbackPort ? { feedback: feedbackPort } : {}),
+    ...(config.frontEraseAsk && (deps.frontButtons?.erase || forget) ? { erase: deps.frontButtons?.erase ?? eraseAsks } : {}) };
+  const buttons = config.frontFeedback || config.frontEraseAsk ? new FrontButtons(buttonPorts) : undefined;
   let briefingEnabled = false;
   health.watchMemory(() => ({ ledger: t20 ? t20.ledger.status().state : 'disabled', briefingEnabled }));
   let taskIntake: TaskIntakeStatus = TASK_INTAKE_UNREACHED;
@@ -431,6 +452,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     ...(change && discussion ? { discussion } : {}) }) : undefined;
   let ports: Publisher['ports'];
   try {
+    // 켠 버튼을 처리하는 쪽이 없는 이미지다. 그대로 뜨면 켠 줄 아는 버튼이 눌러도 아무 일이 없으므로, DB에 쓰고 포트를 열기 전에 멈춘다.
+    const unhandled = [...(config.frontFeedback && !buttons?.on.feedback ? ['FRONT_FEEDBACK'] : []), ...(config.frontEraseAsk && !buttons?.on.erase ? ['FRONT_ERASE_ASK'] : [])];
+    if (unhandled.length) throw new ConfigError(unhandled.map(key => `${key}(on has no handler in this image)`));
     // 다시 켠 첫 기동의 옛 대기 종결(restart-prep.ts). 수신(8080·8081·Gateway)을 열기 전이라 이번 기동에 들어온 것은 고르지 않는다.
     // 실패하면 아무것도 열지 않고 던진다(파드 재시작이 다시 시도한다).
     const settled = await settleBeforeFirstStart(deps.db, now());
@@ -453,6 +477,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   const lookupApi = config.frontSentLookup ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
   // 앞말 조회만의 전송. 나누는 까닭은 반응과 같다. 전체 429는 store에 적어 함께 쓴다.
   const historyApi = config.frontHistory ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
+  // 누름의 응답만의 전송. 나누는 까닭은 반응과 같다.
+  const pressApi = buttons ? deps.discord ?? discordHttpApi(config.discordToken, send, now, watchRest) : undefined;
   let discord: { ingress: DiscordIngress; front: FrontIntake; publisher: DiscordPublisher } | undefined;
   let handlers: CommandHandlers | undefined;
   let protocol: DiscordProtocol | undefined;
@@ -609,7 +635,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         try { log('front_forget_reapplied', { ...await runner.reapply() }); }
         catch (error) { log('front_forget_reapply_failed', errorInfo(error)); }
       }
-      try { await runner.tick(); } finally { await intake.measure(); }
+      try { await runner.tick(); } finally { await eraseAsks?.expire(); await intake.measure(); }
       return false;
     }, false);
   };
@@ -716,11 +742,13 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
     allowUrl: deps.allowGatewayUrl,
     // 자리 비움(C20). 연결·재연결마다 그때의 멈춤 기록에서 봇 상태를 다시 읽는다.
     presence: async () => presenceOf(await store.syncAway()),
+    // 누름은 3초 안에 답해야 하는데 앞 말의 처리는 그보다 오래 걸릴 수 있다.
+    ...(buttons ? { aside: (type: string) => type === 'INTERACTION_CREATE' } : {}),
     dispatch: async (type, data) => {
       // 입력 중 힌트. 기다리지 않고(뒤 이벤트를 막지 않게) 백그라운드로 돌린다. 오류를 스스로 삼키므로 guard로 가지 않는다.
       if (type === 'TYPING_START') { typingHint(data); return; }
       if (!discord || (type !== 'MESSAGE_CREATE' && type !== 'INTERACTION_CREATE')) return;
-      // 메시지는 현관 입구(FrontIntake)로만 간다. 상호작용은 프로토콜이 Denied로 닫는다.
+      // 메시지는 현관 입구(FrontIntake)로만 간다. 상호작용은 켠 버튼의 누름이 아니면 프로토콜이 Denied로 닫는다.
       try {
         // 진행 중인 현관 처리(조회·outbox 저장)와 그 뒤에 줄 선 이벤트는 stop()이 gateway.drained()로 기다린다.
         // Gateway 정리의 이벤트 대기(2초)는 조회 전송 예산(5초)보다 짧다.
@@ -733,6 +761,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
         if (type === 'MESSAGE_CREATE') droppedWords.failed(data, error);
         // 확정 거부(권한·채널 종류, 잘못된 payload·입력, 채널 403/404)는 다시 해도 같다. 버린다.
         if (error instanceof Denied || error instanceof z.ZodError || error instanceof DiscordRejected) return;
+        if (error instanceof PressUnanswered) { log('front_button_unanswered', { reason: error.reason }); return; }
         log('discord_event_failed', { type, ...errorInfo(error) });
         // 일시 장애(DB·REST·429·정책 확인 불가 등). 그 채널의 활성 스레드·DM에 장벽(gap)을 세우고, 위의 recovery가 history를 읽지 않고 푼다.
         // 장벽은 이 메시지를 메우지 않는다. 설 때까지 다음 이벤트는 기다린다(순서 유지).
@@ -745,7 +774,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       channelCheck.ready();
       if (!discord) {
         loop('front_channel_check', () => channelCheck.step(), false);
-        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup, config.policy);
+        protocol = new DiscordProtocol(api, ready.userId, now, sentLookup, config.policy, buttons && pressApi ? { desk: buttons, api: pressApi } : undefined);
         reactionProtocol = new DiscordProtocol(reactionApi, ready.userId, now);
         if (lookupApi) lookupProtocol = new DiscordProtocol(lookupApi, ready.userId, now);
         // 기억 명령은 원장이 켜졌을 때만 받는다. 장벽 전·기억이 닫힌 동안은 MemoryNotReady로, 종료 중이면 바로 "쓸 수 없음"으로 답한다.
@@ -758,7 +787,7 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
           limits: store, replies: config.frontHistory.replies, now, log }) : undefined;
         discord = { ingress: commandIngress(handlers, protocol, acceptedCommands),
           front: new FrontIntake(store, gate, reader, frontCutoff.signal, log, desk,
-            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, closePull !== undefined) };
+            config.alertThreads ? scope => alertContext(deps.db, store.scopeId(scope)) : undefined, history, approvals, forget?.intake, config.frontReread ? history : undefined, remember, closePull, feedback, config.frontEraseAsk === true), publisher: new DiscordPublisher(store, gate, protocol, undefined, Boolean(config.briefing), approvals !== undefined, sentLookup, config.frontPostWithoutRef, closePull !== undefined, buttons?.on) };
         const publisher = discord.publisher;
         const publish = () => {
           let reconciled = 0;
@@ -872,20 +901,21 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   if (oliveLink) {
     // 감독 답 글 발송기. 링크를 켰을 때만 만든다(꺼짐에서는 발송 루프·정리 박자가 없고 034 두 표를 읽지 않는다). Discord 쓰기는 첫 READY 뒤의
     // 프로토콜로만 한다. 두 루프는 연결이 없거나 할 일이 없으면 DB를 덜 거치고 돌아오므로 하트비트 생존 근거로 쓰지 않는다(alive=false).
-    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef });
+    const replies = new FrontReplySender({ db: deps.db, link: oliveLink, gate, store, discord: () => protocol, now, log, lookup: sentLookup, withoutRef: config.frontPostWithoutRef, feedback: config.frontFeedback });
     loop('front_reply_send', () => replies.step(), false);
     loop('front_reply_sweep', () => replies.sweep(), false, deps.idleMs ?? REPLY_SWEEP_MS);
     if (sentLookup) every('sent_lookup', SENT_LOOKUP_TICK_MS, () => sentLookup.step());
-    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log, learns: config.frontLearn === true });
+    const reactions = new FrontReactions({ db: deps.db, store, discord: () => reactionProtocol, now, log, learns: config.frontLearn === true, erases: config.frontEraseAsk === true });
     loop('front_reactions', () => reactions.step(), false);
     for (const { name, everyMs, step } of learn?.loops ?? []) every(name, everyMs, step);
     // 끝난 말을 세는 질의는 수집 때가 아니라 여기서 돈다. 수집은 기억해 둔 값만 읽는다.
-    const words = new FrontWordOutcomes({ db: deps.db, now, log });
+    const words = new FrontWordOutcomes({ db: deps.db, now, log, erases: config.frontEraseAsk === true });
     every('front_words', WORDS_TICK_MS, () => words.step());
+    if (feedback) every('feedback_count', FEEDBACK_TICK_MS, () => feedback.measure());
     // 올리브의 변경 후보로 초안 PR을 만드는 게시기. 꺼져 있으면 만들지 않고, 장부는 후보를 받자마자 not_posted로 확정한다.
     // 보호 경로는 확인 카드까지 켜져 있을 때만 승인을 받아 올린다. 카드가 꺼져 있으면 늘 거절한다.
     const writerApp = config.frontPublication ? config.frontWriterApp : undefined;
-    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, forgets: forget !== undefined, approval: approvals }) : undefined;
+    const publications = writerApp ? new FrontPublisher({ db: deps.db, link: oliveLink, gate, store, app: writerApp, now, log, send, forgets: forget !== undefined, feedback: config.frontFeedback, approval: approvals }) : undefined;
     if (publications) loop('front_publication', () => publications.step(), false);
     // 올리브의 PR 리뷰를 리뷰 App으로 다는 게시기. 꺼졌거나 조건이 모자라면 만들지 않는다.
     const reviews = frontReview.open && desk ? new FrontReviewer({ db: deps.db, link: oliveLink, gate, store, desk, app: frontReview.app, now, log, send }) : undefined;
@@ -895,10 +925,12 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       const diagnosis = new AlertDiagnosis({ db: deps.db, gate, desk, store, now, log });
       loop('alert_diagnosis', () => diagnosis.step(), false, deps.idleMs ?? ALERT_DIAGNOSIS_TICK_MS);
     }
-    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + (learn?.metrics() ?? '') + words.metrics()
+    health.watchOliveLink(async () => oliveLink.metrics() + (desk?.metrics() ?? '') + replies.metrics() + reactions.metrics() + (publications?.metrics() ?? '') + (reviews?.metrics() ?? '') + (sentLookup?.metrics() ?? '') + (forget?.intake.metrics() ?? '') + (learn?.metrics() ?? '') + words.metrics() + (feedback?.metrics() ?? '')
       + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();
+    // 기다리지 않는다. GitHub이 느리거나 막혀도 봇은 그대로 뜨고, 먼저 온 물음이 있으면 이 읽기가 비켜선다.
+    void knowledge?.preread();
   }
   log('publisher_started', { ports, policyRevision: config.policy.revision, services: SERVICES.length });
 
@@ -917,9 +949,9 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       external && closeServer(external.server, Math.min(5000, left()))]);
     // 진행 중인 한 바퀴(드레인·취소 확인 포함)와 이미 받은 Gateway 이벤트(느린 조회 뒤에 줄 선 메시지)는 기한까지 기다린다.
     // 넘으면 lease 만료가 unknown으로 남기고, 처리를 마치지 못한 메시지는 답 없이 남는다(재기동 뒤 지난 메시지를 읽지 않는다).
-    // 잊기와 기억은 이벤트 차례 밖에서 돌므로, 줄 선 이벤트가 끝난 뒤에 기다린다. 둘의 시한은 받은 때부터 재고 전체 기한보다 짧다.
+    // 잊기와 기억과 버튼 누름은 이벤트 차례 밖에서 돌므로, 줄 선 이벤트가 끝난 뒤에 기다린다. 잊기와 기억의 시한은 받은 때부터 재고 전체 기한보다 짧다.
     // 여기서 끊기면 PR을 올리고도 답과 표식을 적지 못한다. 같은 문장을 다시 보내면 그 PR을 찾아 답한다.
-    await Promise.race([Promise.all([...loops, ...background, gateway.drained().then(() => Promise.all([forget?.intake.idle(), remember?.idle()]))]), sleep(left())]);
+    await Promise.race([Promise.all([...loops, ...background, gateway.drained().then(() => Promise.all([forget?.intake.idle(), remember?.idle(), buttons?.idle()]))]), sleep(left())]);
     clearTimeout(frontCut);
     // 루프가 멈춘 뒤다. nonce를 기다리던 글은 다시 뜨면 기억에 없으므로 지금 확인하고 적는다.
     await sentLookup?.close(Math.min(SENT_LOOKUP_STOP_MS, left()));

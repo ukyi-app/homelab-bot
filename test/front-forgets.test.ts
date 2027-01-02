@@ -64,8 +64,10 @@ test('이관 041: 040까지 있는 DB에 표 하나와 그 트리거만 더하�
     (await db.query("SELECT tgrelid::regclass::text AS t, tgname FROM pg_trigger WHERE NOT tgisinternal AND tgrelid::regclass::text <> 'front_input_forgets' ORDER BY 1, 2")).rows,
     (await db.query('SELECT * FROM front_input_jobs ORDER BY created_at, job_id')).rows, (await db.query('SELECT * FROM front_input_context')).rows]);
   const before = await shape();
-  assert.deepEqual((await migrate(db)).slice(0, 1), [41]);
+  await pglite.exec(await readFile('migrations/041_front_input_forgets.sql', 'utf8'));
   assert.equal(await shape(), before);
+  // 뒤 번호의 이관은 다른 표에도 칸을 더하므로 모양을 견준 뒤에 돌린다.
+  assert.ok(!(await migrate(db)).includes(41));
   assert.deepEqual(await rows(db), []);
   await forget(db, first);
   const recorded = await rows(db);
@@ -143,16 +145,16 @@ test('적기: 고른 말과 그 사본이 든 말은 만료됐어도 적고, 새
   const input = await say(db);
   const later = await say(db, { at: NOW + 10, copies: [[input, false]] });
   const alone = await say(db);
-  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 1, already: 0 }, { kind: 'recorded', copies: 0 }]);
+  assert.deepEqual(await told(alone, alone.expiresAt), [{ recorded: 1, already: 0 }, { kind: 'recorded', copies: 0, inputJobIds: [alone.jobId] }]);
   assert.deepEqual(await causes(db), { [alone.jobId]: 'asked' });
-  assert.deepEqual(await told(alone, alone.expiresAt + 1), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
-  assert.deepEqual(await told(input, input.expiresAt), [{ recorded: 2, already: 0 }, { kind: 'recorded', copies: 1 }]);
+  assert.deepEqual(await told(alone, alone.expiresAt + 1), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0, inputJobIds: [] }]);
+  assert.deepEqual(await told(input, input.expiresAt), [{ recorded: 2, already: 0 }, { kind: 'recorded', copies: 1, inputJobIds: [input.jobId, later.jobId] }]);
   // 새로 적을 것이 없어도 사본으로 적힌 말은 고른 말로 올린다. 늦은 사본이 이것을 본다.
-  assert.deepEqual(await told(later, later.expiresAt), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0 }]);
+  assert.deepEqual(await told(later, later.expiresAt), [{ recorded: 0, already: 1 }, { kind: 'already', copies: 0, inputJobIds: [] }]);
   assert.equal((await forgetOf(db, later))!.cause, 'asked');
   // 이미 잊은 말에 뒤늦게 이어진 사본은 그것까지 만료됐어도 적는다.
   const late = await say(db, { at: NOW + 20, copies: [[input, false]] });
-  assert.deepEqual(await told(input, late.expiresAt), [{ recorded: 1, already: 2 }, { kind: 'recorded', copies: 1 }]);
+  assert.deepEqual(await told(input, late.expiresAt), [{ recorded: 1, already: 2 }, { kind: 'recorded', copies: 1, inputJobIds: [late.jobId] }]);
 });
 
 test('적기: 고른 말을 붙인 입력은 모두, 그 다음부터는 답까지 붙인 입력만 따라가 한 번에 적고, 두 번 해도 한 벌이다', async () => {

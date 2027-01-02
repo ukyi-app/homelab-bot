@@ -15,7 +15,9 @@ import { DiscordProtocol } from '../src/discord-protocol.js';
 import { APPROVAL, FrontApprovals, approvalMessage, cardWord, closeLeftCards, noteCandidate, spendApproval } from '../src/front-approval.js';
 import type { ApprovalCandidate, ApprovalMessage, CardRequest, CardSeen } from '../src/front-approval.js';
 import { CARD_ANSWERS } from '../src/front-approval-text.js';
-import { insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
+import { authorizePress, FRONT_BUTTONS, FrontButtons } from '../src/front-buttons.js';
+import type { ButtonPort } from '../src/front-buttons.js';
+import { inputById, insertInput, inputByMessage, settleJob } from '../src/front-input-jobs.js';
 import type { InputOutcome } from '../src/front-input-jobs.js';
 import { FRONT_TEXT, FrontIntake } from '../src/front-intake.js';
 import { FrontOliveDesk } from '../src/front-olive-desk.js';
@@ -38,7 +40,7 @@ const thread: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread',
 const elsewhere: Scope = { kind: 'thread', guild: GUILD, channel: 'fixture-thread-2', parent: 'fixture-chat' };
 const REPO = 'ukyi-app/homelab';
 
-async function open(options: { approvals?: boolean; withoutRef?: boolean } = {}) {
+async function open(options: { approvals?: boolean; withoutRef?: boolean; buttons?: boolean } = {}) {
   const { db: real, pg } = await localDatabase();
   opened.push(pg);
   // 봇이 하는 모든 질의를 적는다.
@@ -82,7 +84,7 @@ async function open(options: { approvals?: boolean; withoutRef?: boolean } = {})
   const approvals = () => new FrontApprovals({ db, store: f.store, discord, now: f.now, log });
   const frontOf = (on: boolean) => new FrontIntake(f.store, f.gate, f.reader, undefined, log, olive, undefined, undefined, on ? approvals() : undefined);
   const front = () => frontOf(options.approvals !== false);
-  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true, undefined, options.withoutRef);
+  const publisher = new DiscordPublisher(f.store, f.gate, f.rest, log, true, true, undefined, options.withoutRef, false, { feedback: !!options.buttons, erase: !!options.buttons });
   const message = (text: string, extra: Partial<EventInput> = {}): EventInput => ({ id: String(++ids), actor: OWNER, scope: thread, kind: 'message', text, botUser: BOT, ...extra });
   const say = async (text: string, extra: Partial<EventInput> = {}) => {
     const input = message(text, extra);
@@ -863,6 +865,33 @@ test('꺼진 봇은 켜져 있을 때 발송함에 남긴 카드를 보내지 �
   assert.deepEqual((await h.db.query("SELECT state, dispatch_started FROM outbox WHERE starts_with(idempotency_key, 'approval-card:')")).rows, [{ state: 'blocked', dispatch_started: false }]);
 });
 
+test('카드의 글에는 버튼이 없고, 카드의 작업 ID를 의견과 지우기 확인의 버튼 이름에 넣어 눌러도 카드는 그대로 기다리며 응답이 없다', async () => {
+  // 스위치가 꺼진 게시자는 잘못 붙은 버튼을 떼고 보내 이 시험이 보지 못한다.
+  const h = await open({ buttons: true });
+  const card = await h.card();
+  assert.equal('components' in (JSON.parse(h.f.rest.wires.at(-1)!.bytes) as object), false);
+  const row = async () => (await h.db.query('SELECT * FROM front_approval_cards')).rows;
+  const before = await row();
+  // 누름을 처리하는 쪽은 그 작업의 입력과 버튼을 단 글을 찾아 견준다. 카드의 작업에는 버튼을 단 글이 없다.
+  const pressed: string[] = [];
+  const port: ButtonPort = { idle: async () => {}, press: async press => {
+    pressed.push(press.button.kind);
+    await authorizePress(h.f.gate, press, await inputById(h.db, card.inputJobId), null);
+    return { kind: 'buttons', rows: [] };
+  } };
+  const api = { request: async () => assert.fail('응답이 나갔다') };
+  const frame = (custom_id: string) => ({ id: '9100', token: 'fixture-token', type: 3, channel_id: thread.channel, guild_id: GUILD, member: { user: { id: OWNER } }, message: { id: card.id }, data: { custom_id } });
+  for (const buttons of [undefined, { desk: new FrontButtons({ feedback: port, erase: port }), api }]) {
+    const protocol = new DiscordProtocol(api, BOT, h.f.now, undefined, undefined, buttons);
+    for (const button of Object.values(FRONT_BUTTONS)) {
+      await assert.rejects(protocol.gateway('INTERACTION_CREATE', frame(`${button.name}:${card.cardJobId}${button.needs === 'erase' ? '.1' : ''}`), h.front()), Denied, button.name);
+    }
+  }
+  assert.deepEqual(pressed, Object.keys(FRONT_BUTTONS));
+  assert.deepEqual(await row(), before);
+  assert.deepEqual(await h.states(), ['waiting']);
+});
+
 const BASE_ENV = { DATABASE_URL: 'postgresql://u:p@db/x', DISCORD_BOT_TOKEN: 't', GRAFANA_READER_TOKEN: 't', HEALTHCHECKS_PING_URL: 'https://hc.example/x',
   GITHUB_REVIEW_WEBHOOK_SECRET: 'fixture-webhook-secret', WORKER_URL: 'http://worker:8080/', GRAFANA_URL: 'http://grafana/', KUBERNETES_API_URL: 'https://k8s/',
   WORKER_CONTROL_PRIVATE_KEY: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
@@ -963,7 +992,7 @@ test('이관 038: 036까지 쓰던 DB에 표 둘만 더하고 기존 표를 바�
   const shape = async () => (await d.query("SELECT table_name, column_name, data_type, column_default, is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name NOT LIKE 'front_approval%' ORDER BY 1, 2")).rows;
   const before = await shape();
   // 037이 목록에 있으면 함께 돈다. 038은 늘 마지막에 있고 앞 번호를 기다리지 않는다.
-  assert.equal((await migrate(d)).at(-1), 41);
+  assert.equal((await migrate(d)).at(-1), 42);
   if (!MIGRATIONS.some(name => migrationVersion(name) === 37)) assert.deepEqual(await shape(), before);
   await pg.exec(await readFile('migrations/038_front_approval.sql', 'utf8'));
   assert.deepEqual(await migrate(d), []);

@@ -36,7 +36,7 @@ import type { Policy } from '../src/policy.js';
 import { FAKE_APP_KEY, FakeGitHub, REPO, repositoryPolicy } from './change-github-fake.js';
 import { FakeGateway } from './fake-gateway.js';
 import { BASE_FILES, CHANGES, bundleOf, sha256 } from './front-publication-harness.js';
-import { fixture as botFixture, localDatabase } from './helpers.js';
+import { fixture as botFixture, localDatabase, wireBody } from './helpers.js';
 import { Knowledge } from './knowledge-github-fake.js';
 import type { Issued, Pki } from './olive-link-certs.js';
 
@@ -942,7 +942,7 @@ test('지식 글 조회: 물음에 저장소, 브랜치, 경로, 토큰을 넣�
     supervisorPublic: createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: reply.fx.keys.supervisor }, format: 'jwk' }),
     ids: () => ({ requestId: n++ === 0 ? awaited : freshIds().requestId, nonce: freshIds().nonce }),
     knowledge: repositoryKnowledgeReader({ source: { app: { appId: '1', privateKey: FAKE_APP_KEY }, repositoryId: 5150 }, log: () => {},
-      send: (async (url: string) => { requests.push(url); return new Response('{}', { status: 404 }); }) as typeof fetch }) });
+      send: (async (url: string) => { requests.push(url); return new Response('{}', { status: 404 }); }) as typeof fetch }).ask });
   const side = await h.side(0);
   side.raw(reply.bytes);
   await waitFor(() => h.link.state() === 'agreed');
@@ -1109,7 +1109,7 @@ test('배운 문장 묻기(조립): 배움 표시와 아침 PR이 이 링크로 
 
 // ---- 진입점: 환경변수로 읽은 설정으로 게시 서버를 띄우고, 가짜 감독이 링크로 묻는다. GitHub는 요청을 적는 가짜다.
 // 두 App의 자격은 운영처럼 넣어 둔다. 자격이 있어도 스위치가 그것을 쓰지 않아야 한다.
-async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string) => Response; discord?: (call: string) => void } = {}) {
+async function bootLinked(switches: Record<string, string>, options: { repository?: Parameters<typeof repositoryPolicy>[0]; confirmedAt?: number; gateway?: boolean; github?: (pathname: string, signal: AbortSignal) => Response | Promise<Response>; discord?: (call: string, body: unknown) => unknown } = {}) {
   const local = await localDatabase();
   const pki = makePki();
   const fake = new FakeSupervisor(pki, pki.supervisor(), Date.now);
@@ -1130,7 +1130,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
     const url = new URL(String(input));
     if (url.hostname !== 'api.github.com') return new Response('OK');
     github.push(`${init.method ?? 'GET'} ${url.pathname} ${new Headers(init.headers).get('authorization') ?? '자격 없음'}`);
-    if (options.github) return options.github(url.pathname);
+    if (options.github) return options.github(url.pathname, init.signal!);
     return new Response(JSON.stringify(url.pathname.includes('/branches/') ? { name: 'main', commit: { sha: '1a'.repeat(20), commit: { tree: { sha: '2b'.repeat(20) } } } }
       : { id: REPO.id, full_name: REPO.fullName, default_branch: 'main' }));
   }) as typeof fetch;
@@ -1138,7 +1138,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
   // 명령 처리기는 첫 READY에서 조립된다. 그것을 보는 시험만 Discord를 붙인다.
   const gw = options.gateway ? new FakeGateway() : undefined;
   await gw?.start();
-  const discord = gw && { discord: { request: async (method: string, path: string) => { options.discord?.(`${method} ${path}`); return []; } }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
+  const discord = gw && { discord: { request: async (method: string, path: string, body?: unknown) => options.discord?.(`${method} ${path}`, body) ?? [] }, allowGatewayUrl: (url: URL) => url.hostname === '127.0.0.1', identifySpacingMs: 0 };
   const publisher = await startPublisher(options.confirmedAt === undefined ? config : { ...config, policy: { ...config.policy, confirmedAt: options.confirmedAt } }, { db: local.db, send, ...discord, gatewayUrl: gw ? async () => ({ url: gw.url }) : () => new Promise(() => {}), ports: { app: 0, alerts: 0 }, serviceAccount: { tokenFile: '/nonexistent', caFile: null }, idleMs: 20, stopTimeoutMs: 3000,
     log: (event, fields = {}) => { logs.push({ event, fields }); },
     oliveLink: { readFile: path => files[path]!, connect: options => tls.connect({ ...options, host: '127.0.0.1', port: fake.port }) } });
@@ -1155,7 +1155,7 @@ async function bootLinked(switches: Record<string, string>, options: { repositor
     await waitFor(() => answer() !== undefined);
     return bodyOf(answer()!);
   };
-  return { ask, side, github, logs, db: local.db, port: publisher.ports.app, handlers: () => publisher.handlers() };
+  return { ask, side, github, logs, db: local.db, port: publisher.ports.app, handlers: () => publisher.handlers(), gw };
 }
 test('배운 문장(진입점): FRONT_LEARN을 켠 봇만 감독에 묻고 근거가 된 말에 표시를 단다. 끈 봇은 답이 나가도 묻지 않고, 어느 쪽에도 문장이 남지 않는다', async () => {
   const ADMIN = '100000000000000001', CHANNEL = '100000000000000003';
@@ -1191,6 +1191,73 @@ test('배운 문장(진입점): FRONT_LEARN을 켠 봇만 감독에 묻고 근�
   }
 });
 
+test('의견(진입점): FRONT_FEEDBACK을 켠 봇만 결과에 버튼을 달고 누름을 받으며 물음에 단 답장을 듣는다. 누름은 감독에 아무것도 보내지 않고, 끈 봇은 지표도 없다', async () => {
+  const ADMIN = '100000000000000001', GUILD = '100000000000000002', CHANNEL = '100000000000000003';
+  type Post = { id: string; content: string; components?: { components: { custom_id: string }[] }[]; message_reference?: { message_id: string } };
+  for (const on of [true, false]) {
+    const callbacks: unknown[] = [], posts: Post[] = [];
+    const h = await bootLinked(on ? { FRONT_FEEDBACK: 'on' } : {}, { gateway: true, discord: (call, body) => {
+      if (call.includes('/interactions/')) callbacks.push(wireBody(body));
+      if (call !== `POST /channels/${CHANNEL}/messages`) return undefined;
+      const post = { ...wireBody(body) as Omit<Post, 'id'>, id: String(910_000_000_000_000_000n + BigInt(posts.length)) };
+      posts.push(post);
+      return { id: post.id };
+    } });
+    let seq = 1;
+    const press = async (custom_id: string, message: string) => {
+      const [envelopes, before] = [h.side.frames.length, callbacks.length];
+      h.gw!.dispatch(h.gw!.latest, ++seq, 'INTERACTION_CREATE', { id: '9100', token: 'Fixture-Interaction-Token', type: 3, channel_id: CHANNEL, guild_id: GUILD, member: { user: { id: ADMIN } }, message: { id: message }, data: { custom_id, component_type: 2 } });
+      if (on) await waitFor(() => callbacks.length > before);
+      await settle(200);
+      assert.deepEqual(callbacks.slice(before), on ? [{ type: 7, data: { components: [{ type: 1, components: [{ type: 2, style: 2, label: '고마워요', custom_id: 'olive-done', disabled: true }] }] } }] : []);
+      assert.equal(h.side.frames.length, envelopes);
+    };
+    const reply = async (inputJobId: string, purpose: string, text: string) => {
+      const bytes = Buffer.from(JSON.stringify({ v: 1, text })), digest = sha256(bytes), job = randomUUID();
+      const [asked, sent] = [h.side.frames.length, posts.length];
+      assert.deepEqual(await h.ask('reply_candidate', { job_id: job, input_job_id: inputJobId, purpose, candidate_digest: digest, stop_generation: 0, execution_generation: 1 }).then(answer => answer.status), { state: 'pending' });
+      const fetched = () => h.side.frames.slice(asked).find(frame => (frame.header as { action: string }).action === 'candidate_fetch');
+      await waitFor(() => fetched() !== undefined);
+      h.side.send('candidate_chunk', { in_reply_to: (fetched()!.header as { request_id: string }).request_id, candidate_digest: digest, offset: 0, piece: { state: 'chunk', total: bytes.length, chunk_b64url: bytes.toString('base64url') } });
+      await waitFor(() => posts.length > sent);
+      return { job, post: posts.at(-1)! };
+    };
+    // 부탁 하나의 시작 글과 결과. 결과에만 버튼이 있다.
+    const result = async (messageId: string) => {
+      const at = Date.now();
+      await insertInput(h.db, { messageId, scope: { kind: 'channel', guild: GUILD, channel: CHANNEL, parent: null }, actorId: ADMIN, sourceRef: `front-raw/${randomUUID()}`, sourceDigest: 'e'.repeat(64), receivedAt: at, stopGeneration: 0 }, at);
+      const input = (await inputByMessage(h.db, messageId))!;
+      await settleJob(h.db, 'front_input_jobs', input.jobId, 'queued', at);
+      assert.equal((await reply(input.jobId, 'start', '조사를 시작했습니다. 보통 5분 안에 끝나요.')).post.components, undefined);
+      const { job, post } = await reply(input.jobId, 'answer', '메모리 상한에 걸려 다시 떴어요.\n본 곳: fixture-api, 최근 1시간');
+      assert.deepEqual(post.components?.map(line => line.components.map(button => button.custom_id)), on ? [[`olive-good:${job}`, `olive-bad:${job}`]] : undefined);
+      // 글은 보냈고 그 번호를 적기 전이면 누름이 맞는 글인지 알 수 없다.
+      await settle(200);
+      return { job, post };
+    };
+    const good = await result('7501');
+    await press(`olive-good:${good.job}`, good.post.id);
+    const counts = async () => (await h.db.query('SELECT (SELECT count(*)::int FROM front_input_jobs) AS inputs, (SELECT count(*)::int FROM outbox) AS outbox')).rows[0];
+    assert.deepEqual(await counts(), { inputs: 1, outbox: 0 });
+    const bad = await result('7502'), sent = posts.length;
+    await press(`olive-bad:${bad.job}`, bad.post.id);
+    if (on) await waitFor(() => posts.length > sent);
+    assert.deepEqual(posts.slice(sent).map(post => [post.content.split('\n')[0], post.message_reference?.message_id]), on ? [['앗, 어떤 점이 아쉬웠어요? 이 글에 답장으로 편하게 말해 주세요.', '7502']] : []);
+    await settle(200);
+    // 부르지 않고 물음에 답장한다. 원문 보관소가 없는 봇이라 받은 말에는 지금 받을 수 없다고 답한다.
+    const target = posts.at(-1)!.id;
+    h.gw!.dispatch(h.gw!.latest, ++seq, 'MESSAGE_CREATE', { id: '7503', type: 19, channel_id: CHANNEL, guild_id: GUILD, author: { id: ADMIN }, content: '원인을 더 짧게 써 줘', mentions: [], message_reference: { message_id: target }, referenced_message: { id: target, author: { id: 'fixture-bot' } } });
+    if (on) await waitFor(() => posts.at(-1)!.message_reference?.message_id === '7503');
+    await settle(200);
+    assert.equal(posts.filter(post => post.message_reference?.message_id === '7503').length, on ? 1 : 0);
+    assert.deepEqual((await h.db.query('SELECT verdict FROM front_feedback ORDER BY pressed_at')).rows, on ? [{ verdict: 'good' }, { verdict: 'bad' }] : []);
+    const metrics = await (await fetch(`http://127.0.0.1:${h.port}/metrics`)).text();
+    // 뜨자마자 센 값이다. 누름은 다음에 셀 때 든다.
+    assert.deepEqual(metrics.match(/^homelab_bot_front_feedback.*$/gm), on ? ['homelab_bot_front_feedback_total{verdict="good"} 0', 'homelab_bot_front_feedback_total{verdict="bad"} 0'] : null);
+    await running.pop()!();
+  }
+});
+
 // 감독이 큐에 넣은 입력에 후보를 낸다. 모르는 입력의 후보는 게시가 켜져 있어도 not_posted라 닫힌 것을 보이지 못한다.
 async function offering(h: Awaited<ReturnType<typeof bootLinked>>) {
   const at = Date.now();
@@ -1220,12 +1287,19 @@ test('지식 글 조회(진입점): 켜면 리뷰 App으로 읽어 답하고, �
   const MARK = 'MARKER-KNOWLEDGE-TEXT';
   let broken = false;
   const on = await bootLinked({ FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }, { github: knowledgeGitHub(MARK, () => broken) });
+  const lines = (h: { logs: LogLine[] }) => h.logs.filter(l => l.event.startsWith('olive_link_knowledge'));
+  await waitFor(() => lines(on).length > 0);
+  const preread = on.github.length;
   const answer = await on.ask('knowledge_fetch', FETCH) as { piece: { chunk_b64url: string } };
+  assert.deepEqual(on.github.slice(preread).map(line => line.split(' ')[1]), [KNOWLEDGE, `${KNOWLEDGE}/git/ref/heads/main`, KNOWLEDGE], '뜰 때 미리 읽은 묶음으로 답한다');
   assert.ok(Buffer.from(answer.piece.chunk_b64url, 'base64url').toString('utf8').includes(MARK), '표식이 든 글을 실제로 읽었다');
   assert.equal((JSON.parse(Buffer.from(on.github[0]!.split(' ')[3]!.split('.')[1]!, 'base64url').toString()) as { iss: string }).iss, '1', '쓰기 App이 아니라 리뷰 App의 자격이다');
   broken = true;
   assert.deepEqual((await on.ask('knowledge_fetch', FETCH)).piece, { state: 'unavailable', reason: 'read_failed' });
-  assert.deepEqual(on.logs.filter(l => l.event === 'olive_link_knowledge').map(l => Object.keys(l.fields)), [['result', 'files', 'left_out', 'bytes'], ['result', 'cause']]);
+  assert.deepEqual(lines(on).map(l => [l.event, Object.keys(l.fields)]), [
+    ['olive_link_knowledge_preread', ['result', 'files', 'left_out', 'bytes', 'total_ms', 'installation_ms', 'head_ms', 'bundle_ms']],
+    ['olive_link_knowledge', ['result', 'files', 'left_out', 'bytes', 'bundle', 'total_ms', 'head_ms', 'confirm_ms']],
+    ['olive_link_knowledge', ['result', 'cause', 'total_ms', 'head_ms']]]);
   const metrics = await (await fetch(`http://127.0.0.1:${on.port}/metrics`)).text();
   assert.match(metrics, /homelab_bot_olive_link_agreed 1/);
   const tables = (await on.db.query<{ name: string }>("SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")).rows;
@@ -1237,10 +1311,41 @@ test('지식 글 조회(진입점): 켜면 리뷰 App으로 읽어 답하고, �
   await running.pop()!();
   for (const switches of [{}, { FRONT_KNOWLEDGE_LOOKUP: 'off', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }] as Record<string, string>[]) {
     const off = await bootLinked(switches, { github: knowledgeGitHub(MARK, () => false) });
+    assert.deepEqual(lines(off), []);
     assert.deepEqual((await off.ask('knowledge_fetch', FETCH)).piece, { state: 'unavailable', reason: 'not_configured' });
     assert.deepEqual(off.github, []);
     await running.pop()!();
   }
+});
+
+test('지식 글 미리 읽기(진입점): 뜰 때 GitHub이 매달리거나 실패해도 봇은 뜨고 감독과 이어지며, 첫 물음이 읽어 답한다', async () => {
+  for (const mode of ['hang', 'fail'] as const) {
+    let booting = true;
+    const answer = knowledgeGitHub('MARKER-KNOWLEDGE-TEXT', () => booting);
+    const h = await bootLinked({ FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }, { github: (pathname, signal) => mode === 'hang' && booting
+      ? new Promise((_resolve, reject) => { signal.addEventListener('abort', () => { reject(signal.reason as Error); }); }) : answer(pathname) });
+    const lines = () => h.logs.filter(l => l.event.startsWith('olive_link_knowledge')).map(l => [l.event, l.fields.result, l.fields.cause]);
+    await waitFor(() => mode === 'hang' ? h.github.length > 0 : lines().length > 0);
+    assert.deepEqual(lines(), mode === 'hang' ? [] : [['olive_link_knowledge_preread', 'read_failed', 'http_5xx']]);
+    booting = false;
+    assert.equal(((await h.ask('knowledge_fetch', FETCH)).piece as { state: string }).state, 'chunk', mode);
+    assert.deepEqual(lines(), [['olive_link_knowledge_preread', ...(mode === 'hang' ? ['gave_way', undefined] : ['read_failed', 'http_5xx'])], ['olive_link_knowledge', 'chunk', undefined]]);
+    await running.pop()!();
+  }
+});
+
+test('첫 물음 전에 봇이 멈추면 미리 읽기를 끊는다', async () => {
+  let pending: AbortSignal | undefined;
+  const h = await bootLinked({ FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }, {
+    github: (_, signal) => new Promise<Response>((_resolve, reject) => {
+      pending = signal;
+      signal.addEventListener('abort', () => { reject(signal.reason as Error); });
+    }),
+  });
+  await waitFor(() => pending !== undefined);
+  await running.pop()!();
+  assert.equal(pending?.aborted, true);
+  assert.deepEqual(gateOf(h.logs, 'olive_link_knowledge_preread').map(f => [f.result, f.cause]), [['read_failed', 'closed']]);
 });
 
 test('FRONT_BASE_LOOKUP만 켠 봇(진입점)은 쓰는 길을 열지 않는다: 게시·리뷰·카드 후보를 받자마자 닫고 GitHub에 요청하지 않으며, 옛 기능의 문도 스위치로 닫혀 있다', async () => {

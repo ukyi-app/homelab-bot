@@ -21,6 +21,7 @@ import type { Database } from './database.js';
 import { APPROVAL, cardEnded } from './front-approval.js';
 import type { ApprovalCandidate, CardEnd, CardOpened, CardStanding, FrontApprovals } from './front-approval.js';
 import { CandidateReader, LOST, candidateActor, candidateInput } from './front-candidate.js';
+import { feedbackButtons } from './front-feedback.js';
 import { forgottenSql, inputById, inputScope } from './front-input-jobs.js';
 import type { InputJob } from './front-input-jobs.js';
 import { BundleRejected, applyBundle, readBundle, wellFormed } from './front-publication-bundle.js';
@@ -32,6 +33,7 @@ import type { ChangePreflightPort, GitHubWriterPort } from './github-writer.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
 import { LEDGER_HOLD_MS } from './stop-ledger.js';
+import { PUBLICATION_SAY_KEY } from './store.js';
 import type { Store } from './store.js';
 
 // 올리브가 PR을 올릴 수 있는 저장소. 번호와 이름이 정책의 변경 저장소와도 같아야 한다. 넓히려면 여기와 정책, 쓰기 App의 설치를 함께 바꾼다.
@@ -126,6 +128,8 @@ export interface PublisherPorts {
   approval?: ProtectedApproval;
   // 잊기를 켰는가. 켰을 때만 잊은 말의 변경에 취소가 아니라 잊었다고 말한다.
   forgets?: boolean;
+  // PR이 있는 글에 의견 버튼을 다는가(FRONT_FEEDBACK).
+  feedback?: boolean;
   repositories?: ReadonlyMap<number, string>;
   send?: typeof fetch;
 }
@@ -614,7 +618,7 @@ export class FrontPublisher {
       const text = step.kind === 'posted' ? step.text : PUBLICATION_REFUSALS[step.code];
       // 이름표는 취소와 잊기가 같고 관리자에게 하는 말만 가른다.
       const said = this.ports.forgets && text === 'withdrawn' && (await tx.query(`SELECT 1 WHERE ${forgottenSql('$1')}`, [job.inputJobId])).rows.length ? 'forgotten' : text;
-      if (done && said !== null) await this.#say(tx, job, said, `front-publication:${job.jobId}`, step.pull);
+      if (done && said !== null) await this.#say(tx, job, said, PUBLICATION_SAY_KEY + job.jobId, step.pull);
       return done;
     });
     // 선점을 잃은 시도의 결과는 적지 않는다. 이 시도가 PR을 만들었어도 시작이 적혀 있어 다음 시도가 찾는다.
@@ -633,6 +637,7 @@ export class FrontPublisher {
     if (!input) return;
     const link = pull ? `\nhttps://github.com/${this.#repositories.get(pull.repo)}/pull/${pull.number}` : '';
     await this.ports.store.enqueue({ key, actor: input.actorId, scope: inputScope(input), revision: 'at-send',
-      payload: { kind: 'message', channel: input.channelId, content: PUBLICATION_TEXT[text] + link, classification: 'safe_summary', replyTo: input.messageId } }, tx);
+      payload: { kind: 'message', channel: input.channelId, content: PUBLICATION_TEXT[text] + link, classification: 'safe_summary', replyTo: input.messageId,
+        ...(pull && this.ports.feedback ? { buttons: feedbackButtons(job.jobId) } : {}) } }, tx);
   }
 }

@@ -22,15 +22,20 @@ import { chooseNextAnswer, deferInGap, offerAnswer, pressQuestionPick, sealsNext
 import { CHANGE_DIRECT_BUTTON, pressChangeQuestion } from './change-question.js';
 import type { ChangeQuestionPress } from './change-question.js';
 import { moveReactions, ReactionSync, recordReceived, settleReactions } from './reactions.js';
-import { checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
+import { checkButtoned, checkOutbound, finalPayload, OutboundRefused, sendOutbound, sentId } from './outbound.js';
 import { needsRef, shownDigest } from './sent-lookup.js';
 import type { Found, Post, SentLookup } from './sent-lookup.js';
 import { discordScan } from './public-check.js';
 import { BRIEFING } from './briefing.js';
 import type { OutboundBytes, OutboundTarget } from './outbound.js';
-import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, LaneClosed } from './store.js';
+import { buttonRow, isFrontButton, parseFrontButton } from './front-buttons.js';
+import type { FrontButtonSwitches } from './front-buttons.js';
+import { APPROVAL_CARD_KEY, CLOSE_ASK_KEY, ERASE_ASK_KEY, ERASE_UNASKED_KEY, FEEDBACK_ASK_KEY, LaneClosed, PUBLICATION_SAY_KEY } from './store.js';
 import type { Delivery, OutboxButton, Store } from './store.js';
 import type { TaskCommandHandler } from './task-commands.js';
+
+// 지우기 확인 글을 Discord가 거절했을 때 대신 내는 글. 대상이 없어진 것을 확인한 때만 그렇게 말한다.
+export const ERASE_UNASKED = Object.freeze({ gone: '지울 말을 화면에서 찾지 못해 그대로 뒀어요.', rejected: '확인 글을 띄우지 못해 그대로 뒀어요.' });
 
 // 일반 메시지 수신 표시가 리액션 대신 텍스트로 대체됐을 때의 거부 상태(권한 점검 신호).
 export interface AckOutcome { fallback: 403 | 404 }
@@ -38,13 +43,13 @@ export interface AckOutcome { fallback: 403 | 404 }
 // Discord는 parse와 users를 함께 받지만 parse에 'users'가 있으면 거부한다(parse가 비어 있으면 괜찮다).
 export interface AllowedMentions { parse: never[]; users?: [string]; replied_user?: false }
 // 버튼 한 줄(Discord action row type 1, button type 2). style 1 primary, 2 secondary.
-export interface ButtonRow { type: 1; components: { type: 2; style: 1 | 2; label: string; custom_id: string }[] }
+export interface ButtonRow { type: 1; components: { type: 2; style: 1 | 2; label: string; custom_id: string; disabled?: true }[] }
 // 게시자가 만드는 최종 본문의 꼴. 바이트로 굳혀 발송 한 길(src/outbound.ts)로만 보낸다.
 // 메시지에서 여는 스레드(from)는 Discord가 type을 받지 않는다. 그 스레드의 ID는 원 메시지 ID와 같고 한 메시지에 하나만 열린다.
 export type DiscordThreadBody = { name: string; type: 11; auto_archive_duration: 1440 } | { name: string; auto_archive_duration: 1440 };
 export interface DiscordMessageBody { content: string; nonce: string; enforce_nonce: true; allowed_mentions: AllowedMentions;
-  message_reference?: { message_id: string; fail_if_not_exists: false }; components?: ButtonRow[] }
-export interface DiscordEditBody { content: string; allowed_mentions: { parse: never[] } }
+  message_reference?: { message_id: string; fail_if_not_exists: boolean }; components?: ButtonRow[] }
+export interface DiscordEditBody { content: string; allowed_mentions: { parse: never[] }; components?: [] }
 export interface DiscordRest {
   // update: 버튼 상호작용에 답하며 그 버튼이 달린 글을 content로 바꾸고 버튼을 모두 없앤다(callback type 7). 버튼에만 쓴다.
   // revision: 호출자가 응답 직전에 본 정책 판. 대체 글이 발송 한 길에서 이 판에 묶인다. 없으면 검사 규칙의 판에만 묶인다.
@@ -774,7 +779,9 @@ export class DiscordPublisher {
     // 새 글에 ref 줄을 달지 않는가(FRONT_POST_REF=off). lookup이 있을 때만 켠다: 없으면 응답을 잃은 글을 찾을 길이 없다.
     private readonly withoutRef = false,
     // PR을 닫을지 묻는 글의 답을 받는가(FRONT_CLOSE_PULL).
-    private readonly closeAsks = false) {
+    private readonly closeAsks = false,
+    // 의견 버튼(FRONT_FEEDBACK)과 지우기 확인 버튼(FRONT_ERASE_ASK)의 누름을 받는가.
+    private readonly frontButtons: FrontButtonSwitches = { feedback: false, erase: false }) {
     this.reactions = new ReactionSync(store, rest, log);
   }
   private reactionRound: Promise<void> | undefined;
@@ -834,11 +841,22 @@ export class DiscordPublisher {
         [row.idempotency_key.slice(APPROVAL_CARD_KEY.length)])).rows.length)) throw new Denied();
       // PR을 닫을지 묻는 글도 같다. 끈 봇에서는 안내대로 "닫아 줘"라고 답해도 보통 말이 된다.
       if (row.idempotency_key.startsWith(CLOSE_ASK_KEY) && !this.closeAsks) throw new Denied();
+      // 버튼이 달린 확인 글과 의견의 물음도 같다.
+      if (row.idempotency_key.startsWith(ERASE_ASK_KEY)) {
+        if (!this.frontButtons.erase) throw new Denied();
+        // 발송함에서 기다리는 동안 닫힌 확인(FrontEraseAsks.expire)이다. 보내면 눌러도 끝났다고만 하는 버튼이 뜬다.
+        if (!(await this.store.db.query("SELECT 1 FROM front_erase_asks WHERE card_job_id = $1 AND state = 'waiting'", [row.idempotency_key.slice(ERASE_ASK_KEY.length)])).rows.length) {
+          await this.store.atomic(async store => { await store.deliveryState(row, 'blocked'); await this.eraseUnasked(store, row, ERASE_UNASKED.rejected); });
+          return true;
+        }
+      }
+      if (row.idempotency_key.startsWith(FEEDBACK_ASK_KEY) && !this.frontButtons.feedback) throw new Denied();
       // 켜짐 때 저장한 버튼 글을 스위치를 끈 게시 서버가 보낸다(AC-23). 지금 스위치로 다시 고르고, 꺼짐 판이 없는 글은 막는다.
       if (!this.store.colleague) {
         // 여러 쪽 글의 버튼은 마지막 쪽에만 있다. 앞 쪽도 같은 글(message_key)의 버튼으로 판단해야 동료 전용 글의 앞 쪽이 새지 않는다.
         const buttons = row.payload.buttons?.length ? row.payload.buttons : await this.laterPageButtons(row);
-        const payload = buttons?.length ? unbuttoned({ ...row.payload, buttons }) : row.payload;
+        // 의견과 지우기 확인의 버튼은 동료 기능의 것이 아니다.
+        const payload = buttons?.length && !buttons.every(button => isFrontButton(button.id)) ? unbuttoned({ ...row.payload, buttons }) : row.payload;
         if (!payload) {
           await this.blockColleagueOnly(row);
           throw new Denied();
@@ -846,6 +864,7 @@ export class DiscordPublisher {
         // 앞 쪽은 본문을 바꾸지 않는다. 버튼 안내는 마지막 쪽 끝에만 있다.
         if (row.payload.buttons?.length) row = { ...row, payload };
       }
+      row = this.withoutClosedButtons(row);
       const pause = await this.store.discordPauseUntil(row.payload.channel);
       if (pause > this.store.now()) { await this.store.pauseDelivery(row, 'discord_global_pause'); return true; }
       const marker = deliveryMarker(row);
@@ -855,13 +874,17 @@ export class DiscordPublisher {
         ? { kind: 'discord-thread', channel: row.payload.channel, ...(row.payload.fromMessage ? { from: row.payload.fromMessage } : {}) }
         : { kind: 'discord-message', channel: row.payload.channel };
       const bare = this.bare(row);
-      const payload = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker, bare));
+      const made = finalPayload(target, row.payload.kind === 'thread' ? await this.threadBody(row, marker) : this.messageBody(row, marker, bare));
+      // PR 글은 버튼 없이도 필요하다. 재시도에도 뺀다: 버튼을 뺀 글이 429로 미뤄진 뒤 다시 버튼에 걸리면 PR 주소를 알리지 못한다.
+      const { buttons, ...plain } = row.payload;
+      const withoutButtons = buttons?.length && row.idempotency_key.startsWith(PUBLICATION_SAY_KEY)
+        ? () => finalPayload(target, this.messageBody({ ...row, payload: plain }, marker, bare)) : undefined;
       const post = this.post(row);
       // 공개 검사는 이 행을 인가한 그 정책의 표식으로 한다. 결과는 같은 판에 묶여, 보내기 전에 판이 바뀌면 다시 검사된다.
       // 저장된 라벨(safe_summary)은 통과 근거가 아니다. 걸리면 blocked이고 사유 코드만 감사에 남는다.
       const pages = await this.storedPages(row);
-      const check = checkOutbound(payload, { policyRevision: row.policy_revision, scan: discordScan(policy, pages.length > 1 ? pages.join('') : undefined,
-        pages.map(stored => ({ stored, shown: shownContent(stored) }))) });
+      const { payload, check } = checkButtoned(made, { policyRevision: row.policy_revision, scan: discordScan(policy, pages.length > 1 ? pages.join('') : undefined,
+        pages.map(stored => ({ stored, shown: shownContent(stored) }))) }, withoutButtons);
       // authorized() 뒤의 대기 사이에 커밋된 /revoke·구독 끄기는 여기서 막힌다(발송 시작 기준점, store.dispatchDelivery).
       const dispatch = await this.store.dispatchDelivery(row);
       if (dispatch === 'gap') throw new HistoryGap();
@@ -891,6 +914,7 @@ export class DiscordPublisher {
       else if (error instanceof DiscordRejected) await this.store.atomic(async store => {
         await store.deliveryState(row, 'blocked');
         await store.audit('discord_delivery_rejected', row.id, { status: error.status });
+        if (row.idempotency_key.startsWith(ERASE_ASK_KEY)) await this.eraseUnasked(store, row, error.replyGone ? ERASE_UNASKED.gone : ERASE_UNASKED.rejected);
       });
       else if (error instanceof Denied) await this.store.deliveryState(row, 'blocked');
       else if (error instanceof RateLimited) {
@@ -904,10 +928,23 @@ export class DiscordPublisher {
     }
     return true;
   }
+  // 감독은 확인 글을 보내기로 했다는 답(shown)을 이미 받아 더 말하지 않는다. 띄우지 못한 것을 여기서 알리지 않으면 부탁에 답이 없다.
+  private async eraseUnasked(store: Store, row: Delivery, content: string): Promise<void> {
+    await store.enqueue({ key: ERASE_UNASKED_KEY + row.id, actor: row.owner_id, scope: row.scope, revision: 'at-send',
+      payload: { kind: 'message', channel: row.payload.channel, content, classification: 'safe_summary' } });
+  }
+  // 꺼진 스위치의 버튼은 눌러도 거절되므로 떼고, 글은 그대로 보낸다. PR 링크처럼 버튼 없이도 필요한 글이다.
+  private withoutClosedButtons(row: Delivery): Delivery {
+    const { buttons = [], ...rest } = row.payload;
+    const open = buttons.filter(button => !isFrontButton(button.id) || parseFrontButton(button.id, this.frontButtons));
+    if (open.length === buttons.length) return row;
+    return { ...row, payload: open.length ? { ...rest, buttons: open } : rest };
+  }
   // 봇이 이미 보낸 글을 고친다(카드 상태 표시 등). 같은 채널에 보낸 글(outbox의 sent 메시지)에만 가고, 본문은 발송 한 길의 검사를 지난다.
-  async edit(input: { owner: string; scope: Scope; message: string; content: string }): Promise<void> {
+  // rows를 빈 배열로 주면 버튼을 없애고, 주지 않으면 달린 버튼을 그대로 둔다.
+  async edit(input: { owner: string; scope: Scope; message: string; content: string; rows?: [] }): Promise<void> {
     const policy = await this.gate.authorize(input.owner, input.scope);
-    const body: DiscordEditBody = { content: input.content, allowed_mentions: { parse: [] } };
+    const body: DiscordEditBody = { content: input.content, allowed_mentions: { parse: [] }, ...(input.rows ? { components: input.rows } : {}) };
     const payload = finalPayload({ kind: 'discord-edit', channel: input.scope.channel, message: input.message }, body);
     await sendOutbound(payload, checkOutbound(payload, { policyRevision: policy.revision, scan: discordScan(policy) }), {
       revision: async () => (await this.gate.authorize(input.owner, input.scope)).revision,
@@ -953,18 +990,18 @@ export class DiscordPublisher {
   }
   // 답장·owner 호출은 첫 쪽에만 건다. 뒤 쪽까지 걸면 한 답에 알림·답장 줄이 쪽 수만큼 붙는다.
   // 답장 대상이 지워졌으면(fail_if_not_exists=false) Discord가 일반 글로 게시해 답이 막히지 않는다.
+  // 지우기 확인만 반대다. 지울 말을 답장 표시로만 보이므로, 대상이 없는 채 나가면 관리자가 어느 말인지 모르고 누른다.
   private messageBody(row: Delivery, marker: string, bare: boolean): DiscordMessageBody {
     const first = row.page_index === 0;
     const call = first && row.payload.ownerCall === true;
     const reply = first ? row.payload.replyTo : undefined;
     const allowed: AllowedMentions = { parse: [], ...(call ? { users: [row.owner_id] as [string] } : {}), ...(reply ? { replied_user: false as const } : {}) };
     const buttons = row.payload.buttons;
-    if (buttons?.some(button => !buttonAllowed(button.id))) throw new Denied();
+    if (buttons?.some(button => !buttonAllowed(button.id) && !isFrontButton(button.id))) throw new Denied();
     const content = this.bareContent(row);
     return { content: bare ? content : markedContent(content, marker), nonce: marker, enforce_nonce: true, allowed_mentions: allowed,
-      ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: false as const } } : {}),
-      ...(buttons?.length ? { components: [{ type: 1 as const, components: buttons.map(button => ({ type: 2 as const,
-        style: button.style === 'primary' ? 1 as const : 2 as const, label: button.label, custom_id: button.id })) }] } : {}) };
+      ...(reply ? { message_reference: { message_id: reply, fail_if_not_exists: row.idempotency_key.startsWith(ERASE_ASK_KEY) } } : {}),
+      ...(buttons?.length ? { components: [buttonRow(buttons)] } : {}) };
   }
   private async threadBody(row: Delivery, marker: string): Promise<DiscordThreadBody> {
     const name = await this.threadName(row, marker);

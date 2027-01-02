@@ -65,7 +65,7 @@ const WORKFLOW_BLOB = gitBlobSha(Buffer.from(WORKFLOW));
 const CI_POLICY = { ...CI, approvedFingerprint: (evaluateCi({ files: [{ path: WORKFLOW_PATH, mode: '100644', blobSha: WORKFLOW_BLOB }], workflows: [{ path: WORKFLOW_PATH, blobSha: WORKFLOW_BLOB, text: WORKFLOW }], reusable: [] }, CI) as { fingerprint: string }).fingerprint };
 export const BASE_FILES = { [WORKFLOW_PATH]: WORKFLOW, 'README.md': '# 읽어보기\n', 'AGENTS.md': '# 지침\n', 'src/a.ts': 'export const a = 1;\n', 'docs/old.md': '옛 글\n', 'tool.sh': 'x\n' };
 export interface Ids { job: string; run: string; input: string }
-export async function setup(options: { policy?: Partial<ChangeRepositoryPolicy>; publish?: boolean; forgets?: boolean; approval?: (parts: Pick<PublisherPorts, 'log' | 'now'> & { db: Database; store: Store; policy: Policy; gate: PolicyGate }) => PublisherPorts['approval']; database?: Database } = {}) {
+export async function setup(options: { policy?: Partial<ChangeRepositoryPolicy>; publish?: boolean; forgets?: boolean; feedback?: boolean; approval?: (parts: Pick<PublisherPorts, 'log' | 'now'> & { db: Database; store: Store; policy: Policy; gate: PolicyGate }) => PublisherPorts['approval']; database?: Database } = {}) {
   let db = options.database!;
   if (!db) { const local = await localDatabase(); opened.push(local); db = local.db; }
   await raiseExecutionGeneration(db, 3, NOW);
@@ -98,7 +98,7 @@ export async function setup(options: { policy?: Partial<ChangeRepositoryPolicy>;
   const publisherDb: Pick<Database, 'query' | 'transaction'> = { query: async (sql, params) => { await hook.query?.(sql); return db.query(sql, params); }, transaction: async (fn, deadline) => { await hook.transaction?.(); return db.transaction(fn, deadline); } };
   const send: typeof fetch = async (input, init) => { const at = [init?.method ?? 'GET', new URL(String(input)).pathname] as const; await hook.before?.(...at); const response = await github.send(input, init); await hook.after?.(...at); return response; };
   const publisher = (time: () => number = now) => new FrontPublisher({ db: publisherDb, link: { replyChannel: () => link.up ? channelOf(link.id) : null }, gate, store, app: { appId: '12345', privateKey: FAKE_APP_KEY }, now: time, log, send,
-    forgets: options.forgets, approval, repositories: new Map([[REPO.id, REPO.fullName]]) });
+    forgets: options.forgets, feedback: options.feedback, approval, repositories: new Map([[REPO.id, REPO.fullName]]) });
   // 부를 때마다 새로 만들어 재시작 뒤처럼 메모리가 비어 있게 한다. 다른 게시기의 요청 도중에 부르면 겹쳐 뜬 다른 봇이다.
   const step = () => publisher().step();
   const ask = async (make: Buffer | ((ids: Ids) => Buffer), scope: Scope = THREAD, claim?: string, receivedAt = clock.t) => {
