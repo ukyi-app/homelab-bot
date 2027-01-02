@@ -25,9 +25,6 @@ const TEXT_MAX_BYTES = KNOWLEDGE_TEXT_MAX_CHARS * 4;
 const BLOB_READS = 8;
 // 물음 하나의 읽기를 모두 합친 시한. 감독이 조각들을 기다리는 예산(30초)보다 짧아야 실패가 모름이 아니라 read_failed로 간다.
 export const KNOWLEDGE_READ_TIMEOUT_MS = 15_000;
-// 묶음을 마지막으로 쓴 뒤 쥐는 시간. 감독이 조각을 잇는 예산(30초)의 두 배라, 이어 묻는 동안에는 글을 다시 읽지 않는다.
-// 지난 뒤에 이어 물어도 main이 그대로면 같은 바이트를 다시 만들어 답하므로 더 오래 쥘 까닭이 없다.
-export const KNOWLEDGE_HOLD_MS = 60_000;
 
 // read_failed의 까닭으로 기록에 남길 수 있는 이름의 전부. 감독에게는 보내지 않는다.
 export const KNOWLEDGE_FAILURE_CAUSES = [
@@ -70,10 +67,14 @@ export interface RepositoryKnowledgePorts {
   now?: () => number;
   send?: typeof fetch;
   timeoutMs?: number;
-  holdMs?: number;
   shutdown?: AbortSignal;
 }
 export type RepositoryKnowledgeReader = (asked: KnowledgeFetch, closed: AbortSignal) => Promise<KnowledgePiece>;
+export interface RepositoryKnowledge {
+  ask: RepositoryKnowledgeReader;
+  // 첫 물음이 읽을 것을 미리 읽어 쥔다. 봇이 뜰 때 한 번 부르고 기다리지 않는다. 실패해도 던지지 않고 다시 하지 않는다.
+  preread: () => Promise<void>;
+}
 
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
 // app_slug는 쓰는 쪽만 본다. 없거나 꼴이 달라도 읽는 길은 그대로여야 한다.
@@ -111,6 +112,23 @@ function bundleOf(commit: string, read: readonly ({ path: string } & Text)[]): B
 }
 const unavailable = (reason: KnowledgeUnavailableReason): KnowledgePiece => ({ state: 'unavailable', reason });
 
+// 기록에 남길 걸음마다의 밀리초. 하지 않은 걸음은 칸이 없고, 실패한 걸음은 실패할 때까지의 시간이다.
+type Step = 'installation_ms' | 'token_ms' | 'head_ms' | 'bundle_ms' | 'confirm_ms';
+function stopwatch() {
+  const since = (at: number) => Math.round(performance.now() - at);
+  const start = performance.now();
+  const steps: Partial<Record<Step, number>> = {};
+  return {
+    async time<T>(step: Step, work: () => Promise<T>): Promise<T> {
+      const at = performance.now();
+      try { return await work(); } finally { steps[step] = since(at); }
+    },
+    // total_ms는 앞 읽기가 끝나기를 기다린 시간도 든다. 감독이 기다린 시간과 견주는 값이다.
+    fields: () => ({ total_ms: since(start), ...steps }),
+  };
+}
+type Watch = ReturnType<typeof stopwatch>;
+
 // 저장소의 설치를 찾고, 번호와 이름과 비공개를 확인한다. 어느 App의 자격으로 볼지는 부르는 쪽이 정한다: 읽는 쪽은 리뷰 App, 쓰는 쪽(front-remember.ts)은 쓰기 App이다.
 export function knowledgeRepository(source: { app: GitHubAppCredentials; repositoryId: number }, api: GitHubApi, auth: GitHubAppAuth, now: () => number) {
   const read = async <T>(schema: z.ZodType<T>, repository: BoundRepository, suffix: string): Promise<T> =>
@@ -134,16 +152,15 @@ export function knowledgeRepository(source: { app: GitHubAppCredentials; reposit
   };
 }
 
-export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): RepositoryKnowledgeReader {
+export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): RepositoryKnowledge {
   const { source, log } = ports;
   // 결과 이름과 수, 실패하면 정한 까닭 이름만 남긴다.
-  const refuse = (reason: Exclude<KnowledgeUnavailableReason, 'read_failed'>): KnowledgePiece => { log('olive_link_knowledge', { result: reason }); return unavailable(reason); };
-  const failed = (cause: KnowledgeFailureCause): KnowledgePiece => { log('olive_link_knowledge', { result: 'read_failed', cause }); return unavailable('read_failed'); };
-  if (!source) return async () => refuse('not_configured');
+  const refuse = (reason: Exclude<KnowledgeUnavailableReason, 'read_failed'>, watch?: Watch): KnowledgePiece => { log('olive_link_knowledge', { result: reason, ...watch?.fields() }); return unavailable(reason); };
+  if (!source) return { ask: async () => refuse('not_configured'), preread: async () => {} };
 
   const now = ports.now ?? Date.now;
   const send = ports.send ?? fetch;
-  // 지금 도는 물음의 신호. 물음은 하나씩만 돌고 자기 요청이 모두 끝나야 자리를 내주므로, 요청이 남의 신호를 쓰는 일이 없다.
+  // 지금 도는 읽기의 신호. 물음과 미리 읽기는 하나씩만 돌고 자기 요청이 모두 끝나야 자리를 내주므로, 요청이 남의 신호를 쓰는 일이 없다.
   let signal: AbortSignal = AbortSignal.abort();
   const refusals = new Set<number>();
   // main은 저장소 확인과 나란히 읽어서 거절을 따로 모은다. 섞으면 확인의 연결 실패가 main이 받은 거절의 까닭으로 적힌다.
@@ -156,9 +173,9 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   }, now);
   const auth = new GitHubAppAuth(source.app, api, now);
   let bound: BoundRepository | undefined;
+  // 시간으로 버리지 않는다. 같은 커밋의 묶음은 늘 같은 바이트이고, 물음마다 main의 끝과 저장소를 새로 확인한 뒤에만 쓴다.
   let held: Bundle | undefined;
-  let expiry: NodeJS.Timeout | undefined;
-  const drop = () => { clearTimeout(expiry); held = undefined; };
+  const forget = () => { held = undefined; bound = undefined; };
 
   const { read, bind, confirm } = knowledgeRepository(source, api, auth, now);
   const textFrom = async (repository: BoundRepository, entry: Entry): Promise<Text> => {
@@ -204,48 +221,80 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
     for (const hundreds of mainRefusals) refusals.add(hundreds);
     throw main.reason;
   };
-  const answer = async ({ commit, offset }: KnowledgeFetch, cancel: () => void): Promise<KnowledgePiece> => {
-    bound ??= await bind();
-    const head = await confirmedHead(bound, cancel);
-    if (held?.commit !== head) drop();
+  // 저장소를 확인하고 main의 끝을 읽는다. 쥔 묶음이 그 커밋의 것이 아니면 버린다.
+  const open = async (watch: Watch, cancel: () => void): Promise<{ repository: BoundRepository; head: string }> => {
+    const repository = bound ??= await watch.time('installation_ms', bind);
+    await watch.time('token_ms', () => auth.prepare(repository, 'contents'));
+    const head = await watch.time('head_ms', () => confirmedHead(repository, cancel));
+    if (held?.commit !== head) held = undefined;
+    return { repository, head };
+  };
+  const answer = async ({ commit, offset }: KnowledgeFetch, watch: Watch, cancel: () => void): Promise<KnowledgePiece> => {
+    const { repository, head } = await open(watch, cancel);
     // 물은 커밋은 견주기만 하고 요청에 싣지 않는다. 실으면 main 밖의 커밋을 달라고 할 수 있다.
-    if (commit !== null && commit !== head) return refuse('changed');
-    // 아래 확인을 기다리는 사이 만료 타이머가 held를 비울 수 있어 따로 잡아 둔다.
-    const bundle = held ?? await build(bound, head, cancel);
+    if (commit !== null && commit !== head) return refuse('changed', watch);
+    const from = held ? 'held' : 'read';
+    const bundle = held ?? await watch.time('bundle_ms', () => build(repository, head, cancel));
     // main이나 글을 읽는 사이 이름이 다른 저장소로 넘어갔거나 공개로 바뀌었으면 쥔 글도 새로 읽은 글도 보내지 않는다.
-    await confirm(bound);
-    if (!bundle) return refuse('too_large');
+    await watch.time('confirm_ms', () => confirm(repository));
+    if (!bundle) return refuse('too_large', watch);
     held = bundle;
-    clearTimeout(expiry);
-    expiry = setTimeout(drop, ports.holdMs ?? KNOWLEDGE_HOLD_MS);
-    expiry.unref();
     const { bytes, digest, files, leftOut } = bundle;
     // 그 커밋의 묶음에 없는 위치다. 처음부터 다시 묻게 한다.
-    if (offset >= bytes.length) return refuse('changed');
-    log('olive_link_knowledge', { result: 'chunk', files, left_out: leftOut, bytes: bytes.length });
+    if (offset >= bytes.length) return refuse('changed', watch);
+    log('olive_link_knowledge', { result: 'chunk', files, left_out: leftOut, bytes: bytes.length, bundle: from, ...watch.fields() });
     return { state: 'chunk', commit: head, bundle_digest: digest, total: bytes.length,
       chunk_b64url: bytes.subarray(offset, offset + KNOWLEDGE_CHUNK_MAX_BYTES).toString('base64url') };
   };
 
   let last: Promise<unknown> = Promise.resolve();
-  return (asked, closed) => {
+  // 앞 읽기의 요청이 모두 끝난 뒤에 돈다. cut은 이 읽기를 밖에서 끊는 신호다.
+  const turn = <T>(cut: AbortSignal, work: (watch: Watch, cancel: () => void) => Promise<T>, failed: (cause: KnowledgeFailureCause, watch: Watch) => T): Promise<T> => {
+    const watch = stopwatch();
     const stop = new AbortController();
     const timeout = AbortSignal.timeout(ports.timeoutMs ?? KNOWLEDGE_READ_TIMEOUT_MS);
-    const limit = AbortSignal.any([closed, stop.signal, timeout, ...(ports.shutdown ? [ports.shutdown] : [])]);
+    const limit = AbortSignal.any([cut, stop.signal, timeout, ...(ports.shutdown ? [ports.shutdown] : [])]);
     const run = last.then(async () => {
       signal = limit;
       refusals.clear();
       mainRefusals.clear();
-      try { return await answer(asked, () => { stop.abort(); }); } catch (error) {
-        drop();
-        bound = undefined;
+      try { return await work(watch, () => { stop.abort(); }); } catch (error) {
         // 끊긴 요청의 오류는 연결 실패와 같은 모양이라 먼저 끊은 신호로 가른다. stop은 글 하나가 실패해 나머지를 끊은 것이라 그 실패가 까닭이다.
-        if (limit.aborted && limit.reason !== stop.signal.reason) return failed(limit.reason === timeout.reason ? 'timeout' : 'closed');
-        return failed(causeOf(error, refusals));
+        if (limit.aborted && limit.reason !== stop.signal.reason) return failed(limit.reason === timeout.reason ? 'timeout' : 'closed', watch);
+        return failed(causeOf(error, refusals), watch);
       }
     });
     // 답은 버리고 끝난 때만 이어 준다. 답에는 글이 들어 있어, 그대로 두면 묶음을 버린 뒤에도 다음 물음까지 메모리에 남는다.
     last = run.then(() => undefined);
     return run;
+  };
+  // 물음이 하나라도 왔는가.
+  const asked = new AbortController();
+  return {
+    ask(wanted, closed) {
+      // 매달린 미리 읽기를 기다리면 미리 읽지 않은 때보다 늦어진다. 끊어도 그때까지 받은 설치와 토큰은 이 물음이 이어 쓴다.
+      asked.abort();
+      return turn(closed, (watch, cancel) => answer(wanted, watch, cancel), (cause, watch) => {
+        forget();
+        log('olive_link_knowledge', { result: 'read_failed', cause, ...watch.fields() });
+        return unavailable('read_failed');
+      });
+    },
+    async preread() {
+      if (asked.signal.aborted) return;
+      const end = (result: string, watch: Watch, more: Record<string, unknown> = {}) => { log('olive_link_knowledge_preread', { result, ...more, ...watch.fields() }); };
+      await turn(asked.signal, async (watch, cancel) => {
+        const { repository, head } = await open(watch, cancel);
+        const bundle = await watch.time('bundle_ms', () => build(repository, head, cancel));
+        if (!bundle) { end('too_large', watch); return; }
+        // 보내기 직전의 확인은 이것을 쓰는 물음이 한다. 여기서는 아무에게도 보내지 않는다.
+        held = bundle;
+        end('held', watch, { files: bundle.files, left_out: bundle.leftOut, bytes: bundle.bytes.length });
+      }, (cause, watch) => {
+        if (cause === 'closed' && asked.signal.aborted) { end('gave_way', watch); return; }
+        forget();
+        end('read_failed', watch, { cause });
+      });
+    },
   };
 }

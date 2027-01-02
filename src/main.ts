@@ -287,14 +287,15 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
   // 감독 출력 효과(답 글·카드·게시·진행)와 감독의 job_lookup을 적고 읽는 장부. 링크를 켰을 때만 만든다(꺼짐에서는 034 두 표를 읽지도 쓰지도 않는다).
   const outputs = config.oliveLink ? new FrontReplies({ db: deps.db, now, log, publish: config.frontPublication === true, review: frontReview.open,
     noticeLimit: (tx, job) => noticeRefusal(tx, store, job, 'open_limit') }) : undefined;
+  const knowledge = config.oliveLink ? repositoryKnowledgeReader({ source: config.frontKnowledgeLookup && config.githubReviewApp ? { app: config.githubReviewApp, repositoryId: config.frontKnowledgeLookup.repositoryId } : undefined,
+    log, now, send, shutdown: stop.signal }) : undefined;
   const oliveLink = config.oliveLink ? new OliveLink(config.oliveLink,
     loadOliveLinkMaterial(config.oliveLink, readOliveFile, now()),
     { db: deps.db, store, log, now, readFile: readOliveFile, connect: deps.oliveLink?.connect, timers: deps.oliveLink?.timers, periods: deps.oliveLink?.periods,
       forgetRaw: desk ? ref => desk.forget(ref) : undefined, sources, outputs, bases: repositoryBaseReader({ enabled: () => change !== undefined || config.frontBaseLookup === true, policy: () => gate.current(), log, send, shutdown: stop.signal }),
       // 옛 리뷰가 꺼져 있어도 정책의 저장소 목록은 읽는다. 그래서 REVIEW_ENABLED를 함께 보는 GatedReviewPolicy를 쓰지 않는다.
       pulls: repositoryPullReader({ enabled: () => config.frontPullLookup === true, policy: () => new ReviewPolicySource(gate).current(), log, send, shutdown: stop.signal }),
-      knowledge: repositoryKnowledgeReader({ source: config.frontKnowledgeLookup && config.githubReviewApp ? { app: config.githubReviewApp, repositoryId: config.frontKnowledgeLookup.repositoryId } : undefined,
-        log, now, send, shutdown: stop.signal }) }) : undefined;
+      knowledge: knowledge?.ask }) : undefined;
   if (desk && oliveLink) desk.attach(oliveLink);
   if (config.frontInputVersion) log('front_input_version', { version: config.frontInputVersion });
   if (config.frontHistory) log('front_history_mode', { mode: 'on', replies: config.frontHistory.replies });
@@ -899,6 +900,8 @@ export async function startPublisher(config: PublisherConfig, deps: PublisherDep
       + await frontReplyMetrics(deps.db, now(), { sender: replies, ledger: outputs }));
     oliveLink.start();
     desk?.start();
+    // 기다리지 않는다. GitHub이 느리거나 막혀도 봇은 그대로 뜨고, 먼저 온 물음이 있으면 이 읽기가 비켜선다.
+    void knowledge?.preread();
   }
   log('publisher_started', { ports, policyRevision: config.policy.revision, services: SERVICES.length });
 
