@@ -520,9 +520,9 @@ test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, on은 �
 test('정적: 읽는 쪽을 만드는 곳은 조립 하나이고, 쓰기 App의 모듈을 부르지 않는다', () => {
   const src = fileURLToPath(new URL('../../src/', import.meta.url));
   const text = (name: string) => readFileSync(src + name, 'utf8');
-  assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && text(name).includes("from './repository-knowledge.js'")).sort(), ['front-remember-expiry.ts', 'front-remember.ts', 'main.ts', 'olive-link.ts']);
+  assert.deepEqual(readdirSync(src).filter(name => name.endsWith('.ts') && text(name).includes("from './repository-knowledge.js'")).sort(), ['front-remember-expiry.ts', 'front-remember.ts', 'knowledge-write.ts', 'main.ts', 'olive-link.ts']);
   // 올리는 쪽과 닫는 쪽은 저장소의 이름과 확인만 함께 쓴다. 읽는 쪽을 만들지 않는다.
-  for (const name of ['front-remember.ts', 'front-remember-expiry.ts']) assert.doesNotMatch(text(name), /repositoryKnowledgeReader/);
+  for (const name of ['front-remember.ts', 'front-remember-expiry.ts', 'knowledge-write.ts']) assert.doesNotMatch(text(name), /repositoryKnowledgeReader/);
   assert.match(text('olive-link.ts'), /import type \{ RepositoryKnowledgeReader \} from '\.\/repository-knowledge\.js'/);
   assert.deepEqual([...text('repository-knowledge.ts').matchAll(/from '(\.[^']+)'/g)].map(match => match[1]).sort(), ['./github-app.js', './github-app.js', './log.js', './olive-control-knowledge.js', './olive-control-limits.js', './review.js']);
 });

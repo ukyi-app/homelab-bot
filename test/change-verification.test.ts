@@ -64,10 +64,10 @@ test('registry: smoke-unit은 고정 Bun의 bun test src/server.test.ts이고 �
   assert.ok(!smoke.argv.some(arg => /sh$|npm|run/.test(arg)));
 });
 
-// Dockerfile을 명령 단위로 읽는다. 줄 끝 \로 이은 줄은 하나로 합치고 주석 줄은 뺀다. 파일 전체에 대한 포함 검사는
+// Dockerfile을 명령 단위로 읽는다. 줄 끝 \로 이은 줄은 하나로 합치고 주석 줄은 빼며, 소문자로도 쓸 수 있는 명령어는 대문자로 맞춘다. 파일 전체에 대한 포함 검사는
 // 다른 명령에 같은 경로가 남아 있으면 한 명령의 경로가 틀려도 통과하므로, 명령마다 따로 대조한다.
 function dockerInstructions(text: string): string[] {
-  return text.replace(/\\\n/g, ' ').split('\n').map(line => line.trim().replace(/\s+/g, ' ')).filter(line => line !== '' && !line.startsWith('#'));
+  return text.replace(/\\\n/g, ' ').split('\n').map(line => line.trim().replace(/\s+/g, ' ').replace(/^[a-z]+/i, word => word.toUpperCase())).filter(line => line !== '' && !line.startsWith('#'));
 }
 // 기대 이미지는 Dockerfile에서 읽지 않고 따로 적는다. 같은 원천에서 읽으면 Dockerfile이 틀려도 기대값이 함께 바뀐다.
 const VERIFIER_BUN_IMAGE = 'docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643';
@@ -77,17 +77,33 @@ test('고정값: Dockerfile의 경로·해시·이미지 digest가 실행기 표
   const tool = VERIFIER_TOOLCHAINS['bun-1.4.5'];
   assert.deepEqual(Object.keys(VERIFIER_TOOLCHAINS), ['bun-1.4.5']);
   assert.deepEqual(instructions.filter(line => / AS verifier-bun$/.test(line)), [`FROM ${VERIFIER_BUN_IMAGE} AS verifier-bun`]);
+  assert.equal(instructions[instructions.findIndex(line => / AS verifier-bun$/.test(line)) + 1], 'RUN chmod 0555 /usr/local/bin/bun');
   assert.deepEqual(instructions.filter(line => line.startsWith('COPY --from=verifier-bun ')), [`COPY --from=verifier-bun --chown=root:root /usr/local/bin/bun ${tool.path}`]);
   const checks = instructions.filter(line => line.startsWith('RUN ') && line.includes('/opt/verifier/'));
   assert.equal(checks.length, 1);
   assert.deepEqual(checks[0]!.slice('RUN '.length).split(' && '), [
-    `chmod 0555 ${tool.path}`,
+    `test "$(stat -c '%u:%g:%a' ${tool.path})" = 0:0:555`,
     `test "$(sha256sum ${tool.path} | cut -d' ' -f1)" = ${tool.sha256}`,
     `test "$(env -i HOME=/tmp TMPDIR=/tmp ${tool.path} --version)" = 1.4.5`,
     'test -z "$(ls -A /tmp)"',
   ]);
   assert.deepEqual([...new Set(instructions.flatMap(line => line.match(/\/opt\/verifier\/[^\s)"]+/g) ?? []))], [tool.path], '실행기 표에 없는 검증기 경로가 남지 않는다');
   assert.ok(!instructions.some(line => /(curl|wget)\b.*bun/i.test(line)), '런타임·빌드 다운로드 없이 digest 고정 이미지에서 복사한다');
+});
+
+// 아래 층이 바뀌면 위층은 내용이 같아도 노드에 새로 풀리고, RUN이 이미 옮긴 파일의 모드나 소유자를 바꾸면 그 파일이 새 층에 한 벌 더 든다.
+test('이미지 층: 판마다 바뀌는 앱 코드가 마지막 층들에 따로 있고, 큰 층은 판마다 달라지지 않는다', async () => {
+  const instructions = dockerInstructions(await readFile('Dockerfile', 'utf8'));
+  const final = instructions.slice(instructions.findLastIndex(line => line.startsWith('FROM ')) + 1);
+  const layers = final.filter(line => /^(?:COPY|ADD|RUN) /.test(line));
+  const sources = layers.map(line => line.startsWith('RUN ') ? [] : line.split(' ').slice(1, -1).filter(part => !part.startsWith('--')));
+  assert.deepEqual(sources.slice(-3), [['/app/migrations'], ['/app/package.json'], ['/app/dist/src']]);
+  assert.deepEqual(sources.slice(0, -3).flat(), ['/app/node_modules', '/usr/local/bin/bun']);
+  assert.deepEqual(layers.filter(line => /^RUN .*\b(?:chmod|chown|chgrp)\b/.test(line)), []);
+  const apt = layers.filter(line => line.includes('apt-get install'));
+  assert.equal(apt.length, 1);
+  const removed = apt[0]!.split(' && ').find(part => part.startsWith('rm -rf '))!.split(' ').slice(2);
+  for (const path of ['/var/lib/apt/lists/*', '/var/log/apt', '/var/log/dpkg.log', '/var/cache/ldconfig/aux-cache']) assert.ok(removed.includes(path), path);
 });
 
 test('샌드박스 인자: 빈 루트에 허용 목록만 올린다. 자격·상태·앱·네트워크 공유가 없다', async () => {

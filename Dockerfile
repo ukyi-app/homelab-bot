@@ -37,6 +37,8 @@ RUN npm run build \
 
 # CHANGE_PR 검증 실행기의 고정 Bun. homelab-smoke main이 쓰는 이미지와 같은 digest다. 올릴 때는 smoke 고정값·src/change-verifier.ts의 해시·VERIFIER_REVISION과 함께 올린다.
 FROM docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS verifier-bun
+# 모드는 옮기기 전에 준다. 최종 단계의 RUN chmod는 파일을 새 층에 통째로 다시 적고, COPY --chmod는 새로 만드는 부모 폴더까지 0555로 만든다.
+RUN chmod 0555 /usr/local/bin/bun
 
 FROM docker.io/library/node:24.22.0-trixie-slim@sha256:a6155384446670e9719bdc4fd0ebe4d4b29fb32a8d6aa523da3547a6cfbcf22c
 WORKDIR /app
@@ -47,9 +49,10 @@ WORKDIR /app
 # (VERIFICATION "T18 작업 레인 격리 파드 실측")을 다시 확인한다.
 # git은 작업 레인이 고정 SHA 압축본을 푼 뒤 기준 커밋을 만드는 데 쓴다(D-15, task-workspace). slim 이미지에는 없다.
 # 관리 설정(/etc/claude-code)은 --safe-mode로도 일부 남아 hook을 샌드박스 밖에서 돌릴 수 있다. 이미지에 없음을 빌드에서 확인한다.
+# apt·dpkg의 기록과 ldconfig의 보조 캐시는 지은 시각을 담아, 남기면 꾸러미가 같아도 이 층이 판마다 달라진다.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends bubblewrap=0.12.0-1~deb13u1 socat=1.8.0.3-1+deb13u1 git=1:2.47.3-0+deb13u1 \
-  && rm -rf /var/lib/apt/lists/* \
+  && rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache \
   && test "$(command -v bwrap)" = /usr/bin/bwrap \
   && test "$(bwrap --version)" = "bubblewrap 0.12.0" \
   && socat -V | grep -q 'socat version 1.8.0.3 ' \
@@ -62,10 +65,6 @@ RUN apt-get update \
 RUN test "$(command -v flock)" = /usr/bin/flock \
   && test "$(flock --version)" = "flock from util-linux 2.41.5"
 COPY --from=runtime --chown=root:root /app/node_modules ./node_modules
-COPY --from=runtime --chown=root:root /app/dist/src ./dist/src
-COPY --from=runtime --chown=root:root /app/package.json ./
-# 게시 서버 마이그레이션이 dist/src/database.js 기준 ../../migrations를 읽는다.
-COPY --from=runtime --chown=root:root /app/migrations ./migrations
 # codex는 npm 래퍼(node 프로세스 하나 더)가 아니라 실제 실행 파일을 쓴다. 실행 파일은 자기 위치의 codex-package.json으로
 # 번들(bwrap, rg)을 찾으므로 심링크로 둔다. 작업자는 /usr/local/bin/codex를 부르고 기동 때 버전을 다시 확인한다.
 # 빌드 확인은 빈 /tmp를 HOME·CODEX_HOME으로 줘서 이미지에 Codex 파일을 남기지 않는다.
@@ -83,10 +82,15 @@ RUN ln -s /app/node_modules/@anthropic-ai/claude-code-linux-x64/claude /usr/loca
 # 검증 실행기만 쓰는 Bun. 런타임에 받지 않는다. 해시는 GitHub 릴리스 bun-linux-x64.zip(SHASUMS256 94559b3b…66eb) 안의 실행 파일과 위 이미지의 실행 파일이 같음을 확인한 값이고,
 # 실행기가 띄우기 전에 같은 값으로 다시 대조한다. 빌드 확인은 빈 /tmp를 HOME으로 줘서 이미지에 Bun 파일을 남기지 않는다.
 COPY --from=verifier-bun --chown=root:root /usr/local/bin/bun /opt/verifier/bun-1.4.5/bun
-RUN chmod 0555 /opt/verifier/bun-1.4.5/bun \
+RUN test "$(stat -c '%u:%g:%a' /opt/verifier/bun-1.4.5/bun)" = 0:0:555 \
   && test "$(sha256sum /opt/verifier/bun-1.4.5/bun | cut -d' ' -f1)" = f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083 \
   && test "$(env -i HOME=/tmp TMPDIR=/tmp /opt/verifier/bun-1.4.5/bun --version)" = 1.4.5 \
   && test -z "$(ls -A /tmp)"
+# 판마다 바뀌는 앱 코드는 맨 뒤에 둔다. 아래 층이 바뀌면 그 위의 층은 내용이 같아도 노드에 새로 풀린다.
+# 게시 서버 마이그레이션이 dist/src/database.js 기준 ../../migrations를 읽는다.
+COPY --from=runtime --chown=root:root /app/migrations ./migrations
+COPY --from=runtime --chown=root:root /app/package.json ./
+COPY --from=runtime --chown=root:root /app/dist/src ./dist/src
 USER 65532:65532
 EXPOSE 8080 8081 8082 8083
 ENTRYPOINT []

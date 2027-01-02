@@ -176,6 +176,11 @@ export const handledSql = (id: string): string => `(EXISTS (SELECT 1 FROM outbox
 export async function carriesContext(db: Db, messageId: string): Promise<boolean> {
   return (await db.query('SELECT 1 FROM front_input_context c JOIN front_input_jobs i ON i.job_id = c.input_job_id WHERE i.message_id = $1 LIMIT 1', [messageId])).rows.length > 0;
 }
+// 준 작업 ID 가운데 거둔 말의 것.
+export async function withdrawnOf(db: Db, inputJobIds: readonly string[]): Promise<Set<string>> {
+  if (!inputJobIds.length) return new Set();
+  return new Set((await db.query<{ id: string }>(`SELECT j.id FROM unnest($1::text[]) AS j(id) WHERE ${withdrawnSql('j.id')}`, [inputJobIds])).rows.map(row => row.id));
+}
 export async function inputWithdrawn(db: Db, inputJobId: string): Promise<boolean> {
   return (await db.query(`SELECT 1 WHERE ${withdrawnSql('$1')}`, [inputJobId])).rows.length > 0;
 }

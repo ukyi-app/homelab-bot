@@ -3,22 +3,21 @@
 // 문장은 그 PR의 변경 내용에만 둔다. 답, 기록, DB, PR의 제목과 본문, 커밋 글, 브랜치 이름에는 고정 글과 해시만 싣는다.
 import { gitBlobSha, newChangeBranchName, sha256Hex } from './change-contracts.js';
 import type { ChangeTarget, PublicMetadata, WriterOutcome, WriterPullSnapshot } from './change-contracts.js';
-import { gitTreeSha } from './change-policy.js';
-import { PublicReceipts, publicTraceId, scanPublicPayload } from './change-publication.js';
+import { publicTraceId, scanPublicPayload } from './change-publication.js';
 import { Denied, PolicyUnavailable } from './contracts.js';
 import type { Clock, EventInput } from './contracts.js';
 import { LOCK_WAIT_MS } from './database.js';
 import type { Database } from './database.js';
 import { handledSql } from './front-input-jobs.js';
 import { FRONT_TEXT } from './front-intake.js';
-import { GitHubApi, GitHubAppAuth } from './github-app.js';
 import type { GitHubAppCredentials } from './github-app.js';
-import { PublicationStopped, WriterReadError, createGitHubWriter } from './github-writer.js';
+import { PublicationStopped, WriterReadError } from './github-writer.js';
 import type { GitHubWriterPort } from './github-writer.js';
+import { KNOWLEDGE_BASE as BASE, KNOWLEDGE_FILE_MODE as MODE, authorAt, openKnowledge, stepCode, writeCommit } from './knowledge-write.js';
 import type { Log } from './log.js';
 import type { PolicyGate } from './policy.js';
-import { IDENTITY, freeTextRisk, markers } from './public-check.js';
-import { KNOWLEDGE_FILES_MAX, KNOWLEDGE_REPOSITORY, causeOf, isKnowledgeFile, knowledgeRepository } from './repository-knowledge.js';
+import { freeTextRisk, markers } from './public-check.js';
+import { KNOWLEDGE_FILES_MAX, KNOWLEDGE_REPOSITORY, causeOf, isKnowledgeFile } from './repository-knowledge.js';
 import { intakeOpen, readStopLedger } from './stop-ledger.js';
 import type { Store } from './store.js';
 import { localDate } from './zoned-time.js';
@@ -41,8 +40,6 @@ const DAY_MS = 86_400_000;
 // 날짜는 저장소의 검사(tools/check.py)와 같은 시간대로 적는다.
 const TIMEZONE = 'Asia/Seoul';
 const FOLDER = 'lessons/remembered/';
-const MODE = '100644';
-const BASE = 'main';
 // 닫은 PR의 브랜치는 다시 쓰지 않고 다음 차수의 이름을 쓴다. 병합한 뒤 지운 글을 같은 브랜치로 올리면 바뀐 것이 없는 PR이 된다.
 const BRANCH_ROUNDS = 10;
 
@@ -188,14 +185,7 @@ export class FrontRemember {
       if (!response.ok) refusals.add(Math.floor(response.status / 100));
       return response;
     };
-    const api = new GitHubApi(send, now);
-    const { bind, confirm } = knowledgeRepository(source, api, new GitHubAppAuth(source.app, api, now), now);
-    const bound = await bind();
-    await confirm(bound);
-    // 토큰과 영수증을 다음 말과 나눠 쓰지 않게 말마다 새로 만든다.
-    const receipts = new PublicReceipts();
-    const { writer } = createGitHubWriter({ app: source.app, receipts, send, now, repositories: async () => ({ ...bound, baseBranches: [BASE] }),
-      authorizeWrite: () => this.#permit(input, run) });
+    const { bound, receipts, writer } = await openKnowledge({ source, send, now, authorizeWrite: () => this.#permit(input, run) });
 
     const hash = sha256Hex(Buffer.from(sentence));
     const target: ChangeTarget = { key: { changeId: hash.slice(0, 32), generation: 1 }, repoId: bound.id };
@@ -233,24 +223,16 @@ export class FrontRemember {
     // 같은 문장의 PR을 찾은 뒤에 본다: 이미 올린 문장은 새 파일이 들지 않으므로 상한이어도 그 PR을 알려 준다.
     if (tree.leaves.filter(isKnowledgeFile).length >= REMEMBER_FILES_MAX) return { kind: 'full' };
 
-    const person = { ...IDENTITY, date: new Date(Math.floor(at / 1000) * 1000).toISOString().replace('.000Z', 'Z') };
+    const person = authorAt(at);
     const title = `${PULL_TITLE} (${hash.slice(0, 12)})`;
     const publication: PublicMetadata = { title, body: PULL_BODY, commitMessage: title, author: person, committer: person, draft: false };
     const scanned = scanPublicPayload({ paths: [path], files: [{ path, content }], publication, branch, marker: branch }, { internalMarkers: markers(policy) });
     if (!scanned.ok) return { kind: 'withheld' };
     receipts.record(target.key, scanned.receipt);
 
-    const blobSha = gitBlobSha(content);
-    const blob = await put(run, () => writer.createBlobs({ target, files: [{ path, content, blobSha }] }));
-    if (blob.kind !== 'confirmed') return failed('blob', blob);
-    const wrote = await put(run, () => writer.createTree({ target, baseTree: base!.treeSha, entries: [{ path, mode: MODE, blobSha }] }));
-    if (wrote.kind !== 'confirmed') return failed('tree', wrote);
-    // 앞 목록에 이 파일 하나만 더한 트리인지 직접 계산해 본다.
-    if (wrote.value.treeSha !== gitTreeSha([...tree.leaves, { path, mode: MODE, blobSha }])) return { kind: 'failed', code: 'tree_mismatch' };
-    const commit = await put(run, () => writer.createCommit({ target, treeSha: wrote.value.treeSha, parent: head.sha, metadata: { message: publication.commitMessage, author: person, committer: person } }));
-    if (commit.kind !== 'confirmed') return failed('commit', commit);
-    const { commitSha, treeSha, parents } = commit.value;
-    if (treeSha !== wrote.value.treeSha || parents.length !== 1 || parents[0] !== head.sha) return { kind: 'failed', code: 'commit_mismatch' };
+    const commit = await writeCommit(writer, { target, parent: head.sha, baseTree: base!.treeSha, leaves: tree.leaves, files: [{ path, content }], message: publication.commitMessage, at }, call => put(run, call));
+    if (!commit.ok) return { kind: 'failed', code: commit.code };
+    const { commitSha } = commit;
     const name = branch;
     const ref = await put(run, () => writer.createRef({ target, branch: name, sha: commitSha }));
     // 답을 잃었거나 이름이 이미 있다고 하면 브랜치를 읽어 본다. 다른 커밋이면 다른 봇이 같은 문장을 올리는 중일 수 있다.
@@ -309,7 +291,7 @@ export class FrontRemember {
 // 오류의 글은 옮기지 않는다. WriterReadError의 글은 github-writer.ts가 정한 고정 코드다.
 export const codeOf = (error: unknown, refusals: ReadonlySet<number>): string => error instanceof WriterReadError ? error.message
   : error instanceof PolicyUnavailable ? 'policy_unavailable' : error instanceof Denied ? 'authorization_revoked' : causeOf(error, refusals);
-const failed = (step: string, outcome: WriterOutcome<unknown>): Ended => ({ kind: 'failed', code: 'code' in outcome ? `${step}_${outcome.code}` : `${step}_mismatch` });
+const failed = (step: string, outcome: WriterOutcome<unknown>): Ended => ({ kind: 'failed', code: stepCode(step, outcome) });
 // 보내지 않았거나 GitHub이 거절한 쓰기는 남은 것이 없다. 답을 잃은 쓰기는 남았을 수 있다.
 async function put<T>(run: Run, call: () => Promise<WriterOutcome<T>>): Promise<WriterOutcome<T>> {
   const before = run.left;

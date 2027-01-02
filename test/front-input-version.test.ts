@@ -192,5 +192,5 @@ test('설정: 없음과 1은 판 1, 2는 판 2이고 그 밖의 글자는 기동
 
 test('정적: 게시 서버는 설정의 판을 접수대에 넘긴다', () => {
   const main = readFileSync(new URL('../../src/main.ts', import.meta.url), 'utf8');
-  assert.match(main, /new FrontOliveDesk\([^;]*, deskTimers, config\.frontInputVersion\)/);
+  assert.match(main, /new FrontOliveDesk\([^;]*, deskTimers, config\.frontInputVersion, config\.frontLearn === true\)/);
 });

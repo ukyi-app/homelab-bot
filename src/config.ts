@@ -97,6 +97,12 @@ export interface PublisherConfig {
   frontRemember?: { app: { appId: string; privateKey: KeyObject }; repositoryId: number };
   // "이 대화 다시 봐 줘"에 지난 대화를 다시 읽는 스위치(FRONT_REREAD). 없거나 off면 꺼짐이고 그 말은 보통 말이다. 켜지면 frontHistory와 frontForget도 켜져 있다.
   frontReread?: true;
+  // 대화에서 배우기(FRONT_LEARN). 없거나 off면 꺼짐이다. 켜지면 답이 나간 말도 거둘 수 있고, 링크와 frontKnowledgeLookup이 있다.
+  frontLearn?: true;
+  // 배운 문장을 아침마다 지식 저장소의 PR로 올리는 스위치(FRONT_LEARN_PULL)의 쓰기 App과 저장소 번호. 켜지면 frontLearn과 briefing도 있다.
+  frontLearnPull?: { app: { appId: string; privateKey: KeyObject }; repositoryId: number };
+  // 거둔 부탁으로 올린 PR을 닫을지 묻고 "닫아 줘"에 닫는 스위치(FRONT_CLOSE_PULL). 켜지면 frontPublication과 frontWriterApp이 있다.
+  frontClosePull?: true;
 }
 type Env = Readonly<Record<string, string | undefined>>;
 const token = (value: string) => value.length > 0 && !/\s/.test(value);
@@ -169,6 +175,9 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
   const frontForget = frontForgetConfig(env, { OLIVE_LINK: oliveLink, [FRONT_RAW_KEYS.join(', ')]: frontRaw, MEMORY_LEDGER_DIR: memory }, problems);
   const frontReread = frontRereadConfig(env, problems);
   const frontRemember = frontRememberConfig(env, { link: Boolean(oliveLink), writer, knowledge: frontKnowledgeLookup }, problems);
+  const frontLearn = frontLearnConfig(env, Boolean(oliveLink), problems);
+  const frontLearnPull = frontLearnPullConfig(env, { writer, knowledge: frontKnowledgeLookup }, problems);
+  const frontClosePull = frontClosePullConfig(env, Boolean(oliveLink), problems);
   // 진단은 올리브 링크와 원문 보관소로만 나간다. 둘 중 하나가 없으면 자리만 쓰고 진단은 하나도 돌지 않으므로 기동을 거절한다.
   if (alertDiagnose && problems.length === linkProblems && !(oliveLink && frontRaw)) {
     problems.push(`${ALERT_THREADS_KEY}(diagnose requires OLIVE_LINK, ${FRONT_RAW_KEYS.join(', ')})`);
@@ -179,7 +188,8 @@ export function loadPublisherConfig(env: Env, loadedAt: number): PublisherConfig
     workerKey, githubWebhookSecret, memory, briefing, githubReviewApp, reviewEnabled, taskLane, externalTask, changePr, alertThreads, alertDiagnose,
     colleagueEnabled: policy.colleagueEnabled === true, ...(oliveLink ? { oliveLink } : {}), ...(frontRaw ? { frontRaw } : {}), ...(frontHistory ? { frontHistory } : {}), ...(frontInputVersion ? { frontInputVersion } : {}), ...(frontWriterApp ? { frontPublication: true, frontWriterApp } : {}),
     ...(frontApproval ? { frontApproval } : {}), ...(frontPullLookup ? { frontPullLookup } : {}), ...(frontBaseLookup ? { frontBaseLookup } : {}), ...(frontKnowledgeLookup ? { frontKnowledgeLookup } : {}), ...(frontReview ? { frontReview } : {}),
-    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}), ...(frontRemember ? { frontRemember } : {}) };
+    ...(frontSentLookup ? { frontSentLookup } : {}), ...(frontPostWithoutRef ? { frontPostWithoutRef } : {}), ...(frontForget ? { frontForget } : {}), ...(frontReread ? { frontReread } : {}), ...(frontRemember ? { frontRemember } : {}),
+    ...(frontLearn ? { frontLearn } : {}), ...(frontLearnPull ? { frontLearnPull } : {}), ...(frontClosePull ? { frontClosePull } : {}) };
 }
 // 답 스위치만 켜면 아무것도 붙이지 않는다. 값이 틀리면 앞말 스위치가 꺼져 있어도 기동을 거절한다.
 function frontHistoryConfig(env: Env, problems: string[]): PublisherConfig['frontHistory'] {
@@ -282,6 +292,35 @@ function frontRereadConfig(env: Env, problems: string[]): PublisherConfig['front
   if (raw !== 'on') { problems.push('FRONT_REREAD(invalid)'); return undefined; }
   const missing = (['FRONT_HISTORY', 'FRONT_FORGET'] as const).filter(key => env[key] !== 'on').map(key => `${key}=on`);
   if (missing.length) problems.push(`FRONT_REREAD(on requires ${missing.join(', ')})`);
+  return true;
+}
+// 아래 셋은 링크가 꺼져 있어도 값을 본다. 앞 스위치를 끄면서 남겨 둔 것이 조용히 꺼지지 않게 기동을 거절한다.
+function frontLearnConfig(env: Env, link: boolean, problems: string[]): PublisherConfig['frontLearn'] {
+  const raw = env.FRONT_LEARN;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_LEARN(invalid)'); return undefined; }
+  const missing = [...(link ? [] : ['OLIVE_LINK']), ...(env.FRONT_KNOWLEDGE_LOOKUP === 'on' ? [] : ['FRONT_KNOWLEDGE_LOOKUP=on'])];
+  if (missing.length) problems.push(`FRONT_LEARN(on requires ${missing.join(', ')})`);
+  return true;
+}
+// 하루 글의 시각이 있어야 올릴 때가 정해지고, 저장소의 번호가 있어야 이름을 이어받은 다른 저장소에 쓰지 않는다.
+function frontLearnPullConfig(env: Env, { writer, knowledge }: { writer: WriterApp; knowledge: PublisherConfig['frontKnowledgeLookup'] }, problems: string[]): PublisherConfig['frontLearnPull'] {
+  const raw = env.FRONT_LEARN_PULL;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_LEARN_PULL(invalid)'); return undefined; }
+  const app = writer();
+  const missing = [...(env.FRONT_LEARN === 'on' ? [] : ['FRONT_LEARN=on']), ...(env.BRIEFING_TIME === undefined ? ['BRIEFING_TIME'] : []),
+    ...(app ? [] : ['GITHUB_WRITER_APP_ID', 'GITHUB_WRITER_APP_PRIVATE_KEY']), ...(env.FRONT_KNOWLEDGE_REPOSITORY_ID === undefined ? ['FRONT_KNOWLEDGE_REPOSITORY_ID'] : [])];
+  if (missing.length) problems.push(`FRONT_LEARN_PULL(on requires ${missing.join(', ')})`);
+  return app && knowledge ? { app, repositoryId: knowledge.repositoryId } : undefined;
+}
+// 게시가 꺼져 있으면 봇이 올린 PR을 읽을 App이 없다. 링크가 꺼지면 게시도 꺼진 것이다.
+function frontClosePullConfig(env: Env, link: boolean, problems: string[]): PublisherConfig['frontClosePull'] {
+  const raw = env.FRONT_CLOSE_PULL;
+  if (raw === undefined || raw === 'off') return undefined;
+  if (raw !== 'on') { problems.push('FRONT_CLOSE_PULL(invalid)'); return undefined; }
+  const missing = [...(link ? [] : ['OLIVE_LINK']), ...(env.FRONT_PUBLICATION === 'on' ? [] : ['FRONT_PUBLICATION=on'])];
+  if (missing.length) problems.push(`FRONT_CLOSE_PULL(on requires ${missing.join(', ')})`);
   return true;
 }
 function alertThreadsSwitch(env: Env, problems: string[]): { alertThreads: boolean; alertDiagnose: boolean } {

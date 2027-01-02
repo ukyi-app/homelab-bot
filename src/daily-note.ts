@@ -1,4 +1,5 @@
 import { PAGE_SIZE, bounded } from './format.js';
+import type { LearnPullProblem, LearnedReading } from './front-learn-types.js';
 import type { Policy } from './policy.js';
 import { freeTextRisk } from './public-check.js';
 import { daysBetween, hourMinute, monthDay } from './zoned-time.js';
@@ -12,6 +13,7 @@ export interface NotePart {
   more?: boolean;       // 참이면 review보다 더 있을 수 있다
   told: boolean;        // 거짓이면 이 줄만으로는 글을 보내지 않는다
   text: string | null;  // null이면 줄을 싣지 않는다
+  inputs?: string[];    // 이 줄에 실은 문장의 근거가 된 말의 작업 ID. 보내기 전에 거둔 말이면 글을 막는다
 }
 const EMPTY: NotePart = Object.freeze({ review: 0, check: 0, unread: 0, told: false, text: null });
 
@@ -21,6 +23,9 @@ export const BRIEFING_TEXT = Object.freeze({
   todoWithUnread: (counts: string, unread: number) => `**${counts} 있어요. 확인하지 못한 것도 ${unread}개 있어요.**`,
   onlyUnread: (unread: number) => `**확인된 할 일은 없지만, 확인하지 못한 것이 ${unread}개 있어요.**`,
   rememberedUnread: '병합을 기다리는 PR은 확인하지 못했어요.',
+  learnedUnread: '배운 문장의 PR은 확인하지 못했어요.',
+  learnedWaiting: '병합을 기다리는 PR이 있어요.',
+  learnedWithheld: (count: number) => `개인 정보로 보여 올리지 않은 문장이 ${count}개 있어요.`,
   pullsUnread: (repositories: string) => `${repositories} 저장소의 PR은 확인하지 못했어요.`,
   alertsUnread: '밤사이 경보는 확인하지 못했어요.',
   otherAlerts: (count: number, ringing: number) => ringing
@@ -52,6 +57,35 @@ function listed(title: string, summary: (count: number) => string, items: readon
     ...(shown && items.length > shown ? [`- 그 밖에 ${items.length - shown}개`] : []), ...tail].join('\n');
 }
 
+// 관리자가 쓴 글이나 제목이 꾸밈과 링크로 읽히지 않게 푼다.
+const unmarked = (text: string) => text.replace(/[\\*_~`|<>[\]]/g, mark => `\\${mark}`).replace(/:\/\//g, ':// ');
+// 저장소의 이름은 KNOWLEDGE_REPOSITORY와 같아야 한다(test/daily-note.test.ts). 이 파일은 글만 만들어 GitHub을 부르는 모듈을 가져오지 않는다.
+const learnedPull = (number: number) => `https://github.com/ukyi-app/olive-knowledge/pull/${number}`;
+const LEARN_PROBLEM: Record<LearnPullProblem, string> = {
+  ledger_changed: '올리브의 기록이 새것으로 바뀌어 열린 PR은 그대로 두었어요. 쓸 문장이 있으면 병합하고, 없으면 닫아 주세요.',
+  edited_by_hand: 'PR이나 배운 글을 직접 고치신 것이 있어 새 문장을 더하지 않았어요. 병합하거나 닫아 주시면 새로 시작해요.',
+  file_missing: '지식 저장소에 lessons/learned.md 파일이 없어 올리지 못했어요.',
+  file_full: '배운 글이 가득 차 다 올리지 못했어요. 글을 나누거나 줄여 주세요.',
+  failed: '배운 문장을 PR로 올리지 못했어요. 내일 아침에 다시 해요.',
+};
+// 대화에서 배워 오늘 PR에 더한 문장. undefined는 스위치가 꺼진 것이고 null은 읽지 못한 것이다.
+// 새로 더한 것도 문제도 없이 병합만 기다리는 날에는 이 줄만으로 글을 보내지 않는다.
+export function learnedPart(reading: LearnedReading | null | undefined, shown = SHOWN): NotePart {
+  if (reading === null) return { ...EMPTY, unread: 1, text: `→ 배운 것: ${BRIEFING_TEXT.learnedUnread}` };
+  if (!reading) return EMPTY;
+  const { sentences, pull, problem, withheld } = reading;
+  const visible = sentences.slice(0, shown);
+  const total = sentences.length + reading.hidden;
+  const notices = [...(problem ? [LEARN_PROBLEM[problem]] : []), ...(withheld ? [BRIEFING_TEXT.learnedWithheld(withheld)] : [])];
+  const link = pull === null ? [] : [learnedPull(pull)];
+  const waiting = total || problem || pull === null ? [] : [BRIEFING_TEXT.learnedWaiting];
+  const text = total ? [visible.length ? '→ 🌱 이런 걸 새로 배웠어요. 병합하면 계속 기억해요.' : `→ 🌱 새로 배운 것이 ${total}개 있어요. 병합하면 계속 기억해요.`,
+    ...visible.map(item => `- ${unmarked(item.text)}${item.arranged ? ' (제가 정리한 말)' : ''}`),
+    ...(visible.length && total > visible.length ? [`- 그 밖에 ${total - visible.length}개`] : []), ...notices, ...link].join('\n')
+    : notices.length || waiting.length ? `→ 배운 것: ${[...waiting, ...notices, ...link].join(' ')}` : null;
+  return { ...EMPTY, review: pull === null ? 0 : 1, told: total > 0 || problem !== null, text, inputs: visible.flatMap(item => item.inputs) };
+}
+
 // "기억해 둬"로 올려 병합을 기다리는 PR. closesAt이 지나면 봇이 닫는다.
 export interface RememberedPull { number: number; openedAt: number; closesAt: number }
 // more면 목록이 가득 차 여기 없는 것이 더 있을 수 있다. 그때는 수를 "이상"으로만 말한다.
@@ -81,11 +115,11 @@ export function rememberedPart(reading: RememberedReading | null | undefined, si
 export const clip = (value: string, budget: number): string => bounded(value, budget).replace(/\p{Cs}/gu, '');
 export interface OpenPull { number: number; title: string; openedAt: number }
 export interface PullReading { repository: string; pulls: OpenPull[] | null }
-// 제목은 저장소에 PR을 올린 누구나 쓸 수 있는 글이다. 공개 검사에 걸리면 싣지 않고, 꾸밈과 링크로 읽히지 않게 푼다.
+// 제목은 저장소에 PR을 올린 누구나 쓸 수 있는 글이다. 공개 검사에 걸리면 싣지 않는다.
 function pullTitle(title: string, policy: Policy): string {
   const plain = title.replace(/[\p{C}\s]+/gu, ' ').trim();
   if (!plain || freeTextRisk(plain, policy) !== null) return '';
-  return `(${clip(plain, 80).replace(/[\\*_~`|<>[\]]/g, mark => `\\${mark}`).replace(/:\/\//g, ':// ')})`;
+  return `(${unmarked(clip(plain, 80))})`;
 }
 export function pullPart(readings: readonly PullReading[], policy: Policy, now: number, zone: string, shown = SHOWN): NotePart {
   const unread = readings.filter(reading => !reading.pulls).map(reading => reading.repository);

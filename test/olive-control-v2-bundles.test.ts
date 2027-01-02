@@ -83,7 +83,7 @@ const OUTPUTS: [string, Record<string, unknown>][] = [
 
 // ---- 동작마다 통과하는 본문과 방향 ----
 
-test('묶음 동작 스물둘: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
+test('묶음 동작 스물여섯: 바른 쪽이 서명하면 통과해 nonce를 한 번 쓰고, 반대쪽은 만들 때부터 wrong_direction이다', () => {
   const lookups = (action: string, body: Record<string, unknown>) => () => ({ action, job: null, body });
   const cases: [Party, string, unknown, Partial<VerifyContext>][] = [
     ['front-door', 'input_submit', SUBMIT, {}],
@@ -125,8 +125,10 @@ test('묶음 동작 스물둘: 바른 쪽이 서명하면 통과해 nonce를 한
     ['front-door', 'knowledge_chunk', {
       in_reply_to: uuidOf(36), asked_commit: null, offset: 0, piece: { state: 'unavailable', reason: 'not_configured' },
     }, { awaiting: lookups('knowledge_fetch', { commit: null, offset: 0 }) }],
+    ['front-door', 'learned_fetch', { rejected: [], ask: [uuidOf(40), uuidOf(41)] }, {}],
+    ['supervisor', 'learned_chunk', { in_reply_to: uuidOf(37), piece: { state: 'unavailable', reason: 'held' } }, { awaiting: () => ({ action: 'learned_fetch', job: null }) }],
   ];
-  assert.equal(cases.length, 24);
+  assert.equal(cases.length, 26);
   const covered = new Set(cases.map(([, action]) => action));
   for (const [name, spec] of ACTIONS) if (spec.bundle !== 'common' && spec.bundle !== 'stop') assert.ok(covered.has(name), name);
   for (const [sender, action, body, over] of cases) {
