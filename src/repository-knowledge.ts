@@ -112,8 +112,9 @@ function bundleOf(commit: string, read: readonly ({ path: string } & Text)[]): B
 }
 const unavailable = (reason: KnowledgeUnavailableReason): KnowledgePiece => ({ state: 'unavailable', reason });
 
-// 기록에 남길 걸음마다의 밀리초. 하지 않은 걸음은 칸이 없고, 실패한 걸음은 실패할 때까지의 시간이다.
-type Step = 'installation_ms' | 'token_ms' | 'head_ms' | 'bundle_ms' | 'confirm_ms';
+// 기록에 남길 걸음마다의 밀리초. 하지 않은 걸음은 칸이 없고, 실패한 걸음은 실패할 때까지의 시간이며, 한 물음에서 두 번 한 걸음은 더한다.
+// 토큰을 받은 시간은 그 토큰을 기다린 걸음(대개 head_ms)에 든다.
+type Step = 'installation_ms' | 'head_ms' | 'bundle_ms' | 'confirm_ms';
 function stopwatch() {
   const since = (at: number) => Math.round(performance.now() - at);
   const start = performance.now();
@@ -121,7 +122,7 @@ function stopwatch() {
   return {
     async time<T>(step: Step, work: () => Promise<T>): Promise<T> {
       const at = performance.now();
-      try { return await work(); } finally { steps[step] = since(at); }
+      try { return await work(); } finally { steps[step] = (steps[step] ?? 0) + since(at); }
     },
     // total_ms는 앞 읽기가 끝나기를 기다린 시간도 든다. 감독이 기다린 시간과 견주는 값이다.
     fields: () => ({ total_ms: since(start), ...steps }),
@@ -171,13 +172,15 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
     if (!response.ok) (String(url).endsWith(MAIN_PATH) ? mainRefusals : refusals).add(Math.floor(response.status / 100));
     return response;
   }, now);
-  const auth = new GitHubAppAuth(source.app, api, now);
+  // 받은 토큰은 이 안에만 있다. 새로 만들면 쥔 토큰도 버려진다.
+  const access = () => knowledgeRepository(source, api, new GitHubAppAuth(source.app, api, now), now);
+  let { read, bind, confirm } = access();
   let bound: BoundRepository | undefined;
   // 시간으로 버리지 않는다. 같은 커밋의 묶음은 늘 같은 바이트이고, 물음마다 main의 끝과 저장소를 새로 확인한 뒤에만 쓴다.
   let held: Bundle | undefined;
-  const forget = () => { held = undefined; bound = undefined; };
+  // 토큰도 함께 버린다. 403을 받은 토큰은 만료 전까지 남아, 두면 다음 물음도 같은 토큰으로 거절된다.
+  const forget = () => { held = undefined; bound = undefined; ({ read, bind, confirm } = access()); };
 
-  const { read, bind, confirm } = knowledgeRepository(source, api, auth, now);
   const textFrom = async (repository: BoundRepository, entry: Entry): Promise<Text> => {
     if (entry.size === undefined) throw new Error('tree_invalid');
     if (entry.size > TEXT_MAX_BYTES) return { reason: 'too_large' };
@@ -224,7 +227,6 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   // 저장소를 확인하고 main의 끝을 읽는다. 쥔 묶음이 그 커밋의 것이 아니면 버린다.
   const open = async (watch: Watch, cancel: () => void): Promise<{ repository: BoundRepository; head: string }> => {
     const repository = bound ??= await watch.time('installation_ms', bind);
-    await watch.time('token_ms', () => auth.prepare(repository, 'contents'));
     const head = await watch.time('head_ms', () => confirmedHead(repository, cancel));
     if (held?.commit !== head) held = undefined;
     return { repository, head };
@@ -251,17 +253,25 @@ export function repositoryKnowledgeReader(ports: RepositoryKnowledgePorts): Repo
   // 앞 읽기의 요청이 모두 끝난 뒤에 돈다. cut은 이 읽기를 밖에서 끊는 신호다.
   const turn = <T>(cut: AbortSignal, work: (watch: Watch, cancel: () => void) => Promise<T>, failed: (cause: KnowledgeFailureCause, watch: Watch) => T): Promise<T> => {
     const watch = stopwatch();
-    const stop = new AbortController();
     const timeout = AbortSignal.timeout(ports.timeoutMs ?? KNOWLEDGE_READ_TIMEOUT_MS);
-    const limit = AbortSignal.any([cut, stop.signal, timeout, ...(ports.shutdown ? [ports.shutdown] : [])]);
     const run = last.then(async () => {
-      signal = limit;
-      refusals.clear();
-      mainRefusals.clear();
-      try { return await work(watch, () => { stop.abort(); }); } catch (error) {
-        // 끊긴 요청의 오류는 연결 실패와 같은 모양이라 먼저 끊은 신호로 가른다. stop은 글 하나가 실패해 나머지를 끊은 것이라 그 실패가 까닭이다.
-        if (limit.aborted && limit.reason !== stop.signal.reason) return failed(limit.reason === timeout.reason ? 'timeout' : 'closed', watch);
-        return failed(causeOf(error, refusals), watch);
+      // 앞 읽기에서 물려받은 설치는 그 사이 지워지고 새로 깔렸을 수 있다. 미리 읽기는 늘 맨 처음이라 물려받은 것이 없다.
+      let inherited = bound !== undefined;
+      for (;;) {
+        // 실패한 읽기가 자기 신호를 끊었을 수 있어 stop은 읽을 때마다 새로 만든다. 시한은 하나를 나눠 쓴다.
+        const stop = new AbortController();
+        const limit = AbortSignal.any([cut, stop.signal, timeout, ...(ports.shutdown ? [ports.shutdown] : [])]);
+        signal = limit;
+        refusals.clear();
+        mainRefusals.clear();
+        try { return await work(watch, () => { stop.abort(); }); } catch (error) {
+          // 끊긴 요청의 오류는 연결 실패와 같은 모양이라 먼저 끊은 신호로 가른다. stop은 글 하나가 실패해 나머지를 끊은 것이라 그 실패가 까닭이다.
+          if (limit.aborted && limit.reason !== stop.signal.reason) return failed(limit.reason === timeout.reason ? 'timeout' : 'closed', watch);
+          // 토큰 발급의 404는 그 번호의 설치가 없다는 뜻이다. 설치부터 한 번만 다시 읽는다.
+          if (!inherited || !(error instanceof GitHubTokenError) || error.status !== 404) return failed(causeOf(error, refusals), watch);
+          inherited = false;
+          forget();
+        }
       }
     });
     // 답은 버리고 끝난 때만 이어 준다. 답에는 글이 들어 있어, 그대로 두면 묶음을 버린 뒤에도 다음 물음까지 메모리에 남는다.

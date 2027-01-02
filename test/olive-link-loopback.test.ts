@@ -1230,9 +1230,9 @@ test('지식 글 조회(진입점): 켜면 리뷰 App으로 읽어 답하고, �
   broken = true;
   assert.deepEqual((await on.ask('knowledge_fetch', FETCH)).piece, { state: 'unavailable', reason: 'read_failed' });
   assert.deepEqual(lines(on).map(l => [l.event, Object.keys(l.fields)]), [
-    ['olive_link_knowledge_preread', ['result', 'files', 'left_out', 'bytes', 'total_ms', 'installation_ms', 'token_ms', 'head_ms', 'bundle_ms']],
-    ['olive_link_knowledge', ['result', 'files', 'left_out', 'bytes', 'bundle', 'total_ms', 'token_ms', 'head_ms', 'confirm_ms']],
-    ['olive_link_knowledge', ['result', 'cause', 'total_ms', 'token_ms', 'head_ms']]]);
+    ['olive_link_knowledge_preread', ['result', 'files', 'left_out', 'bytes', 'total_ms', 'installation_ms', 'head_ms', 'bundle_ms']],
+    ['olive_link_knowledge', ['result', 'files', 'left_out', 'bytes', 'bundle', 'total_ms', 'head_ms', 'confirm_ms']],
+    ['olive_link_knowledge', ['result', 'cause', 'total_ms', 'head_ms']]]);
   const metrics = await (await fetch(`http://127.0.0.1:${on.port}/metrics`)).text();
   assert.match(metrics, /homelab_bot_olive_link_agreed 1/);
   const tables = (await on.db.query<{ name: string }>("SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")).rows;
@@ -1265,6 +1265,20 @@ test('지식 글 미리 읽기(진입점): 뜰 때 GitHub이 매달리거나 실
     assert.deepEqual(lines(), [['olive_link_knowledge_preread', ...(mode === 'hang' ? ['gave_way', undefined] : ['read_failed', 'http_5xx'])], ['olive_link_knowledge', 'chunk', undefined]]);
     await running.pop()!();
   }
+});
+
+test('첫 물음 전에 봇이 멈추면 미리 읽기를 끊는다', async () => {
+  let pending: AbortSignal | undefined;
+  const h = await bootLinked({ FRONT_KNOWLEDGE_LOOKUP: 'on', FRONT_KNOWLEDGE_REPOSITORY_ID: '5150' }, {
+    github: (_, signal) => new Promise<Response>((_resolve, reject) => {
+      pending = signal;
+      signal.addEventListener('abort', () => { reject(signal.reason as Error); });
+    }),
+  });
+  await waitFor(() => pending !== undefined);
+  await running.pop()!();
+  assert.equal(pending?.aborted, true);
+  assert.deepEqual(gateOf(h.logs, 'olive_link_knowledge_preread').map(f => [f.result, f.cause]), [['read_failed', 'closed']]);
 });
 
 test('FRONT_BASE_LOOKUP만 켠 봇(진입점)은 쓰는 길을 열지 않는다: 게시·리뷰·카드 후보를 받자마자 닫고 GitHub에 요청하지 않으며, 옛 기능의 문도 스위치로 닫혀 있다', async () => {

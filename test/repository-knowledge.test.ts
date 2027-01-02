@@ -34,6 +34,9 @@ class FakeGitHub {
   readonly blobs = new Map<string, Buffer>();
   repository: Record<string, unknown> = { id: ID, full_name: NAME, private: true, visibility: 'private', default_branch: 'main' };
   granted: Record<string, string> = { contents: 'read', metadata: 'read' };
+  // 지금 깔린 설치의 번호와 지금 통하는 토큰. 바꾸면 옛 설치의 발급은 404, 옛 토큰은 401이다.
+  installation = 900;
+  token = 'ghs_fixture';
   // 답을 바꾸는 자리. undefined를 돌려주면 원래 답이다.
   override: (sent: Sent, nth: number) => Response | Promise<Response> | undefined = () => undefined;
   push(branch: string, files: Files): string {
@@ -57,12 +60,13 @@ class FakeGitHub {
     this.sent.push(sent);
     return await this.override(sent, this.sent.filter(other => other.path === sent.path).length) ?? this.route(sent);
   }) as typeof fetch;
-  private route({ path }: Sent): Response {
-    if (path === '/app/installations/900/access_tokens') {
-      return json({ token: 'ghs_fixture', expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: this.granted, repository_selection: 'selected', repositories: [{ id: ID, full_name: NAME }] }, 201);
+  private route({ path, authorization }: Sent): Response {
+    if (path === `/app/installations/${this.installation}/access_tokens`) {
+      return json({ token: this.token, expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: this.granted, repository_selection: 'selected', repositories: [{ id: ID, full_name: NAME }] }, 201);
     }
     const at = (prefix: string) => path.startsWith(`/repos/${NAME}${prefix}`) ? path.slice(`/repos/${NAME}${prefix}`.length) : undefined;
-    if (path === `/repos/${NAME}/installation`) return json({ id: 900, account: { login: 'ukyi-app' } });
+    if (path === `/repos/${NAME}/installation`) return json({ id: this.installation, account: { login: 'ukyi-app' } });
+    if (path.startsWith('/repos/') && authorization !== `Bearer ${this.token}`) return json({ message: 'Bad credentials' }, 401);
     if (path === `/repos/${NAME}`) return json(this.repository);
     const branch = at('/git/ref/heads/');
     if (branch !== undefined && this.refs.has(branch)) return json({ ref: `refs/heads/${branch}`, node_id: 'x', object: { type: 'commit', sha: this.refs.get(branch), url: 'x' } });
@@ -249,7 +253,7 @@ test('규칙과 다른 응답은 read_failed다: 번호, 이름, 공개, 잘린 
     h.github.override = async sent => {
       if (inside || !sent.path.includes(part)) return undefined as unknown as Response;
       inside = true;
-      const original = await (await plain(`https://api.github.com${sent.path}`)).json() as Record<string, unknown>;
+      const original = await (await plain(`https://api.github.com${sent.path}`, { headers: { authorization: sent.authorization } })).json() as Record<string, unknown>;
       inside = false;
       return json(edit(original));
     };
@@ -489,7 +493,7 @@ test('미리 읽기가 실패하면 까닭 이름만 남기고 다시 하지 않
     await new Promise(resolve => { setTimeout(resolve, 20); });
     assert.equal(h.github.sent.length, before, part);
     chunk(await h.ask());
-    assert.equal(h.github.paths()[before], `GET /repos/${NAME}/installation`, part);
+    assert.deepEqual(h.github.paths().slice(before, before + 2), [`GET /repos/${NAME}/installation`, 'POST /app/installations/900/access_tokens'], part);
   }
   const big = setup(Object.fromEntries(Array.from({ length: 65 }, (_, n) => [`lessons/${n}.md`, 'x'])));
   await big.preread();
@@ -533,6 +537,83 @@ test('미리 읽는 중에 온 물음: 매달린 미리 읽기를 끊고 바로 
   assert.deepEqual([late.github.sent.length, late.logs.length], [before, 1]);
 });
 
+test('방금 받은 토큰의 401: 다시 발급하지 않고 바로 실패로 답한다', async () => {
+  const h = setup(FILES, { timeoutMs: 1000 });
+  h.github.override = (sent, nth) => {
+    if (sent.path.endsWith('/installation') && nth === 1) return hang(sent.signal);
+    if (sent.path === `/repos/${NAME}`) return new Response('x', { status: 401 });
+    return sent.path.endsWith('/access_tokens') && nth > 1 ? hang(sent.signal) : undefined;
+  };
+  const reading = h.preread();
+  await until(() => h.github.sent.length > 0);
+  assert.deepEqual(await h.ask(), refused('read_failed'));
+  await reading;
+  assert.deepEqual(h.logs, [{ event: PREREAD, result: 'gave_way' }, failedLog('http_4xx')]);
+  assert.equal(h.github.count('/access_tokens'), 1);
+});
+
+test('거절된 토큰: 미리 읽기나 물음이 그 토큰으로 실패하면 버리고, 다음 물음은 새 토큰으로 답한다', async () => {
+  for (const first of ['preread', 'ask'] as const) {
+    const h = setup();
+    h.github.token = 'ghs_refused';
+    h.github.override = sent => sent.authorization === 'Bearer ghs_refused' ? new Response('x', { status: 403 }) : undefined;
+    await h[first]();
+    assert.deepEqual([h.logs.at(-1)!.result, h.logs.at(-1)!.cause], ['read_failed', 'http_4xx'], first);
+    h.github.token = 'ghs_next';
+    assert.equal((await h.ask()).state, 'chunk', first);
+    assert.equal(h.github.count('/access_tokens'), 2, first);
+  }
+});
+
+test('설치가 바뀐 뒤의 첫 물음: 옛 설치의 토큰 발급이 404면 같은 물음 안에서 설치부터 한 번 다시 읽어 답한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const timeouts = t.mock.method(AbortSignal, 'timeout');
+  for (const when of ['미리 읽기 성공 직후', '발급을 기다리다 비켜섬', '두 시간 뒤'] as const) {
+    const h = setup();
+    if (when === '발급을 기다리다 비켜섬') h.github.override = (sent, nth) => sent.path.includes('/900/') && nth === 1 ? hang(sent.signal) : undefined;
+    const reading = h.preread();
+    if (when === '발급을 기다리다 비켜섬') await until(() => h.github.count('/access_tokens') > 0);
+    else await reading;
+    if (when === '두 시간 뒤') t.mock.timers.tick(2 * 3_600_000);
+    h.github.installation = 901;
+    h.github.token = 'ghs_next';
+    const before = h.github.sent.length;
+    timeouts.mock.resetCalls();
+    const answer = await h.ask();
+    await reading;
+    assert.equal(answer.state, 'chunk', when);
+    assert.deepEqual(h.github.paths().slice(before).filter(path => /installation/.test(path)),
+      ['POST /app/installations/900/access_tokens', `GET /repos/${NAME}/installation`, 'POST /app/installations/901/access_tokens'], when);
+    assert.deepEqual(h.logs.slice(1).map(line => [line.event, line.result, line.bundle]), [['olive_link_knowledge', 'chunk', 'read']], when);
+    assert.equal(timeouts.mock.calls.filter(call => call.arguments[0] === 15_000).length, 1, `${when}: 다시 읽어도 시한은 하나다`);
+  }
+});
+
+test('설치부터 다시 읽는 것은 물려받은 설치의 토큰 발급이 404일 때 한 번뿐이다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  // 실패한 물음이 설치를 찾은 수와 토큰을 청한 수.
+  const cases = [
+    { part: '/access_tokens', status: 404, inherited: true, sent: [1, 2], cause: 'http_4xx' },
+    { part: '/access_tokens', status: 404, inherited: false, sent: [1, 1], cause: 'http_4xx' },
+    { part: '/access_tokens', status: 403, inherited: true, sent: [0, 1], cause: 'http_4xx' },
+    { part: '/access_tokens', status: 422, inherited: true, sent: [0, 1], cause: 'token_refused' },
+    { part: '/access_tokens', status: 500, inherited: true, sent: [0, 1], cause: 'http_5xx' },
+    { part: `/repos/${NAME}`, status: 404, inherited: true, sent: [0, 1], cause: 'repository_not_found' },
+  ] as const;
+  for (const { part, status, inherited, sent, cause } of cases) {
+    const h = setup();
+    if (inherited) await h.preread();
+    t.mock.timers.tick(2 * 3_600_000);
+    const before = h.github.sent.length;
+    h.github.override = request => request.path.endsWith(part) ? new Response('x', { status }) : undefined;
+    assert.deepEqual(await h.ask(), refused('read_failed'));
+    const label = `${part} ${status} ${inherited}`;
+    assert.deepEqual(h.logs.at(-1), failedLog(cause), label);
+    const paths = h.github.paths().slice(before);
+    assert.deepEqual([paths.filter(path => path.endsWith('/installation')).length, paths.filter(path => path.endsWith('/access_tokens')).length], sent, label);
+  }
+});
+
 test('걸린 시간: 한 걸음마다 밀리초와 전체를 남기고, 하지 않은 걸음은 칸이 없다. 줄에는 글, 경로, 커밋, 저장소 이름이 없다', async () => {
   const h = setup({ 'INDEX.md': 'MARKER-TEXT', 'lessons/marker-path.md': 'MARKER-TEXT' });
   h.github.override = async () => { await new Promise(resolve => { setTimeout(resolve, 20); }); return undefined as unknown as Response; };
@@ -543,17 +624,27 @@ test('걸린 시간: 한 걸음마다 밀리초와 전체를 남기고, 하지 �
   await h.ask();
   h.github.repository = { ...h.github.repository, private: false };
   await h.ask();
-  const [all, held] = [['total_ms', 'installation_ms', 'token_ms', 'head_ms', 'bundle_ms'], ['total_ms', 'token_ms', 'head_ms', 'confirm_ms']];
-  assert.deepEqual(h.times.map(line => Object.keys(line)), [all, held, ['total_ms', 'token_ms', 'head_ms'], ['total_ms', 'token_ms', 'head_ms', 'bundle_ms', 'confirm_ms'], ['total_ms', 'token_ms', 'head_ms']]);
+  const [all, held] = [['total_ms', 'installation_ms', 'head_ms', 'bundle_ms'], ['total_ms', 'head_ms', 'confirm_ms']];
+  assert.deepEqual(h.times.map(line => Object.keys(line)), [all, held, ['total_ms', 'head_ms'], ['total_ms', 'head_ms', 'bundle_ms', 'confirm_ms'], ['total_ms', 'head_ms']]);
   for (const { total_ms: total, ...steps } of h.times) {
     for (const ms of [total, ...Object.values(steps)]) assert.ok(Number.isInteger(ms) && ms! >= 0);
     assert.ok(total! >= Math.max(...Object.values(steps)));
   }
-  // 타이머는 1밀리초쯤 일찍 울릴 수 있다. 목록과 글은 두 번 기다린다.
-  assert.ok(h.times[0]!.installation_ms! >= 15 && h.times[0]!.token_ms! >= 15 && h.times[0]!.head_ms! >= 15 && h.times[0]!.bundle_ms! >= 35);
+  // 타이머는 1밀리초쯤 일찍 울릴 수 있다. 첫 확인은 토큰까지, 목록과 글은 둘을 차례로 기다린다.
+  assert.ok(h.times[0]!.installation_ms! >= 15 && h.times[0]!.head_ms! >= 35 && h.times[0]!.bundle_ms! >= 35);
   assert.ok(h.times[1]!.head_ms! >= 15 && h.times[1]!.confirm_ms! >= 15);
   const lines = JSON.stringify([h.logs, h.times]);
   for (const text of ['MARKER', 'marker-path', 'INDEX', 'lessons', commit, h.github.refs.get('main')!, NAME, 'olive-knowledge', String(ID)]) assert.equal(lines.includes(text), false, text);
+});
+
+test('미리 읽기와 물음의 기본 시한은 각각 15초다', async t => {
+  const timeouts = t.mock.method(AbortSignal, 'timeout');
+  const h = setup();
+  await h.preread();
+  assert.deepEqual(timeouts.mock.calls[0]?.arguments, [15_000]);
+  timeouts.mock.resetCalls();
+  await h.ask();
+  assert.deepEqual(timeouts.mock.calls[0]?.arguments, [15_000]);
 });
 
 test('시한과 끊김: 시간이 지나거나 연결이 닫히거나 봇이 멈추면 돌던 읽기를 끊고 read_failed이며 더 요청하지 않는다', async () => {
@@ -624,7 +715,7 @@ test('꺼짐: 물음마다 not_configured이고 GitHub 요청이 없다. 미리 
   await h.preread();
   assert.deepEqual([h.github.sent, h.logs], [[], []]);
   for (const [commit, offset] of [[null, 0], [h.head, 0], [h.head, 5]] as const) assert.deepEqual(await h.ask(commit, offset), refused('not_configured'));
-  assert.deepEqual([h.github.sent, h.logs[0], h.times[0]], [[], { event: 'olive_link_knowledge', result: 'not_configured' }, {}]);
+  assert.deepEqual([h.github.sent, h.logs, h.times], [[], Array(3).fill({ event: 'olive_link_knowledge', result: 'not_configured' }), [{}, {}, {}]]);
 });
 
 test('설정: 링크가 꺼지면 읽지 않고, 기본은 꺼짐이며, on은 리뷰 App 키와 저장소 번호가 있어야 하고, 그 밖의 값은 기동을 거절한다', () => {
