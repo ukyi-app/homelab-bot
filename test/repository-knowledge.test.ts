@@ -624,7 +624,7 @@ test('시한과 끊김: 시간이 지나거나 연결이 닫히거나 봇이 멈
   for (const part of ['/installation', '/access_tokens', '/git/ref/', '/git/blobs/']) {
     for (const by of ['timeout', 'closed', 'shutdown'] as const) {
       const cut = new AbortController();
-      const h = setup(FILES, by === 'timeout' ? { timeoutMs: 40 } : by === 'shutdown' ? { shutdown: cut.signal } : {});
+      const h = setup(FILES, by === 'timeout' ? { timeoutMs: 40 } : { shutdown: by === 'shutdown' ? cut.signal : new AbortController().signal });
       h.github.override = sent => sent.path.includes(part) ? hang(sent.signal) : undefined;
       const answer = h.ask(null, 0, by === 'closed' ? cut.signal : undefined);
       await until(() => h.github.count(part) > 0);
